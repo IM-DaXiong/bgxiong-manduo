@@ -162,6 +162,21 @@ def main() -> None:
         assert r_bad_prev["ok"] is False and r_bad_prev.get("code") == "invalid_arguments", r_bad_prev
         assert "projectId" in r_bad_prev.get("message", ""), r_bad_prev
 
+        tools = {t["name"]: t["inputSchema"]["properties"]
+                 for t in c.rpc("tools/list", {})["result"]["tools"]}
+        assert tools["manduo_review_program_frames"]["frames"]["minItems"] == 1
+        assert tools["manduo_preview_edit"]["batch"]["properties"]["operations"]["minItems"] == 1
+        empty = {"projectId": "wf-fix-25", "sequenceId": "seq-1", "requestId": "empty-preview",
+                 "expectedRevision": 0, "operations": []}
+        for tool, args, field in [
+            ("manduo_preview_edit", {"batch": empty}, "operations"),
+            ("manduo_review_program_frames", {"frames": []}, "frames"),
+        ]:
+            refused = c.call(tool, args)
+            assert refused["ok"] is False and refused["code"] == "invalid_arguments", refused
+            assert field in refused["message"] and not ({"previewRef", "jobId"} & refused.keys()), refused
+        assert c.call("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"] == seq
+
         # Import video & insert two clips with a 10-frame gap [25, 35)
         assert c.call("manduo_import_asset", {
             "assetVersionId": "v-moving", "alias": "moving", "mediaPath": str(moving_mp4),

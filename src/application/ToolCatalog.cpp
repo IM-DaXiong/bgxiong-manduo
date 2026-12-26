@@ -557,9 +557,11 @@ Json handle(const Json& request, ServerState& state) {
              {"additionalProperties", false}},
             false);
         add("manduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), true);
-        add("manduo_preview_edit", "Preview an edit batch (or planRef) without writing. Pass exactly one of batch or planRef.",
+        auto previewSchema = editSchema;
+        previewSchema["properties"]["operations"]["minItems"] = 1;
+        add("manduo_preview_edit", "Preview a non-empty edit batch (or planRef) without writing. Pass exactly one of batch or planRef.",
             {{"type", "object"},
-             {"properties", {{"batch", editSchema}, {"planRef", {{"type", "string"}}}}},
+             {"properties", {{"batch", previewSchema}, {"planRef", {{"type", "string"}}}}},
              {"additionalProperties", true}},
             true);
         add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. Pass exactly one of batch or previewRef.",
@@ -1081,7 +1083,7 @@ Json handle(const Json& request, ServerState& state) {
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
-               {"frames", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}}}},
+               {"frames", {{"type", "array"}, {"minItems", 1}, {"items", {{"type", "integer"}, {"minimum", 0}}}}},
                {"maxDimension", {{"type", "integer"}}},
                {"contactSheet", {{"type", "boolean"}}}}},
              {"required", Json::array({"frames"})}},
@@ -1446,6 +1448,9 @@ Json handle(const Json& request, ServerState& state) {
                                              {"message", "missing or invalid required field: " + missing},
                                              {"activeProjectId", session->projectId()},
                                              {"nextAction", "Include " + missing + " in batch (active projectId is '" + session->projectId() + "')."}});
+                        } else if (b["operations"].empty()) {
+                            result = okCall({{"ok", false}, {"code", "invalid_arguments"},
+                                             {"message", "batch.operations must contain at least one edit."}});
                         } else {
                             const auto preview = store.preview(manduo::batchFromJson(b));
                             Json changes = Json::array();
@@ -2937,6 +2942,10 @@ Json handle(const Json& request, ServerState& state) {
                     res["jobId"] = jid;
                     result = okCall(res);
                 }
+            } else if (name == "manduo_review_program_frames" &&
+                       (!arguments.contains("frames") || !arguments["frames"].is_array() || arguments["frames"].empty())) {
+                result = okCall({{"ok", false}, {"code", "invalid_arguments"},
+                                 {"message", "frames must contain at least one program frame number."}});
             } else if (name == "manduo_review_program_frames") {
                 auto& store = requireSession(state)->store();
                 const auto seqId = arguments.value("sequenceId", "seq-1");

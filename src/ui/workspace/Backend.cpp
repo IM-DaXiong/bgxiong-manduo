@@ -4159,6 +4159,20 @@ bool Backend::createProjectPrompt(const QString& fallbackPath)
     return beginUserDirectoryAction(SwitchPurpose::CreateDir, {}, true);
 }
 
+QString Backend::droppedProjectDirectory(const QUrl& url) const
+{
+    const auto path = url.toLocalFile();
+    if (path.isEmpty()) return {};
+    const QFileInfo item(path);
+    if (item.isDir()) {
+        return QFileInfo(QDir(item.absoluteFilePath()), QStringLiteral("project.manduo")).isFile()
+            ? item.absoluteFilePath() : QString{};
+    }
+    if (item.fileName().compare(QStringLiteral("project.manduo"), Qt::CaseInsensitive) != 0 || !item.isFile())
+        return {};
+    return item.absolutePath();
+}
+
 bool Backend::openProjectPrompt(const QString& fallbackPath)
 {
     if (!fallbackPath.isEmpty())
@@ -4858,7 +4872,7 @@ QString Backend::assetThumbPath(const QString& assetVersionId) const {
 }
 
 #ifdef MANDUO_HAS_MEDIA
-static QThreadPool* waveformPool() {
+static QThreadPool* stripPool() {
     static QThreadPool pool;
     static const bool configured=[] {pool.setMaxThreadCount(1);return true;}();
     Q_UNUSED(configured)
@@ -7191,62 +7205,62 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     if (QFileInfo::exists(outPath) && QFileInfo(outPath).size() > 32)
         return QUrl::fromLocalFile(outPath).toString();
 
-    QImage img(width, height, QImage::Format_RGB888);
-    img.fill(QColor("#2a2e36"));
+#ifdef MANDUO_HAS_MEDIA
+    if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath) || (defer && pendingStrips_.contains(outPath))) return {};
     const auto* lane=manduo::findTrack(seq,clip->trackId);
     const bool audioClip=lane && lane->kind==manduo::TrackKind::Audio;
-#ifdef MANDUO_HAS_MEDIA
-    if (media_ && media_->ok() && !mediaPath.isEmpty() && QFileInfo::exists(mediaPath)) {
-        const auto fsPath = std::filesystem::path(mediaPath.toStdWString());
-        const int64_t src0 = manduo::ticksToProjectFrame(clip->sourceStart.pts,clip->sourceStart.timeBase,seq.frameRate);
-        const int64_t src1 = std::max(src0 + 1, manduo::ticksToProjectFrame(clip->sourceEnd.pts,clip->sourceEnd.timeBase,seq.frameRate));
-        if (audioClip) {
-            const auto make=[outPath,mediaPath,accent,width,height,from=clip->sourceStart,to=clip->sourceEnd,
-                             hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
-                try {
-                    auto strip=waveform(mediaPath,hash,{width,height},accent,from,to);
-                    QSaveFile file(outPath);
-                    return !strip.isNull() && file.open(QIODevice::WriteOnly) && strip.save(&file,"PNG") && file.commit();
-                } catch (...) {return false;}
+    // Snapshot values only. The session can close or change while decoding.
+    const auto make=[outPath,mediaPath,accent,width,height,audioClip,clip=*clip,rate=seq.frameRate,
+                     hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
+        try {
+            auto save=[&](const QImage& strip) {
+                QSaveFile file(outPath);
+                return !strip.isNull() && file.open(QIODevice::WriteOnly) && strip.save(&file,"PNG") && file.commit();
             };
-            if (!defer) return make()?QUrl::fromLocalFile(outPath).toString():QString{};
-            if (!pendingStrips_.contains(outPath)) {
-                pendingStrips_.insert(outPath);
-                auto* watcher=new QFutureWatcher<bool>(this);
-                connect(watcher,&QFutureWatcher<bool>::finished,this,[this,watcher,outPath,clipId,owner=session_]{
-                    pendingStrips_.remove(outPath);
-                    watcher->deleteLater();
-                    if (watcher->result() && session_==owner) emit stripReady(clipId);
-                });
-                watcher->setFuture(QtConcurrent::run(waveformPool(),make));
-            }
-            return {};
-        } else {
+            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd));
+            const auto fsPath=manduo::pathFromUtf8(mediaPath.toStdString());
+            const auto src0=manduo::ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,rate);
+            const auto src1=std::max(src0+1,manduo::ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));
             const int tileW = std::max(16, height * 16 / 9);
             const int tiles = std::max(1, (width + tileW - 1) / tileW);
+            QImage img(width,height,QImage::Format_RGB888);
+            img.fill(QColor("#2a2e36"));
             QPainter p(&img);
+            // This decoder belongs exclusively to the strip worker, never the source monitor.
+            manduo::media::Engine decoder;
+            bool decoded=false;
             std::optional<manduo::SpeedMap> sm;
-            if (clip->speed && !clip->speed->keys.empty()) {
-                const double u0 = manduo::ticksToProjectFrameDouble(clip->sourceStart.pts, clip->sourceStart.timeBase, seq.frameRate);
-                const double u1 = manduo::ticksToProjectFrameDouble(clip->sourceEnd.pts, clip->sourceEnd.timeBase, seq.frameRate);
-                sm.emplace(clip->speed, u0, u1);
+            if (clip.speed && !clip.speed->keys.empty()) {
+                const double u0 = manduo::ticksToProjectFrameDouble(clip.sourceStart.pts, clip.sourceStart.timeBase, rate);
+                const double u1 = manduo::ticksToProjectFrameDouble(clip.sourceEnd.pts, clip.sourceEnd.timeBase, rate);
+                sm.emplace(clip.speed, u0, u1);
             }
             for (int i = 0; i < tiles; ++i) {
                 const int64_t fr = sm
-                    ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip->timeline.duration()) * i / std::max(1, tiles))))
+                    ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip.timeline.duration()) * i / std::max(1, tiles))))
                     : (src0 + ((src1 - src0 - 1) * i) / std::max(1, tiles));
                 int w = 0, h = 0;
                 std::vector<uint8_t> rgb;
-                if (!media_->getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height,seq.frameRate)) continue;
+                if (!decoder.getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height,rate)) continue;
+                decoded=true;
                 QImage tile = QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).copy();
                 p.drawImage(QRect(i * tileW, 0, tileW, height), tile);
             }
             p.end();
-        }
-    }
+            return decoded && save(img);
+        } catch (const std::exception&) { return false; }
+    };
+    if (!defer) return make()?QUrl::fromLocalFile(outPath).toString():QString{};
+    pendingStrips_.insert(outPath);
+    auto* watcher=new QFutureWatcher<bool>(this);
+    connect(watcher,&QFutureWatcher<bool>::finished,this,[this,watcher,outPath,clipId] {
+        pendingStrips_.remove(outPath);
+        watcher->deleteLater();
+        if (watcher->result() && stripClips_.contains(clipId.toStdString())) emit stripReady(clipId);
+    });
+    watcher->setFuture(QtConcurrent::run(stripPool(),make));
 #endif
-    if (!img.save(outPath, "PNG")) return {};
-    return QUrl::fromLocalFile(outPath).toString();
+    return {};
 }
 
 

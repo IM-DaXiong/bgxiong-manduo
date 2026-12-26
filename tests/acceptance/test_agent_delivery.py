@@ -243,6 +243,9 @@ def main():
                 {"decisionId": "d-forb", "assetVersionId": "av-coffee", "sourceInPts": 100, "sourceOutPts": 120, "timeBase": {"num": 1, "den": 24}, "rationale": "禁用段"},
             ],
         }
+        # T16 supplies the dialogue and music separately on A1 and A2.
+        for decision in decisions_doc["decisions"]:
+            decision["pictureOnly"] = True
         planned = client.call("manduo_plan_decisions", {
             "decisionsDoc": decisions_doc, "requestId": "req-plan-1", "trackId": "V1",
             "forbiddenRanges": [{"begin": 100, "end": 120}]

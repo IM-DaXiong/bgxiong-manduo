@@ -18,6 +18,7 @@
           "decisionId": { "type": "string" },
           "assetVersionId": { "type": "string" },
           "sourceInPts": { "type": "integer" },
+          "pictureOnly": { "type": "boolean", "description": "Omit linked source audio for this shot." },
           "sourceOutPts": { "type": "integer" },
           "timeBase": {
             "type": "object",

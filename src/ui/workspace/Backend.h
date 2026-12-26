@@ -11,6 +11,7 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <QUrl>
 #include <QTemporaryFile>
 #include <QElapsedTimer>
 #include <QTemporaryDir>
@@ -168,6 +169,7 @@ public:
     Q_INVOKABLE bool openProject(const QString& path);
     Q_INVOKABLE bool createProjectPrompt(const QString& fallbackPath = {});
     Q_INVOKABLE bool openProjectPrompt(const QString& fallbackPath = {});
+    Q_INVOKABLE QString droppedProjectDirectory(const QUrl& url) const;
     Q_INVOKABLE bool openRecentProject(const QString& path);
     Q_INVOKABLE void removeRecentProject(const QString& path);
     Q_INVOKABLE void refreshRecentProjects();

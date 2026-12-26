@@ -42,6 +42,9 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QMouseEvent>
+#include <QMimeData>
+#include <QDropEvent>
+#include <QWheelEvent>
 #include <QCursor>
 #include <QQuickStyle>
 #include <QScreen>
@@ -439,6 +442,32 @@ static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine
     return 0;
 }
 
+
+// Quick may coalesce successive pixel-only ScrollUpdate events. Route precision
+// deltas before scene delivery, leaving ordinary mouse wheels and modifiers alone.
+class TimelinePanFilter final : public QObject {
+    QQuickItem* body;
+public:
+    explicit TimelinePanFilter(QQuickItem* area) : QObject(area),body(area) {}
+    bool eventFilter(QObject*,QEvent* event) override {
+        if (event->type()!=QEvent::Wheel || !body->isVisible() || !body->isEnabled()) return false;
+        auto* wheel=static_cast<QWheelEvent*>(event);
+        if (wheel->modifiers()!=Qt::NoModifier) return false;
+        QPointF delta=wheel->pixelDelta();
+        if (delta.isNull()) {
+            if (!wheel->angleDelta().x() && wheel->deviceType()!=QInputDevice::DeviceType::TouchPad) return false;
+            delta=QPointF(wheel->angleDelta())*.5;
+        }
+        const auto pos=body->mapFromScene(wheel->position());
+        if (!body->contains(pos)) return false;
+        QVariant handled;
+        QMetaObject::invokeMethod(body,"panGesture",Q_RETURN_ARG(QVariant,handled),
+            Q_ARG(QVariant,pos.y()),Q_ARG(QVariant,delta.x()),Q_ARG(QVariant,delta.y()));
+        if (!handled.toBool()) return false;
+        event->accept();
+        return true;
+    }
+};
 
 static void collectNamed(QQuickItem* item, const QString& name, QVector<QQuickItem*>& out) {
     if (!item) return;
@@ -1896,9 +1925,10 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
 
     const auto revision = backend.revision();
     const auto originalHeight = a1->height();
-    const auto a2Height = a2->height();
+    // Stretching spare space changes rendered heights, never the adjacent row preference.
+    const auto a2Preferred = a2->property("preferred").toReal();
     drag(a1->mapToScene({220, originalHeight - 2}), {0, 10}, Qt::LeftButton);
-    if (a1->height() <= originalHeight || a2->height() != a2Height) return 52;
+    if (a1->height() <= originalHeight || a2->property("preferred").toReal()!=a2Preferred) return 52;
     auto* splitHandle = item(split, "splitHandle");
     if (!splitHandle) return 53;
     const auto splitY = y(splitHandle);
@@ -2016,6 +2046,26 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
             Q_ARG(QVariant,timeline->property("nameWidth")));
     };
     if (!zoom(1) || ticks->property("frameStep").toInt()!=1) return 208;
+    ulong wheelTimestamp=100;
+    const auto wheel=[&](QPoint pixel,QPoint angle) {
+        const auto pos=item(root,"timelineTrack.V1")->mapToScene({320,10});
+        QWheelEvent event(pos,window.mapToGlobal(pos),pixel,angle,Qt::NoButton,Qt::NoModifier,
+                          pixel.isNull()?Qt::NoScrollPhase:Qt::ScrollUpdate,false);
+        event.setTimestamp(wheelTimestamp+=16);
+        QCoreApplication::sendEvent(&window,&event);
+        QCoreApplication::processEvents();
+        return timeline->property("scrollX").toDouble();
+    };
+    timeline->setProperty("scrollX",0.);
+    const auto pixelPan=wheel({-37,0},{});
+    const auto reverse=wheel({37,0},{});
+    const auto tickPan=wheel({},{-120,0});
+    std::cout<<"touchpad scroll "<<pixelPan<<" "<<tickPan<<" "<<reverse<<std::endl;
+    if (pixelPan!=37 || tickPan<=0 || reverse!=0 ||
+        timeline->property("pixelsPerFrame").toDouble()!=1.) return 451;
+    wheel({},{0,-120});
+    if (timeline->property("pixelsPerFrame").toDouble()>=1.) return 452;
+    timeline->setProperty("scrollX",0.);
     QElapsedTimer zoomTimer;
     zoomTimer.start();
     int zoomCount = 0;
@@ -2031,6 +2081,19 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
     std::cout << "timeline_zoom count=" << zoomCount << " max_ms=" << maxZoomMs << std::endl;
     if (!zoom(8) || zoomCount < 20 || backend.revision()!=layoutRevision) return 210;
 
+    auto* icon=item(root,"timelineSpeedCurveBtn.overlay");
+    auto* lane=item(root,"timelineSpeedLane");
+    backend.selectClip("overlay");
+    if (!icon || !lane || lane->isVisible()) return 457;
+    drag(icon->mapToScene(icon->boundingRect().center()),{},Qt::LeftButton);
+    if (!waitFor([&]{return lane->isVisible();},1000) ||
+        lane->parentItem()!=item(root,"timelineTrack.V2") ||
+        lane->property("clipId").toString()!="overlay" ||
+        lane->y()!=lane->parentItem()->property("mediaHeight").toReal()) return 458;
+    backend.selectClip("first");
+    if (lane->isVisible()) return 459;
+    std::cout<<"PASS V2 speed lane follows explicit icon only"<<std::endl;
+    QCoreApplication::processEvents();
     for (const auto* id : {"first", "audio-clip"}) {
         const auto name = QByteArray("timelineClip.") + id;
         for (int i=0; i<10; ++i) {
@@ -3310,6 +3373,10 @@ int main(int argc, char* argv[]) {
             app.processEvents(QEventLoop::AllEvents, 50);
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
+    if (auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().value(0))) {
+        if (auto* body=window->findChild<QQuickItem*>("timelineBody"))
+            window->installEventFilter(new TimelinePanFilter(body));
+    }
     if (!testRoot.isEmpty() && !engine.rootObjects().isEmpty()) {
         auto *win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         auto *flow = win ? win->findChild<QQuickItem*>("workspaceFlow") : nullptr;
@@ -3331,6 +3398,36 @@ int main(int argc, char* argv[]) {
             }
         });
         sample->start(40);
+        if (arguments.contains("--self-test-project-drop")) {
+            const auto a=QDir(testRoot).filePath("工程甲"), b=QDir(testRoot).filePath("工程乙");
+            if (!backend.createProject(a,"first","A") || !backend.createProject(b,"second","B")) return 453;
+            win->grabWindow();
+            auto drop=[&](const QString& name,const QString& path,const QString& target) {
+                auto* area=win->findChild<QQuickItem*>(name);
+                if (!area) return false;
+                const auto p=area->mapToScene({area->width()/2,area->height()/2}).toPoint();
+                QMimeData mime;
+                mime.setUrls({QUrl::fromLocalFile(path)});
+                QDragEnterEvent enter(p,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+                QCoreApplication::sendEvent(win,&enter);
+                QDragMoveEvent move(p,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+                QCoreApplication::sendEvent(win,&move);
+                if (target.isEmpty()) {
+                    const bool accepted=area->property("containsDrag").toBool();
+                    QDragLeaveEvent leave;
+                    QCoreApplication::sendEvent(win,&leave);
+                    return accepted;
+                }
+                QDropEvent event(p,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+                QCoreApplication::sendEvent(win,&event);
+                return event.isAccepted() && waitUntil(backend,[&]{return QDir(backend.projectPath())==QDir(target);},5000);
+            };
+            if (!drop("binDrop",a+"/project.manduo",a)) return 454;
+            if (!drop("timelineDrop",b,b)) return 455;
+            if (!drop("binDrop",a+"/clip.mp4",{}) || !drop("timelineDrop",a+"/clip.mp4",{})) return 456;
+            std::cout<<"PASS project file, directory and ordinary media routing"<<std::endl;
+            return 0;
+        }
         if (arguments.contains("--self-test-playback-cadence")) {
             if (!backend.createProject(QDir(testRoot).filePath("cadence"),"cadence","QA",1920,1080,24,1)) return 440;
             int end=0;
@@ -3710,11 +3807,13 @@ int main(int argc, char* argv[]) {
         win->resize(1440, 920);
         win->show();
         for (int i = 0; i < 30; ++i) { app.processEvents(); QThread::msleep(15); }
-        // Click timelineSpeedCurveBtn if lane not yet open
-        if (auto* btn = win->findChild<QObject*>("timelineSpeedCurveBtn")) {
-            QMetaObject::invokeMethod(btn, "clicked");
-            for (int i = 0; i < 20; ++i) { app.processEvents(); QThread::msleep(15); }
-        }
+        auto* timeline=win->findChild<QQuickItem*>("timeline");
+        if (!timeline || !timeline->property("speedClipId").toString().isEmpty()) return 375;
+        timeline->setProperty("pixelsPerFrame",5.);
+        QVector<QQuickItem*> icons;
+        collectNamed(win->contentItem(),"timelineSpeedCurveBtn."+cid,icons);
+        if (icons.isEmpty() || !QMetaObject::invokeMethod(icons.first(),"clicked")) return 376;
+        for (int i = 0; i < 20; ++i) { app.processEvents(); QThread::msleep(15); }
         QQuickItem* visibleLane = nullptr;
         const auto lanes = win->findChildren<QQuickItem*>("timelineSpeedLane");
         for (auto* l : lanes) {

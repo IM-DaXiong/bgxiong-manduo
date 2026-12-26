@@ -258,6 +258,49 @@ Json withNext(Json error) {
     return error;
 }
 
+// Only agent inserts request automatic source audio. UI gestures, explicit pairs
+// and internal compositing commands retain their own track routing.
+manduo::EditBatch agentEditBatch(manduo::project::ProjectStore& store, const Json& input) {
+    using namespace manduo;
+    auto batch = batchFromJson(input);
+    if (std::none_of(batch.operations.begin(), batch.operations.end(),
+            [](const Command& op){ return std::holds_alternative<InsertClip>(op); })) return batch;
+    const auto seq = store.loadSequence(batch.sequenceId);
+    std::unordered_set<Id> audioTracks;
+    for (const auto& track : seq.audioTracks) audioTracks.insert(track.trackId);
+    std::unordered_multimap<Id, const InsertClip*> explicitAudio;
+    std::unordered_set<Id> manual;
+    for (const auto& op : batch.operations) {
+        if (const auto* add = std::get_if<AddTrack>(&op); add && add->kind == TrackKind::Audio)
+            audioTracks.insert(add->trackId);
+        if (const auto* insert = std::get_if<InsertClip>(&op); insert && audioTracks.contains(insert->trackId))
+            explicitAudio.emplace(insert->assetVersionId, insert);
+        if (const auto* membership = std::get_if<SetClipMembership>(&op);
+            membership && (membership->pictureOnly || membership->linkGroupId || !membership->enabled))
+            manual.insert(membership->clipId);
+    }
+    std::unordered_map<Id, bool> hasAudio;
+    for (auto& op : batch.operations) {
+        auto* cmd = std::get_if<InsertClip>(&op);
+        if (!cmd || cmd->pictureOnly || cmd->linkGroupId || manual.contains(cmd->clipId)
+                 || audioTracks.contains(cmd->trackId)) continue;
+        // Explicit source audio, including an independent J/L cut, owns the
+        // mix. Suppress embedded audio as well, otherwise it would play twice.
+        const auto [first, last] = explicitAudio.equal_range(cmd->assetVersionId);
+        if (std::any_of(first, last, [&](const auto& item){ return item.second->timeline.overlaps(cmd->timeline); })) {
+            cmd->pictureOnly = true;
+            continue;
+        }
+        auto [it, fresh] = hasAudio.try_emplace(cmd->assetVersionId, false);
+        if (fresh) {
+            const auto asset = store.getAsset(cmd->assetVersionId);
+            it->second = asset && asset->kind == project::MediaKind::Video && asset->hasAudio;
+        }
+        cmd->linkSourceAudio = it->second;
+    }
+    return batch;
+}
+
 Json commitOut(const manduo::CommitResult& result) {
     Json out = {{"ok", result.ok},
                 {"revision", result.newRevision},
@@ -974,7 +1017,7 @@ Json handle(const Json& request, ServerState& state) {
                {"patches", {{"type", "array"}, {"items", {{"type", "object"}}}}}}},
              {"required", Json::array({"expectedRevision", "requestId", "patches"})}},
             false);
-        add("manduo_plan_decisions", "Translate decisions.schema.json into a real nested-SourceTime EditBatch using exact rational math (no 30s cutoff) with decisionId->clipId bindings and an instance-scoped planRef.",
+        add("manduo_plan_decisions", "Translate decisions.schema.json into a real nested-SourceTime EditBatch using exact rational math (no 30s cutoff) with decisionId->clipId bindings and an instance-scoped planRef. Preview and commit link source audio by default. Set pictureOnly=true per decision for a separate mix.",
             {{"type", "object"},
              {"properties",
               {{"decisionsDoc", {{"type", "object"}}},
@@ -1452,7 +1495,7 @@ Json handle(const Json& request, ServerState& state) {
                             result = okCall({{"ok", false}, {"code", "invalid_arguments"},
                                              {"message", "batch.operations must contain at least one edit."}});
                         } else {
-                            const auto preview = store.preview(manduo::batchFromJson(b));
+                            const auto preview = store.preview(agentEditBatch(store, b));
                             Json changes = Json::array();
                             for (const auto& ch : preview.changes) changes.push_back(manduo::changeToJson(ch));
                             Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", changes}};
@@ -1503,7 +1546,8 @@ Json handle(const Json& request, ServerState& state) {
                         if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
                             result = blocked;
                         } else {
-                            Json fullOut = commitOut(session->store().commit(manduo::batchFromJson(batchJson)));
+                            auto& store = session->store();
+                            Json fullOut = commitOut(store.commit(agentEditBatch(store, batchJson)));
                             result = okCall(fullOut);
                         }
                     }

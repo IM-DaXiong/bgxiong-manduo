@@ -267,8 +267,34 @@ ApplicationWindow {
         anchors.fill: parent
         z: 10
         color: "transparent"
-        border.width: 1
-        border.color: backend.displaySkin.windowFrame
+        border.width: projectDrop.containsDrag ? 3 : 1
+        border.color: projectDrop.containsDrag ? backend.displaySkin.accentFill : backend.displaySkin.windowFrame
+    }
+
+    DropArea {
+        id: projectDrop
+        objectName: "projectDrop"
+        anchors.fill: parent
+        z: 9000
+        keys: ["text/uri-list"]
+        function directory(event) {
+            if (!event.hasUrls || event.urls.length !== 1 || !(event.supportedActions & Qt.CopyAction)) return ""
+            return backend.droppedProjectDirectory(event.urls[0])
+        }
+        onEntered: function(event) {
+            // Let the bin and the timeline handle ordinary media drops.
+            if (directory(event)) event.accept(Qt.CopyAction)
+            else event.accepted = false
+        }
+        onDropped: function(event) {
+            const path = directory(event)
+            if (!path) { event.accepted = false; return }
+            event.accept(Qt.CopyAction)
+            Qt.callLater(function() {
+                timelineSurface.flushPendingEdit()
+                backend.openProjectPrompt(path)
+            })
+        }
     }
 
     Instantiator {

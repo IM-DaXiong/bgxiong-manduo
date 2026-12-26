@@ -167,6 +167,8 @@ ApplyOutcome applyInsert(Sequence seq, const InsertClip& cmd, int index) {
     if (hasCollision(*track, cmd.timeline)) {
         return fail(std::move(o.sequence), {index, "collision", "ordinary insert refuses occupied ranges"});
     }
+    if (cmd.pictureOnly && track->kind != TrackKind::Video)
+        return fail(std::move(o.sequence), {index, "invalid_membership", "pictureOnly requires a video track"});
     Clip clip;
     clip.clipId = cmd.clipId;
     clip.assetVersionId = cmd.assetVersionId;
@@ -175,10 +177,34 @@ ApplyOutcome applyInsert(Sequence seq, const InsertClip& cmd, int index) {
     clip.sourceStart = cmd.sourceStart;
     clip.sourceEnd = cmd.sourceEnd;
     clip.linkGroupId = cmd.linkGroupId;
-    track->clips.push_back(clip);
-    sortClips(*track);
-    o.newClipIds.push_back(cmd.clipId);
-    pushChange(o, "insertClip", cmd.clipId, std::nullopt, cmd.timeline, cmd.trackId);
+    clip.pictureOnly = cmd.pictureOnly;
+    auto insert = [&](Track& destination, const Clip& item) {
+        destination.clips.push_back(item);
+        sortClips(destination);
+        o.newClipIds.push_back(item.clipId);
+        pushChange(o, "insertClip", item.clipId, std::nullopt, item.timeline, item.trackId);
+    };
+    // One logical insertion, including in preview, history and compensating edits.
+    // A targeted track is binding. Never overwrite or silently drop source audio.
+    if (cmd.linkSourceAudio && track->kind == TrackKind::Video && !clip.pictureOnly && !clip.linkGroupId) {
+        auto& tracks = o.sequence.audioTracks;
+        const bool targeted = std::any_of(tracks.begin(), tracks.end(), [](const Track& t){ return t.target; });
+        auto dest = std::find_if(tracks.begin(), tracks.end(), [&](const Track& t){
+            return (!targeted || t.target) && !t.locked && !t.muted && !hasCollision(t, clip.timeline);
+        });
+        if (dest == tracks.end())
+            return fail(std::move(o.sequence), {index, "source_audio_track_unavailable",
+                "请解锁或清空目标音轨，或添加可用音轨。仅插入画面时请设置 pictureOnly。"});
+        const Id audioId = cmd.clipId + "-source-audio";
+        if (findClip(o.sequence, audioId))
+            return fail(std::move(o.sequence), {index, "duplicate_clip", audioId});
+        clip.linkGroupId = "source-" + cmd.clipId;
+        Clip audio = clip;
+        audio.clipId = audioId;
+        audio.trackId = dest->trackId;
+        insert(*track, clip);
+        insert(*dest, audio);
+    } else insert(*track, clip);
     o.ok = true;
     return o;
 }
@@ -477,6 +503,19 @@ ApplyOutcome applySetAudio(Sequence seq, const SetAudioParams& cmd, int index) {
         return fail(std::move(o.sequence),{index,"invalid_envelope","请检查声像和淡入淡出帧数"});
     clip->audio = cmd.audio;
     pushChange(o, "setAudioParams", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
+    // A video insert has one public clip ID. Route its volume and mute edits
+    // to the generated source audio, which actually plays the sound.
+    if (track->kind == TrackKind::Video && clip->linkGroupId == "source-" + clip->clipId) {
+        auto* audio = findClip(o.sequence, clip->clipId + "-source-audio");
+        if (audio && audio->linkGroupId == clip->linkGroupId) {
+            auto* dest = findTrack(o.sequence, audio->trackId);
+            if (!ensureUnlocked(*dest, o.error, index)) return fail(std::move(o.sequence), o.error);
+            if (a.fadeInFrames > audio->timeline.duration() || a.fadeOutFrames > audio->timeline.duration())
+                return fail(std::move(o.sequence), {index, "invalid_envelope", "请检查原声音轨的淡入淡出帧数"});
+            audio->audio = cmd.audio;
+            pushChange(o, "setAudioParams", audio->clipId, audio->timeline, audio->timeline, audio->trackId);
+        }
+    }
     o.ok = true;
     return o;
 }

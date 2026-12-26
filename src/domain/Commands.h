@@ -15,6 +15,8 @@ struct InsertClip {
     SourceTime sourceStart;
     SourceTime sourceEnd;
     std::optional<Id> linkGroupId;
+    bool pictureOnly{};
+    bool linkSourceAudio{}; // Resolved by the caller from probed media, never inferred by the domain.
     // CollisionPolicy: default reject (ordinary drag must not silently overwrite).
 };
 

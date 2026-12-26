@@ -158,6 +158,7 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
             {"sourceEnd", {{"pts", outPts}, {"timeBase", {{"num", tbNum}, {"den", tbDen}}}}},
             {"timeline", {{"begin", begin}, {"end", end}}}
         });
+        if (d.value("pictureOnly", false)) ops.back()["pictureOnly"] = true;
         bindings.push_back({
             {"decisionId", decisionId},
             {"clipId", clipId},

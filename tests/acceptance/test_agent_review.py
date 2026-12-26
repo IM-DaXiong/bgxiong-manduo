@@ -271,7 +271,7 @@ def main():
             ],
         }
         prev = client.call("manduo_preview_edit", {"batch": batch})
-        assert prev["ok"] and len(prev["changes"]) == 2, f"H03: preview must return changes, got {prev}"
+        assert prev["ok"] and sorted(c["trackId"] for c in prev["changes"]) == ["A1", "A1", "V1", "V1"], prev
 
         com = client.call("manduo_commit_edit", {"batch": batch})
         assert com["ok"] and com["revision"] == 1

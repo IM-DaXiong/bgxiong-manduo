@@ -12,8 +12,21 @@ Rectangle {
 
     property real laneHeight: Math.max(48, Math.min(240, Number(backend.layoutValue("speedLaneHeight", 96))))
     height: laneHeight
-    onVisibleChanged: { if (visible) { laneHeight = Math.max(48, Math.min(240, Number(backend.layoutValue("speedLaneHeight", laneHeight)))); reloadDraft() } }
-    color: "#1a1d24"
+    onVisibleChanged: {
+        if (visible) {
+            laneHeight = Math.max(48, Math.min(240, Number(backend.layoutValue("speedLaneHeight", laneHeight))))
+            Qt.callLater(lane.reloadDraft)
+        } else {
+            if (segMenu) segMenu.close()
+            draft = ({})
+            selectedKeyIdx = -1
+            selectedSegIdx = 0
+            draggingKey = false
+            dragHandleSide = 0
+            dragStatusText = ""
+        }
+    }
+    color: backend.displaySkin.bgTrack
 
     property var draft: ({})
     property int selectedKeyIdx: -1
@@ -24,7 +37,7 @@ Rectangle {
     property string dragStatusText: ""
 
     function reloadDraft() {
-        if (!clipId || clipId.length === 0) { draft = ({}); canvas.requestPaint(); return }
+        if (!visible || !clipId) return
         try {
             const txt = backend.speedCurveDraft(clipId)
             draft = txt && txt.length > 2 ? JSON.parse(txt) : ({})
@@ -37,18 +50,16 @@ Rectangle {
         canvas.requestPaint()
     }
 
-    onClipIdChanged: reloadDraft()
-    onPixelsPerFrameChanged: canvas.requestPaint()
-    onScrollXChanged: canvas.requestPaint()
-    onLaneHeightChanged: canvas.requestPaint()
+    onClipIdChanged: if (visible) Qt.callLater(lane.reloadDraft)
+    onPixelsPerFrameChanged: if (visible) canvas.requestPaint()
+    onScrollXChanged: if (visible) canvas.requestPaint()
+    onLaneHeightChanged: if (visible) canvas.requestPaint()
 
     Connections {
         target: backend
         function onProjectChanged() { lane.reloadDraft() }
-        function onSelectionChanged() { lane.reloadDraft() }
-        function onPlayheadChanged() { canvas.requestPaint() }
         function onSpeedDraftChanged(cid, jsonText) {
-            if (cid !== lane.clipId) return
+            if (!lane.visible || cid !== lane.clipId) return
             try { lane.draft = JSON.parse(jsonText) } catch (e) {}
             canvas.requestPaint()
         }
@@ -121,8 +132,8 @@ Rectangle {
         id: headerBox
         width: lane.nameWidth
         height: parent.height
-        color: "#20242e"
-        border.color: "#2f3542"
+        color: backend.displaySkin.bgTrackName
+        border.color: backend.displaySkin.border
         border.width: 1
 
         Column {
@@ -132,7 +143,7 @@ Rectangle {
 
             Text {
                 text: "速度"
-                color: "#f59e0b"
+                color: backend.displaySkin.accentInk
                 font.pixelSize: 12
                 font.bold: true
             }
@@ -143,12 +154,6 @@ Rectangle {
                 implicitHeight: 22
                 width: Math.min(parent.width, 76)
                 onClicked: backend.openCurveWindow("speed")
-            }
-            Text {
-                visible: lane.height >= 76
-                text: "高度可拖"
-                color: "#4ade80"
-                font.pixelSize: 10
             }
         }
     }
@@ -426,7 +431,7 @@ Rectangle {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         height: 5
-        color: resizeMouse.containsMouse || resizeMouse.pressed ? "#22c55e" : "#2f3542"
+        color: resizeMouse.containsMouse || resizeMouse.pressed ? backend.displaySkin.accentInk : backend.displaySkin.border
 
         MouseArea {
             id: resizeMouse

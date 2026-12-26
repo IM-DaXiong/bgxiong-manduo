@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Manduo
 
 Rectangle {
@@ -21,7 +22,7 @@ Rectangle {
         const row = isCue ? captionLanes.contentItem : pane.trackItem(entry.trackId)
         if (!row || !pane.visible) return Qt.rect(0,0,0,0)
         const top = isCue ? 20 * (ruler.layoutRows.offsets[entry.index] ?? 0) : 3
-        const h = isCue ? 19 : row.height - 6
+        const h = isCue ? 19 : row.mediaHeight - 6
         const widthPx = Math.max(isCue ? 1 : 8, (entry.end-entry.begin) * pixelsPerFrame)
         if (follow) {
             const y = row.mapToItem(pane,0,top).y
@@ -37,12 +38,30 @@ Rectangle {
         return pane.mapToItem(layer,x,Math.max(y,0),w,Math.min(pane.height,y+h)-Math.max(0,y))
     }
     property real pixelsPerFrame: Number(backend.layoutValue("timelineScale", 0.8))
-    property bool speedLaneOpen: Boolean(backend.layoutValue("speedLaneOpen", false))
-    readonly property bool selectedClipOnVideo: {
-        const cid = backend.selectedClipId
-        if (!cid) return true
-        for (const t of root.videoTracks) for (const c of (t.clips || [])) if (c.clipId === cid) return true
-        return false
+    // The open lane belongs to one explicit click, never to selection or layout settings.
+    property var speedRow: null
+    property string speedClipId: ""
+    function closeSpeedLane() {
+        speedClipId = ""
+        speedRow = null
+    }
+    function toggleSpeedLane(row, cid) {
+        const closing = speedClipId === cid
+        closeSpeedLane()
+        if (closing) return
+        if (backend.selectedClipId !== cid) backend.chooseClip(cid, false, false)
+        if (backend.selectedClipId !== cid) return
+        speedRow = row
+        speedClipId = cid
+        Qt.callLater(row.trackPane.revealSpeed)
+    }
+    onSpeedRowChanged: if (!speedRow) speedClipId = ""
+    onSequenceProjectChanged: closeSpeedLane()
+    Connections {
+        target: backend
+        function onSelectionChanged() {
+            if (root.speedClipId && root.speedClipId !== backend.selectedClipId) root.closeSpeedLane()
+        }
     }
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
     property real scrollX: 0
@@ -701,7 +720,7 @@ Rectangle {
         dragGhost.x = root.xOf(begin)
         dragGhost.y = row ? row.mapToItem(body, 0, 0).y : ruler.height
         dragGhost.width = width
-        dragGhost.height = row ? row.height - 2 : 24
+        dragGhost.height = row ? row.mediaHeight - 2 : 24
         dragGhost.allowed = allowed
         dragGhost.label = label
         dragGhost.shown = true
@@ -838,7 +857,7 @@ Rectangle {
         audioGhost.shown=!!second
         if (second) {
             audioGhost.y=second.mapToItem(body,0,0).y
-            audioGhost.height=second.height-2
+            audioGhost.height=second.mediaHeight-2
         }
         return allowed ? {frame: frame, trackId: row.modelData.trackId,partner:audio?audio.trackId:""} : null
     }
@@ -1055,12 +1074,22 @@ Rectangle {
         // Saved heights remain independent of the split. Only stretch to fill spare room.
         readonly property real preferredHeight: tracks.reduce(
             (total, t) => total + (root.trackHeights[t.trackId] ?? 46), 0)
-        readonly property real fillScale: preferredHeight > 0 ? Math.max(1, height/preferredHeight) : 1
+        readonly property bool hasSpeed: !!root.speedRow && root.speedRow.trackPane === pane
+        readonly property real spareHeight: height - (hasSpeed ? timelineSpeedLaneItem.height : 0)
+        readonly property real fillScale: preferredHeight > 0 ? Math.max(1, spareHeight/preferredHeight) : 1
         readonly property real maxY: Math.max(0, contentHeight - height)
 
         function panTo(y) { contentY = Math.max(0, Math.min(maxY, y)) }
+        function revealSpeed() {
+            if (!hasSpeed) return
+            rows.forceLayout()
+            const row = root.speedRow
+            if (row.y < contentY) panTo(row.y)
+            if (row.y + row.height > contentY + height) panTo(row.y + row.height - height)
+        }
         onMaxYChanged: {
-            if (video) contentY = maxY
+            if (hasSpeed) Qt.callLater(revealSpeed)
+            else if (video) contentY = maxY
             else panTo(contentY)
         }
         function trackItem(id) {
@@ -1071,7 +1100,8 @@ Rectangle {
             const position = mapFromItem(body, 0, bodyY)
             if (position.y < 0 || position.y >= height) return null
             const rowY = rows.mapFromItem(body, 0, bodyY).y
-            return rows.childAt(1, rowY)
+            const row = rows.childAt(1, rowY)
+            return row && rowY - row.y < row.mediaHeight ? row : null
         }
 
         Column {
@@ -1096,17 +1126,23 @@ Rectangle {
                         }
                     }
                     onIncomingChanged: updateTrack()
+                    onModelDataChanged: {
+                        if (root.speedRow === trackRow && (modelData.locked ||
+                            !(modelData.clips || []).some(c => c.clipId === root.speedClipId))) root.closeSpeedLane()
+                    }
                     Component.onCompleted: updateTrack()
                     objectName: "timelineTrack." + modelData.trackId
                     width: rows.width
                     readonly property real preferred: root.trackHeights[modelData.trackId] ?? 46
-                    height: preferred * pane.fillScale
+                    readonly property Item trackPane: pane
+                    readonly property real mediaHeight: preferred * pane.fillScale
+                    height: mediaHeight + (root.speedRow === trackRow ? timelineSpeedLaneItem.height : 0)
                     color: modelData.locked ? backend.displaySkin.bgLocked : backend.displaySkin.bgTrack
 
                     Item {
                         x: root.nameWidth
                         width: Math.max(0, trackRow.width - x)
-                        height: parent.height
+                        height: trackRow.mediaHeight
                         clip: true
                         MouseArea {
                             anchors.fill: parent
@@ -1185,7 +1221,7 @@ Rectangle {
                                     x: (clipData.timeline.begin + (draft ? draft.shift : 0)) * root.pixelsPerFrame
                                     y: 3
                                     width: Math.max(8, (draft ? draft.duration : duration) * root.pixelsPerFrame)
-                                    height: trackRow.height - 6
+                                    height: trackRow.mediaHeight - 6
                                     readonly property bool selected: backend.selectedClips.includes(clipRect.clipData.clipId) || backend.selectedClipId === clipRect.clipData.clipId
                                     readonly property bool audioClip: trackRow.modelData.kind === "audio"
                                     color: selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
@@ -1202,7 +1238,7 @@ Rectangle {
                                         anchors.margins: 1
                                         fillMode: Image.Stretch
                                         asynchronous: true
-                                        cache: false
+                                        cache: true
                                         property int refreshStrip: 0
                                         source: {
                                             const generation=refreshStrip
@@ -1268,6 +1304,43 @@ Rectangle {
                                         gestureClip: clipRect.clipData
                                         originRow: trackRow
                                     }
+                                    Loader {
+                                        // Leave trim grips and the audio fade handle accessible.
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: clipRect.audioClip && clipRect.width > 32 ? 12 : 6
+                                        anchors.bottom: parent.bottom
+                                        anchors.bottomMargin: 1
+                                        width: Math.max(0, Math.min(18, clipRect.width - anchors.rightMargin - 6, clipRect.height - 1))
+                                        height: width
+                                        active: width >= 11 && !trackRow.modelData.locked
+                                        sourceComponent: MdIconButton {
+                                            id: speedButton
+                                            objectName: "timelineSpeedCurveBtn." + clipRect.clipData.clipId
+                                            primary: root.speedClipId === clipRect.clipData.clipId
+                                            tooltipText: primary ? "收起速度曲线" : "展开速度曲线"
+                                            onClicked: root.toggleSpeedLane(trackRow, clipRect.clipData.clipId)
+                                            contentItem: Rectangle {
+                                                radius: 3
+                                                color: speedButton.primary || speedButton.hovered ? "transparent" : backend.displaySkin.bgRaised
+                                                Shape {
+                                                    anchors.fill: parent
+                                                    ShapePath {
+                                                        strokeColor: speedButton.primary ? backend.displaySkin.accentText : backend.displaySkin.text
+                                                        strokeWidth: 1.5
+                                                        capStyle: ShapePath.RoundCap
+                                                        fillColor: "transparent"
+                                                        startX: speedButton.width * .16
+                                                        startY: speedButton.height * .76
+                                                        PathCubic {
+                                                            control1X: speedButton.width * .58; control1Y: speedButton.height * .76
+                                                            control2X: speedButton.width * .42; control2Y: speedButton.height * .24
+                                                            x: speedButton.width * .84; y: speedButton.height * .24
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Repeater {
                                         model:clipRect.selected && clipRect.audioClip && !trackRow.modelData.locked && clipRect.width>32 ? 2 : 0
                                         delegate:Rectangle {
@@ -1317,7 +1390,7 @@ Rectangle {
                     }
                     Rectangle {
                         width: root.nameWidth
-                        height: parent.height
+                        height: trackRow.mediaHeight
                         color: backend.displaySkin.bgTrackName
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -1343,6 +1416,7 @@ Rectangle {
                         anchors.right: parent.right
                         anchors.top: pane.video ? parent.top : undefined
                         anchors.bottom: pane.video ? undefined : parent.bottom
+                        anchors.bottomMargin: trackRow.height - trackRow.mediaHeight
                         height: 1
                         color: backend.displaySkin.border
                         MouseArea {
@@ -1481,8 +1555,7 @@ Rectangle {
                         MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }
                         MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
                         MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }
-                        MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "关键帧 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: { if (!root.speedLaneOpen) { root.speedLaneOpen = true; backend.setLayoutValue("speedLaneOpen", true) } backend.addSpeedKeyAtPlayhead(backend.selectedClipId) } }
-                        MdButton { objectName: "timelineSpeedCurveBtn"; flat: !root.speedLaneOpen; primary: root.speedLaneOpen; text: "速度曲线"; pixelSize: 12; tooltipText: "展开/收起时间线下方速度轨道"; onClicked: { root.speedLaneOpen = !root.speedLaneOpen; backend.setLayoutValue("speedLaneOpen", root.speedLaneOpen) } }
+                        MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "关键帧 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
                     }
 
                     Row {
@@ -1544,6 +1617,14 @@ Rectangle {
 
         Item {
             id: body
+            objectName: "timelineBody"
+            function panGesture(y, dx, dy) {
+                if (root.Overlay.overlay.visible) return false
+                const pane = y < audioPane.mapToItem(body, 0, 0).y ? videoPane : audioPane
+                root.panTo(root.scrollX - dx)
+                pane.panTo(pane.contentY - dy)
+                return true
+            }
             Rectangle {
                 id: marquee
                 visible: false
@@ -1564,39 +1645,28 @@ Rectangle {
                 vertical: true
                 showFirst: root.videoTracks.length > 0
                 showSecond: root.audioTracks.length > 0
-                minFirst: timelineSpeedLaneItem.visible ? Math.min(Math.max(48, height - 28), 52 + timelineSpeedLaneItem.laneHeight) : 18
-                minSecond: 18
+                readonly property real speedExtent: Math.min(Math.max(48, height - 28), 52 + timelineSpeedLaneItem.laneHeight)
+                minFirst: videoPane.hasSpeed ? speedExtent : 18
+                minSecond: audioPane.hasSpeed ? speedExtent : 18
                 ratio: Number(backend.layoutValue("timelineTrackSplit", defaultRatio))
                 defaultRatio: 0.52
                 handleColor: backend.displaySkin.border
                 emphasized: true
                 onResizeFinished: backend.setLayoutValue("timelineTrackSplit", ratio)
-                topItem: Item {
-                    anchors.fill: parent
-                    TrackPane {
-                        id: videoPane
-                        anchors.fill: undefined
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.bottom: timelineSpeedLaneItem.visible ? timelineSpeedLaneItem.top : parent.bottom
-                        tracks: root.videoTracks
-                        video: true
-                    }
-                    MdSpeedLane {
-                        id: timelineSpeedLaneItem
-                        visible: root.speedLaneOpen && Boolean(backend.selectedClipId)
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        height: Math.min(laneHeight, Math.max(48, parent.height - 48))
-                        nameWidth: root.nameWidth
-                        pixelsPerFrame: root.pixelsPerFrame
-                        scrollX: root.scrollX
-                        clipId: backend.selectedClipId
-                    }
-                }
+                topItem: TrackPane { id: videoPane; tracks: root.videoTracks; video: true }
                 bottomItem: TrackPane { id: audioPane; tracks: root.audioTracks; video: false }
+            }
+            MdSpeedLane {
+                id: timelineSpeedLaneItem
+                parent: root.speedRow || body
+                visible: !!root.speedRow && !!root.speedClipId
+                y: root.speedRow ? root.speedRow.mediaHeight : 0
+                width: parent.width
+                height: Math.min(laneHeight, Math.max(48, root.speedRow ? root.speedRow.trackPane.height - 48 : 0))
+                nameWidth: root.nameWidth
+                pixelsPerFrame: root.pixelsPerFrame
+                scrollX: root.scrollX
+                clipId: root.speedClipId
             }
 
             Rectangle {
@@ -1839,7 +1909,8 @@ Rectangle {
             WheelHandler {
                 acceptedModifiers: Qt.NoModifier
                 onWheel: function(event) {
-                    root.zoomAt(root.pixelsPerFrame * (event.angleDelta.y > 0 ? 1.15 : 0.87), event.x)
+                    if (event.angleDelta.y)
+                        root.zoomAt(root.pixelsPerFrame * Math.pow(1.15, event.angleDelta.y / 120), event.x)
                     event.accepted = true
                 }
             }

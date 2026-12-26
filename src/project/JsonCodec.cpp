@@ -90,7 +90,7 @@ Command commandFromJson(const nlohmann::json& j) {
                           rg(j, "timeline"),
                           st(j, "sourceStart"),
                           st(j, "sourceEnd"),
-                          optId(j, "linkGroupId")};
+                          optId(j, "linkGroupId"), j.value("pictureOnly", false)};
     }
     if (op == "overwriteClip") {
         return OverwriteClip{j.at("trackId").get<std::string>(),
@@ -179,6 +179,7 @@ nlohmann::json commandToJson(const Command& command) {
                                     {"sourceStart", toJson(cmd.sourceStart)},
                                     {"sourceEnd", toJson(cmd.sourceEnd)}};
                 if (cmd.linkGroupId) j["linkGroupId"] = *cmd.linkGroupId;
+                if (cmd.pictureOnly) j["pictureOnly"] = true;
                 return j;
             } else if constexpr (std::is_same_v<T, OverwriteClip>) {
                 nlohmann::json j = {{"op", "overwriteClip"},

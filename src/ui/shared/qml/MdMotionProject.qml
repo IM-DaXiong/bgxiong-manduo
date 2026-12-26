@@ -60,10 +60,13 @@ MdDialog {
     }
 
     function can(name) { return !busy && !!caps.actions?.includes(name) }
-    function run(action, params) {
+    property bool checkingAfterAdd: false
+    function run(action, params, afterAdd) {
         if (busy) return
+        checkingAfterAdd = action === "motion.storage.reconcile" && afterAdd === true
         busy = action
-        notice = action === "local.place" ? ["正在添加…", "Adding to timeline…"] :
+        notice = checkingAfterAdd ? ["已添加到时间线，正在核对素材…", "Added to timeline. Checking media…"] :
+            action === "local.place" ? ["正在添加…", "Adding to timeline…"] :
             action === "motion.packaging.preview" ? ["正在制作预览…", "Preparing preview…"] :
             action.endsWith(".save") || action.endsWith(".update") ? ["正在保存…", "Saving…"] : ["正在读取…", "Loading…"]
         let input = {action:action,params:params || {}}
@@ -129,8 +132,15 @@ MdDialog {
             const action = panel.busy
             panel.busy = ""
             const r = JSON.parse(response)
+            if (panel.checkingAfterAdd) {
+                panel.checkingAfterAdd = false
+                panel.notice = r.ok && !r.pending ? ["已添加到时间线", "Added to timeline"] :
+                    ["已添加到时间线，请重新核对素材", "Added to timeline. Check media again."]
+                return
+            }
             if (!r.ok) {
                 panel.notice = r.code === "motion_revision_changed" ? ["工程已变化，请刷新", "Project changed. Refresh to continue."] :
+                               r.code === "motion_overlapping_clip" ? ["图卡与已有片段重叠，请调整图卡时间", "Card overlaps an existing clip. Adjust the card timing."] :
                                r.code === "motion_read_only" ? ["当前为只读", "Read-only access"] :
                                r.code === "motion_outcome_unknown" ? ["结果待确认，请重新读取", "Result unconfirmed. Load again to check."] :
                                r.pending ? ["素材待核对，请连接比格熊后重试", "Connect to BGXiong and retry the media check."] : ["未完成，请核对连接和项目版本", "Check your connection and project version."]
@@ -196,7 +206,7 @@ MdDialog {
                 panel.resetPreview()
                 panel.caps.expectedRevision = r.revision
                 panel.notice = ["已添加到时间线", "Added to timeline"]
-                if (panel.can("motion.storage.reconcile")) panel.run("motion.storage.reconcile")
+                if (panel.can("motion.storage.reconcile")) panel.run("motion.storage.reconcile", {}, true)
             }
         }
     }

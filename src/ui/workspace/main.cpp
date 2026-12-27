@@ -4182,6 +4182,105 @@ int main(int argc, char* argv[]) {
                 std::cout<<"PASS history preview, revert, undo, redo and three exchange formats"<<std::endl;
                 return 0;
             }
+            if (arguments.contains("--self-test-gain-line")) {
+                auto* timeline=lookup(root,"timeline");
+                if (!timeline) return 501;
+                timeline->setProperty("pixelsPerFrame",2.);
+                timeline->setProperty("scrollX",0.);
+                auto tracks=[&](QString kind){
+                    return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()[kind].toArray();
+                };
+                auto clip=[&]{
+                    return tracks("audioTracks").first().toObject()["clips"].toArray().first().toObject();
+                };
+                auto remove=[&](const QString& id) {
+                    settle();
+                    auto* row=lookup(root,"timelineTrack."+id);
+                    if (!row) return false;
+                    const auto p=row->mapToScene({24,row->height()/2});
+                    for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+                        QMouseEvent event(type,p,p,win->mapToGlobal(p),Qt::RightButton,
+                            type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::RightButton,Qt::NoModifier);
+                        QCoreApplication::sendEvent(win,&event);
+                        app.processEvents();
+                    }
+                    settle();
+                    return click(lookup(root,"removeTimelineTrack"));
+                };
+                for (bool video:{true,false}) {
+                    const auto kind=video?"videoTracks":"audioTracks";
+                    const auto original=tracks(kind);
+                    const auto rev=backend.revision();
+                    if (!remove(video?"V2":"A2") || lookup(root,"cancelTrackRemoval") ||
+                        backend.revision()!=rev+1 || tracks(kind).size()!=original.size()-1 ||
+                        !backend.undo() || tracks(kind)!=original) return video?502:503;
+                }
+                const auto id=clip()["clipId"].toString();
+                backend.setPlayhead(12);
+                settle();
+                auto exportAt=[&](QString name) {
+                    const auto path=QDir(layoutOut).filePath(name+".mp4");
+                    return backend.exportMediaFile(path) && waitUntil(backend,[&]{return !backend.exporting();},60000)
+                        && QFileInfo(path).size()>0;
+                };
+                const auto original=clip();
+                const auto video=tracks("videoTracks");
+                if (!capture("unity.png") || !exportAt("unity")) return 504;
+                auto point=[&] {
+                    auto* line=lookup(root,"clipGainLine."+id);
+                    return line?line->mapToScene({line->width()*.4,line->height()/2}):QPointF{};
+                };
+                auto adjust=[&](int dy,bool cancel,QString name) {
+                    settle();
+                    const auto start=point(), end=start+QPointF(0,dy);
+                    if (start.isNull()) return false;
+                    const auto revision=backend.revision();
+                    const auto before=clip();
+                    pointer(QEvent::MouseMove,start);
+                    pointer(QEvent::MouseButtonPress,start);
+                    for (int i=1;i<=6;++i) pointer(QEvent::MouseMove,start+(end-start)*i/6.);
+                    if (!capture(name+".png")) return false;
+                    auto* label=lookup(root,"timelineGainReading");
+                    if (!label || label->mapToScene({0,label->height()}).y()>=point().y() ||
+                        revision!=backend.revision() || before!=clip()) return false;
+                    const auto shown=label->property("text").toString();
+                    const double db=shown.section(' ',0,0).toDouble();
+                    auto* pct=lookup(root,"clipVolumePercent");
+                    const int expectedPct=before["audio"].toObject()["muted"].toBool()?0:qRound(100*std::pow(10.,db/20.));
+                    if (!shown.endsWith(" dB") || (dy<0 ? db<=0 : db>=0) || !pct ||
+                        pct->property("text").toInt()!=expectedPct) return false;
+                    if (cancel) for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                        QKeyEvent event(type,Qt::Key_Escape,Qt::NoModifier);
+                        QCoreApplication::sendEvent(win,&event);
+                    }
+                    pointer(QEvent::MouseButtonRelease,end);
+                    settle();
+                    auto expected=before;
+                    auto mix=expected["audio"].toObject();
+                    if (!cancel) mix["gainDb"]=db;
+                    expected["audio"]=mix;
+                    std::cout<<name.toStdString()<<" "<<shown.toStdString()<<" revision "<<revision<<" -> "
+                             <<backend.revision()<<std::endl;
+                    return backend.revision()==revision+(cancel?0:1) && clip()==expected && tracks("videoTracks")==video;
+                };
+                if (!adjust(-10,false,"boost") || !capture("committed.png") || !exportAt("boost")) return 505;
+                const auto boosted=clip();
+                if (!backend.undo() || clip()!=original || !backend.redo() || clip()!=boosted || !backend.undo()) return 506;
+                if (!adjust(9,true,"cancel") || !adjust(9,false,"attenuate") || !exportAt("attenuate")) return 507;
+                if (!backend.undo() || !backend.setMix(false,id,0.,.25,true,10,15) ||
+                    !adjust(-8,false,"muted")) return 508;
+                if (!backend.setTrackLocked("A1",true)) return 509;
+                settle();
+                const auto rev=backend.revision();
+                if (backend.setTimelineGain(id,3,rev) || !drag(lookup(root,"clipGainLine."+id),90,90)
+                    || lookup(root,"timelineGainReading") || rev!=backend.revision()) return 510;
+                if (!backend.setTrackLocked("A1",false) || backend.setTimelineGain(id,3,rev)) return 511;
+                const auto before=tracks("audioTracks");
+                if (!remove("A1") || !capture("occupied.png") || !click(lookup(root,"cancelTrackRemoval")) ||
+                    tracks("audioTracks")!=before) return 512;
+                std::cout<<"PASS empty V/A removal, occupied confirmation, gain, cancellation, undo, lock and mute"<<std::endl;
+                return 0;
+            }
             if (arguments.contains("--self-test-source-drop")) {
                 auto* source=lookup(root,"sourceImage");
                 auto* timeline=lookup(root,"timeline");

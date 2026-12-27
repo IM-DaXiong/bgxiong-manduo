@@ -353,6 +353,7 @@ public:
     Q_INVOKABLE void openCurveWindow(const QString& tab = QStringLiteral("speed"));
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
+    Q_INVOKABLE bool setTimelineGain(const QString& clipId, double gainDb, int expectedRevision);
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);

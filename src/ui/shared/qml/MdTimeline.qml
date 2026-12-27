@@ -702,18 +702,28 @@ Rectangle {
                 MdButton { text: "上移"; onClicked: trackSettings.change("up","") }
                 MdButton { text: "下移"; onClicked: trackSettings.change("down","") }
                 MdButton { text: "添加同类轨"; onClicked: { backend.invokeAction(trackSettings.row.kind==="video"?"track.addVideo":"track.addAudio"); trackSettings.close() } }
-                MdButton { text: "删除轨道"; enabled: !trackSettings.row.locked; onClicked: deleteTrack.open() }
+                MdButton {
+                    objectName: "removeTimelineTrack"
+                    text: "删除轨道"
+                    enabled: !trackSettings.row.locked &&
+                             (trackSettings.row.kind === "video" ? root.videoTracks : root.audioTracks).length > 1
+                    onClicked: {
+                        if (trackSettings.row.clips.length === 0) trackSettings.change("remove", 0)
+                        else deleteTrack.open()
+                    }
+                }
             }
         }
     }
     MdDialog {
         id: deleteTrack
+        objectName: "confirmTrackRemoval"
         parent: Overlay.overlay
         anchors.centerIn: parent
         heading: "删除 " + (root.editingTrack.trackId||"") + " 及其中 " + (root.editingTrack.clips||[]).length + " 个片段？"
         contentItem: RowLayout {
             Item { Layout.fillWidth: true }
-            MdButton { text: "取消"; onClicked: deleteTrack.close() }
+            MdButton { objectName: "cancelTrackRemoval"; text: "取消"; onClicked: deleteTrack.close() }
             MdButton { text: "确定"; onClicked: { deleteTrack.close(); trackSettings.change("remove",root.editingTrack.clips.length) } }
         }
     }
@@ -1061,9 +1071,82 @@ Rectangle {
         return {begin: begin, end: end, track: track, allowed: allowed}
     }
 
+    property Item activeGainLine: null
+    component AudioGainLine: Item {
+        id: level
+        required property Item area
+        readonly property real stored: Number(area.gestureClip.audio.gainDb || 0)
+        property real proposed: 0
+        readonly property real db: area.adjustingGain ? proposed : stored
+        readonly property bool hot: area.adjustingGain || (area.containsMouse && area.nearGain &&
+                                    (!area.pressed || (area.gainCandidate && !area.hasMoved)))
+        readonly property real radius: Math.max(1, height / 2 - 3)
+        readonly property real lineY: Math.round(height / 2 - position(db) * radius)
+        // Allocate the most space to small changes near unity, keeping the full mixer range.
+        function position(value) {
+            return Math.sign(value) * Math.log(1 + Math.abs(value) / 6) / Math.log(value < 0 ? 17 : 5)
+        }
+        function adjust(dy) {
+            const t = Math.max(-1, Math.min(1, position(stored) + dy / Math.max(24, radius)))
+            const next = Math.sign(t) * 6 * (Math.pow(t < 0 ? 17 : 5, Math.abs(t)) - 1)
+            proposed = dy === 0 ? stored : Math.round(next * 10) / 10
+        }
+        Rectangle {
+            objectName: "clipGainLine." + level.area.gestureClip.clipId
+            x: 1
+            width: parent.width - 2
+            y: level.lineY - 1
+            height: 3
+            color: backend.displaySkin.mediaMatte
+            opacity: level.hot ? 1 : 0.85
+            Rectangle {
+                anchors.centerIn: parent
+                width: parent.width
+                height: level.hot ? 2 : 1
+                color: level.hot ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
+            }
+        }
+        Loader {
+            parent: root
+            active: level.hot
+            z: 100
+            sourceComponent: Rectangle {
+                readonly property point tip: {
+                    // mapToItem doesn't subscribe to ancestor layout changes.
+                    void body.y; void audioPane.y; void audioPane.height; void audioPane.contentY
+                    void level.area.originRow.y; void root.scrollX
+                    return level.mapToItem(root, level.area.x + level.area.mouseX, level.lineY)
+                }
+                x: Math.max(2, Math.min(root.width - width - 2, tip.x + 10))
+                y: Math.max(2, tip.y - height - 8)
+                width: reading.implicitWidth + 14
+                height: reading.implicitHeight + 6
+                color: backend.displaySkin.accentFill
+                radius: 4
+                Text {
+                    id: reading
+                    objectName: "timelineGainReading"
+                    anchors.centerIn: parent
+                    font.pixelSize: 12
+                    font.bold: true
+                    color: backend.displaySkin.accentText
+                    text: (level.db > 0 ? "+" : "") + level.db.toFixed(1) + " dB"
+                }
+            }
+        }
+    }
+
     component ClipDragArea: MouseArea {
         id: gesture
         property string edge: "move"
+        property Item gainLine: null
+        readonly property bool nearGain: gainLine && !originRow.modelData.locked &&
+                                         Math.abs(mouseY - gainLine.lineY) <= Math.min(5, height / 4)
+        property bool gainCandidate: false
+        property real gainStartY: 0
+        property bool adjustingGain: false
+        onAdjustingGainChanged: root.activeGainLine = adjustingGain ? gainLine : null
+        property string pressClipId
         required property var gestureClip
         required property Item originRow
         property int pressFrame
@@ -1077,6 +1160,7 @@ Rectangle {
         property bool updated: false
         property bool canceledDrag: false
         function abortMove() {
+            adjustingGain=false
             backend.endTimelineGesture()
             root.clipCaptured=false
             canceledDrag=true
@@ -1098,7 +1182,7 @@ Rectangle {
         Timer {
             interval: 30
             repeat: true
-            running: gesture.pressed && gesture.hasMoved && !gesture.canceledDrag
+            running: gesture.pressed && gesture.hasMoved && !gesture.canceledDrag && !gesture.adjustingGain
             onTriggered: {
                 const dx=gesture.dragPoint.x
                 const delta=dx<body.width-24 ? (dx<root.nameWidth+24 ? -12 : 0) : 12
@@ -1110,7 +1194,9 @@ Rectangle {
         }
         property string dragLabel
         hoverEnabled: true
-        cursorShape: edge === "move" ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.SizeHorCursor
+        cursorShape: edge !== "move" ? Qt.SizeHorCursor
+                     : (adjustingGain || (!pressed && nearGain)) ? Qt.SizeVerCursor
+                     : pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
         preventStealing: true
         acceptedButtons: Qt.LeftButton
         onPressed: function(mouse) {
@@ -1119,6 +1205,11 @@ Rectangle {
                 return
             }
             pressPoint = mapToItem(body, mouse.x, mouse.y)
+            pressClipId = gestureClip.clipId
+            gainCandidate = nearGain && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
+            // Selecting the first audio clip can reflow the toolbar above the tracks.
+            if (gainCandidate) gainStartY = mapToItem(null, mouse.x, mouse.y).y
+            adjustingGain = false
             releaseCapture.stop()
             root.heldPage=root.viewportPage
             root.clipCaptured=true
@@ -1139,8 +1230,20 @@ Rectangle {
             backend.activateMonitor("program")
         }
         onPositionChanged: function(mouse) {
-            if (!pressed) return
+            if (!pressed || canceledDrag) return
             const point = mapToItem(body, mouse.x, mouse.y)
+            // Decide once, so horizontal moves starting on the line still move the clip.
+            if (gainCandidate && (!hasMoved || adjustingGain)) {
+                const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
+                const dx = Math.abs(point.x - pressPoint.x)
+                if (adjustingGain || (Math.abs(dy) >= 2 && Math.abs(dy) > dx)) {
+                    gainLine.adjust(dy)
+                    adjustingGain = true
+                    hasMoved = true
+                    return
+                }
+                if (dx < 4) return
+            }
             hasMoved = hasMoved || (edge==="move"
                 ? Math.abs(point.x - pressPoint.x) >= 4 || Math.abs(point.y - pressPoint.y) >= 4
                 : root.frameAt(point.x) !== pressFrame)
@@ -1152,6 +1255,15 @@ Rectangle {
             releaseCapture.restart()
             updated=false
             if (canceledDrag || ownerId!==backend.projectId || ownerPath!==backend.projectPath) {abortMove();return}
+            if (adjustingGain) {
+                gainLine.adjust(gainStartY - mapToItem(null, mouse.x, mouse.y).y)
+                const db = gainLine.proposed
+                adjustingGain = false
+                backend.endTimelineGesture()
+                if (pressClipId === gestureClip.clipId && db !== gainLine.stored)
+                    backend.setTimelineGain(pressClipId, db, pressRevision)
+                return
+            }
             if (!hasMoved) {
                 backend.endTimelineGesture()
                 if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
@@ -1350,28 +1462,45 @@ Rectangle {
                                         const width = duration * root.stripScale
                                         return width <= 96 ? 96 : width <= 192 ? 192 : width <= 384 ? 384 : 768
                                     }
-                                    Image {
-                                        id: clipPreview
-                                        objectName: "clipPreview"
+                                    Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: 1
-                                        fillMode: Image.Stretch
-                                        asynchronous: true
-                                        cache: true
-                                        property int refreshStrip: 0
-                                        source: {
-                                            const generation=refreshStrip
-                                            return backend.clipPreviewUrl(clipRect.clipData.clipId, clipRect.previewWidth, 42, true)
-                                        }
-                                        Connections {
-                                            target: backend
-                                            function onStripReady(id) {
-                                                if (id===clipRect.clipData.clipId) ++clipPreview.refreshStrip
+                                        visible: clipRect.audioClip
+                                        color: backend.displaySkin.mediaMatte
+                                    }
+                                    Item {
+                                        anchors.fill: parent
+                                        anchors.margins: 1
+                                        clip: clipRect.audioClip
+                                        // Image height follows the square-root display scale of the cached envelope.
+                                        readonly property real amplitude: gainOverlay.item ? Math.pow(10, gainOverlay.item.db / 40) : 1
+                                        Image {
+                                            id: clipPreview
+                                            objectName: "clipPreview"
+                                            anchors.centerIn: parent
+                                            width: parent.width
+                                            height: parent.height * parent.amplitude
+                                            opacity: clipRect.audioClip && clipRect.clipData.audio.muted ? 0.4 : 1
+                                            fillMode: Image.Stretch
+                                            asynchronous: true
+                                            cache: true
+                                            property int refreshStrip: 0
+                                            source: {
+                                                const generation=refreshStrip
+                                                return backend.clipPreviewUrl(clipRect.clipData.clipId, clipRect.previewWidth, 42, true)
+                                            }
+                                            Connections {
+                                                target: backend
+                                                function onStripReady(id) {
+                                                    if (id===clipRect.clipData.clipId) ++clipPreview.refreshStrip
+                                                }
                                             }
                                         }
                                     }
                                     Rectangle {
-                                        anchors.centerIn: parent
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        y: clipRect.audioClip ? 1 : (parent.height - height) / 2
+                                        visible: !clipRect.audioClip || parent.height >= 30
                                         width: Math.min(parent.width - 2, clipLabel.implicitWidth + 8)
                                         height: clipLabel.implicitHeight + 2
                                         radius: 2
@@ -1399,11 +1528,19 @@ Rectangle {
                                         }
                                     }
                                     ClipDragArea {
+                                        id: clipBody
+                                        gainLine: gainOverlay.item
                                         anchors.fill: parent
                                         anchors.leftMargin: 6
                                         anchors.rightMargin: 6
                                         gestureClip: clipRect.clipData
                                         originRow: trackRow
+                                    }
+                                    Loader {
+                                        id: gainOverlay
+                                        anchors.fill: parent
+                                        active: clipRect.audioClip
+                                        sourceComponent: AudioGainLine { area: clipBody }
                                     }
                                     ClipDragArea {
                                         width: 6
@@ -1686,6 +1823,7 @@ Rectangle {
 
                         MdInspector {
                             id: clipProperties
+                            previewGainDb: root.activeGainLine ? root.activeGainLine.db : null
                             width: Math.min(implicitWidth, headWrap.width - snapButton.width - 4)
                             height: implicitHeight
                             showDivider: !editCluster.wrapped

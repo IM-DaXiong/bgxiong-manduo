@@ -3045,6 +3045,19 @@ bool Backend::setMix(bool track,const QString& id,double db,double pan,bool mute
     return commitOps({manduo::SetAudioParams{key,{db,fadeIn,fadeOut,mute,pan}}},QStringLiteral("片段混音"));
 }
 
+bool Backend::setTimelineGain(const QString& clipId, double gainDb, int expectedRevision) {
+    if (!session_ || !std::isfinite(gainDb) || gainDb < -96 || gainDb > 24) return false;
+    const auto& seq = viewSequence();
+    if (seq.revision != expectedRevision) return false;
+    const auto* clip = manduo::findClip(seq, clipId.toStdString());
+    const auto* track = clip ? manduo::findTrack(seq, clip->trackId) : nullptr;
+    if (!track || track->kind != manduo::TrackKind::Audio || track->locked || clip->audio.gainDb == gainDb)
+        return false;
+    auto audio = clip->audio;
+    audio.gainDb = gainDb;
+    return commitOps({manduo::SetAudioParams{clip->clipId, audio}}, QStringLiteral("片段音量"), &seq);
+}
+
 bool Backend::setClipGain(double gainDb) {
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
@@ -4999,27 +5012,36 @@ static QThreadPool* stripPool() {
 }
 
 static QImage waveform(const QString& path, const QString& hash, QSize size, const QString& accent,
-                       manduo::SourceTime from={},manduo::SourceTime to={}) {
+                       manduo::SourceTime from={},manduo::SourceTime to={},bool timeline=false) {
     const auto info=QFileInfo(path);
     const auto identity=path+"|"+hash+"|"+QString::number(info.size())+"|"+QString::number(info.lastModified().toMSecsSinceEpoch());
     const auto values=manduo::media::audioEnvelope(manduo::pathFromUtf8(path.toStdString()),identity.toStdString(),size.width(),from,to);
     if (values.empty()) return {};
-    QImage image(size,QImage::Format_RGB32);
-    image.fill(QColor("#161c23"));
+    QImage image(size,timeline ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32);
+    image.fill(timeline ? QColor(Qt::transparent) : QColor("#161c23"));
     QPainter paint(&image);
     QColor ink(accent),soft(ink);
-    soft.setAlpha(100);
+    soft.setAlpha(timeline ? 165 : 100);
     const int middle=size.height()/2;
     const double scale=std::max(1,middle-2)*.95;
-    paint.setPen(soft);
-    paint.drawLine(0,middle,size.width()-1,middle);
+    // The timeline draws its own gain line. Compress only the display range,
+    // retaining the difference between the outer peaks and the solid RMS body.
+    const auto pixels = [&](double level) {
+        level=std::max(0.,level);
+        return qRound(scale*(timeline ? std::sqrt(level) : level));
+    };
+    if (!timeline) {
+        paint.setPen(soft);
+        paint.drawLine(0,middle,size.width()-1,middle);
+    }
     for (int x=0;x<size.width();++x) {
         const auto& v=values[x];
         if (!v.count || v.squares==0) continue;
-        int high=std::max(0,qRound(scale*v.high)), low=std::max(0,qRound(-scale*v.low));
+        const int high=pixels(v.high), low=pixels(-v.low);
+        if (timeline && !high && !low) continue;
         paint.setPen(soft);
         paint.drawLine(x,middle-high,x,middle+low);
-        const int body=qRound(scale*v.rms());
+        const int body=pixels(v.rms());
         paint.setPen(ink);
         paint.drawLine(x,middle-std::min(high,body),x,middle+std::min(low,body));
     }
@@ -7311,8 +7333,12 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     const auto rec = session_->store().getAsset(clip->assetVersionId);
     QString mediaPath;
     if (rec && rec->originalPath) mediaPath = QString::fromStdString(*rec->originalPath);
-    const auto accent=skinToken("accent");
-    const auto keySrc = "strip3|"+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
+    const auto* lane=manduo::findTrack(seq,clip->trackId);
+    const bool audioClip=lane && lane->kind==manduo::TrackKind::Audio;
+    const auto accent=audioClip ? readableColor(QColor(displaySkin_.value("dot").toString()),
+                                                 QColor(displaySkin_.value("mediaMatte").toString()), 5.).name()
+                                : skinToken("accent");
+    const auto keySrc = (audioClip ? "wave4|" : "strip3|")+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
         + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
         + (clip->speed ? QString::fromStdString(nlohmann::json(*clip->speed).dump()) : QString{}) + "|"
@@ -7326,8 +7352,6 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
 
 #ifdef MANDUO_HAS_MEDIA
     if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath) || (defer && pendingStrips_.contains(outPath))) return {};
-    const auto* lane=manduo::findTrack(seq,clip->trackId);
-    const bool audioClip=lane && lane->kind==manduo::TrackKind::Audio;
     // Snapshot values only. The session can close or change while decoding.
     const auto make=[outPath,mediaPath,accent,width,height,audioClip,clip=*clip,rate=seq.frameRate,
                      hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
@@ -7336,7 +7360,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                 QSaveFile file(outPath);
                 return !strip.isNull() && file.open(QIODevice::WriteOnly) && strip.save(&file,"PNG") && file.commit();
             };
-            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd));
+            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd,true));
             const auto fsPath=manduo::pathFromUtf8(mediaPath.toStdString());
             const auto src0=manduo::ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,rate);
             const auto src1=std::max(src0+1,manduo::ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));

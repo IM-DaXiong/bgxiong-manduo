@@ -145,6 +145,7 @@ Item {
     property int frameW: 1920
     property int frameH: 1080
     property bool showDivider: true
+    property var previewGainDb: null
     property bool audioOnly: hasClip() && !!(clip.trackId && String(clip.trackId).charAt(0) === "A")
     property bool videoOnly: hasClip() && !audioOnly
 
@@ -163,14 +164,14 @@ Item {
     function yPct() { return hasClip() && clip.transform ? Math.round(((clip.transform.y || 0) / Math.max(1, frameH)) * 100) : 0 }
     function gainPct() {
         if (!hasClip() || !clip.audio) return 100
-        var db = clip.audio.gainDb || 0
+        var db = previewGainDb ?? clip.audio.gainDb ?? 0
         if (clip.audio.muted) return 0
         var amp = Math.pow(10, db / 20)
-        return Math.max(0, Math.min(100, Math.round(amp * 100)))
+        return Math.round(amp * 100)
     }
     function dbFromPct(p) {
         if (p <= 0) return -60
-        return 20 * Math.log(p / 100) / Math.log(10)
+        return Math.min(24, 20 * Math.log(p / 100) / Math.log(10))
     }
 
     function currentT() {
@@ -314,7 +315,7 @@ Item {
             Text { text: "音量"; color: backend.displaySkin.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
             Slider {
                 id: gainSl
-                width: 56; implicitWidth: 56; implicitHeight: 22; from: 0; to: 100; stepSize: 1
+                width: 56; implicitWidth: 56; implicitHeight: 22; from: 0; to: Math.max(100, root.gainPct()); stepSize: 1
                 value: root.gainPct()
                 onMoved: if (pressed) backend.previewClipGain(root.dbFromPct(value))
                 onPressedChanged: if (!pressed) backend.setClipGain(root.dbFromPct(value))
@@ -324,10 +325,14 @@ Item {
                 Row {
                     anchors.centerIn: parent; spacing: 1
                     TextInput {
-                        width: 28; color: backend.displaySkin.text; font.family: "Consolas"; font.pixelSize: 12
-                        text: Math.round(gainSl.value)
+                        objectName: "clipVolumePercent"
+                        width: 30; color: backend.displaySkin.text; font.family: "Consolas"; font.pixelSize: 12
+                        text: gainSl.pressed ? Math.round(gainSl.value) : root.gainPct()
                         horizontalAlignment: Text.AlignRight
-                        onEditingFinished: { gainSl.value = Math.max(0, Math.min(100, parseInt(text) || 0)); backend.setClipGain(root.dbFromPct(gainSl.value)) }
+                        onEditingFinished: {
+                            const pct = Math.max(0, Math.min(1585, parseInt(text) || 0))
+                            if (pct !== root.gainPct()) backend.setClipGain(root.dbFromPct(pct))
+                        }
                     }
                     Text { text: "%"; color: backend.displaySkin.textMuted; font.family: "Consolas"; font.pixelSize: 12 }
                 }
@@ -343,7 +348,6 @@ Item {
             implicitWidth: 56
             onClicked: {
                 if (root.audioOnly) {
-                    gainSl.value = 100
                     backend.setClipGain(0)
                 } else {
                     scaleSl.value = 100; rotSl.value = 0; xBox.value = 0; yBox.value = 0

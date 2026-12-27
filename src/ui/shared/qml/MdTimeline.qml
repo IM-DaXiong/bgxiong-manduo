@@ -1097,6 +1097,12 @@ Rectangle {
         readonly property real stored: Number(area.gestureClip.audio.gainDb || 0)
         property real proposed: 0
         readonly property bool movingSegment: area.adjustingGain && !!area.gainSegment
+        readonly property bool shaping: movingSegment && area.gainSegment.bend !== undefined
+        property real proposedBend: 0
+        readonly property string bendReading: !shaping ? "" :
+            (area.gainSegment.entering ? "前过渡 " : "后过渡 ") +
+            (proposedBend === 0 ? "平滑" :
+             (proposedBend > 0 ? "先快后慢 " : "先慢后快 ") + Math.round(Math.abs(proposedBend)*100) + "%")
         readonly property real db: area.adjustingGain && !movingSegment ? proposed : stored
         readonly property bool hot: !!activeKey || area.adjustingGain || (area.containsMouse && area.nearGain &&
                                     (!area.pressed || (area.gainCandidate && !area.hasMoved)))
@@ -1132,13 +1138,25 @@ Rectangle {
             for (let i = 1; i < points.length; ++i) {
                 if (frame >= points[i].frame) continue
                 if (frame <= points[i-1].frame) break
-                return { left: points[i-1].source, right: points[i].source, frame: frame,
+                const a = points[i-1], b = points[i]
+                return { left: a.source, right: b.source, frame: frame,
+                         bend: a.bend, entering: a.entering, direction: Math.sign(b.db - a.db),
                          db: Math.max(-96, Math.min(24, stored + automationAt(px))) }
             }
             return null
         }
         function shiftSegment(dy, preview) {
             const segment = area.gainSegment
+            if (segment.bend !== undefined) {
+                // Work from the press, not the preview. Dragging up always
+                // lifts the curve, regardless of which end is louder.
+                const bend = Math.max(-1, Math.min(1, segment.bend + segment.direction * dy / 16))
+                proposedBend = Math.abs(bend) < .025 ? 0 : bend
+                const shape = backend.timelineGainKeys(area.pressClipId, area.pressRevision,
+                    preview ? "previewShape" : "moveShape", segment.left, segment.frame, proposedBend)
+                if (preview && shape.points) draft = shape
+                return shape.ok
+            }
             const delta = Math.round((shifted(segment.db, dy) - segment.db) * 10) / 10
             const result = segment.range
                 ? backend.timelineGainKeys(area.pressClipId, area.pressRevision,
@@ -1212,6 +1230,16 @@ Rectangle {
                 }
             }
         }
+        Rectangle {
+            visible: level.shaping
+            x: level.cursorX - width/2
+            y: level.lineY - height/2
+            width: 7
+            height: width
+            radius: width/2
+            color: backend.displaySkin.accentFill
+            border.color: backend.displaySkin.mediaMatte
+        }
         Repeater {
             // Keep the grabbed item alive as the preview curve changes.
             model: level.points.length
@@ -1227,7 +1255,13 @@ Rectangle {
                      ? knot.frame > level.area.gainSegment.range.begin && knot.frame < level.area.gainSegment.range.end
                      : knot.source === level.area.gainSegment.left || knot.source === level.area.gainSegment.right))
                 objectName: "timelineGainKey." + level.clipId + "." + index
-                width: 13
+                // Leave the centre of a short transition available for
+                // bending, even at the default six-frame duration.
+                readonly property var previous: level.points[index-1]
+                readonly property var following: level.points[index+1]
+                width: Math.max(3, Math.min(13,
+                    previous?.bend !== undefined ? (knot.frame-previous.frame)*level.width/level.duration*.55 : 13,
+                    knot.bend !== undefined && following ? (following.frame-knot.frame)*level.width/level.duration*.55 : 13))
                 height: Math.min(13, level.height)
                 x: Math.max(4, Math.min(level.width - 4, knot.frame * level.width / level.duration)) - width / 2
                 y: level.yAt(level.db + knot.db) - height / 2
@@ -1396,7 +1430,7 @@ Rectangle {
                     font.pixelSize: 12
                     font.bold: true
                     color: backend.displaySkin.accentText
-                    text: level.timing
+                    text: level.shaping ? level.bendReading : level.timing
                         ? (level.activeKey.entering ? "前过渡 " : "后过渡 ") +
                           (Math.abs(level.activeKey.knot.frame - level.activeKey.knot.rampEdge) / root.frameRate).toFixed(2) + " 秒"
                         : (level.displayDb > 0 ? "+" : "") + level.displayDb.toFixed(1) + " dB"

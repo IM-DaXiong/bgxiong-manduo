@@ -1110,6 +1110,23 @@ Rectangle {
         readonly property var selection: root.gainRange?.id === clipId ? root.gainRange : null
         readonly property var savedCurve: area.gestureClip.transform?.keys?.length
             ? backend.timelineGainKeys(clipId, root.seq.revision, "read", -1, 0, 0) : ({})
+        // A waveform range doubles as a group marquee only when it fully
+        // contains at least two independent quartets, including both fades.
+        readonly property var batch: {
+            if (!selection) return null
+            const saved = savedCurve.points || []
+            const inner = [], selected = new Set()
+            let begin = 0, end = 0
+            for (let i = 1; i + 2 < saved.length; ++i) {
+                if (!saved[i].group || saved[i-1].frame < selection.begin ||
+                        saved[i+2].frame > selection.end) continue
+                if (!inner.length) begin = saved[i-1].frame
+                end = saved[i+2].frame
+                inner.push(saved[i].source)
+                for (let j = i-1; j <= i+2; ++j) selected.add(saved[j].source)
+            }
+            return inner.length > 1 ? {inner, selected, begin, end} : null
+        }
         property var draft: null
         readonly property var receiving: root.gainDrop?.id === clipId ? root.gainDrop : null
         readonly property var displayed: receiving?.view || draft || savedCurve
@@ -1160,6 +1177,14 @@ Rectangle {
         function segmentAt(px) {
             const frame = px * duration / width
             if (selection && frame >= selection.begin && frame <= selection.end) {
+                if (batch) {
+                    for (let i = 1; i + 2 < points.length; ++i) {
+                        const b = points[i], c = points[i+1]
+                        if (b.group && frame > b.frame && frame < c.frame && batch.selected.has(b.source))
+                            return {left: b.source, right: c.source, frame, group: true,
+                                    begin: batch.begin, end: batch.end, batch: batch.inner}
+                    }
+                }
                 return { range: selection, frame: frame, db: Math.max(-96, Math.min(24, stored + automationAt(px))) }
             }
             for (let i = 1; i < points.length; ++i) {
@@ -1193,7 +1218,7 @@ Rectangle {
             const action = area.copyIntent ? (preview ? "previewCopy" : "copyGroup")
                                            : (preview ? "previewGroup" : "moveGroup")
             const result = error ? {} : backend.timelineGainKeys(area.pressClipId, area.pressRevision,
-                action, segment.left, segment.frame, offset, id)
+                action, segment.left, segment.frame, offset, id, segment.batch || [])
             if (!preview) return !!result.ok
             if (!result.points && root.gainDrop) clearDrop(false)
             // Crossing the clip boundary supersedes any provisional vertical
@@ -1213,7 +1238,7 @@ Rectangle {
         function slideGroup(point, hit, preview) {
             const segment = area.gainSegment
             if (segment.blocked) return false
-            if (area.copyIntent || hit?.clip.clipId !== area.pressClipId)
+            if (segment.batch || area.copyIntent || hit?.clip.clipId !== area.pressClipId)
                 return dropGroup(point, hit, preview)
             if (root.gainDrop) clearDrop(false)
             const dx = point.x - area.pressPoint.x
@@ -1332,6 +1357,7 @@ Rectangle {
                 readonly property bool timing: retiming || (!original && rampHandle.containsMouse)
                 readonly property bool entering: knot.rampEdge < knot.frame
                 readonly property bool highlighted: root.gainDrop ? !!knot.copied :
+                    level.batch && !level.movingSegment ? level.batch.selected.has(knot.source) :
                     timing || containsMouse || pressed || (level.movingSegment &&
                     (level.sliding && !level.area.gainSegment.blocked
                      ? index >= level.area.gainSegment.firstIndex && index < level.area.gainSegment.firstIndex+4
@@ -1522,7 +1548,8 @@ Rectangle {
                         : level.sliding
                         ? (level.transferring ? (level.area.copyIntent ? "复制 " : "移动 ") : "") +
                           (level.offset > 0 ? "+" : "") +
-                          (level.offset / root.frameRate).toFixed(2) + " 秒"
+                          (level.offset / root.frameRate).toFixed(2) + " 秒" +
+                          (level.area.gainSegment.batch ? " · " + level.area.gainSegment.batch.length + " 组" : "")
                         : level.shaping ? level.bendReading : level.timing
                         ? (level.activeKey.entering ? "前过渡 " : "后过渡 ") +
                           (Math.abs(level.activeKey.knot.frame - level.activeKey.knot.rampEdge) / root.frameRate).toFixed(2) + " 秒"
@@ -1647,10 +1674,10 @@ Rectangle {
             // a copy into a move. A click without a drag still adds one key.
             copyIntent = !!(mouse.modifiers & Qt.AltModifier)
             groupCandidate = (gainSegment?.group || gainSegment?.blocked || false) &&
-                             (copyIntent || Math.abs(mouse.y - gainLine.lineY) <= 2.5)
+                             (copyIntent || !!gainSegment?.batch || Math.abs(mouse.y - gainLine.lineY) <= 2.5)
             if (groupCandidate) waveCandidate = false
             slidingGroup = false
-            if (!gainSegment?.range) root.gainRange = null
+            if (!gainSegment?.range && !gainSegment?.batch) root.gainRange = null
             // Selecting the first audio clip can reflow the toolbar above the tracks.
             if (gainCandidate || waveCandidate) gainStartY = mapToItem(null, mouse.x, mouse.y).y
             adjustingGain = false
@@ -1698,11 +1725,12 @@ Rectangle {
                 const dx = Math.abs(point.x - pressPoint.x)
                 // A copy can start straight down to the track below. Don't
                 // let the first couple of pixels change the source's gain.
-                const copy = groupCandidate && copyIntent
-                if (copy && !adjustingGain && Math.max(dx, Math.abs(dy)) < 4) return
+                const carry = groupCandidate && (copyIntent || !!gainSegment?.batch)
+                if (carry && !adjustingGain && Math.max(dx, Math.abs(dy)) < 4) return
                 const hit = groupCandidate ? root.gainDestination(point) : null
                 const across = groupCandidate && hit && hit.clip.clipId !== pressClipId
-                if (slidingGroup || copy || across || (groupCandidate && !adjustingGain && dx >= 4 && dx >= Math.abs(dy))) {
+                if (slidingGroup || carry || across || (groupCandidate && !adjustingGain && dx >= 4 && dx >= Math.abs(dy))) {
+                    if (gainSegment.batch) root.gainRange = null
                     slidingGroup = true
                     gainLine.slideGroup(point, hit, true)
                     adjustingGain = true

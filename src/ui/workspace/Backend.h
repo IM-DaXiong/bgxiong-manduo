@@ -357,7 +357,8 @@ public:
     Q_INVOKABLE void previewTimelineGain(const QString& clipId, double gainDb);
     Q_INVOKABLE QVariantMap timelineGainKeys(const QString& clipId, int expectedRevision, const QString& action,
                                             qint64 sourceFrame, double relativeFrame, double db,
-                                            const QString& targetClipId = QString());
+                                            const QString& targetClipId = QString(),
+                                            const QVariantList& selectedGroups = QVariantList());
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);

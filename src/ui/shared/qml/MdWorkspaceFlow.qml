@@ -11,6 +11,9 @@ Item {
     required property Item progressScreen
     property string phase: ""
     property string stage: ""
+    property string planningRun: ""
+    readonly property bool preparingEdit: phase === "handoff" || phase === "planning"
+    Timer { id: planTimeout; interval: 120000; onTriggered: root.endPlanning() }
     property string analysis: ""
     property int completed: 0
     property int total: 0
@@ -37,8 +40,20 @@ Item {
     readonly property string count: expected > 0 ? completed + " / " + expected : ""
     readonly property string summary: phase ? stage + "  " + count : ""
     readonly property bool presenting: phase !== "" && !skipped
-    readonly property string operation: inPool ? "媒体池" : phase === "cut" ? "时间线" :
-        phase === "analysis" ? "素材分析" : "导入素材"
+    readonly property string operation: backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : phase === "cut" ? "时间线" :
+        phase === "analysis" ? "素材分析" : preparingEdit ? qsTr("智能体") : "导入素材"
+
+    function showPlanning() {
+        if (!planningRun || phase || skipped || !backend.agentWatching || backend.playing) return
+        stage = qsTr("正在准备剪辑")
+        phase = "planning"
+        effect.prepare(0)
+    }
+    function endPlanning() {
+        planningRun = ""
+        planTimeout.stop()
+        if (phase === "planning") clear()
+    }
 
     function waiting(area, id) {
         const changed = revision
@@ -62,6 +77,7 @@ Item {
         ++revision
     }
     function skip() {
+        endPlanning()
         const muted = registering || phase === "prepare" || phase === "analysis"
         const step = liveStep
         clear()
@@ -102,7 +118,7 @@ Item {
             phase = "analysis"
             stage = analysis
             effect.prepare(0)
-        }
+        } else showPlanning()
     }
 
     function poolStage() {
@@ -129,6 +145,15 @@ Item {
         if (!step || !step.phase || step.locateOnly) {
             if (liveStep) clear()
             return
+        }
+        if (step.phase === "ready" && backend.agentVisualRun && backend.agentRunActive && backend.agentWatching) {
+            planningRun = step.runId
+            planTimeout.restart()
+            if (phase === "handoff") phase = "planning"
+            showPlanning()
+        } else if (step.phase !== "ready") {
+            endPlanning()
+            if (phase === "handoff") clear()
         }
         if (step.phase !== "committed" || !backend.agentVisualRun) return
         const entries = []
@@ -216,19 +241,34 @@ Item {
     Connections {
         target: backend
         function onPlayingChanged() {
-            if (backend.playing && backend.activeMonitor === "source" && root.presenting) root.skip()
+            if (backend.playing && (root.preparingEdit || backend.activeMonitor === "source") && root.presenting) root.skip()
         }
         function onAgentPresentationChanged() { root.presentStep(backend.agentStep) }
         function onAgentRunChanged() {
+            if (root.planningRun && (!backend.agentRunActive || !backend.agentWatching ||
+                                     backend.agentRunId !== root.planningRun)) root.endPlanning()
             if (!backend.agentWatching && (root.liveStep || root.inPool)) root.skip()
         }
         function onAgentFollowLiveChanged() {
             if (!backend.agentFollowLive) root.skip()
         }
+        property int generation: 0
+        function onAgentPreparing(active) {
+            const token = ++generation
+            if (!active) {
+                // Let a synchronous scan take over the already spinning field.
+                Qt.callLater(() => { if (token === generation && root.phase === "handoff") root.clear() })
+            } else if (backend.agentFollowLive && !backend.playing && !root.phase) {
+                root.skipped = false
+                root.phase = "handoff"
+                root.stage = qsTr("正在准备剪辑")
+                effect.prepare(0)
+            }
+        }
         function onImportFlowStarted(message) {
-            if (!backend.agentFollowLive) return
+            if (!backend.agentFollowLive && !backend.preparingTrailer) return
             if (root.phase !== "prepare") {
-                root.clear()
+                if (root.phase !== "handoff") root.clear()
                 root.oldAssets = new Set(root.bin.hits.map(row=>row.assetVersionId))
                 root.skipped = false
             }
@@ -265,10 +305,11 @@ Item {
         function onAgentAnalysisProgress(message, done, size) {
             if (!backend.agentFollowLive) return
             root.analysis = message
-            if (root.phase && root.phase !== "analysis") return
+            if (root.phase && root.phase !== "analysis" && !root.preparingEdit) return
             if (!message) {
                 root.skipped = false
                 root.clear()
+                root.showPlanning()
                 return
             }
             if (!root.phase) effect.prepare(size)
@@ -390,7 +431,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Text { text: root.count; color: backend.displaySkin.text; font.pixelSize: 14; Layout.fillWidth: true }
-                MdButton { objectName: "skipMotion"; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
+                MdButton { objectName: "skipMotion"; visible: !backend.preparingTrailer; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
             }
         }
     }

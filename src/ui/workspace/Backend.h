@@ -115,7 +115,10 @@ class Backend : public QObject {
     Q_PROPERTY(bool agentFollowLive READ agentFollowLive WRITE setAgentFollowLive NOTIFY agentFollowLiveChanged)
     Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
-    explicit Backend(QObject* parent = nullptr);
+    Q_PROPERTY(bool preparingTrailer READ preparingTrailer NOTIFY preparingTrailerChanged)
+    explicit Backend(QObject* parent = nullptr,bool prepareTrailer=false);
+    bool preparingTrailer() const { return preparingTrailer_; }
+    void finishTrailerPreparation();
     ~Backend() override { cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
     QString voiceState() const {return voiceLabel_;}
     Q_INVOKABLE QStringList voiceDevices() const;
@@ -432,6 +435,8 @@ signals:
     void voiceChanged();
     void processingClipChanged();
     void importingChanged();
+    void preparingTrailerChanged();
+    void agentPreparing(bool active);
     void importFlowStarted(QString stage);
     void importRegistered(QVariantMap item);
     void importSkipped(int index,QString reason);
@@ -459,6 +464,7 @@ signals:
 
 private:
     friend class AgentWorkspace;
+    bool preparingTrailer_=false;
     bool shotAnalysisBusy_{};
     std::shared_ptr<std::atomic_bool> importCancel_;
     bool queuePaths(const QStringList& paths, int atFrame=-1, const QString& trackId={}, bool fromDirectory=false);

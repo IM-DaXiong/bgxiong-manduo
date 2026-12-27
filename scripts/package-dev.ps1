@@ -132,6 +132,8 @@ if ($EnsureBuild) {
 }
 
 $copied = @()
+Copy-Item -LiteralPath (Join-Path $Repo 'prototype/mcp-handoff.txt') -Destination $Dest -Force
+Copy-Item -LiteralPath (Join-Path $Build 'manduo-prepare-v1.flag') -Destination $Dest -Force
 Copy-Item -LiteralPath (Join-Path $Build 'motion-flow.json') -Destination $Dest -Force
 foreach ($name in @("manduo-cli.exe","manduo-mcp.exe","manduo-app.exe","manduo-media-bench.exe","manduo-domain-test.exe")) {
   $src = Join-Path $Build $name

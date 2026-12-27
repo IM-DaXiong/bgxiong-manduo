@@ -1,4 +1,7 @@
+#include "MotionFlow.h"
 #include <QGuiApplication>
+#include <QPainter>
+#include <algorithm>
 #include <QQuickItem>
 #include <QLineF>
 #include <QQmlApplicationEngine>
@@ -17,6 +20,65 @@ static QList<QQuickItem *> namedItems(QQuickItem *parent, const QString &name) {
     return result;
 }
 
+static bool renderOrbit(const QString& dir,int count) {
+    MotionFlow field;
+    field.setFillColor(QColor("#090a0c"));
+    const auto config=field.configure(count,QColor("#ff9858"));
+    if (config.isEmpty()) return false;
+    const auto paint=[&](QImage& frame) {
+        QPainter painter(&frame);
+        field.paint(&painter);
+    };
+    int pinned=0;
+    for (auto size:{QSize(640,360),QSize(176,230),QSize(380,116)}) {
+        field.setSize(size);
+        QImage frame(size,QImage::Format_RGB32);
+        QImage previous;
+        for (int i=0; i<4; ++i) {
+            paint(frame);
+            const auto file=QString("/orbit-%1-%2-%3.png").arg(count).arg(size.width()).arg(i);
+            if (frame==previous || !frame.save(dir+file)) return false;
+            previous=frame;
+            // A clipped luminous head would leave a bright pixel on the edge.
+            for (int x=0; x<size.width(); ++x)
+                if (qRed(frame.pixel(x,0))>64 || qRed(frame.pixel(x,size.height()-1))>64) return false;
+            for (int y=0; y<size.height(); ++y)
+                if (qRed(frame.pixel(0,y))>64 || qRed(frame.pixel(size.width()-1,y))>64) return false;
+            const auto span=std::min(size.width()*config.value("cardWidthRatio").toDouble(),size.height()*.42)
+                            *(1+config.value("overshoot").toDouble());
+            for (int j=0; j<24; ++j) {
+                const auto anchor=field.pickAnchor();
+                const auto x=anchor.x()*size.width(),y=anchor.y()*size.height();
+                if (std::min(x,size.width()-x)<span*.5 || std::min(y,size.height()-y)<span*9/32) return false;
+                if (size.width()==640) {
+                    int peak=0;
+                    for (int u=int(x)-1; u<=int(x)+1; ++u)
+                        for (int v=int(y)-1; v<=int(y)+1; ++v)
+                            peak=std::max(peak,qRed(frame.pixel(u,v)));
+                    if (peak>48) ++pinned;
+                }
+            }
+            field.advance(1150);
+        }
+    }
+    // Exclude shader setup, image encoding and the one-off backdrop fill.
+    QImage frame(640,360,QImage::Format_RGB32);
+    field.setSize(frame.size());
+    paint(frame);
+    QList<qint64> samples;
+    for (int i=0; i<100; ++i) {
+        QElapsedTimer clock;
+        clock.start();
+        field.advance(16.667);
+        paint(frame);
+        samples.append(clock.nsecsElapsed());
+    }
+    std::sort(samples.begin(),samples.end());
+    qInfo()<<"orbit count"<<count<<"visible anchors"<<pinned<<"/96, 640x360 CPU ms median/p95"
+           <<samples[49]/1.e6<<samples[94]/1.e6;
+    return pinned>=80;
+}
+
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     QQmlApplicationEngine engine;
@@ -28,6 +90,7 @@ int main(int argc, char **argv) {
     if (!image.save(dir + "/thumb.png")) return 2;
     engine.rootContext()->setContextProperty("fixture", QUrl::fromLocalFile(dir + "/thumb.png").toString());
     const int total = argc > 1 ? app.arguments().at(1).toInt() : 12;
+    if (!renderOrbit(dir,total)) return 6;
     engine.rootContext()->setContextProperty("batchTotal", total);
     engine.loadData(R"(
         import QtQuick

@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
             listing["batchExample"]=Json::array({{{"name","manduo_project_status"},{"arguments",Json::object()}}});
             listing["shortcuts"] = {"plan-decisions", "review-assets", "export-job", "verify-delivery",
                                     "quality-check", "edit-history", "revert-edit", "speech", "multicam", "timeline-exchange"};
-            listing["visualDirectory"]={{"start","Use manduo_import_directory.runStart with manduo_run_start"},
+            listing["visualDirectory"]={{"firstStep","Call manduo_begin_editing immediately before preparing a visual edit"},{"start","Use manduo_import_directory.runStart with manduo_run_start"},
                 {"resume","manduo_run_status with bind=true on the original project"},
                 {"shot","batch: run_status(bind), run_observe, preview_edit(batch.runId), commit_edit(usePreviousRef=true)"},
                 {"finish","dump_sequence, run_finish, run_status"}};

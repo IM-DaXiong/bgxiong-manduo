@@ -4,6 +4,8 @@
 #include <QImage>
 #include <QtQml/qqmlregistration.h>
 #include <QVariantMap>
+#include <QVector3D>
+#include <array>
 #include <vector>
 
 // All coordinates live in the source monitor. No project, media or model access.
@@ -21,8 +23,14 @@ public:
 private:
     struct Particle {
         qreal phase, speed, spread, radius;
+        int ring;
+        qreal elevation;
     };
-    QPointF position(const Particle &particle, qreal offset = 0) const;
+    struct Plane { QVector3D u, v, normal; qreal radius; };
+    struct Projection { QPointF point; qreal depth, scale; };
+    void rotatePlanes();
+    Projection project(const Particle &particle, qreal offset = 0) const;
+    std::array<Plane,3> planes_;
     std::vector<Particle> particles_;
     QList<QPointF> anchors_;
     QVariantMap settings_;

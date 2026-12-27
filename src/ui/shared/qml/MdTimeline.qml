@@ -107,6 +107,13 @@ Rectangle {
         }
     }
     property var seq: ({})
+    property var gainRange: null
+    onSeqChanged: gainRange = null
+    Shortcut {
+        sequence: "Esc"
+        enabled: !!root.gainRange && !root.clipCaptured
+        onActivated: root.gainRange = null
+    }
     property string sequenceText
     property string sequenceProject
     required property var presentation
@@ -155,6 +162,7 @@ Rectangle {
         target: backend
         function onSelectionChanged() {
             if (root.speedClipId && root.speedClipId !== backend.selectedClipId) root.closeSpeedLane()
+            if (root.gainRange && root.gainRange.id !== backend.selectedClipId) root.gainRange = null
         }
     }
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
@@ -519,7 +527,8 @@ Rectangle {
     Connections {
         target: backend
         function onPlayheadChanged() {
-            if (!root.autoFollow || !backend.playing || backend.activeMonitor!=="program") return
+            if (!root.autoFollow || !backend.playing || backend.activeMonitor!=="program" ||
+                    root.clipCaptured || root.gainRange) return
             const x=root.xOf(backend.playhead)
             if (x>root.width-20 || x<root.nameWidth)
                 root.panTo(backend.playhead*root.pixelsPerFrame-(root.width-root.nameWidth)*0.2)
@@ -1077,6 +1086,7 @@ Rectangle {
         required property Item area
         readonly property string clipId: area.gestureClip.clipId
         readonly property real duration: Math.max(1, area.gestureClip.timeline.end - area.gestureClip.timeline.begin)
+        readonly property var selection: root.gainRange?.id === clipId ? root.gainRange : null
         readonly property var savedCurve: area.gestureClip.transform?.keys?.length
             ? backend.timelineGainKeys(clipId, root.seq.revision, "read", -1, 0, 0) : ({})
         property var draft: null
@@ -1092,7 +1102,7 @@ Rectangle {
         readonly property real radius: Math.max(1, height / 2 - 3)
         readonly property real cursorX: movingSegment ? area.gainSegment.frame * width / duration
                                        : activeKey ? activeKey.x + activeKey.width/2 : area.x + area.mouseX
-        readonly property real displayDb: db + (activeKey ? activeKey.knot.db : automationAt(cursorX))
+        readonly property real displayDb: db + (activeKey && !movingSegment ? activeKey.knot.db : automationAt(cursorX))
         readonly property real lineY: yAt(displayDb)
         function yAt(value) {
             return height / 2 - Math.max(-1, Math.min(1, position(value))) * radius
@@ -1115,6 +1125,9 @@ Rectangle {
         }
         function segmentAt(px) {
             const frame = px * duration / width
+            if (selection && frame >= selection.begin && frame <= selection.end) {
+                return { range: selection, frame: frame, db: Math.max(-96, Math.min(24, stored + automationAt(px))) }
+            }
             for (let i = 1; i < points.length; ++i) {
                 if (frame >= points[i].frame) continue
                 if (frame <= points[i-1].frame) break
@@ -1126,8 +1139,11 @@ Rectangle {
         function shiftSegment(dy, preview) {
             const segment = area.gainSegment
             const delta = Math.round((shifted(segment.db, dy) - segment.db) * 10) / 10
-            const result = backend.timelineGainKeys(area.pressClipId, area.pressRevision,
-                preview ? "previewSegment" : "moveSegment", segment.left, segment.frame, delta)
+            const result = segment.range
+                ? backend.timelineGainKeys(area.pressClipId, area.pressRevision,
+                    preview ? "previewRange" : "moveRange", segment.range.begin, segment.range.end, delta)
+                : backend.timelineGainKeys(area.pressClipId, area.pressRevision,
+                    preview ? "previewSegment" : "moveSegment", segment.left, segment.frame, delta)
             if (preview && result.points) draft = result
             return result.ok
         }
@@ -1146,6 +1162,18 @@ Rectangle {
             return dy === 0 ? value : Math.round(next * 10) / 10
         }
         function adjust(dy) { proposed = shifted(stored, dy) }
+        Rectangle {
+            objectName: "timelineGainRange." + level.clipId
+            visible: !!level.selection
+            x: level.selection ? level.selection.begin * level.width / level.duration : 0
+            width: level.selection ? Math.max(1, (level.selection.end - level.selection.begin) *
+                                              level.width / level.duration) : 0
+            y: 1
+            height: parent.height - 2
+            color: "transparent"
+            border.color: backend.displaySkin.accentFill
+            Rectangle { anchors.fill: parent; color: parent.border.color; opacity: .18 }
+        }
         Rectangle {
             objectName: "clipGainLine." + level.area.gestureClip.clipId
             visible: !level.samples.length
@@ -1191,7 +1219,9 @@ Rectangle {
                 required property int index
                 readonly property var knot: level.points[index] || {frame:0,db:0}
                 readonly property bool highlighted: containsMouse || pressed || (level.movingSegment &&
-                    (knot.source === level.area.gainSegment.left || knot.source === level.area.gainSegment.right))
+                    (level.area.gainSegment.range
+                     ? knot.frame > level.area.gainSegment.range.begin && knot.frame < level.area.gainSegment.range.end
+                     : knot.source === level.area.gainSegment.left || knot.source === level.area.gainSegment.right))
                 objectName: "timelineGainKey." + level.clipId + "." + index
                 width: 13
                 height: Math.min(13, level.height)
@@ -1253,6 +1283,7 @@ Rectangle {
                         mouse.accepted = false
                         return
                     }
+                    root.gainRange = null
                     start = mapToItem(null, mouse.x, mouse.y)
                     ownerId = backend.projectId
                     ownerPath = backend.projectPath
@@ -1317,6 +1348,19 @@ Rectangle {
         readonly property bool nearGain: gainLine && !originRow.modelData.locked &&
                                          Math.abs(mouseY - gainLine.lineY) <= Math.min(5, height / 4)
         property bool gainCandidate: false
+        // Keep the generous vertical gain target. A horizontal drag only
+        // moves the clip when it starts on the actual line or the label.
+        readonly property bool waveZone: !!gainLine && !originRow.modelData.locked &&
+                                         mouseY >= Math.min(12, height * .30) &&
+                                         Math.abs(mouseY - gainLine.lineY) > 1.5
+        property bool waveCandidate: false
+        property bool selectingWave: false
+        property real waveStart: 0
+        function selectWave(px) {
+            const frame = Math.max(0, Math.min(gainLine.duration, px * gainLine.duration / gainLine.width))
+            root.gainRange = { id: pressClipId, begin: Math.floor(Math.min(waveStart, frame)),
+                               end: Math.ceil(Math.max(waveStart, frame)) }
+        }
         property var gainSegment: null
         property real gainStartY: 0
         property bool adjustingGain: false
@@ -1335,6 +1379,8 @@ Rectangle {
         property bool updated: false
         property bool canceledDrag: false
         function abortMove() {
+            if (selectingWave) root.gainRange = null
+            selectingWave = false
             if (adjustingGain && gainLine && ownerId === backend.projectId && ownerPath === backend.projectPath) {
                 if (gainSegment) gainLine.finishSegment(false)
                 else backend.previewTimelineGain(pressClipId, gainLine.stored)
@@ -1361,7 +1407,8 @@ Rectangle {
         Timer {
             interval: 30
             repeat: true
-            running: gesture.pressed && gesture.hasMoved && !gesture.canceledDrag && !gesture.adjustingGain
+            running: gesture.pressed && gesture.hasMoved && !gesture.canceledDrag && !gesture.adjustingGain &&
+                     !gesture.selectingWave
             onTriggered: {
                 const dx=gesture.dragPoint.x
                 const delta=dx<body.width-24 ? (dx<root.nameWidth+24 ? -12 : 0) : 12
@@ -1374,6 +1421,7 @@ Rectangle {
         property string dragLabel
         hoverEnabled: true
         cursorShape: edge !== "move" ? Qt.SizeHorCursor
+                     : (selectingWave || (!pressed && waveZone)) ? Qt.CrossCursor
                      : (adjustingGain || (!pressed && nearGain)) ? Qt.SizeVerCursor
                      : pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
         preventStealing: true
@@ -1392,9 +1440,12 @@ Rectangle {
             pressPoint = mapToItem(body, mouse.x, mouse.y)
             pressClipId = gestureClip.clipId
             gainCandidate = nearGain && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
+            waveCandidate = waveZone && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
+            if (waveCandidate) waveStart = (mouse.x + x) * gainLine.duration / gainLine.width
             gainSegment = gainCandidate ? gainLine.segmentAt(mouse.x + x) : null
+            if (!gainSegment?.range) root.gainRange = null
             // Selecting the first audio clip can reflow the toolbar above the tracks.
-            if (gainCandidate) gainStartY = mapToItem(null, mouse.x, mouse.y).y
+            if (gainCandidate || waveCandidate) gainStartY = mapToItem(null, mouse.x, mouse.y).y
             adjustingGain = false
             releaseCapture.stop()
             root.heldPage=root.viewportPage
@@ -1413,11 +1464,26 @@ Rectangle {
             else if (backend.selectedClipId !== gestureClip.clipId)
                 backend.focusSelectedClip(gestureClip.clipId)
             pressSelection=Array.from(backend.selectedClips)
-            if (!gainCandidate || !backend.playing) backend.activateMonitor("program")
+            if ((!gainCandidate && !waveCandidate) || !backend.playing) backend.activateMonitor("program")
         }
         onPositionChanged: function(mouse) {
             if (!pressed || canceledDrag) return
             const point = mapToItem(body, mouse.x, mouse.y)
+            // Use the waveform for horizontal range selection. The label and
+            // the gain line still serve as handles for moving the whole clip.
+            if (waveCandidate && (!hasMoved || selectingWave)) {
+                const dx = Math.abs(point.x - pressPoint.x)
+                const dy = Math.abs(gainStartY - mapToItem(null, mouse.x, mouse.y).y)
+                if (selectingWave || (dx >= 4 && dx >= dy)) {
+                    selectingWave = true
+                    hasMoved = true
+                    selectWave(mouse.x + x)
+                    return
+                }
+                if (dx >= dy || dy < (gainCandidate ? 2 : 4)) return
+                waveCandidate = false
+                if (!gainCandidate) backend.activateMonitor("program")
+            }
             // Decide once, so horizontal moves starting on the line still move the clip.
             if (gainCandidate && (!hasMoved || adjustingGain)) {
                 const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
@@ -1446,6 +1512,14 @@ Rectangle {
             releaseCapture.restart()
             updated=false
             if (canceledDrag || ownerId!==backend.projectId || ownerPath!==backend.projectPath) {abortMove();return}
+            if (selectingWave) {
+                selectWave(mouse.x + x)
+                selectingWave = false
+                backend.endTimelineGesture()
+                if (root.gainRange.begin === root.gainRange.end || pressRevision !== backend.revision)
+                    root.gainRange = null
+                return
+            }
             if (adjustingGain) {
                 const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
                 if (gainSegment) {

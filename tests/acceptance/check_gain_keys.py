@@ -1,4 +1,4 @@
-"""Check the recorded gestures and exports of four-point gain edits (keys or segment)."""
+"""Check the recorded gestures and exports of four-point gain edits (keys, segment or range)."""
 import array
 import json
 import math
@@ -9,7 +9,11 @@ import sys
 from check_live_gain import BLOCK, RATE, WINDOW, levels, read_pcm
 
 
-def curve(t, db, paired):
+def curve(t, db, paired, selection=False):
+    if selection:
+        # Six frames at 24 fps. Interpolate in dB, not linear amplitude.
+        u = max(0, min(1, (t - 1) * 4, (8 - t) * 4))
+        return db * u * u * (3 - 2 * u)
     # The keys at 1 and 8 seconds stay at unity. Initially only the 2 s key moves.
     if t < 2:
         return db * max(0, t - 1)
@@ -49,9 +53,32 @@ def stereo(samples, start, end, check_from=0):
     return channels, reference
 
 
-def playback(samples, events, segment=False):
+def check_range(channels, reference, db, live):
+    # Playback starts before the user draws the range. Only its exit ramp
+    # is heard live, whereas the export must contain both ramps.
+    for edge, direction in ((1, 1), (8, -1)):
+        readings = []
+        for u in (-.2, .2, .5, .8):
+            if live and edge == 1 and u > 0:
+                continue
+            t = edge + direction * .25 * u
+            reading = measure(channels, reference, round(t * RATE) - WINDOW // 2)
+            expected = curve(t, db, True, selection=True)
+            print(check(f"{'live' if live else 'export'} {t:.3f}s", reading, expected,
+                        .3 if live else .65, .2 if live else .5))
+            if u in (.2, .8):
+                readings.append(reading)
+        if readings:
+            # Smoothstep rises from .104 to .896. A straight fade spans only .6.
+            for (early, _), (late, _) in zip(*readings):
+                delta = late - early
+                if abs(delta - .792 * db) >= abs(delta - .6 * db):
+                    raise ValueError(f"Expected smoothstep at {edge}s, measured span {delta:.3f} dB")
+
+
+def playback(samples, events, segment=False, selection=False):
     expected_names = ["unity", "pull", "cancel", "lower", "commit"]
-    if not segment:
+    if not segment and not selection:
         expected_names += ["lowerPair", "commitPair"]
     if [e["name"] for e in events] != expected_names:
         raise ValueError("Incomplete key gestures")
@@ -77,7 +104,7 @@ def playback(samples, events, segment=False):
         if name in ("pull", "cancel", "lower", "lowerPair"):
             for ms in range(50, 180, 5):
                 start = sample + ms * RATE // 1000 - WINDOW
-                expected = curve((start + WINDOW / 2) / RATE, gain, paired)
+                expected = curve((start + WINDOW / 2) / RATE, gain, paired, selection)
                 if all(abs(value - expected) <= .5 for value, _ in measure(channels, reference, start)):
                     response = f"{ms} ms"
                     break
@@ -88,14 +115,16 @@ def playback(samples, events, segment=False):
         for start in range(sample + 4 * WINDOW, stop - WINDOW + 1, WINDOW):
             t = (start + WINDOW / 2) / RATE
             result = check(f"{name} {t:.3f}s", measure(channels, reference, start),
-                           curve(t, gain, paired), .3, .2)
+                           curve(t, gain, paired, selection), .3, .2)
             if start == sample + 4 * WINDOW:
                 print(result, "response", response)
+    if selection:
+        check_range(channels, reference, db[-1], live=True)
     print(f"PASS continuous SDL mix, skipped {origin} startup frames")
     return db[-1]
 
 
-def exported(path, db):
+def exported(path, db, selection=False):
     data = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0",
                                     "-ar", str(RATE), "-ac", "2", "-f", "f32le", "pipe:1"], timeout=30)
     samples = array.array("f", data)
@@ -107,20 +136,25 @@ def exported(path, db):
     channels, reference = stereo(samples, 0, int(9.9 * RATE), check_from=WINDOW)
     for t in (.5, 1.5, 4, 7.5, 9):
         reading = measure(channels, reference, int(t * RATE) - WINDOW // 2)
-        print(check(f"export {t:.1f}s", reading, curve(t, db, True), .65, .5))
+        print(check(f"export {t:.1f}s", reading, curve(t, db, True, selection), .65, .5))
+    if selection:
+        check_range(channels, reference, db, live=False)
     print("PASS exported ramps, plateau and recovery")
 
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     found = False
-    for prefix, log in (("keys", "key-events.json"), ("segment", "segment-events.json")):
+    for prefix, log in (("keys", "key-events.json"), ("segment", "segment-events.json"),
+                        ("range", "range-events.json")):
         event_file, raw, video = root / log, root / f"{prefix}.raw", root / f"{prefix}.mp4"
         if not any(path.exists() for path in (event_file, raw, video)):
             continue
         found = True
         print(f"Checking {prefix} gesture")
         events = json.loads(event_file.read_text(encoding="utf-8"))
-        exported(video, playback(read_pcm(raw), events, segment=prefix == "segment"))
+        selection = prefix == "range"
+        db = playback(read_pcm(raw), events, segment=prefix == "segment", selection=selection)
+        exported(video, db, selection=selection)
     if not found:
-        raise FileNotFoundError(f"No keys or segment recording in {root}")
+        raise FileNotFoundError(f"No keys, segment or range recording in {root}")

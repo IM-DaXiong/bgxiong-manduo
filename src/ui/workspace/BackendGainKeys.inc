@@ -1,6 +1,8 @@
 // Audio keys use the same absolute source-frame grid as export, including
 // after a trim, a split or a speed change. Only the displayed x is clip-local.
 namespace {
+#include "GainKeyInsert.inc"
+
 struct GainKeyGrid {
     const manduo::Clip& clip;
     int64_t origin;
@@ -15,6 +17,44 @@ struct GainKeyGrid {
     }
     double source(double t) const { return speed ? speed->sourceAtTimeline(t) : origin+t; }
     double local(double u) const { return speed ? speed->timelineAtSource(u) : u-origin; }
+
+    // Select in timeline time, then quantize the four anchors on the same
+    // source grid used by the live mix and by export. Keep both fades inside.
+    bool adjustRange(manduo::Transform& curve, double begin, double end, double ramp,
+                     int64_t first, int64_t last, double delta) const {
+        if (begin<0 || end>clip.timeline.duration() || begin>=end) return false;
+        const auto a=std::max<int64_t>(first,std::ceil(source(begin)-1e-7));
+        const auto d=std::min<int64_t>(last,std::floor(source(end)+1e-7));
+        if (d-a<3) return false;
+        ramp=std::min(ramp,(end-begin)/3.);
+        const auto b=std::clamp<int64_t>(std::llround(source(begin+ramp)),a+1,d-2);
+        const auto c=std::clamp<int64_t>(std::llround(source(end-ramp)),b+1,d-1);
+        for (const auto f:{a,b,c,d})
+            if (!insertGainPoint(curve,f)) return false;
+
+        // Existing points inside the range follow the same offset. A single
+        // bound on the offset preserves their relative levels.
+        auto weight=[&](int64_t f) {
+            const double u=f<b ? double(f-a)/(b-a) : f>c ? double(d-f)/(d-c) : 1.;
+            return u*u*(3-2*u);
+        };
+        for (const auto& k:curve.keys) {
+            if (k.frame<=a || k.frame>=d) continue;
+            const auto w=weight(k.frame);
+            delta=std::clamp(delta,(-96.-k.gainDb)/w,(24.-k.gainDb)/w);
+        }
+        if (delta==0) { curve=clip.transform; return true; }
+        for (auto& k:curve.keys) {
+            if (k.frame<a || k.frame>=d) continue;
+            k.gainDb=std::clamp(k.gainDb+delta*weight(k.frame),-96.,24.);
+            if (k.frame<b || k.frame>=c) {
+                auto& volume=k.propCurves.try_emplace("volume",manduo::PropertyCurve{
+                    {},{},k.outHandle,k.inHandle}).first->second;
+                volume.curve="easeInOut";
+            }
+        }
+        return true;
+    }
 
     QVariantMap project(const manduo::Transform& curve) const {
         const double duration=double(clip.timeline.duration());
@@ -46,7 +86,8 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
                                       qint64 sourceFrame,double relativeFrame,double db) {
     if (!session_ || !std::isfinite(relativeFrame) || !std::isfinite(db)) return {};
     const auto id=clipId.toStdString();
-    const bool preview=action=="preview" || action=="previewSegment";
+    const bool preview=action=="preview" || action=="previewSegment" || action=="previewRange";
+    const bool range=action=="previewRange" || action=="moveRange";
     const bool segment=action=="previewSegment" || action=="moveSegment";
     const bool read=action=="read";
     const bool cancel=action=="cancel";
@@ -79,7 +120,13 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     const auto target=action=="add" ? dest : sourceFrame;
     auto key=std::lower_bound(keys.begin(),keys.end(),target,
         [](const auto& item,int64_t frame){return item.frame<frame;});
-    if (action=="add") {
+    if (range) {
+        // Both bounds come from the clip-local selection, before any retiming.
+        if (!grid.adjustRange(curve,sourceFrame,relativeFrame,seq.frameRate.toDouble()*.25,first,last,db)) {
+            if (!preview) refresh(QStringLiteral("无法放置四个音量点，请扩大选区或调整边界"));
+            return {};
+        }
+    } else if (action=="add") {
         if (key!=keys.end() && key->frame==dest) return {};
         auto value=manduo::motionAt(curve,double(dest));
         value.frame=dest;

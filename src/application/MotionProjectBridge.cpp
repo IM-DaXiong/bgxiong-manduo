@@ -13,7 +13,6 @@
 #include <QFileInfo>
 #include <QLockFile>
 #include <QProcess>
-#include <QElapsedTimer>
 #include <QThread>
 #include <QSaveFile>
 #include <set>
@@ -269,6 +268,7 @@ Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& par
     Json preview{{"expectedCards",checks},{"motionProjectId",pid},{"sourceId",sid},{"packagingPlanId",data.at("packagingPlanId")},
         {"draftRevision",data.at("draftRevision")},{"planRevision",data.at("planRevision")},
         {"localSnapshot",digest},{"requestId",params.at("requestId")}};
+    if (catalog.value("previewFailureStatus",false)) preview["previewFailureStatus"]=true;
     plan["previewParams"]=preview;
     if (!apply) {
         auto active=submit("motion.project.get",{{"motionProjectId",pid},{"sourceId",sid}});
@@ -280,24 +280,45 @@ Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& par
         plan["draft"]=opened.at("draft");
         return plan;
     }
-    QElapsedTimer elapsed;
-    elapsed.start();
+    // A render may outlive inference by many minutes. Follow only this job
+    // until its host reports a terminal state or the caller stops waiting.
+    std::string renderJob;
     for (;;) {
         auto result=submit("motion.packaging.preview",preview);
-        if (!result.value("ok",false)) return result;
-        const auto& status=result.at("data").at("status");
+        if (!result.value("ok",false)) {
+            // The host may already have accepted work. Only our local timeline
+            // is known untouched. Preserve its error and the exact frozen plan.
+            result["timelineChanged"]=false;
+            result["planning"]=data;
+            result["previewParams"]=preview;
+            return result;
+        }
+        const auto& state=result.at("data");
+        const auto& status=state.at("status");
+        const auto job=state.value("jobId","");
+        if ((!renderJob.empty() && job!=renderJob) || (status=="rendering" && job.empty())
+            || QThread::currentThread()->isInterruptionRequested() || (status!="ready" && status!="failed" && status!="rendering")) {
+            auto pending=failure("motion_preview_pending");
+            pending["previewParams"]=preview;
+            pending["planning"]=data;
+            pending["data"]=state;
+            return pending;
+        }
+        renderJob=job;
+        if (status=="failed") {
+            result["ok"]=false;
+            result["code"]="motion_render_failed";
+            result["timelineChanged"]=false;
+            result["planning"]=data;
+            result["previewParams"]=preview;
+            return result;
+        }
         if (status=="ready") {
             preview["confirmedBundleId"]=result.at("data").at("bundleId");
             auto placed=submit("local.place",preview);
             placed["planning"]=data;
             placed["previewParams"]=preview;
             return placed;
-        }
-        if (status!="rendering" || elapsed.elapsed()>=300000) {
-            auto pending=failure("motion_preview_pending");
-            pending["previewParams"]=preview;
-            pending["data"]=result.at("data");
-            return pending;
         }
         QThread::msleep(1800);
     }
@@ -439,6 +460,11 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     Json expectedCards;
     if (action == "motion.packaging.preview" || action == "motion.packaging.preflight") {
         if (params.contains("selection") || params.contains("target")) return failure("motion_local_target_only");
+        if (params.contains("retryFailedJobId") &&
+            (place || action!="motion.packaging.preview" || !params.value("previewFailureStatus",false)
+             || params.at("retryFailedJobId").get<std::string>().empty()))
+            return failure("motion_invalid_render_retry");
+        if (place || action=="motion.packaging.preflight") params.erase("previewFailureStatus");
         if (params.contains("expectedCards")) {
             if (!params.at("expectedCards").is_object() || params.at("expectedCards").empty())
                 return failure("motion_template_sequence_changed");
@@ -478,6 +504,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         return result.value("ok",false) ? failure("motion_host_invalid_reply") : result;
     if (store.currentRevision() != revision)
         return failure(readOnlyAction(action) ? "motion_revision_changed" : "motion_outcome_unknown");
+    if (action == "motion.packaging.preview" && !place) result["timelineChanged"]=false;
     if (action == "motion.packaging.preview" && result["data"].value("status","")=="ready") {
         const auto& scenes=result["data"].at("scenes");
         if (!scenes.is_array() || scenes.empty()) return failure("motion_empty_preview");

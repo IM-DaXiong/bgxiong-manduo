@@ -75,6 +75,58 @@ Item {
             panel.close()
             tryCompare(panel,"opened",false)
         }
+        function test_explicit_render_retry() {
+            const go=openProject()
+            mouseClick(go)
+            const p={motionProjectId:"m",sourceId:"s",packagingPlanId:"p",planRevision:1,draftRevision:3,
+                     localSnapshot:"unchanged",requestId:"initial",previewFailureStatus:true}
+            finish({ok:true,data:{plan:{cards:{one:{props:{title:"测试"}}}}},draft:{latestValidRevision:3},previewParams:p})
+            const n=backend.calls
+            finish({ok:true,data:{status:"failed",jobId:"failed-job",retryScope:"render"}})
+            compare(n,backend.calls)
+            const retry=findChild(panel,"previewMotionPlan")
+            tryCompare(retry,"visible",true)
+            compare(retry.text,"重试渲染")
+            verify(retry.enabled)
+            mouseClick(retry)
+            compare(backend.last.action,"motion.packaging.preview")
+            compare(backend.last.params.localSnapshot,"unchanged")
+            compare(backend.last.params.retryFailedJobId,"failed-job")
+            compare(backend.last.params.previewFailureStatus,true)
+            verify(backend.last.params.requestId!=="initial")
+            panel.previewOrRetry()
+            compare(backend.calls,n+1)
+            finish({ok:true,data:{status:"rendering",jobId:"child"}})
+            tryCompare(backend,"calls",n+2,3500)
+            compare(backend.last.action,"motion.packaging.preview")
+            verify(!backend.last.params.retryFailedJobId)
+            compare(backend.last.params.draftRevision,3)
+            finish({ok:true,data:{status:"ready",jobId:"child",bundleId:"b",scenes:[{}]}})
+            compare(backend.calls,n+2)
+            compare(panel.ready.bundleId,"b")
+            panel.close()
+            tryCompare(panel,"opened",false)
+        }
+        function test_render_changed_or_closed() {
+            const go=openProject()
+            mouseClick(go)
+            const p={motionProjectId:"m",sourceId:"s",packagingPlanId:"p",planRevision:1,draftRevision:3,localSnapshot:"f"}
+            finish({ok:true,data:{plan:{cards:{one:{props:{}}}}},draft:{latestValidRevision:3},previewParams:p})
+            finish({ok:true,data:{status:"rendering",jobId:"a"}})
+            const n=backend.calls
+            tryCompare(backend,"calls",n+1,3500)
+            finish({ok:true,data:{status:"ready",jobId:"b",bundleId:"other",scenes:[{}]}})
+            compare(backend.calls,n+1)
+            verify(!panel.ready && !panel.autoApplying && !panel.failedRender)
+            mouseClick(go)
+            finish({ok:true,data:{plan:{cards:{one:{props:{}}}}},draft:{latestValidRevision:3},previewParams:p})
+            finish({ok:true,data:{status:"rendering",jobId:"c"}})
+            panel.close()
+            tryCompare(panel,"opened",false)
+            const finalCount=backend.calls
+            wait(1900)
+            compare(backend.calls,finalCount)
+        }
         function test_ordered_selection() {
             const go=openProject()
             const t=findChild(panel,"motionChooseTemplate")

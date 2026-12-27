@@ -26,9 +26,10 @@ MdDialog {
     property string targetBinding: ""
     property bool sharedDraft: false
     property var previewParams: null
+    property string failedRender: ""
     property var ready: null
     property var media: []
-    property int attempts: 0
+    property string renderingJob: ""
     property bool edited: false
     property bool autoApplying: false
     property var chosenVideos: null
@@ -81,7 +82,31 @@ MdDialog {
         poll.stop()
         ready = null
         previewParams = null
-        attempts = 0
+        failedRender = ""
+        renderingJob = ""
+    }
+    function previewOrRetry() {
+        if (busy || autoApplying || edited || poll.running) return
+        if (failedRender && previewParams) {
+            const job = failedRender
+            failedRender = ""
+            renderingJob = ""
+            // Send the explicit retry once. Polls and placement do not carry it.
+            run("motion.packaging.preview", Object.assign({}, previewParams,
+                {previewFailureStatus:true, retryFailedJobId:job, requestId:"manduo-render-"+Date.now()+"-"+token}))
+            return
+        }
+        resetPreview()
+        previewParams={motionProjectId:projectInput.text,sourceId:sourceInput.text,packagingPlanId:plan.text.trim(),
+            draftRevision:draftRevision,planRevision:planRevision}
+        if (targetBinding) previewParams.targetBindingId=targetBinding
+        pendingMenu = ""
+        if (!packaging && can("motion.packaging.capabilities")) run("motion.packaging.capabilities")
+        else startPreview()
+    }
+    function startPreview() {
+        if (packaging?.previewFailureStatus) previewParams.previewFailureStatus = true
+        run("motion.packaging.preview",previewParams)
     }
     function saveTitle() {
         resetPreview()
@@ -262,7 +287,8 @@ MdDialog {
             } else if (action === "motion.packaging.capabilities") {
                 panel.packaging = r.data
                 panel.notice = ["", ""]
-                panel.openOptions()
+                if (panel.pendingMenu) panel.openOptions()
+                else if (panel.previewParams) panel.startPreview()
             } else if (action === "local.autoPlan") {
                 if (r.data.status === "zeroCandidates") {
                     panel.resetPreview()
@@ -282,6 +308,11 @@ MdDialog {
                 panel.previewParams = params
                 panel.run("motion.packaging.preview", params)
             } else if (action === "motion.packaging.preview") {
+                if (panel.renderingJob && panel.renderingJob !== r.data.jobId) {
+                    panel.resetPreview()
+                    panel.notice = ["渲染任务已变化，请重新预演", "Render changed. Preview the plan again."]
+                    return
+                }
                 if (r.data.status === "ready") {
                     if (panel.autoApplying) {
                         panel.run("local.place",Object.assign({},panel.previewParams,{confirmedBundleId:r.data.bundleId}))
@@ -290,7 +321,14 @@ MdDialog {
                     panel.ready = r.data
                     panel.notice = [r.data.scenes.length + " 张图卡可添加",
                                 "Cards ready to add: " + r.data.scenes.length]
-                } else if (r.data.status === "rendering" && ++panel.attempts < 90) {
+                } else if (r.data.status === "failed" && r.data.retryScope === "render" &&
+                           typeof r.data.jobId === "string" && r.data.jobId.length && panel.previewParams) {
+                    panel.autoApplying = false
+                    panel.ready = null
+                    panel.failedRender = r.data.jobId
+                    panel.notice = ["渲染失败，可保留方案重试", "Render failed. You can retry this plan."]
+                } else if (r.data.status === "rendering" && typeof r.data.jobId === "string" && r.data.jobId.length) {
+                    panel.renderingJob = r.data.jobId
                     panel.notice = ["正在制作预览…", "Preparing preview…"]
                     poll.restart()
                 } else {
@@ -482,14 +520,10 @@ MdDialog {
                         planRevision:panel.planRevision,confirmed:true}})
                 }
             }
-            MdButton { objectName:"previewMotionPlan"; text:panel.label("预演", "Preview"); enabled:(!panel.sharedDraft || !!panel.targetBinding) && !panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
-                onClicked:{
-                    panel.resetPreview()
-                    panel.previewParams={motionProjectId:projectInput.text,sourceId:sourceInput.text,packagingPlanId:plan.text.trim(),
-                        draftRevision:panel.draftRevision,planRevision:panel.planRevision}
-                    if (panel.targetBinding) panel.previewParams.targetBindingId=panel.targetBinding
-                    panel.run("motion.packaging.preview",panel.previewParams)
-                }
+            MdButton { objectName:"previewMotionPlan"
+                text:panel.failedRender ? panel.label("重试渲染", "Retry render") : panel.label("预演", "Preview")
+                enabled:(!panel.sharedDraft || !!panel.targetBinding) && !panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
+                onClicked:panel.previewOrRetry()
             }
             MdButton {
                 primary:true; text:panel.label("添加到时间线", "Add to timeline")

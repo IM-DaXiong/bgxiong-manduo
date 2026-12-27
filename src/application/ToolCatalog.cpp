@@ -733,7 +733,9 @@ Json handle(const Json& request, ServerState& state) {
             "For requested order use params.templateSequence (ordered templateId list from motion.packaging.capabilities). "
             "Set visionEnabled=true for visual shot evidence. Never supply shot IDs or handcrafted selections. "
             "Use local.autoPlace only when automatic placement is authorized. It plans, previews and commits once. "
-            "Retry reconciliation after reconnect, never replay a delivery.",
+            "A failed render never places cards. Only after explicit approval of status=failed, retryScope=render "
+            "and jobId, preview the same previewParams once with previewFailureStatus=true and retryFailedJobId=jobId. "
+            "Poll the original previewParams and confirm before local.place. Never resubmit planning or replay a delivery.",
             {{"type","object"},{"properties",{
                 {"action",{{"type","string"},{"minLength",1}}},
                 {"projectId",{{"type","string"}}},{"sequenceId",{{"type","string"}}},

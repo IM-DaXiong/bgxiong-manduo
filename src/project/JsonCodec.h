@@ -21,7 +21,18 @@ inline SourceTime sourceTimeFromJson(const nlohmann::json& j) {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BezierHandle,du,dv)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedKey,source,speed,preset,lastPreset,outHandle,inHandle,holdFrames)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedCurve,keys,durationMode,preservePitch,fixedDuration)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(PropertyCurve,curve,lastPreset,outHandle,inHandle)
+inline void to_json(nlohmann::json& j,const PropertyCurve& p) {
+    j={{"curve",p.curve},{"lastPreset",p.lastPreset},{"outHandle",p.outHandle},{"inHandle",p.inHandle}};
+    if (p.gainRangeBegin>=0 && p.gainRangeEnd>p.gainRangeBegin) {
+        j["gainRangeBegin"]=p.gainRangeBegin;
+        j["gainRangeEnd"]=p.gainRangeEnd;
+    }
+}
+inline void from_json(const nlohmann::json& j,PropertyCurve& p) {
+    p={j.value("curve",std::string{}),j.value("lastPreset",std::string{}),
+       j.value("outHandle",BezierHandle{}),j.value("inHandle",BezierHandle{}),
+       j.value("gainRangeBegin",int64_t{-1}),j.value("gainRangeEnd",int64_t{-1})};
+}
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing,curve,lastPreset,outHandle,inHandle,propCurves)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
     cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,

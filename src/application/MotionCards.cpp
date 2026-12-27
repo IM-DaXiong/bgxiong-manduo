@@ -158,7 +158,7 @@ void mux(const fs::path& src, const fs::path& out, const Json& file, AVRational 
 
 } // namespace
 
-Json importMotionCard(project::ProjectStore& store, const Json& request) {
+Json importMotionCard(project::ProjectStore& store, const Json& request, const Json* expectedCard) {
     for (const auto& [key, unused] : request.items()) {
         checkCard(key == "projectId" || key == "sequenceId" || key == "expectedRevision" || key == "bundleDir" ||
                   key == "sceneId" || key == "startFrame" || key == "replaceClipId", "motion_invalid_argument");
@@ -189,6 +189,15 @@ Json importMotionCard(project::ProjectStore& store, const Json& request) {
     checkCard(!sceneId.empty() && sceneId.size() <= 64 && sceneId != "." && sceneId != ".." &&
         sceneId.find_first_of("/\\:") == std::string::npos && sceneId.find('\0') == std::string::npos, "motion_scene_id");
     const auto& scene = unique(scenes, "sceneId", sceneId);
+    if (expectedCard) {
+        const auto& ref=scene.at("templateRef");
+        const auto& timing=scene.at("timing");
+        checkCard(ref.at("templateId")==expectedCard->at("templateId") &&
+                  ref.at("digest")==expectedCard->at("digest") &&
+                  timing.at("startFrame")==expectedCard->at("startFrame") &&
+                  timing.at("durationFrames")==expectedCard->at("durationFrames"),
+                  "motion_template_sequence_changed");
+    }
     const auto rel = "scenes/" + sceneId + "/frames";
     checkCard(scene.at("artifactRefs") == Json::array({rel}) && scene.at("outputProfile") == "transparent-png-sequence"
               && scene.at("includeTemplateAudio") == false, "motion_requires_silent_png_sequence");

@@ -31,14 +31,50 @@ MdDialog {
     property int attempts: 0
     property bool edited: false
     property bool autoApplying: false
-    property var chosenVideos: []
-    readonly property var automaticVideos: chosenVideos.length ? chosenVideos : (caps.timelineVideoAssetIds || [])
+    property var chosenVideos: null
+    property var packaging: null
+    readonly property var eligibleTemplates: (packaging?.templates || []).filter(t => t.sequenceEligible === true)
+    property var orderedTemplates: []
+    property var chosenDirector: null
+    property string pendingMenu: ""
+    readonly property bool wantsShots: orderedTemplates.some(t => (t.spec?.slots || []).length > 0)
+    readonly property bool canGenerate: !wantsShots || !!chosenDirector?.supportsVision
+    function choose(menu) {
+        pendingMenu = menu
+        if (!packaging) run("motion.packaging.capabilities")
+        else openOptions()
+    }
+    function openOptions() {
+        if (pendingMenu === "order" && packaging?.templateSequence && eligibleTemplates.length)
+            orderMenu.open()
+        else if (pendingMenu === "director" && packaging?.directors?.length)
+            directorMenu.open()
+        else notice = pendingMenu === "director" ? ["请先在比格熊启用模型", "Enable a model in BGXiong first."]
+                                                 : ["请在比格熊检查已安装模板", "Check installed templates in BGXiong."]
+        pendingMenu = ""
+    }
+    function appendTemplate(item) {
+        if (item.spec?.slots?.length && !chosenDirector?.supportsVision) chosenDirector = null
+        orderedTemplates = orderedTemplates.concat([item])
+    }
+    function directorLabel() {
+        if (chosenDirector) return chosenDirector.displayName || chosenDirector.modelId
+        return wantsShots ? label("选择视觉模型", "Choose vision model") : label("默认模型", "Default model")
+    }
+    readonly property var automaticVideos: chosenVideos !== null ? chosenVideos : (caps.timelineVideoAssetIds || [])
     function applyAutomatically() {
-        if (busy || autoApplying || edited || sharedDraft || !automaticVideos.length) return
+        if (busy || autoApplying || edited || sharedDraft || !automaticVideos.length || !canGenerate) return
         resetPreview()
         autoApplying = true
-        run("local.autoPlan", {requestId:"manduo-auto-"+Date.now()+"-"+token,
-            assetIds:automaticVideos, userBrief:autoBrief.text.trim()})
+        let params = {requestId:"manduo-auto-"+Date.now()+"-"+token,
+            assetIds:automaticVideos, userBrief:autoBrief.text.trim()}
+        if (orderedTemplates.length) params.templateSequence = orderedTemplates.map(t => t.templateId)
+        if (chosenDirector) {
+            params.director = {bindingId:chosenDirector.bindingId, modelId:chosenDirector.modelId}
+            if (typeof chosenDirector.thinking === "boolean") params.director.thinking = chosenDirector.thinking
+        }
+        if (wantsShots) params.visionEnabled = true
+        run("local.autoPlan", params)
     }
     function resetPreview() {
         autoApplying = false
@@ -95,7 +131,11 @@ MdDialog {
         rows = []
         resetPreview()
         media = []
-        chosenVideos = []
+        chosenVideos = null
+        orderedTemplates = []
+        chosenDirector = null
+        packaging = null
+        pendingMenu = ""
         sharedDraft = false
         edited = false
         activePlan = ""
@@ -135,6 +175,7 @@ MdDialog {
         run("motion.project.get",{motionProjectId:projectInput.text.trim(),sourceId:sourceInput.text.trim()})
     }
     onOpened: {
+        autoBrief.clear()
         projectInput.clear()
         sourceInput.clear()
         reload()
@@ -155,7 +196,12 @@ MdDialog {
             }
             if (!r.ok) {
                 panel.autoApplying = false
-                panel.notice = r.code === "motion_existing_placement" ? ["时间线已有图卡，请先检查原投放", "Check the cards already on the timeline."] :
+                panel.notice = r.code === "motion_sequence_unsupported" ? ["请更新比格熊以使用模板顺序", "Update BGXiong to use the template order."] :
+                               r.code === "motion_invalid_template_sequence" ? ["请刷新并重新选择已安装模板", "Refresh and choose installed templates again."] :
+                               r.code === "motion_template_sequence_changed" ? ["图卡与所选模板不符，未添加", "Cards do not match your selection. Nothing added."] :
+                               r.code === "motion_invalid_binding" || r.code === "motion_visual_evidence_missing" ? ["分镜依据不完整，未添加", "Shot evidence incomplete. Nothing added."] :
+                               r.code === "motion_visual_model_required" ? ["请选择支持画面分析的模型", "Choose a vision model."] :
+                               r.code === "motion_existing_placement" ? ["时间线已有图卡，请先检查原投放", "Check the cards already on the timeline."] :
                                r.code === "motion_caption_outside_video" ? ["请检查超出视频范围的字幕", "Check captions outside the video."] :
                                r.code === "motion_asset_excluded" ? ["请重新选择可用视频", "Select available videos again."] :
                                r.code === "motion_revision_changed" ? ["工程已变化，请刷新", "Project changed. Refresh to continue."] :
@@ -213,6 +259,10 @@ MdDialog {
                 }
                 panel.notice = ["草稿版本 " + panel.draftRevision + " · 方案版本 " + panel.planRevision,
                                 "Draft " + panel.draftRevision + " · Plan " + panel.planRevision]
+            } else if (action === "motion.packaging.capabilities") {
+                panel.packaging = r.data
+                panel.notice = ["", ""]
+                panel.openOptions()
             } else if (action === "local.autoPlan") {
                 if (r.data.status === "zeroCandidates") {
                     panel.resetPreview()
@@ -309,17 +359,88 @@ MdDialog {
         }
         RowLayout {
             visible:panel.caps.automaticAvailable === true && !panel.sharedDraft
+            MdButton {
+                objectName:"motionChooseTemplate"
+                text:panel.label("添加模板","Add template")
+                enabled:panel.can("motion.packaging.capabilities")
+                onClicked:panel.choose("order")
+                MdMenu {
+                    id:orderMenu
+                    Instantiator {
+                        model:panel.eligibleTemplates
+                        delegate:MenuItem {
+                            required property var modelData
+                            objectName:"motionTemplate-" + modelData.templateId
+                            text:modelData.displayName || modelData.templateId
+                            onTriggered:panel.appendTemplate(modelData)
+                        }
+                        onObjectAdded:function(i,o){orderMenu.insertItem(i,o)}
+                        onObjectRemoved:function(i,o){orderMenu.removeItem(o)}
+                    }
+                }
+            }
+            MdButton {
+                objectName:"motionChooseDirector"
+                Layout.fillWidth:true
+                Layout.minimumWidth:80
+                text:panel.directorLabel()
+                primary:!panel.canGenerate
+                enabled:panel.can("motion.packaging.capabilities")
+                onClicked:panel.choose("director")
+                MdMenu {
+                    id:directorMenu
+                    width:Math.min(panel.availableWidth,400)
+                    MenuItem {
+                        text:panel.label("默认模型","Default model")
+                        enabled:!panel.wantsShots
+                        onTriggered:panel.chosenDirector=null
+                    }
+                    Instantiator {
+                        model:panel.packaging?.directors || []
+                        delegate:MenuItem {
+                            required property var modelData
+                            enabled:!panel.wantsShots || !!modelData.supportsVision
+                            objectName:"motionDirector-" + modelData.bindingId + "/" + modelData.modelId
+                            text:modelData.displayName || modelData.modelId
+                            onTriggered:panel.chosenDirector=modelData
+                        }
+                        onObjectAdded:function(i,o){directorMenu.insertItem(i+1,o)}
+                        onObjectRemoved:function(i,o){directorMenu.removeItem(o)}
+                    }
+                }
+            }
+        }
+        RowLayout {
+            visible:panel.caps.automaticAvailable === true && !panel.sharedDraft && panel.orderedTemplates.length>0
+            Text {
+                Layout.fillWidth:true
+                Layout.minimumWidth:60
+                text:panel.orderedTemplates.map(t => t.displayName || t.templateId).join("  ›  ")
+                textFormat:Text.PlainText
+                elide:Text.ElideLeft
+                color:backend.displaySkin.text
+                font.pixelSize:14
+            }
+            MdButton {
+                objectName:"motionRemoveTemplate"
+                text:panel.label("移除末项","Remove last")
+                enabled:!panel.busy && !panel.autoApplying
+                onClicked:panel.orderedTemplates=panel.orderedTemplates.slice(0,-1)
+            }
+        }
+        RowLayout {
+            visible:panel.caps.automaticAvailable === true && !panel.sharedDraft
             Field {
                 id:autoBrief
                 objectName:"motionAutoBrief"
-                placeholderText:panel.chosenVideos.length ? panel.label("用所选视频包装", "Use selected videos")
+                placeholderText:panel.chosenVideos !== null ? panel.label("用所选视频包装", "Use selected videos")
                                                          : panel.label("用时间线视频包装", "Use timeline videos")
             }
             MdButton {
                 objectName:"motionAutoPlace"
                 text:panel.label("一键包装入轨", "Auto-place cards")
                 primary:true
-                enabled:panel.can("motion.packaging.plan.create") && !panel.edited && !poll.running && panel.automaticVideos.length>0
+                enabled:panel.can("motion.packaging.plan.create") && !panel.edited && !poll.running && panel.automaticVideos.length>0 && panel.canGenerate
                 onClicked:panel.applyAutomatically()
             }
         }

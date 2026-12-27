@@ -40,6 +40,7 @@
 #include <QIcon>
 #include <QQuickImageProvider>
 #include <QQuickItem>
+#include <QJSValue>
 #include <QQuickWindow>
 #include <QMouseEvent>
 #include <QMimeData>
@@ -3722,6 +3723,51 @@ int main(int argc, char* argv[]) {
         auto* title=dialog->findChild<QObject*>("motionTitle");
         auto* save=dialog->findChild<QObject*>("saveMotionDraft");
         if (!title || !save) return 416;
+        const int select = arguments.indexOf("--self-test-motion-select");
+        if (select>=0) {
+            // Exercise actual menu entries on an isolated editor. This selector
+            // cannot generate or place cards, or change account preferences.
+            if (testRoot.isEmpty() || select+1>=arguments.size() ||
+                arguments.contains("--self-test-motion-save-preview")) return 425;
+            QFile file(arguments.at(select+1));
+            if (!file.open(QIODevice::ReadOnly)) return 426;
+            const auto wanted=QJsonDocument::fromJson(file.readAll()).object();
+            const auto ids=wanted.value("templateSequence").toArray();
+            if (ids.isEmpty()) return 427;
+            auto pick=[&](const QString& buttonName,const QString& itemName) {
+                auto* button=dialog->findChild<QObject*>(buttonName);
+                if (!button || !button->property("enabled").toBool() ||
+                    !QMetaObject::invokeMethod(button,"click")) return false;
+                QObject* item=nullptr;
+                if (!waitUntil(backend,[&]{
+                    item=dialog->findChild<QObject*>(itemName);
+                    return item && item->property("visible").toBool() && item->property("enabled").toBool()
+                        && dialog->property("busy").toString().isEmpty();
+                },30000)) return false;
+                const auto clicked=QMetaObject::invokeMethod(item,"click");
+                app.processEvents();
+                return clicked;
+            };
+            for (const auto& id:ids)
+                if (!pick("motionChooseTemplate","motionTemplate-"+id.toString())) return 428;
+            const auto binding=wanted.value("bindingId").toString();
+            const auto model=wanted.value("modelId").toString();
+            if (!pick("motionChooseDirector","motionDirector-"+binding+"/"+model)) return 429;
+            auto native=[&](const char* key) {
+                const auto value=dialog->property(key);
+                return value.metaType()==QMetaType::fromType<QJSValue>() ? value.value<QJSValue>().toVariant() : value;
+            };
+            const auto actual=native("orderedTemplates").toList();
+            const auto director=native("chosenDirector").toMap();
+            QJsonArray order;
+            for (const auto& card:actual) order.append(card.toMap().value("templateId").toString());
+            auto* go=dialog->findChild<QObject*>("motionAutoPlace");
+            if (order!=ids || director.value("modelId")!=model || director.value("bindingId")!=binding ||
+                !go || !go->property("enabled").toBool()) return 430;
+            std::cout << QJsonDocument(QJsonObject{{"templateSequence",order},
+                {"model",director.value("displayName").toString()},{"visual",dialog->property("wantsShots").toBool()}})
+                .toJson(QJsonDocument::Compact).constData() << std::endl;
+        }
         const int modify = arguments.indexOf("--self-test-motion-save-preview");
         if (modify>=0) {
             if (modify+1>=arguments.size() || !save->property("enabled").toBool()) return 418;

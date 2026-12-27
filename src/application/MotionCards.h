@@ -4,5 +4,6 @@
 namespace manduo::application {
 // Register a verified, project-owned render and prepare an ordinary edit. Only
 // ProjectStore::commit may change the sequence or the undo stack.
-nlohmann::json importMotionCard(project::ProjectStore& store, const nlohmann::json& request);
+nlohmann::json importMotionCard(project::ProjectStore& store, const nlohmann::json& request,
+                                const nlohmann::json* expectedCard = nullptr);
 }

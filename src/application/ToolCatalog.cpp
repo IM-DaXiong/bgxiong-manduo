@@ -730,6 +730,8 @@ Json handle(const Json& request, ServerState& state) {
             "the open sequence. Only after confirmation, call local.place with the same params and confirmedBundleId. "
             "When automaticAvailable and explicitly asked for automatic motion, local.autoPlan selects cards from "
             "the current sequence (params: requestId, assetIds of selected local videos, optional userBrief). "
+            "For requested order use params.templateSequence (ordered templateId list from motion.packaging.capabilities). "
+            "Set visionEnabled=true for visual shot evidence. Never supply shot IDs or handcrafted selections. "
             "Use local.autoPlace only when automatic placement is authorized. It plans, previews and commits once. "
             "Retry reconciliation after reconnect, never replay a delivery.",
             {{"type","object"},{"properties",{

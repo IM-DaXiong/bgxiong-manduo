@@ -33,7 +33,7 @@ Item {
             panel.open()
             tryCompare(panel, "opened", true)
             finish({ok:true, actions:["motion.project.open","motion.packaging.plan.create",
-                        "motion.packaging.preview","motion.packaging.preflight","motion.storage.reconcile"],
+                        "motion.packaging.preview","motion.packaging.preflight","motion.storage.reconcile","motion.packaging.capabilities"],
                     automaticAvailable:true, timelineVideoAssetIds:["video"], hostConnected:true,
                     projectId:"mp", sequenceId:"seq", expectedRevision:7})
             finish({ok:true,data:{references:[]}})
@@ -72,6 +72,50 @@ Item {
             compare(backend.last.expectedRevision,8)
             finish({ok:true,data:{references:[{},{}]}})
             verify(panel.status.includes("已添加"))
+            panel.close()
+            tryCompare(panel,"opened",false)
+        }
+        function test_ordered_selection() {
+            const go=openProject()
+            const t=findChild(panel,"motionChooseTemplate")
+            const d=findChild(panel,"motionChooseDirector")
+            verify(t.enabled && d.enabled)
+            mouseClick(t)
+            compare(backend.last.action,"motion.packaging.capabilities")
+            finish({ok:true,data:{templateSequence:true,
+                templates:[{templateId:"first",displayName:"One",sequenceEligible:true,spec:{slots:[]}},
+                           {templateId:"shot",displayName:"Two",sequenceEligible:true,spec:{slots:["video"]}},
+                           {templateId:"other",displayName:"Other",sequenceEligible:false,spec:{slots:[]}}],
+                directors:[{bindingId:"engine",modelId:"vision",displayName:"Local",supportsVision:true}]}})
+            function pick(id) {
+                const item=findChild(panel,id)
+                verify(!!item,id)
+                tryCompare(item,"visible",true)
+                // Wait for the dynamically inserted row to move below the default entry.
+                if (id.startsWith("motionDirector-")) tryVerify(() => item.y>0)
+                verify(item.enabled)
+                mouseClick(item)
+                wait(80)
+            }
+            verify(!findChild(panel,"motionTemplate-other"))
+            pick("motionTemplate-first")
+            mouseClick(t)
+            pick("motionTemplate-shot")
+            verify(!go.enabled)
+            mouseClick(t)
+            pick("motionTemplate-first")
+            mouseClick(findChild(panel,"motionRemoveTemplate"))
+            compare(panel.orderedTemplates.length,2)
+            mouseClick(d)
+            pick("motionDirector-engine/vision")
+            verify(go.enabled)
+            mouseClick(go)
+            compare(backend.last.params.templateSequence,["first","shot"])
+            compare(backend.last.params.visionEnabled,true)
+            compare(backend.last.params.director.modelId,"vision")
+            finish({ok:false,code:"motion_template_sequence_changed"})
+            verify(!panel.autoApplying)
+            compare(panel.orderedTemplates.length,2)
             panel.close()
             tryCompare(panel,"opened",false)
         }

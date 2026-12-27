@@ -2,6 +2,7 @@
 #include "application/MotionProjectClient.h"
 #include "application/MotionMediaCatalog.h"
 #include "application/MotionCards.h"
+#include "application/MotionAutoPlan.h"
 #include <QUrl>
 #include "application/MotionReferences.h"
 #include "common/PathUtf8.h"
@@ -212,7 +213,7 @@ Json selectedVideoIds(Store& store,const Sequence& seq,const Json& ids) {
 }
 
 Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& params,bool apply) {
-    static const std::set<std::string> fields{"assetIds","requestId","userBrief","density","director","visionEnabled","allowedCategories"};
+    static const std::set<std::string> fields{"assetIds","requestId","userBrief","density","director","visionEnabled","allowedCategories","templateSequence"};
     for (const auto& [k,_]:params.items()) if (!fields.contains(k)) return failure("motion_invalid_auto_params");
     if (!params.contains("requestId") || !params["requestId"].is_string() ||
         params["requestId"].get_ref<const std::string&>().empty()) return failure("motion_request_required");
@@ -232,6 +233,10 @@ Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& par
         next["params"]=std::move(input);
         return Client::request(store,next);
     };
+    auto capabilities=submit("motion.packaging.capabilities",Json::object());
+    if (!capabilities.value("ok",false)) return capabilities;
+    const auto& catalog=capabilities.at("data");
+    motion::checkOrder(params,catalog);
     auto opened=submit("motion.project.open",{{"createIfMissing",true},{"displayName",store.projectId()}});
     if (!opened.value("ok",false)) return opened;
     const auto& current=opened.at("data");
@@ -241,7 +246,7 @@ Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& par
     const auto& pid=projectRow.at("motionProjectId");
     const auto& sid=current.at("source").at("sourceId");
     Json indexInput{{"motionProjectId",pid},{"assetIds",ids}};
-    if (params.contains("visionEnabled")) indexInput["visionEnabled"]=params["visionEnabled"];
+    // Automatic visual selection inspects real frames during planning, not OCR at index time.
     auto indexed=submit("motion.packaging.media.index",indexInput);
     if (!indexed.value("ok",false)) return indexed;
     std::set<std::string> approved;
@@ -260,7 +265,8 @@ Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& par
     plan["timelineChanged"]=false;
     if (data.value("status","")=="zeroCandidates") return plan;
     if (data.at("sourceId")!=sid || data.at("plan").at("cards").empty()) return failure("motion_empty_plan");
-    Json preview{{"motionProjectId",pid},{"sourceId",sid},{"packagingPlanId",data.at("packagingPlanId")},
+    const auto checks=motion::checkedCards(data.at("plan"),params,indexed.at("data").at("items"),catalog);
+    Json preview{{"expectedCards",checks},{"motionProjectId",pid},{"sourceId",sid},{"packagingPlanId",data.at("packagingPlanId")},
         {"draftRevision",data.at("draftRevision")},{"planRevision",data.at("planRevision")},
         {"localSnapshot",digest},{"requestId",params.at("requestId")}};
     plan["previewParams"]=preview;
@@ -338,7 +344,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             if (tool.at("toolId") == "motion.asset.freeze") freeze = true;
         if (!freeze) allowed.erase("motion.packaging.media.index");
     }
-    const bool automaticAvailable=allowed.contains("motion.project.open") && allowed.contains("motion.project.get")
+    const bool automaticAvailable=allowed.contains("motion.packaging.capabilities") && allowed.contains("motion.project.open") && allowed.contains("motion.project.get")
         && allowed.contains("motion.packaging.media.index") && allowed.contains("motion.packaging.plan.create")
         && allowed.contains("motion.packaging.preview") && allowed.contains("motion.packaging.preflight");
     if (action == "capabilities") {
@@ -381,6 +387,15 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             if (!params.contains("assetIds")) return failure("motion_select_assets");
             auto captured=captureSelection(store,seq,revision);
             captured["assetIds"]=selectedVideoIds(store,seq,params.at("assetIds"));
+            if (params.contains("templateSequence")) {
+                const auto& order=params.at("templateSequence");
+                if (!order.is_array() || order.empty()) return failure("motion_invalid_template_sequence");
+                for (const auto& id:order)
+                    if (!id.is_string() || id.get_ref<const std::string&>().empty())
+                        return failure("motion_invalid_template_sequence");
+                captured["templateSequence"]=order;
+                params.erase("templateSequence");
+            }
             params.erase("assetIds");
             params["selection"]=std::move(captured);
         }
@@ -421,8 +436,15 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         params["manduoCatalog"]={{"projectId",externalProjectId(store)},{"timelineId",seqId},{"items",selected}};
     }
     std::string confirmed;
+    Json expectedCards;
     if (action == "motion.packaging.preview" || action == "motion.packaging.preflight") {
         if (params.contains("selection") || params.contains("target")) return failure("motion_local_target_only");
+        if (params.contains("expectedCards")) {
+            if (!params.at("expectedCards").is_object() || params.at("expectedCards").empty())
+                return failure("motion_template_sequence_changed");
+            expectedCards=std::move(params["expectedCards"]);
+            params.erase("expectedCards");
+        }
         if (params.contains("localSnapshot")) {
             if (params.at("localSnapshot")!=project::sha256Bytes(captureSelection(store,seq,revision).dump()))
                 return failure("motion_revision_changed");
@@ -459,6 +481,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     if (action == "motion.packaging.preview" && result["data"].value("status","")=="ready") {
         const auto& scenes=result["data"].at("scenes");
         if (!scenes.is_array() || scenes.empty()) return failure("motion_empty_preview");
+        if (!expectedCards.is_null()) motion::checkScenes(expectedCards,scenes);
         if (!place) {
             const auto& scene=scenes.front();
             const auto frame=scene.at("durationFrames").get<int>()/2;
@@ -477,9 +500,11 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         Json ops=Json::array();
         bool added=false;
         for (const auto& scene:scenes) {
+            const auto* expected=expectedCards.is_null() ? nullptr :
+                &expectedCards.at(scene.at("cardId").get<std::string>());
             const auto card=application::importMotionCard(store,{{"projectId",store.projectId()},
                 {"sequenceId",seqId},{"expectedRevision",revision},{"bundleDir",result["data"].at("bundlePath")},
-                {"sceneId",scene.at("sceneId")}});
+                {"sceneId",scene.at("sceneId")}},expected);
             for (const auto& op:card.at("batch").at("operations")) {
                 if (op.at("op")=="addTrack") {
                     if (added) continue;

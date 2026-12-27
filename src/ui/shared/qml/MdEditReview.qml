@@ -6,7 +6,10 @@ import Manduo
 MdDialog {
     id: root
     objectName: "editReview"
-    heading: "修改记录"
+    property var agentActivity
+    property bool showAgent: false
+    readonly property bool english: !!agentActivity?.english
+    heading: showAgent ? (english ? "Agent steps" : "剪辑步骤") : "修改记录"
     width: Math.min(810, Overlay.overlay.width - 32)
     height: Math.min(560, Overlay.overlay.height - 32)
     property var rows: []
@@ -81,7 +84,7 @@ MdDialog {
         locate(frame)
     }
     onOpened: { project = backend.projectPath; message = ""; if (!busy) loadPage(0) }
-    onClosed: draft = null
+    onClosed: { draft = null; showAgent = false }
     Connections {
         target: backend
         function onProjectChanged() { if (root.visible && root.project !== backend.projectPath) root.close() }
@@ -118,6 +121,66 @@ MdDialog {
     contentItem: ColumnLayout {
         spacing: 10
         RowLayout {
+            visible: backend.agentRecords.length > 0 && !!root.agentActivity
+            MdButton { text: root.english ? "History" : "修改记录"; primary: !root.showAgent; onClicked: root.showAgent = false }
+            MdButton { text: root.english ? "Agent steps" : "剪辑步骤"; primary: root.showAgent; onClicked: root.showAgent = true }
+        }
+        ListView {
+            id: agentSteps
+            visible: root.showAgent
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            model: visible ? backend.agentRecords : []
+            spacing: 2
+            ScrollBar.vertical: ScrollBar {}
+            delegate: Column {
+                required property var modelData
+                required property int index
+                id: record
+                width: agentSteps.width - 14
+                readonly property bool expanded: ListView.isCurrentItem
+                MdButton {
+                    width: parent.width
+                    textAlignment: Text.AlignLeft
+                    primary: record.expanded
+                    text: "#" + record.modelData.eventSeq + "   " + root.agentActivity.describe(record.modelData)
+                    onClicked: {
+                        agentSteps.currentIndex = record.expanded ? -1 : record.index
+                        if (record.modelData.phase === "observe") {
+                            backend.pauseAgentFollow(true)
+                            backend.locateAgentStep(record.modelData)
+                        }
+                    }
+                }
+                Repeater {
+                    model: record.expanded ? record.modelData.changes || [] : []
+                    delegate: MdButton {
+                        required property var modelData
+                        width: record.width
+                        flat: true
+                        textAlignment: Text.AlignLeft
+                        function span(r,track) { return r ? track + "  [" + r.begin + ", " + r.end + ")" : "" }
+                        text: {
+                            const c = modelData
+                            const src = c.sourceStart && c.sourceEnd ? "   " + root.agentActivity.seconds(c.sourceStart)
+                                + "–" + root.agentActivity.seconds(c.sourceEnd) + " s" : ""
+                            const name = c.assetVersionId ? backend.assetDisplayName(c.assetVersionId) : ""
+                            return "    " + name + src + "   " + [span(c.before,c.beforeTrackId || c.trackId),
+                                span(c.after,c.trackId)].filter(Boolean).join(" → ")
+                        }
+                        enabled: !!(modelData.after || modelData.before)
+                        onClicked: {
+                            backend.pauseAgentFollow(true)
+                            root.jump(modelData)
+                            root.close()
+                        }
+                    }
+                }
+            }
+        }
+        RowLayout {
+            visible: !root.showAgent
             MdButton { text:"上一页"; enabled:!root.busy && root.offset>0; onClicked:root.loadPage(root.offset-30) }
             MdButton { text:"下一页"; enabled:!root.busy && root.rows.length===30; onClicked:root.loadPage(root.offset+30) }
             Line { text:root.selected ? root.selected.requestId + "  " + root.selected.reason : "" }
@@ -125,6 +188,7 @@ MdDialog {
         }
         ListView {
             id: steps
+            visible: !root.showAgent
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
@@ -148,9 +212,10 @@ MdDialog {
                 }
             }
         }
-        Line { text: root.previewed ? "回退将影响" : "本步变更" }
+        Line { visible: !root.showAgent; text: root.previewed ? "回退将影响" : "本步变更" }
         ListView {
             id: changes
+            visible: !root.showAgent
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(110, root.height / 4)
             clip: true
@@ -167,8 +232,9 @@ MdDialog {
                 onClicked: { root.jump(modelData); root.close() }
             }
         }
-        Line { text: root.busy ? "处理中…" : root.message }
+        Line { visible: !root.showAgent; text: root.busy ? "处理中…" : root.message }
         RowLayout {
+            visible: !root.showAgent
             enabled: !root.busy && !!root.selected
             MdButton { text:"预演这一步"; onClicked:root.preview("step") }
             MdButton { text:"预演整批"; onClicked:root.preview("batch") }

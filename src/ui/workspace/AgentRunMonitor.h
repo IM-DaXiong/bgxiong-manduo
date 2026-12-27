@@ -3,6 +3,9 @@
 #include <QString>
 #include <QVariantMap>
 #include <memory>
+#include <QElapsedTimer>
+#include <QTimer>
+#include <QQueue>
 
 namespace manduo::application { class Session; }
 
@@ -18,10 +21,28 @@ class AgentRunMonitor : public QObject {
 public:
     explicit AgentRunMonitor(QObject* parent = nullptr);
     void setSession(const std::shared_ptr<manduo::application::Session>& session);
+    ~AgentRunMonitor() override;
     void poll();
+    bool confirm(const QString& runId, const QString& sequenceId);
+    qint64 presentedCursor() const { return presented_; }
+    QString sequenceId() const;
+    bool visual() const { return visual_ && (active_ || waiting_ || !queue_.isEmpty()); }
+    bool automaticBatch() const { return automaticBatch_; }
+    bool watching() const { return followLive_ && !paused_ && !blocked_; }
+    QVariantMap step() const { return step_; }
+    QVariantList records() const { return records_; }
+    int backlog() const { return queue_.size(); }
+    void pauseFollow(bool paused);
+    void skip();
+    void poolBusy(bool busy);
+    int poolCompleted() const { return poolCompleted_; }
+    void setPoolCompleted(int count) { poolCompleted_=count; }
+    bool progress(const QString& runId,qint64 eventSeq,int count,int total,int order);
+    void landed(const QString& runId,qint64 eventSeq);
     void markDisplayed(qint64 revision) { displayedRevision_=revision; }
     qint64 displayedRevision() const { return displayedRevision_; }
 
+    QString windowId() const { return windowId_; }
     bool active() const { return active_; }
     QString runId() const { return runId_; }
     QString status() const { return status_; }
@@ -35,6 +56,8 @@ public:
 
 signals:
     void changed();
+    void presentationChanged();
+    void recordsChanged();
     void followLiveChanged();
     void committedRevision(qint64 revision);
 
@@ -49,5 +72,18 @@ private:
     qint64 revision_{0};
     qint64 eventCursor_{0};
     qint64 displayedRevision_{-1};
-    QString windowId_;
+    QString windowId_, sequenceId_;
+    bool automaticBatch_=false, visual_=false, paused_=false, blocked_=false, waiting_=false, poolBusy_=false;
+    int retries_=0, poolCompleted_=0;
+    qint64 presented_=0;
+    QTimer beat_;
+    QElapsedTimer shown_;
+    QQueue<QVariantMap> queue_;
+    QVariantMap step_, latest_;
+    QVariantList records_;
+    void clearPresentation();
+    void next();
+    void detach();
+    void reset();
+    void fail();
 };

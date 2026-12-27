@@ -21,12 +21,20 @@ Item {
     property var oldAssets: new Set()
     property string importName: ""
     property var deferred: []
+    property var liveStep: null
+    property bool registering: false
+    property var registered: new Map()
+    property int failedItems: 0
     property var pending: new Map()
     property int revision: 0
     property string project: ""
     property var previous: null
     readonly property bool inPool: phase === "pool"
-    readonly property string count: total > 0 ? completed + " / " + total : ""
+    onInPoolChanged: backend.agentPoolBusy(inPool)
+    onCompletedChanged: if (inPool) backend.agentPoolCompleted(completed)
+    readonly property int expected: inPool && registering && batch.length && batch[0].discovered
+        ? Math.max(total, batch[0].discovered - failedItems) : total
+    readonly property string count: expected > 0 ? completed + " / " + expected : ""
     readonly property string summary: phase ? stage + "  " + count : ""
     readonly property bool presenting: phase !== "" && !skipped
     readonly property string operation: inPool ? "媒体池" : phase === "cut" ? "时间线" :
@@ -43,6 +51,10 @@ Item {
         phase = ""
         completed = total = 0
         batch = []
+        registering = false
+        registered = new Map()
+        failedItems = 0
+        liveStep = null
         oldAssets = new Set()
         importName = ""
         pending = new Map()
@@ -50,14 +62,15 @@ Item {
         ++revision
     }
     function skip() {
-        const preparing = phase === "prepare" || phase === "analysis"
-        effect.stop()
-        skipped = preparing
-        if (!preparing) clear()
+        const muted = registering || phase === "prepare" || phase === "analysis"
+        const step = liveStep
+        clear()
+        skipped = muted
+        if (step) backend.agentLanded(step.runId, step.eventSeq, step.index || 0)
     }
     function start(entries, area) {
         phase = area
-        stage = area === "pool" ? "正在送入媒体池" : "正在放入时间线"
+        stage = area === "pool" ? poolStage() : qsTr("正在放入时间线")
         completed = 0
         total = entries.length
         batch = entries
@@ -79,13 +92,79 @@ Item {
     }
     function advance() {
         const next = deferred
+        const step = liveStep
         clear()
-        if (next.length) start(next, "cut")
+        if (next.length) {
+            liveStep = step
+            start(next, "cut")
+        }
         else if (analysis) {
             phase = "analysis"
             stage = analysis
             effect.prepare(0)
         }
+    }
+
+    function poolStage() {
+        return failedItems ? qsTr("正在送入媒体池 · 已跳过 %1 项无法读取的素材").arg(failedItems) : qsTr("正在送入媒体池")
+    }
+    function registeredItem(item) {
+        if (skipped || !backend.agentWatching || registered.has(item.id)) return
+        registering = true
+        registered.set(item.id, item)
+        if (!inPool) {
+            start([item], "pool")
+            return
+        }
+        pending.set("pool/" + item.id, true)
+        batch.push(item)
+        total = batch.length
+        ++revision
+        if (!effect.running) playPage(completed)
+    }
+
+    // A registered run is consumed from its receipt only. A snapshot may
+    // already be several revisions newer when a queued step is presented.
+    function presentStep(step) {
+        if (!step || !step.phase || step.locateOnly) {
+            if (liveStep) clear()
+            return
+        }
+        if (step.phase !== "committed" || !backend.agentVisualRun) return
+        const entries = []
+        const seq = timeline.seq || {}
+        const tracks = (seq.videoTracks || []).concat(seq.audioTracks || [])
+        const seen = new Set()
+        if (!skipped && backend.agentWatching) {
+            for (const change of step.changes || []) {
+                const span = change.after
+                if (!span) continue
+                if (change.object === "captions" || change.trackId === "captions") {
+                    const cues = seq.captions || []
+                    const index = cues.findIndex((c,i) => c.begin === span.begin && c.end === span.end && !seen.has("cue:" + i))
+                    if (index < 0) continue
+                    seen.add("cue:" + index)
+                    entries.push({id:"cue:" + index, order:change.order, index, kind:"caption", begin:span.begin, end:span.end, label:cues[index].text})
+                    continue
+                }
+                if (change.op !== "insertClip" && change.op !== "replaceClip") continue
+                const track = tracks.find(t => t.trackId === change.trackId)
+                const clip = track && (track.clips || []).find(c => c.clipId === change.clipId)
+                const asset = change.assetVersionId || (clip && clip.assetVersionId)
+                if (!asset) continue
+                entries.push({id:"clip:" + change.clipId, order:change.order, trackId:change.trackId,
+                    kind:track && track.kind === "audio" ? "audio" : "video",
+                    begin:span.begin, end:span.end, thumbUrl:backend.existingThumbUrl(asset),
+                    label:backend.assetDisplayName(asset)})
+            }
+        }
+        if (!entries.length) {
+            backend.agentLanded(step.runId, step.eventSeq, step.index || 0)
+            return
+        }
+        liveStep = step
+        if (inPool || phase === "prepare") deferred = entries
+        else start(entries, "cut")
     }
 
     // A switch establishes a baseline. Reopening a saved project never replays its old edits.
@@ -101,7 +180,7 @@ Item {
             if (phase !== "prepare") clear()
             return
         }
-        if (!path || skipped) return
+        if (!path || skipped || backend.agentVisualRun || !backend.agentWatching) return
         const old = new Map(), additions = []
         for (const track of (baseline.videoTracks || []).concat(baseline.audioTracks || []))
             for (const clip of track.clips || []) old.set(clip.clipId, clip.assetVersionId)
@@ -123,7 +202,9 @@ Item {
         if (!additions.length) return
         if (phase === "prepare" || batch.length) {
             for (const e of additions) pending.set("cut/" + e.id, true)
-            deferred = deferred.concat(additions)
+            const queued = new Map(deferred.map(e => [e.id, e]))
+            for (const entry of additions) queued.set(entry.id, entry)
+            deferred = Array.from(queued.values())
             ++revision
         } else start(additions, "cut")
     }
@@ -137,7 +218,15 @@ Item {
         function onPlayingChanged() {
             if (backend.playing && backend.activeMonitor === "source" && root.presenting) root.skip()
         }
+        function onAgentPresentationChanged() { root.presentStep(backend.agentStep) }
+        function onAgentRunChanged() {
+            if (!backend.agentWatching && (root.liveStep || root.inPool)) root.skip()
+        }
+        function onAgentFollowLiveChanged() {
+            if (!backend.agentFollowLive) root.skip()
+        }
         function onImportFlowStarted(message) {
+            if (!backend.agentFollowLive) return
             if (root.phase !== "prepare") {
                 root.clear()
                 root.oldAssets = new Set(root.bin.hits.map(row=>row.assetVersionId))
@@ -151,22 +240,30 @@ Item {
         function onSyncProgressChanged() {
             if (root.phase === "prepare" && backend.syncProgress) root.stage = backend.syncProgress
         }
-        function onImportThumbProgress(done, size) {
-            if (root.phase !== "prepare") return
-            root.stage = "正在准备缩略图"
-            root.completed = done
-            if (root.total !== size && !root.skipped) effect.prepare(size)
-            root.total = size
+        function onImportRegistered(item) { root.registeredItem(item) }
+        function onImportSkipped(index, reason) {
+            ++root.failedItems
+            root.stage = root.inPool ? root.poolStage() : reason + qsTr(" · 已跳过 %1 项").arg(root.failedItems)
+        }
+        function onThumbReady(id,url) {
+            const item = root.registered.get(id)
+            if (!item || !url) return
+            item.thumbUrl = url
+            effect.updateThumb(id,url)
+        }
+        function onImportRowsFinished(cancelled) {
+            root.registering = false
+            root.skipped = false
+            if (cancelled) root.clear()
+            else if (!effect.running || root.phase === "prepare") root.advance()
         }
         function onImportThumbsPrepared(items) {
-            if (root.skipped || !items.length) {
-                root.skipped = false
-                if (root.phase === "prepare") root.advance()
-                return
-            }
-            root.start(items, "pool")
+            // Empty replies also close canvas imports that were declined
+            // before registration. Nonempty completions never replay items.
+            if (!items.length && root.phase === "prepare") root.advance()
         }
         function onAgentAnalysisProgress(message, done, size) {
+            if (!backend.agentFollowLive) return
             root.analysis = message
             if (root.phase && root.phase !== "analysis") return
             if (!message) {
@@ -203,11 +300,19 @@ Item {
             root.pending.delete(root.phase + "/" + root.batch[root.pageStart + index].id)
             ++root.completed
             ++root.revision
+            const step = root.liveStep
+            if (step && root.phase === "cut")
+                backend.agentSubstep(step.runId, step.eventSeq, root.completed, root.total,
+                    root.batch[root.pageStart + index].order)
         }
         onFinished: {
             if (root.pageEnd < root.batch.length && root.completed === root.pageEnd)
                 root.playPage(root.pageEnd)
-            else root.advance()
+            else if (!root.inPool || !root.registering) {
+                const step = root.phase === "cut" ? root.liveStep : null
+                root.advance()
+                if (step) backend.agentLanded(step.runId, step.eventSeq, step.index || 0)
+            }
         }
     }
 
@@ -215,10 +320,9 @@ Item {
         id: panel
         parent: root.progressScreen
         anchors.fill: parent
-        visible: root.presenting
+        visible: root.presenting && !(root.liveStep && root.phase === "cut")
         z: 50
         color: backend.displaySkin.mediaMatte
-        MouseArea { anchors.fill: parent }
         ColumnLayout {
             anchors.centerIn: parent
             width: Math.max(0, parent.width - Math.min(68, parent.width * .14))
@@ -269,7 +373,7 @@ Item {
                     height: parent.height
                     radius: 2
                     color: backend.displaySkin.accentFill
-                    width: parent.width * (root.total ? root.completed / root.total : .24)
+                    width: parent.width * (root.expected ? root.completed / root.expected : .24)
                     x: root.total ? 0 : (parent.width - width) * sweep.value
                     QtObject {
                         id: sweep

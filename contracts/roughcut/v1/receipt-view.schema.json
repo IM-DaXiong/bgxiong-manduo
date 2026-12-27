@@ -1,4 +1,5 @@
 {
+  "description": "Receipt projection. Read durable, ordered visual changes with run_status using afterEventSeq, changeOffset and changeLimit.",
   "type": "string",
   "enum": ["summary", "full"]
 }

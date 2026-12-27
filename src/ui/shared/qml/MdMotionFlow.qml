@@ -55,6 +55,16 @@ Item {
             cards.itemAt(i).load(i)
     }
 
+    // Only change the image of the registered item. Loading a thumbnail
+    // must neither launch another flight nor hold up a label-only card.
+    function updateThumb(id, url) {
+        for (let i = 0; i < cards.count; ++i) {
+            const card = cards.itemAt(i)
+            if (card.record && card.record.id === id)
+                card.record = Object.assign({}, card.record, {thumbUrl:url})
+        }
+    }
+
     function step(dt) {
         const bounds = sourceItem.mapToItem(flow, 0, 0, sourceItem.width, sourceItem.height)
         field.x = bounds.x
@@ -67,7 +77,7 @@ Item {
         launchIn -= dt
         if (next < queue.length && launchIn <= 0) {
             const card = cards.itemAt(next % cards.count)
-            if (card.indexInQueue === next && card.ready) {
+            if (card.indexInQueue === next) {
                 card.anchorPoint = field.pickAnchor()
                 card.age = 0
                 launchIn = Math.max(settings.intervalMs / launchRate, settings.beamMs / 4, cycleMs / (cards.count - 1))
@@ -136,7 +146,6 @@ Item {
             property real age: -1
             property point anchorPoint
             property rect target
-            readonly property bool ready: thumb.status !== Image.Loading
             readonly property string kind: record ? record.kind || "" : ""
             readonly property color ink: !record ? "transparent" :
                 kind === "audio" ? flow.settings.audioColor :

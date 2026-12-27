@@ -10,6 +10,7 @@ ApplicationWindow {
     objectName: "mainWindow"
     MdEditReview {
         id: reviewDialog
+        agentActivity: agentBar
         parent: Overlay.overlay
         anchors.centerIn: parent
         onLocate: frame => timelineSurface.panTo(frame * timelineSurface.pixelsPerFrame
@@ -476,8 +477,15 @@ ApplicationWindow {
                     }
                 }
                 MdAgentActivity {
-                    onReviewRequested: reviewDialog.open()
-                    Layout.preferredWidth: Math.min(560, Math.max(280, parent.width * 0.42))
+                    id: agentBar
+                    objectName: "agentActivity"
+                    english: motion.english
+                    fps: timelineSurface.frameRate
+                    frames: timelineSurface.lastFrame
+                    shots: timelineSurface.videoTracks.reduce((n,t) => n + t.clips.filter(c => c.enabled !== false).length, 0)
+                    onReviewRequested: { reviewDialog.showAgent = true; reviewDialog.open() }
+                    Layout.minimumWidth: 214
+                    Layout.preferredWidth: Math.min(580, Math.max(280, root.width * 0.42))
                     Layout.preferredHeight: 34
                     Layout.alignment: Qt.AlignVCenter
                 }
@@ -653,7 +661,7 @@ ApplicationWindow {
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
-                bottomItem: MdTimeline { id: timelineSurface; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
+                bottomItem: MdTimeline { id: timelineSurface; english: motion.english; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
             }
 
             MdBin {
@@ -722,6 +730,7 @@ ApplicationWindow {
                     }
                     leftItem: MdMonitor {
                         id: sourceView
+                        english: motion.english
                         objectName: "sourceMonitor"
                         anchors.fill: parent
                         title: "原素材监视器"

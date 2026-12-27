@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Backend.h"
+#include "application/Session.h"
+#include "application/RoughCutRun.h"
 #include "application/WorkspaceEndpoint.h"
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -16,13 +18,18 @@
 class AgentWorkspace final : public QObject {
     Backend& editor_;
     QLocalServer server_;
-    const QString id_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString id_ = editor_.agentMonitor_.windowId();
+    QHash<QString,QJsonObject> imports_;
+    QHash<QString,QString> directories_;
     QLockFile marker_{manduo::workspace::directory().filePath(id_ + ".live")};
     QPointer<QLocalSocket> analysis_, assets_;
     bool directoryPending_ = false;
 
     QJsonObject snapshot() const {
-        return {{"ok",true},{"workspaceId",id_},{"pid",QCoreApplication::applicationPid()},
+        const auto ids=editor_.session_ ? editor_.session_->store().sequenceIds() : std::vector<std::string>{};
+        return {{"sequenceId",ids.empty()?QString():QString::fromStdString(ids.front())},
+                {"runId",editor_.agentMonitor_.runId()},{"poolCompleted",editor_.agentMonitor_.poolCompleted()},{"presentedCursor",editor_.agentMonitor_.presentedCursor()},
+                {"ok",true},{"workspaceId",id_},{"pid",QCoreApplication::applicationPid()},
                 {"projectId",editor_.projectId()},{"name",editor_.projectName()},
                 {"path",editor_.projectPath()},{"revision",editor_.revision()},
                 {"displayedRevision",editor_.agentMonitor_.displayedRevision()},
@@ -33,8 +40,14 @@ class AgentWorkspace final : public QObject {
         socket->write(QJsonDocument(data).toJson(QJsonDocument::Compact) + '\n');
         socket->disconnectFromServer();
     }
-    void startDirectory(QLocalSocket* socket,const QString& path) {
-        if (directoryPending_ || editor_.importing() || editor_.canvasBusy() ||
+    void startDirectory(QLocalSocket* socket,const QString& path,QString key) {
+        if (key.isEmpty()) key=QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (key.size()>128 || key.contains(QChar::Null)) return reply(socket,{{"ok",false},{"code","invalid_import_id"}});
+        if (imports_.contains(key)) {
+            if (directories_.value(key)!=path) return reply(socket,{{"ok",false},{"code","import_id_conflict"}});
+            return reply(socket,imports_.value(key));
+        }
+        if (directoryPending_ || editor_.importing() || editor_.canvasBusy() || editor_.canvasDirty() ||
             editor_.agentRunActive() || assets_ || editor_.shotAnalysisBusy_)
             return reply(socket,{{"ok",false},{"code","workspace_busy"}});
         if (!QDir::isAbsolutePath(path) || !QFileInfo(path).isDir() || path.contains(QChar::Null))
@@ -44,18 +57,26 @@ class AgentWorkspace final : public QObject {
             directoryPending_ = false;
             return reply(socket,{{"ok",false},{"code","directory_rejected"},{"message",editor_.statusText()}});
         }
+        directories_[key]=path;
+        imports_[key]={{"ok",false},{"code","import_pending"},{"importId",key},{"workspaceId",id_}};
         connect(&editor_, &Backend::directoryImportFinished, this,
-                [this,guard=QPointer<QLocalSocket>(socket)](bool success,const QString& error){
+                [this,key,guard=QPointer<QLocalSocket>(socket)](bool success,const QString& error){
             directoryPending_ = false;
-            if (!guard || guard->state()!=QLocalSocket::ConnectedState) return;
-            if (!success) return reply(guard,{{"ok",false},{"code","directory_failed"},{"message",error}});
+            auto finish=[&](QJsonObject result){
+                result["workspaceId"]=id_;
+                result["importId"]=key;
+                result["importSummary"]=editor_.importSummary();
+                imports_[key]=result;
+                if (guard && guard->state()==QLocalSocket::ConnectedState) reply(guard,result);
+            };
+            if (!success) return finish({{"ok",false},{"code","directory_failed"},{"message",error}});
             try {
                 auto result=snapshot();
                 result["message"]=editor_.statusText();
-                reply(guard,result);
+                finish(result);
             }
             catch (const std::exception& ex) {
-                reply(guard,{{"ok",false},{"code","workspace_error"},{"message",QString::fromUtf8(ex.what())}});
+                finish({{"ok",false},{"code","workspace_error"},{"message",QString::fromUtf8(ex.what())}});
             }
         },Qt::SingleShotConnection);
     }
@@ -107,6 +128,44 @@ class AgentWorkspace final : public QObject {
         });
         receive();
     }
+    void confirm(QLocalSocket* socket,const QJsonObject& request) {
+        const auto run=request.value("runId").toString(), seq=request.value("sequenceId").toString();
+        const auto key=request.value("importId").toString();
+        auto session=editor_.session_;
+        if (!session || directoryPending_ || editor_.importing() ||
+            request.value("projectId").toString()!=editor_.projectId() ||
+            QDir(request.value("path").toString())!=QDir(editor_.projectPath()) ||
+            (!key.isEmpty() && (!imports_.value(key).value("ok").toBool() ||
+             imports_.value(key).value("projectId")!=request.value("projectId") ||
+             QDir(imports_.value(key).value("path").toString())!=QDir(editor_.projectPath()))) ||
+            !editor_.agentMonitor_.confirm(run,seq))
+            return reply(socket,{{"ok",false},{"code","workspace_binding_refused"}});
+        if (request.value("automatic").toBool()) {
+            if (auto timer=timeouts_.value(run)) {
+                timer->start();
+                return reply(socket,snapshot());
+            }
+            auto* timer=new QTimer(this);
+            timer->setSingleShot(true);
+            timeouts_.insert(run,timer);
+            connect(timer,&QTimer::timeout,this,[this,run,timer,weak=std::weak_ptr(session)]{
+                timer->deleteLater();
+                timeouts_.remove(run);
+                if (auto current=weak.lock()) {
+                    try {
+                        manduo::application::RoughCutRun runs(current->store());
+                        auto id=run.toStdString();
+                        auto snap=runs.load(id);
+                        if (snap && runs.isWritable(id) && snap->skill.skillId=="manduo.directory.batch" &&
+                            runs.workspaceId(id)==id_.toStdString()) runs.stop(id);
+                    } catch (const std::exception&) { qWarning()<<"[MANDUO_WORKSPACE] cleanup failed"; }
+                }
+            });
+            timer->start(120000);
+        }
+        reply(socket,snapshot());
+    }
+    QHash<QString,QTimer*> timeouts_;
     void accept(QLocalSocket* socket) {
         socket->setReadBufferSize(manduo::workspace::maxLine);
         connect(socket,&QLocalSocket::disconnected,socket,&QObject::deleteLater);
@@ -117,7 +176,10 @@ class AgentWorkspace final : public QObject {
             const auto op=request.value("action").toString();
             try {
                 if (op=="status") reply(socket,snapshot());
-                else if (op=="directory") startDirectory(socket,request.value("directory").toString());
+                else if (op=="confirmRun") confirm(socket,request);
+                else if (op=="directory") startDirectory(socket,request.value("directory").toString(),request.value("importId").toString());
+                else if (op=="importStatus") reply(socket,imports_.value(request.value("importId").toString(),
+                        QJsonObject{{"ok",false},{"code","unknown_import"}}));
                 else if (op=="analysis" || op=="assets") activity(socket,request,op=="analysis");
                 else reply(socket,{{"ok",false},{"code","invalid_operation"}});
             } catch (const std::exception& ex) {

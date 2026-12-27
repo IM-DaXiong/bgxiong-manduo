@@ -1,2 +1,3 @@
 #pragma once
+inline constexpr char guideVersion[] = "@PROJECT_VERSION@";
 inline constexpr char connectionGuide[] = { @guide_bytes@ };

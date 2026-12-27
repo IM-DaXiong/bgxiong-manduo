@@ -67,9 +67,77 @@ std::string defaultTracksSql(const std::string& sequenceId) {
         "('A3','" + sequenceId + "','audio',2,0,0,0);";
 }
 
-nlohmann::json receiptJson(const CommitResult& result, const EditBatch& batch) {
-    nlohmann::json changes = nlohmann::json::array();
-    for (const auto& c : result.changes) changes.push_back(changeToJson(c));
+// EditRevert already records the exact before/after delta for each operation,
+// including ripple dependents. Keep only the fields needed to locate a change.
+using Json = nlohmann::json;
+Json stepChanges(const Json& detail) {
+    Json changes=Json::array();
+    auto append=[&](Json item) {
+        item["order"]=changes.size();
+        changes.push_back(std::move(item));
+    };
+    for (const auto& step : detail) for (const auto& delta : step.at("delta")) {
+        const auto key=delta.at("key").get<std::string>();
+        const auto& before=delta.at("before");
+        const auto& after=delta.at("after");
+        const auto& current=after.is_null()?before:after;
+        Json item={{"op",step.at("op")},{"object",key},{"clipId",""},{"trackId",""}};
+        if (key=="captions") {
+            // Match unchanged cues by content, not by position across revisions.
+            std::unordered_map<std::string,int> counts;
+            for (const auto& c : before) ++counts[c.dump()];
+            for (const auto& c : after) --counts[c.dump()];
+            item["trackId"]="captions";
+            for (const auto* list : {&before,&after}) for (const auto& cue : *list) {
+                auto& n=counts[cue.dump()];
+                const bool old=list==&before;
+                if ((old && n>0) || (!old && n<0)) {
+                    n+=old?-1:1;
+                    auto row=item;
+                    row[old?"before":"after"]={{"begin",cue.at("begin")},{"end",cue.at("end")}};
+                    append(std::move(row));
+                }
+            }
+            continue;
+        }
+        if (key.starts_with("marker/")) {
+            item["frame"]=std::stoll(key.substr(7));
+        } else {
+            item["trackId"]=current.at("trackId");
+            if (key.starts_with("clip/")) {
+                for (const auto field : {"clipId","assetVersionId","sourceStart","sourceEnd","linkGroupId"})
+                    if (current.contains(field)) item[field]=current.at(field);
+                if (!before.is_null()) {
+                    item["before"]=before.at("timeline");
+                    item["beforeTrackId"]=before.at("trackId");
+                    item["beforeAssetVersionId"]=before.at("assetVersionId");
+                    item["beforeSourceStart"]=before.at("sourceStart");
+                    item["beforeSourceEnd"]=before.at("sourceEnd");
+                }
+                if (!after.is_null()) item["after"]=after.at("timeline");
+            }
+            auto compare=[&](const Json& a,const Json& b,const char* field) {
+                if (a.contains(field) && b.contains(field) && a.at(field)!=b.at(field))
+                    item["parameters"][field]={{"before",a.at(field)},{"after",b.at(field)}};
+            };
+            for (const auto field : {"gainDb","pan","muted","locked","enabled","hidden","solo"})
+                compare(before,after,field);
+            if (before.contains("audio") && after.contains("audio"))
+                for (const auto field : {"gainDb","pan","muted","fadeInFrames","fadeOutFrames"})
+                    compare(before.at("audio"),after.at("audio"),field);
+            if (before.contains("transform") && after.contains("transform"))
+                for (const auto field : {"fadeIn","fadeOut","opacity","scale","rotationDeg","x","y"})
+                    compare(before.at("transform"),after.at("transform"),field);
+        }
+        append(std::move(item));
+    }
+    return changes;
+}
+
+nlohmann::json receiptJson(const CommitResult& result, const EditBatch& batch, const Json& detail) {
+    Json changes=Json::array();
+    if (batch.runId) changes=stepChanges(detail);
+    else for (const auto& c : result.changes) changes.push_back(changeToJson(c));
     return {{"receiptId", result.receiptId},
             {"requestId", batch.requestId},
             {"projectId", batch.projectId},
@@ -483,7 +551,19 @@ std::vector<Id> ProjectStore::sequenceIds() const {
     std::vector<Id> ids;
     auto stmt = prepare(db_.get(), "SELECT sequence_id FROM sequence ORDER BY sequence_id");
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) ids.push_back(columnText(stmt.get(), 0));
+    const auto preferred=std::find(ids.begin(),ids.end(),preferredSequence_);
+    if (preferred!=ids.end()) std::rotate(ids.begin(),preferred,preferred+1);
     return ids;
+}
+
+void ProjectStore::preferSequence(const Id& id) {
+    std::lock_guard lock(*mutex_);
+    if (!id.empty()) {
+        auto stmt=prepare(db_.get(),"SELECT 1 FROM sequence WHERE sequence_id=?");
+        bindText(stmt.get(),1,id);
+        if (sqlite3_step(stmt.get())!=SQLITE_ROW) throw std::runtime_error("unknown sequence");
+    }
+    preferredSequence_=id;
 }
 
 Sequence ProjectStore::loadSequence(const Id& sequenceId) const {
@@ -858,7 +938,7 @@ void ProjectStore::saveRateCopy(const std::filesystem::path& destination,Rationa
 PreviewResult ProjectStore::preview(const EditBatch& batch) const { return preview(batch,nullptr); }
 
 PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion* sound,
-                                    nlohmann::json* detail) const {
+                                    nlohmann::json* detail, nlohmann::json* changes) const {
     PreviewResult result;
     std::lock_guard lock(*mutex_);
     const auto seq = readSequence(db_.get(),batch.sequenceId);
@@ -874,6 +954,8 @@ PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion
         result.error->actual = seq.revision;
         return result;
     }
+    Json localDetail=Json::array();
+    if (changes && !detail) detail=&localDetail;
     const auto applied = application::applyForStore(db_.get(),seq,batch,detail);
     if (!applied.ok) {
         result.error = applied.error;
@@ -882,6 +964,7 @@ PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion
     if ((result.error=validateEdits(seq,applied.sequence,sound))) return result;
     result.ok = true;
     result.changes = applied.changes;
+    if (changes) *changes=stepChanges(*detail);
     return result;
 }
 
@@ -1032,7 +1115,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         }
     }
     if (batch.runId) {
-        auto runStmt = prepare(db_.get(), "SELECT status FROM roughcut_run WHERE run_id=?");
+        auto runStmt = prepare(db_.get(), "SELECT status,sequence_id,project_id,revision FROM roughcut_run WHERE run_id=?");
         bindText(runStmt.get(), 1, *batch.runId);
         const auto runRc = sqlite3_step(runStmt.get());
         if (runRc == SQLITE_DONE) {
@@ -1041,6 +1124,17 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         }
         check(runRc, db_.get(), "load run for commit");
         const auto st = columnText(runStmt.get(), 0);
+        if (columnText(runStmt.get(),1)!=batch.sequenceId || columnText(runStmt.get(),2)!=batch.projectId) {
+            result.error=OperationError{-1,"run_target_mismatch","different project or sequence"};
+            return result;
+        }
+        application::RoughCutRun run(*this);
+        if (!run.workspaceId(*batch.runId).empty() &&
+            (!run.confirmed(*batch.runId) || sqlite3_column_int64(runStmt.get(),3)!=batch.expectedRevision ||
+             currentRevision()!=batch.expectedRevision)) {
+            result.error=OperationError{-1,"workspace_changed","confirm the editor, sequence and revision again"};
+            return result;
+        }
         if (st != "running" && st != "waiting") {
             result.error = OperationError{-1, "run_not_writable", "roughcut run status is " + st};
             return result;
@@ -1083,7 +1177,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
     result.undoToken = historyToken(*this, "undo", next, batch.requestId);
     result.newClipIds = applied.newClipIds;
     result.changes = applied.changes;
-    const auto receipt = receiptJson(result, batch);
+    const auto receipt = receiptJson(result, batch, detail);
     nlohmann::json ops = nlohmann::json::array();
     for (const auto& op : batch.operations) ops.push_back(commandToJson(op));
     nlohmann::json payload = {{"projectId", batch.projectId},
@@ -1132,13 +1226,15 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         const auto eventSeq = sqlite3_column_int64(seqEv.get(), 0);
         auto insEv = prepare(db_.get(),
                              "INSERT INTO roughcut_event(run_id,event_seq,step_id,phase,target,revision,receipt_id,created_at) "
-                             "VALUES(?,?,?, 'committed', NULL, ?, ?, ?)");
+                             "VALUES(?,?,?, 'committed', ?, ?, ?, ?)");
         bindText(insEv.get(), 1, *batch.runId);
         bindInt64(insEv.get(), 2, eventSeq);
         bindText(insEv.get(), 3, batch.requestId);
-        bindInt64(insEv.get(), 4, next);
-        bindText(insEv.get(), 5, result.receiptId);
-        bindText(insEv.get(), 6, nowIso());
+        const Json target={{"ok",true},{"requestId",batch.requestId},{"changeCount",receipt.at("changes").size()}};
+        bindText(insEv.get(),4,target.dump());
+        bindInt64(insEv.get(), 5, next);
+        bindText(insEv.get(), 6, result.receiptId);
+        bindText(insEv.get(), 7, nowIso());
         check(sqlite3_step(insEv.get()), db_.get(), "insert committed event");
         auto cursor = prepare(db_.get(), "UPDATE roughcut_run SET event_cursor=? WHERE run_id=?");
         bindInt64(cursor.get(), 1, eventSeq);

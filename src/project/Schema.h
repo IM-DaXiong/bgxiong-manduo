@@ -3,6 +3,68 @@
 
 namespace manduo::project {
 
+inline constexpr char kRoughCutSchemaSql[] = R"SQL(
+CREATE TABLE IF NOT EXISTS roughcut_run (
+  run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sequence_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  last_step_id TEXT,
+  event_cursor INTEGER NOT NULL DEFAULT 0,
+  skill_id TEXT NOT NULL,
+  skill_version TEXT NOT NULL,
+  skill_digest TEXT NOT NULL,
+  host_task_id TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS roughcut_run_one_writable
+  ON roughcut_run(sequence_id)
+  WHERE status IN ('running','waiting','stopping');
+CREATE TABLE IF NOT EXISTS roughcut_step (
+  step_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  request_id TEXT,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
+);
+CREATE TABLE IF NOT EXISTS roughcut_event (
+  run_id TEXT NOT NULL,
+  event_seq INTEGER NOT NULL,
+  step_id TEXT,
+  phase TEXT NOT NULL,
+  target TEXT,
+  revision INTEGER,
+  receipt_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(run_id, event_seq),
+  FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
+);
+CREATE TABLE IF NOT EXISTS roughcut_workspace (
+  run_id TEXT PRIMARY KEY REFERENCES roughcut_run(run_id),
+  window_id TEXT NOT NULL,
+  project_path TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS roughcut_subscription (
+  window_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sequence_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS roughcut_music_link (
+  run_id TEXT PRIMARY KEY,
+  request_key TEXT NOT NULL,
+  host_task_id TEXT,
+  state TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+)SQL";
+
 inline constexpr int kSchemaVersion = 6;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
@@ -230,46 +292,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS asset_fts USING fts5(
   intent,
   prompt,
   tokenize = 'trigram'
-);
-CREATE TABLE IF NOT EXISTS roughcut_run (
-  run_id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL,
-  sequence_id TEXT NOT NULL,
-  status TEXT NOT NULL,
-  revision INTEGER NOT NULL,
-  last_step_id TEXT,
-  event_cursor INTEGER NOT NULL DEFAULT 0,
-  skill_id TEXT NOT NULL,
-  skill_version TEXT NOT NULL,
-  skill_digest TEXT NOT NULL,
-  host_task_id TEXT,
-  error TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS roughcut_run_one_writable
-  ON roughcut_run(sequence_id)
-  WHERE status IN ('running','waiting','stopping');
-CREATE TABLE IF NOT EXISTS roughcut_step (
-  step_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  request_id TEXT,
-  body TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
-);
-CREATE TABLE IF NOT EXISTS roughcut_event (
-  run_id TEXT NOT NULL,
-  event_seq INTEGER NOT NULL,
-  step_id TEXT,
-  phase TEXT NOT NULL,
-  target TEXT,
-  revision INTEGER,
-  receipt_id TEXT,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY(run_id, event_seq),
-  FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
 );
 CREATE TABLE IF NOT EXISTS episode_context (
   context_id TEXT PRIMARY KEY,

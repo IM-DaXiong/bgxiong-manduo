@@ -4,9 +4,45 @@
   "title": "RoughCutObservation",
   "type": "object",
   "additionalProperties": true,
+  "description": "For visual runs pass only note (up to 1024 UTF-8 bytes) and/or target. Up to 4096 UTF-8 bytes overall. Use positive time bases and a non-empty [sourceStart, sourceEnd) range within its duration. Headless notes retain their original format.",
   "properties": {
     "runId": { "type": "string" },
     "note": { "type": "string" },
-    "target": {}
+    "target": {
+      "description": "Visual selection. Never claim a preview, receipt or commit in observations.",
+      "examples": [{
+        "action": "select", "assetVersionId": "av-1",
+        "sourceStart": {"pts": 0, "timeBase": {"num": 1, "den": 25}},
+        "sourceEnd": {"pts": 25, "timeBase": {"num": 1, "den": 25}}
+      }]
+    }
+  },
+  "$defs": {
+    "visual": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "note": {"type":"string", "maxLength":1024},
+        "target": {
+          "type":"object", "additionalProperties":false,
+          "required":["action","assetVersionId","sourceStart","sourceEnd"],
+          "properties":{
+            "action":{"enum":["inspect","analyze","select"]},
+            "assetVersionId":{"type":"string","minLength":1},
+            "sourceStart":{"$ref":"#/$defs/sourceTime"},
+            "sourceEnd":{"$ref":"#/$defs/sourceTime"}
+          }
+        }
+      }
+    },
+    "sourceTime": {
+      "type":"object", "required":["pts","timeBase"], "additionalProperties":false,
+      "properties":{
+        "pts":{"type":"integer","minimum":0},
+        "timeBase":{
+          "type":"object","required":["num","den"],"additionalProperties":false,
+          "properties":{"num":{"type":"integer","minimum":1},"den":{"type":"integer","minimum":1}}
+        }
+      }
+    }
   }
 }

@@ -7,6 +7,7 @@
 #include <QProcess>
 #include <QQueue>
 #include <QSet>
+#include <QSemaphore>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -100,6 +101,12 @@ class Backend : public QObject {
     Q_PROPERTY(bool canvasBusy READ canvasBusy NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canSaveCanvas READ canSaveCanvas NOTIFY projectChanged)
     Q_PROPERTY(QVariantList recentProjects READ recentProjects NOTIFY recentProjectsChanged)
+    Q_PROPERTY(QVariantMap agentStep READ agentStep NOTIFY agentRunChanged)
+    Q_PROPERTY(QVariantList agentRecords READ agentRecords NOTIFY agentRecordsChanged)
+    Q_PROPERTY(bool agentWatching READ agentWatching NOTIFY agentRunChanged)
+    Q_PROPERTY(bool agentBatch READ agentBatch NOTIFY agentRunChanged)
+    Q_PROPERTY(bool agentVisualRun READ agentVisualRun NOTIFY agentRunChanged)
+    Q_PROPERTY(int agentBacklog READ agentBacklog NOTIFY agentRunChanged)
     Q_PROPERTY(bool agentRunActive READ agentRunActive NOTIFY agentRunChanged)
     Q_PROPERTY(QString agentRunId READ agentRunId NOTIFY agentRunChanged)
     Q_PROPERTY(QString agentRunStatus READ agentRunStatus NOTIFY agentRunChanged)
@@ -175,6 +182,7 @@ public:
     Q_INVOKABLE void refreshRecentProjects();
     Q_INVOKABLE void rememberRecentIfEligible(const QString& path);
     QVariantList recentProjects() const { return recentProjects_; }
+    void setImportTailGateForTest(std::shared_ptr<QSemaphore> gate) { tailGate_=std::move(gate); }
     void setSettingsFileForTest(const QString& path);
     void setRememberRecentEnabled(bool enabled) { rememberRecentEnabled_ = enabled; }
     Q_INVOKABLE QString search(const QString& text) const;
@@ -244,6 +252,7 @@ public:
     Q_INVOKABLE bool importPrompt();
     Q_INVOKABLE bool importDirectoryPrompt();
     Q_INVOKABLE bool importDirectory(const QString& directory);
+    QJsonObject importSummary() const;
     void prepareImportThumbs(const QStringList& ids);
     Q_INVOKABLE QVariantList projectLibrary() const;
     Q_INVOKABLE bool openLibraryProject(const QString& key);
@@ -362,6 +371,19 @@ public:
     Q_INVOKABLE void monitorOptions(bool program, int loop, int volume, bool muted);
     Q_INVOKABLE void clearMarks();
     Q_INVOKABLE bool auditionSpeakers(int milliseconds = 180);
+    QVariantMap agentStep() const { return agentMonitor_.step(); }
+    QVariantList agentRecords() const { return agentMonitor_.records(); }
+    int agentBacklog() const { return agentMonitor_.backlog(); }
+    bool agentWatching() const { return agentMonitor_.watching(); }
+    bool agentBatch() const { return agentMonitor_.automaticBatch(); }
+    bool agentVisualRun() const { return agentMonitor_.visual(); }
+    Q_INVOKABLE void pauseAgentFollow(bool paused) { agentMonitor_.pauseFollow(paused); }
+    Q_INVOKABLE void agentPoolCompleted(int count) { agentMonitor_.setPoolCompleted(count); }
+    Q_INVOKABLE void agentPoolBusy(bool busy) { agentMonitor_.poolBusy(busy); }
+    Q_INVOKABLE void skipAgentSteps() { agentMonitor_.skip(); }
+    Q_INVOKABLE void agentSubstep(const QString& id,qint64 seq,int count,int total,int order);
+    Q_INVOKABLE void agentLanded(const QString& id,qint64 seq,int) { agentMonitor_.landed(id,seq); }
+    Q_INVOKABLE void locateAgentStep(const QVariantMap& entry);
     bool agentRunActive() const;
     QString agentRunId() const;
     QString agentRunStatus() const;
@@ -411,6 +433,9 @@ signals:
     void processingClipChanged();
     void importingChanged();
     void importFlowStarted(QString stage);
+    void importRegistered(QVariantMap item);
+    void importSkipped(int index,QString reason);
+    void importRowsFinished(bool cancelled);
     void importThumbProgress(int done, int total);
     void importThumbsPrepared(QVariantList items);
     void directoryImportFinished(bool success, QString error);
@@ -424,6 +449,8 @@ signals:
     void canvasCloseApproved();
     void recentProjectsChanged();
     void agentRunChanged();
+    void agentPresentationChanged();
+    void agentRecordsChanged();
     void agentAnalysisProgress(QString stage,int done,int total);
     void shotAnalysisFinished(QString result);
     void agentFollowLiveChanged();
@@ -435,6 +462,12 @@ private:
     bool shotAnalysisBusy_{};
     std::shared_ptr<std::atomic_bool> importCancel_;
     bool queuePaths(const QStringList& paths, int atFrame=-1, const QString& trackId={}, bool fromDirectory=false);
+    int discovered_=0, registered_=0;
+    QVariantList importIssues_;
+    bool registering_=false;
+    std::shared_ptr<QSemaphore> tailGate_;
+    void registerImportItem(const QVariantMap& item);
+    void finishImportRows();
     void finishImportThumb(const QString& id, const QString& url);
     void endThumbBatch();
     QHash<QString,int> preparingThumbs_;
@@ -523,6 +556,7 @@ private:
     QHash<QString,std::shared_ptr<std::atomic_bool>> toolTokens_;
     std::shared_ptr<manduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
+    bool presentingAgent_=false, pendingAgentRefresh_=false;
     std::shared_ptr<std::atomic_bool> recognition_;
     void releaseInput();
     void voiceTick();

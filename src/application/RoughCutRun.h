@@ -43,8 +43,14 @@ public:
     explicit RoughCutRun(project::ProjectStore& store);
 
     nlohmann::json start(const std::string& sequenceId, const RoughCutSkillRef& skill,
-                         const std::optional<std::string>& hostTaskId = std::nullopt);
-    nlohmann::json status(const std::string& runId, int64_t afterEventSeq = 0) const;
+                         const std::optional<std::string>& hostTaskId = std::nullopt,
+                         const std::string& workspaceId = {});
+    std::string workspaceId(const std::string& runId) const;
+    bool confirmed(const std::string& runId) const;
+    nlohmann::json preview(const std::string& runId, const std::string& requestId, int64_t revision,
+                           const nlohmann::json& changes, bool ok);
+    nlohmann::json status(const std::string& runId, int64_t afterEventSeq = 0,
+                          int changeOffset = 0, int changeLimit = 0) const;
     nlohmann::json observe(const std::string& runId, const nlohmann::json& observation);
     nlohmann::json stop(const std::string& runId);
     nlohmann::json finish(const std::string& runId, bool failed = false, const std::string& error = {});

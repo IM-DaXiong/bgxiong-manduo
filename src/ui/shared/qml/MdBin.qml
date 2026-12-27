@@ -19,7 +19,7 @@ Rectangle {
     function followImport(item) {
         const target = Math.floor(item.binIndex / 60)
         const moved = target !== page
-        if (moved) refreshHits(target)
+        if (moved || !hits.some(h => h.assetVersionId === item.id)) refreshHits(target)
         const position = hits.findIndex(h => h.assetVersionId === item.id)
         if (position < 0) return
         const view = activeList
@@ -76,6 +76,7 @@ Rectangle {
         selected = selected.filter(id => hits.some(item => item.assetVersionId === id))
     }
     function choose(id, modifiers) {
+        if (presentation.presenting) presentation.skip()
         let ids = selected.slice()
         if ((modifiers & Qt.ShiftModifier) && ids.length) {
             let a = hits.findIndex(r => r.assetVersionId === ids[0])

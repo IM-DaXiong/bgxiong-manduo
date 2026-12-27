@@ -3389,7 +3389,7 @@ int main(int argc, char* argv[]) {
             last=summary;
             std::cerr<<"[flow] "<<phase.toStdString()<<" "<<summary.toStdString()<<std::endl;
             const auto count=flow->property("completed").toInt();
-            const auto frame=phase=="pool" && count>=60 ? QStringLiteral("pool-next") :
+            const auto frame=phase=="pool" && count>60 ? QStringLiteral("pool-next") :
                              phase=="pool" && count>=7 ? QStringLiteral("pool-scroll") : phase;
             if (!phase.isEmpty() && !saved.contains(frame) &&
                 (phase=="prepare" || phase=="analysis" || count>=1)) {
@@ -3397,7 +3397,95 @@ int main(int argc, char* argv[]) {
                 win->grabWindow().save(QDir(testRoot).filePath(frame+".png"));
             }
         });
+        if (arguments.contains("--record-live-test")) {
+            const QDir frames(QDir(testRoot).filePath("frames"));
+            if (!frames.mkpath(".")) return 2;
+            auto* capture=new QTimer(win);
+            QObject::connect(capture,&QTimer::timeout,win,[win,frames,&backend,index=0]() mutable {
+                if (index>=1200 || !win->isExposed()) return;
+                const auto step=backend.agentStep();
+                const auto frame=win->grabWindow();
+                if (frame.isNull()) return;
+                const auto name=QString("%1.jpg").arg(index++,5,10,QChar('0'));
+                if (frame.save(frames.filePath(name),"JPG",88))
+                    std::cerr<<"[live-frame] "<<name.toStdString()<<" "<<QDateTime::currentMSecsSinceEpoch()
+                             <<" "<<step.value("eventSeq").toLongLong()<<" "<<step.value("phase").toString().toStdString()
+                             <<" "<<backend.revision()<<std::endl;
+            });
+            capture->start(100);
+        }
         sample->start(40);
+        if (arguments.contains("--self-test-live-takeover")) {
+            // Only the isolated acceptance executable drives these local gestures.
+            // The companion MCP process owns all automatic edits and keeps their receipts.
+            if (arguments.contains("--verify-follow-off")) return backend.agentFollowLive() ? 479 : 0;
+            auto stage=[](const char* value) { std::cerr << "[takeover] " << value << std::endl; };
+            if (!waitUntil(backend,[&]{return backend.agentRunActive() && backend.agentWatching();},30000)) return 470;
+            const auto base=backend.revision();
+            const auto path=backend.projectPath();
+            auto received=[&](int n) {
+                return waitUntil(backend,[&]{
+                    return backend.agentRunRevision()==base+n && clipRanges(backend.sequenceJson()).size()==size_t(n);
+                });
+            };
+            backend.scrubMonitor(true,5,true);
+            backend.scrubMonitor(true,5,false);
+            if (backend.agentWatching()) return 471;
+            stage("drag");
+            if (!received(1) || backend.playhead()!=5 || backend.agentWatching()) return 472;
+            backend.pauseAgentFollow(false);
+            if (!backend.agentWatching() || backend.playhead()!=0) return 473;
+            backend.setAgentFollowLive(false);
+            stage("disabled");
+            if (!received(2) || backend.playhead()!=0 || backend.agentWatching()) return 474;
+            backend.activateMonitor("program");
+            backend.setPlayhead(55);
+            const auto image=backend.programFrame();
+            if (image.isNull() || image.pixelColor(image.width()/2,image.height()/2).blue()<180) return 475;
+            backend.setPlayhead(0);
+            backend.togglePlay();
+            if (!backend.playing()) return 476;
+            stage("playing");
+            if (!received(3) || !backend.playing() || backend.playhead()>=100) return 477;
+            backend.pause();
+            auto *stop=win->findChild<QQuickItem*>("agentStop");
+            if (!stop || !stop->isVisible() || !QMetaObject::invokeMethod(stop,"click") ||
+                !waitUntil(backend,[&]{return backend.agentRunStatus()=="stopped";})) return 478;
+            stage("stopped");
+            if (!waitUntil(backend,[&]{return QFileInfo::exists(QDir(testRoot).filePath("checked-stop"));})) return 480;
+            if (backend.revision()!=base+3 || !backend.setMarker(6,"manual")) return 481;
+            if (!backend.createProject(QDir(testRoot).filePath("other"),"other","B") ||
+                !backend.openProject(path) || backend.agentRunActive() || !backend.agentStep().isEmpty() ||
+                !backend.agentRecords().isEmpty() || !backend.sequenceJson().contains("manual") ||
+                clipRanges(backend.sequenceJson()).size()!=3) return 482;
+            return 0;
+        }
+        if (arguments.contains("--self-test-live-import")) {
+            // Hold the second real file off the GUI thread until the first
+            // has both been read from storage and reached its actual bin cell.
+            auto gate=std::make_shared<QSemaphore>();
+            backend.setImportTailGateForTest(gate);
+            const auto dir=arguments.last();
+            if (!backend.importDirectory(dir)) return 461;
+            const bool first=waitUntil(backend,[&]{
+                return flow->property("phase").toString()=="pool" && flow->property("completed").toInt()==1;
+            },9000);
+            auto count=[&]{ return QJsonDocument::fromJson(backend.binJson("current","",3).toUtf8()).array().size(); };
+            if (!first || !backend.importing() || count()!=1 ||
+                !win->grabWindow().save(QDir(testRoot).filePath("first-live.png"))) {
+                gate->release();
+                return 462;
+            }
+            const auto path=backend.projectPath();
+            backend.cancelImport();
+            gate->release();
+            const auto summary=backend.importSummary();
+            if (summary["registered"].toInt()!=1 || summary["cancelled"].toInt()!=1 || backend.importing()) return 463;
+            if (!backend.importDirectory(dir) || !waitUntil(backend,[&]{return !backend.importing();}) ||
+                count()!=2 || path==backend.projectPath()) return 464;
+            if (!backend.openProject(path) || count()!=1 || !flow->property("phase").toString().isEmpty()) return 465;
+            return 0;
+        }
         if (arguments.contains("--self-test-project-drop")) {
             const auto a=QDir(testRoot).filePath("工程甲"), b=QDir(testRoot).filePath("工程乙");
             if (!backend.createProject(a,"first","A") || !backend.createProject(b,"second","B")) return 453;

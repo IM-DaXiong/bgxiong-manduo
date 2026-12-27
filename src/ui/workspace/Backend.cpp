@@ -147,11 +147,26 @@ Backend::Backend(QObject* parent) : QObject(parent) {
     connect(&agentMonitor_, &AgentRunMonitor::followLiveChanged, this, [this]() { emit agentFollowLiveChanged(); });
     connect(&agentMonitor_, &AgentRunMonitor::committedRevision, this, [this](qint64) {
         if (!session_) return;
-        if (agentMonitor_.followLive()) {
-            refresh(QStringLiteral("智能体已落剪"));
+        stripRevision_=-1;
+        refresh(QStringLiteral("时间线已更新"));
+        // Keep the graph under manual playback immutable until playback ends.
+        if (playing_) pendingAgentRefresh_=true;
+        else rebuildEngine();
+    });
+    connect(&agentMonitor_,&AgentRunMonitor::recordsChanged,this,&Backend::agentRecordsChanged);
+    connect(&agentMonitor_,&AgentRunMonitor::presentationChanged,this,[this] {
+        const auto step=agentStep();
+        if (!step.isEmpty() && agentWatching() && !playing_ &&
+            (agentVisualRun() || step.value("locateOnly").toBool()))
+            locateAgentStep(step);
+        emit agentRunChanged();
+        emit agentPresentationChanged();
+    });
+    connect(this,&Backend::playingChanged,this,[this] {
+        if (playing_) agentMonitor_.pauseFollow(true);
+        else if (pendingAgentRefresh_) {
+            pendingAgentRefresh_=false;
             rebuildEngine();
-        } else {
-            refresh(QStringLiteral("智能体已落剪（实时反馈关闭）"));
         }
     });
     agentPoll_.start();
@@ -843,6 +858,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
 
     pause();
     cancelImport();
+    endThumbBatch();
     indexedSource_.clear();
     ++indexRequest_;
     for(const auto& token : std::as_const(toolTokens_)) token->store(true);
@@ -850,6 +866,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     libraryLease_ = std::move(lease);
     lastRecoveryRevision_=-1;
     lastRecoveryEdits_=-1;
+    pendingAgentRefresh_=false;
     agentMonitor_.setSession(session_);
     canvasName_ = name;
     {
@@ -1214,6 +1231,7 @@ void Backend::pressL() {
 }
 
 void Backend::step(int frames) {
+    if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (playing_) pause();
     if (activeMonitor_ == "source") {
         sourcePlayhead_ = pts_.empty() ? std::clamp(sourcePlayhead_ + frames, 0, std::max(0, sourceLength_-1))
@@ -1231,6 +1249,7 @@ bool Backend::setMarker(int frame,const QString& name) {
 }
 
 void Backend::setPlayhead(int frame) {
+    if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (playing_) pause();
     playhead_ = std::max(0, frame);
     emit playheadChanged();
@@ -1238,6 +1257,7 @@ void Backend::setPlayhead(int frame) {
 }
 
 void Backend::setSourcePlayhead(int frame) {
+    if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (playing_) pause();
     sourcePlayhead_ = sourceLength_ > 0 ? std::clamp(frame, 0, sourceLength_-1) : std::max(0,frame);
     emit sourcePlayheadChanged();
@@ -1245,6 +1265,7 @@ void Backend::setSourcePlayhead(int frame) {
 }
 
 void Backend::scrubMonitor(bool program, int frame, bool dragging) {
+    if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (playing_) pause();
     const int requested = program ? std::max(0,frame) : std::clamp(frame, 0, std::max(0, sourceLength_-1));
     auto& position = program ? playhead_ : sourcePlayhead_;
@@ -1359,6 +1380,7 @@ void Backend::selectClip(const QString& clipId) {
 }
 
 void Backend::chooseClip(const QString& id,bool toggle,bool extend) {
+    if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (!session_ || id.isEmpty()) return;
     auto& store=session_->store();
     const auto seq=store.loadSequence(store.sequenceIds().front());
@@ -1633,6 +1655,7 @@ void Backend::proxyAction(const QString& action) {
 }
 
 void Backend::selectAsset(const QString& assetVersionId) {
+    if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (playing_) pause();
     if (selectedAssetId_ != assetVersionId) {
         requestThumb(audioDemand_,false);
@@ -4658,7 +4681,13 @@ void Backend::cancelImport() {
         *importCancel_ = true;
         importCancel_.reset();
         emit importingChanged();
-        emit importThumbsPrepared({});
+        emit importRowsFinished(true);
+        endThumbBatch();
+        if (registered_ && session_) {
+            rebuildEngine();
+            pullFrames();
+            refresh(tr("已停止导入，保留 %1 项").arg(registered_));
+        }
         if (std::exchange(pendingDirectory_,false)) emit directoryImportFinished(false,QStringLiteral("已取消导入"));
     }
 }
@@ -4675,29 +4704,49 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
     const auto target = session_;
     const auto cancel = importCancel_ = std::make_shared<std::atomic_bool>(false);
     emit importingChanged();
+    discovered_=int(paths.size());
+    registered_=0;
+    importIssues_.clear();
+    registering_=true;
     emit importFlowStarted(QStringLiteral("正在分析 %1 项素材").arg(paths.size()));
     refresh(QStringLiteral("正在读取 %1 项素材").arg(paths.size()));
     struct Batch {
         int count = 0, next = 0;
         QString lastId;
-        QStringList ids;
+        int binIndex=0;
     };
     auto batch = std::make_shared<Batch>();
-    using Job = QFutureWatcher<ImportRecord>;
+    using Job = QFutureWatcher<std::optional<ImportRecord>>;
     auto* job = new Job(this);
     connect(job,&Job::resultReadyAt,this,[this,job,target,batch,cancel](int i) {
         if (*cancel || session_!=target) return;
         try {
-            auto rec = job->resultAt(i);
+            auto item = job->resultAt(i);
+            if (!item) {
+                importIssues_.append(QVariantMap{{"index",i},{"code","unreadable_media"}});
+                emit importSkipped(i,tr("素材无法读取"));
+                return;
+            }
+            auto& rec=*item;
             auto& store = target->store();
-            if (!batch->count) batch->next = nextImportIndex(store);
+            if (!batch->count) {
+                batch->next = nextImportIndex(store);
+                manduo::project::SearchQuery query;
+                query.scope="current";
+                query.limit=-1;
+                for (const auto& row:store.binPage(query,nlohmann::json::object()))
+                    if (row.asset.shotIndex.value_or(100000)<batch->next) ++batch->binIndex;
+            }
             rec.shotIndex = batch->next++;
             store.upsertAsset(rec);
             ++canvasMediaEdits_;
             ++batch->count;
             batch->lastId = QString::fromStdString(rec.assetVersionId);
-            batch->ids.append(batch->lastId);
-            if (batch->count%10==0) emit importFlowStarted(QStringLiteral("已分析 %1 项素材").arg(batch->count));
+            ++registered_;
+            invalidateNames();
+            registerImportItem({{"id",batch->lastId},{"index",i},{"discovered",discovered_},{"label",QString::fromStdString(rec.alias)},
+                {"kind",QString::fromStdString(rec.kindName())},{"isCurrent",true},
+                {"binIndex",batch->binIndex++},{"thumbUrl",QString{}}});
         } catch (const std::exception& e) {
             refresh(QStringLiteral("写入素材失败：%1").arg(QString::fromUtf8(e.what())));
             cancelImport();
@@ -4705,9 +4754,9 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
     });
     connect(job,&Job::finished,this,[this,job,batch,cancel,target,atFrame,trackId,total=paths.size(),fromDirectory] {
         job->deleteLater();
-        if (session_!=target) return;
-        if (importCancel_==cancel) { importCancel_.reset(); emit importingChanged(); }
-        if (*cancel && importing()) return;
+        if (session_!=target || importCancel_!=cancel) return;
+        importCancel_.reset();
+        emit importingChanged();
         try {
             if (batch->count) {
                 if (!*cancel) selectAsset(batch->lastId);
@@ -4723,21 +4772,23 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
         } catch (const std::exception& e) {
             refresh(QString::fromUtf8(e.what()));
             *cancel=true;
-            emit importThumbsPrepared({});
+            emit importRowsFinished(true);
+            endThumbBatch();
         }
-        if (!*cancel) prepareImportThumbs(batch->ids);
+        if (!*cancel) finishImportRows();
         if (fromDirectory && std::exchange(pendingDirectory_,false)) {
             const bool ok=!*cancel && batch->count>0;
             emit directoryImportFinished(ok,ok?QString{}:statusText());
         }
     });
-    job->setFuture(QtConcurrent::run([paths,cancel](QPromise<ImportRecord>& promise) {
+    job->setPendingResultsLimit(8);
+    job->setFuture(QtConcurrent::run([paths,cancel,gate=std::exchange(tailGate_,{})](QPromise<std::optional<ImportRecord>>& promise) {
         for (const auto& file : paths) {
+            if (gate && &file==&paths.back()) gate->tryAcquire(1,12000);
             if (*cancel || promise.isCanceled()) break;
-            try {
-                auto rec = prepareImport(file);
-                if (rec && !*cancel) promise.addResult(std::move(*rec));
-            } catch (const std::exception&) { /* Failed items are counted at completion. */ }
+            std::optional<ImportRecord> rec;
+            try { rec=prepareImport(file); } catch (const std::exception&) {}
+            if (!*cancel) promise.addResult(std::move(rec));
         }
     }));
     return true;
@@ -7263,6 +7314,48 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     return {};
 }
 
+
+void Backend::agentSubstep(const QString& id,qint64 seq,int count,int total,int order) {
+    if (!agentMonitor_.progress(id,seq,count,total,order) || !agentWatching() || playing_) return;
+    const auto changes=agentStep().value("changes").toList();
+    const auto after=changes.value(order).toMap().value("after").toMap();
+    if (!after.contains("begin")) return;
+    const int position=std::clamp(after.value("begin").toInt(),0,std::max(0,programLength_-1));
+    if (position==playhead_) return; // Linked audio and video often land on the same frame.
+    QScopedValueRollback<bool> guard(presentingAgent_,true);
+    activateMonitor("program");
+    scrubMonitor(true,position,false);
+}
+
+void Backend::locateAgentStep(const QVariantMap& entry) {
+    if (!session_ || entry.value("runId").toString()!=agentRunId()) return;
+    QScopedValueRollback<bool> guard(presentingAgent_,true);
+    const auto phase=entry.value("phase").toString();
+    if (phase=="observe") {
+        const auto target=entry.value("target").toMap();
+        const auto asset=target.value("assetVersionId").toString();
+        if (asset.isEmpty() || !session_->store().getAsset(asset.toStdString())) return;
+        const auto pts=target.value("sourceStart").toMap();
+        const auto tb=pts.value("timeBase").toMap();
+        const auto den=tb.value("den").toDouble();
+        selectAsset(asset);
+        activateMonitor("source");
+        if (den>0) {
+            const auto frame=pts.value("pts").toDouble()*tb.value("num").toDouble()*sourceFps()/den;
+            setSourcePlayhead(qRound(std::clamp(frame,0.,double(std::max(0,sourceLength_-1)))));
+        }
+    } else if (phase=="committed") {
+        const auto changes=entry.value("changes").toList();
+        for (const auto& item:changes) {
+            const auto change=item.toMap();
+            const auto span=change.value("after",change.value("before")).toMap();
+            if (!span.contains("begin")) continue;
+            activateMonitor("program");
+            setPlayhead(std::clamp(span.value("begin").toInt(),0,std::max(0,programLength_-1)));
+            break;
+        }
+    }
+}
 
 bool Backend::agentRunActive() const { return agentMonitor_.active(); }
 QString Backend::agentRunId() const { return agentMonitor_.runId(); }

@@ -1,5 +1,7 @@
 #pragma once
 inline constexpr char editBatchSchemaText[] = { @edit_batch_schema_bytes@ };
+inline constexpr char eventSchemaText[] = { @event_schema_bytes@ };
+inline constexpr char runSchemaText[] = { @run_schema_bytes@ };
 inline constexpr char observationSchemaText[] = { @observation_schema_bytes@ };
 inline constexpr char canvasSnapshotSchemaText[] = { @canvas_snapshot_schema_bytes@ };
 inline constexpr char mediaReadSchemaText[] = { @media_read_schema_bytes@ };

@@ -58,7 +58,7 @@ inline Json list() {
 class Activity {
     std::vector<std::unique_ptr<QLocalSocket>> peers_;
 public:
-    Activity(const application::Session* session, const std::string& name, const Json& args, void (*startQt)()) {
+    Activity(const application::Session* session, const std::string& name, const Json& args, void (*startQt)(), const std::string& target={}) {
         if (!session) return;
         std::string action;
         if (name == "manduo_shot_analysis_start" || name == "manduo_detect_cuts" ||
@@ -68,7 +68,7 @@ public:
                  name == "manduo_import_canvas") action = "assets";
         else return;
         const auto total = args.contains("items") ? args.at("items").size() : 1u;
-        const auto targets=windows();
+        const auto targets=target.empty()?windows():QStringList{QString::fromStdString(target)};
         if (!targets.isEmpty()) startQt();
         for (const auto& id : targets) {
             auto peer = std::make_unique<QLocalSocket>();

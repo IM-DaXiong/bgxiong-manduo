@@ -12,8 +12,34 @@
     "eventSeq": { "type": "integer", "minimum": 1 },
     "stepId": { "type": ["string", "null"] },
     "phase": { "type": "string", "enum": ["ready", "observe", "preview", "committed", "waiting", "failed", "stopping", "stopped", "completed"] },
-    "target": { "type": ["object", "null"] },
+    "target": {
+      "type":["object","null"],
+      "description":"Historic empty targets are summaries. Preview and committed changes use half-open sequence frame intervals and source PTS with timeBase. Only committed events refer to durable receipts."
+    },
     "revision": { "type": ["integer", "null"] },
     "receiptId": { "type": ["string", "null"] }
+  },
+  "allOf": [{
+    "if": {"properties":{"phase":{"enum":["preview","committed"]},"target":{"type":"object"}}},
+    "then": {"properties":{"target":{
+      "type":"object","required":["requestId","ok"],
+      "properties":{
+        "requestId":{"type":"string"}, "ok":{"type":"boolean"},
+        "changeCount":{"type":"integer","minimum":0}, "changeOffset":{"type":"integer","minimum":0},
+        "hasMoreChanges":{"type":"boolean"},
+        "changes":{"type":"array","items":{
+          "type":"object","required":["order","op","clipId","trackId"],
+          "properties":{
+            "order":{"type":"integer","minimum":0},"op":{"type":"string"},
+            "clipId":{"type":"string"},"trackId":{"type":"string"},"assetVersionId":{"type":"string"},
+            "before":{"$ref":"#/$defs/range"},"after":{"$ref":"#/$defs/range"},
+            "parameters":{"type":"object"},"linkGroupId":{"type":"string"}
+          }
+        }}
+      }
+    }}}
+  }],
+  "$defs":{
+    "range":{"type":"object","required":["begin","end"],"properties":{"begin":{"type":"integer"},"end":{"type":"integer"}}}
   }
 }

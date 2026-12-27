@@ -10,6 +10,7 @@ Item {
     property int playhead: 0
     property real frameRate: 24
     property bool program: false
+    property bool english: false
     readonly property alias screenItem: viewer
     property int timelineEnd: -1
     property int sourceEnd: {
@@ -84,6 +85,29 @@ Item {
                     visible: !frame.visible
                     text: root.program ? "时间线监视器（等待 MLT 帧）" : "原素材监视器（等待 MLT 帧）"
                 }
+                Rectangle {
+                    readonly property var point: backend.agentStep.target
+                    visible: !root.program && backend.agentWatching && backend.agentStep.phase === "observe"
+                        && point?.assetVersionId === backend.selectedAssetId && !!point?.sourceStart && !!point?.sourceEnd
+                    anchors.left: parent.left
+                    anchors.bottom: parent.bottom
+                    anchors.margins: 6
+                    width: Math.min(parent.width - 12, portion.implicitWidth + 16)
+                    height: 24
+                    color: backend.displaySkin.bgRaised
+                    radius: 4
+                    Text {
+                        id: portion
+                        anchors.centerIn: parent
+                        width: parent.width - 12
+                        color: backend.displaySkin.text
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
+                        function tcAt(t) { return root.tc(Math.round(t.pts*t.timeBase.num*root.frameRate/t.timeBase.den)) }
+                        text: parent.visible ? (root.english ? "Source  " : "原片  ") +
+                            tcAt(parent.point.sourceStart) + " – " + tcAt(parent.point.sourceEnd) : ""
+                    }
+                }
                 MouseArea {
                     id: previewDrag
                     objectName: root.program ? "programImage" : "sourceImage"
@@ -95,6 +119,7 @@ Item {
                     property var info: null
                     cursorShape: root.program ? Qt.ArrowCursor : moved ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     onPressed: mouse => {
+                        backend.pauseAgentFollow(true)
                         pressedAsset=backend.selectedAssetId
                         origin=mapToItem(null,mouse.x,mouse.y)
                         moved=false

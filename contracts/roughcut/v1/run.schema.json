@@ -8,6 +8,7 @@
   "properties": {
     "runId": { "type": "string", "minLength": 1 },
     "projectId": { "type": "string", "minLength": 1 },
+    "workspaceId": { "type": "string", "minLength": 1, "description": "Visual editor instance. Absent on headless runs. Verify visibility and canContinue before writing." },
     "sequenceId": { "type": "string", "minLength": 1 },
     "status": { "type": "string", "enum": ["running", "waiting", "stopping", "stopped", "completed", "failed"] },
     "revision": { "type": "integer", "minimum": 0 },

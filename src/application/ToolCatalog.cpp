@@ -91,6 +91,8 @@ Json motionCapabilities() {
 }
 constexpr auto guideUri = "manduo://docs/connect";
 constexpr auto editBatchUri = "manduo://contracts/roughcut/v1/edit-batch.schema.json";
+constexpr auto eventUri = "manduo://contracts/roughcut/v1/event.schema.json";
+constexpr auto runUri = "manduo://contracts/roughcut/v1/run.schema.json";
 constexpr auto observationUri = "manduo://contracts/roughcut/v1/observation.schema.json";
 constexpr auto canvasUri = "manduo://contracts/roughcut/v1/canvas-snapshot.schema.json";
 constexpr auto mediaReadUri = "manduo://contracts/roughcut/v1/media-read.schema.json";
@@ -118,6 +120,22 @@ struct AsyncExportTask {
 };
 
 struct ServerState {
+    std::string workspaceId, importId, automaticRun;
+    void closeAutomatic(bool committed=false) {
+        if (!session || automaticRun.empty()) return;
+        manduo::application::RoughCutRun runs(session->store());
+        if (runs.isWritable(automaticRun)) {
+            if (committed) runs.finish(automaticRun);
+            else runs.stop(automaticRun);
+        }
+        if (session->boundRunId()==automaticRun) session->clearRunBinding();
+        automaticRun.clear();
+    }
+    void leaveWorkspace() {
+        closeAutomatic();
+        workspaceId.clear();
+        importId.clear();
+    }
     bool initialized{false};
     std::atomic<bool> cancelled{false};
     std::shared_ptr<Session> session;
@@ -163,6 +181,7 @@ struct ServerState {
     std::unordered_map<std::string, ScopedPreviewRef> previews;
     std::unordered_map<std::string, ScopedReceiptRef> receipts;
     ~ServerState() {
+        try { closeAutomatic(); } catch (...) {}
         for (auto& [id, task] : asyncExports) {
             if (task) {
                 task->cancelFlag.store(true);
@@ -203,7 +222,7 @@ Json deliveryView(ServerState& state,const std::string& name,const Json& full) {
     state.receipts[ref]={instance,kind,full,rev};
     auto summary=manduo::application::projectReceiptSummary(full,ref,kind);
     summary["revision"]=full.value("revision",rev);
-    for(auto k:{"traceAnalysisId","startFrame","endFrame","done","async","progress","currentFrame","hwAccelRequested",
+    for(auto k:{"runId","workspaceId","presentation","traceAnalysisId","startFrame","endFrame","done","async","progress","currentFrame","hwAccelRequested",
                 "usedHardwareDecode","usedHardwareEncode","videoCodecUsed","sha256","audioDecoded","audioPeakDb",
                 "audioRmsDb","channels","sampleRate","durationSec","unverifiedItems","firstFrameDecoded","lastFrameDecoded",
                 "midFrameDecoded","path","newClipIds","timelineIssues","mediaIssues"})
@@ -386,6 +405,8 @@ void ensureGuiForCaptions(const manduo::Sequence& seq) {
 #else
 inline void ensureGuiForCaptions(const manduo::Sequence&) {}
 #endif
+
+#include "VisualSession.inc"
 
 std::string recordJob(manduo::project::ProjectStore& store, const std::string& kind,
                       const std::string& status, int64_t frozenRev,
@@ -575,8 +596,11 @@ Json handle(const Json& request, ServerState& state) {
         add(statusTool, "Read service identity, connection scope and optional BGXiong dynamic template workflow (via Creator).", emptyObjectSchema(), true);
 #ifdef MANDUO_CAPTIONS
         add("manduo_list_workspaces","List running Manduo editors for the local user. Select the intended workspaceId before directory import.",emptyObjectSchema(),true);
-        add("manduo_import_directory","Import a local media folder recursively as a new managed project version in the named open editor. On success this MCP session follows that project. Search its assets, then analyze, preview and commit.",
-            {{"type","object"},{"properties",{{"workspaceId",{{"type","string"}}},{"directory",{{"type","string"},{"description","Absolute local directory"}}}}},
+        add("manduo_import_status","Recover a directory import by its original workspaceId and importId without creating a new project.",
+            {{"type","object"},{"properties",{{"workspaceId",{{"type","string"}}},{"importId",{{"type","string"}}}}},
+             {"required",Json::array({"workspaceId","importId"})},{"additionalProperties",false}},true);
+        add("manduo_import_directory","Import a local media folder recursively as a new managed project version in the named open editor. On success this MCP session follows that project. Use returned run_start arguments, observe real source ranges, preview and commit each independent shot separately, then dump and finish.",
+            {{"type","object"},{"properties",{{"workspaceId",{{"type","string"}}},{"importId",{{"type","string"},{"minLength",1},{"maxLength",128}}},{"directory",{{"type","string"},{"description","Absolute local directory"}}}}},
              {"required",Json::array({"workspaceId","directory"})},{"additionalProperties",false}},false);
 #endif
         add("manduo_create_project", "Create a project and attach this MCP session to it.",
@@ -602,11 +626,11 @@ Json handle(const Json& request, ServerState& state) {
         add("manduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), true);
         auto previewSchema = editSchema;
         previewSchema["properties"]["operations"]["minItems"] = 1;
-        add("manduo_preview_edit", "Preview a non-empty edit batch (or planRef) without writing. Pass exactly one of batch or planRef.",
+        add("manduo_preview_edit", "Validate a non-empty edit batch (or planRef) without changing the timeline. A visible session records the preview in its run. Pass exactly one of batch or planRef.",
             {{"type", "object"},
              {"properties", {{"batch", previewSchema}, {"planRef", {{"type", "string"}}}}},
              {"additionalProperties", true}},
-            true);
+            false);
         add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. Pass exactly one of batch or previewRef.",
             {{"type", "object"},
              {"properties", {{"batch", editSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
@@ -805,7 +829,9 @@ Json handle(const Json& request, ServerState& state) {
         add("manduo_run_start", "Start a rough-cut run and bind this session to it.",
             {{"type", "object"},
              {"properties",
-              {{"sequenceId", {{"type", "string"}}},
+              {{"workspaceId", {{"type","string"},{"minLength",1}}},
+               {"importId", {{"type","string"},{"minLength",1}}},
+               {"sequenceId", {{"type", "string"}}},
                {"skillId", {{"type", "string"}}},
                {"skillVersion", {{"type", "string"}}},
                {"skillDigest", {{"type", "string"}}},
@@ -816,7 +842,7 @@ Json handle(const Json& request, ServerState& state) {
         add("manduo_run_status", "Read run status. Pass bind true to attach this session to an existing run.",
             {{"type", "object"},
              {"properties",
-              {{"runId", {{"type", "string"}}}, {"afterEventSeq", {{"type", "integer"}}}, {"bind", {{"type", "boolean"}}}}},
+              {{"runId", {{"type", "string"}}}, {"changeOffset",{{"type","integer"},{"minimum",0}}},{"changeLimit",{{"type","integer"},{"minimum",1},{"maximum",256}}},{"afterEventSeq", {{"type", "integer"}}}, {"bind", {{"type", "boolean"}}}}},
              {"required", Json::array({"runId"})},
              {"additionalProperties", false}},
             true);
@@ -1325,7 +1351,12 @@ Json handle(const Json& request, ServerState& state) {
             return failure(id,-32602,"Expected summary or full");
         try {
 #ifdef MANDUO_CAPTIONS
-            manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui);
+            if (!state.automaticRun.empty() && state.session && !Runs(state.session->store()).isWritable(state.automaticRun))
+                state.closeAutomatic();
+            auto target=state.workspaceId;
+            if (target.empty() && state.session && state.session->boundRunId())
+                target=Runs(state.session->store()).workspaceId(*state.session->boundRunId());
+            manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui,target);
 #endif
             if(name=="manduo_edit_history" || name=="manduo_revert_edit") {
                 auto session=requireSession(state);
@@ -1378,8 +1409,16 @@ Json handle(const Json& request, ServerState& state) {
                 if (!arguments.empty()) return failure(id,-32602,"Expected empty arguments");
                 ensureGui();
                 result=okCall(manduo::workspace::list());
+            } else if (name == "manduo_import_status") {
+                if (arguments.size()!=2 || !arguments.contains("workspaceId") || !arguments.at("workspaceId").is_string() ||
+                    !arguments.contains("importId") || !arguments.at("importId").is_string() || arguments.at("importId")=="")
+                    return failure(id,-32602,"Pass workspaceId and importId");
+                ensureGui();
+                result=okCall(manduo::workspace::call(QString::fromStdString(arguments.at("workspaceId").get<std::string>()),
+                        {{"action","importStatus"},{"importId",arguments.at("importId")}},2000));
             } else if (name == "manduo_import_directory") {
-                if (arguments.size()!=2 || !arguments.contains("workspaceId") || !arguments.at("workspaceId").is_string()
+                if (arguments.size()!=2+arguments.count("importId") ||
+                    (arguments.contains("importId") && (!arguments.at("importId").is_string() || arguments.at("importId")=="")) || !arguments.contains("workspaceId") || !arguments.at("workspaceId").is_string()
                     || !arguments.contains("directory") || !arguments.at("directory").is_string())
                     return failure(id,-32602,"Pass workspaceId and directory strings");
                 if (state.session && state.session->boundRunId()) {
@@ -1387,12 +1426,19 @@ Json handle(const Json& request, ServerState& state) {
                 } else {
                     ensureGui();
                     auto reply=manduo::workspace::call(QString::fromStdString(arguments.at("workspaceId").get<std::string>()),
-                                  {{"action","directory"},{"directory",arguments.at("directory")}},600000);
+                                  {{"action","directory"},{"directory",arguments.at("directory")},{"importId",arguments.value("importId","")}},600000);
                     if (reply.value("ok",false)) {
                         auto next=SessionRegistry::instance().openExisting(manduo::pathFromUtf8(reply.at("path").get<std::string>()));
                         if (next->projectId()!=reply.at("projectId").get<std::string>()) throw std::runtime_error("workspace project changed");
                         state.clearProgramCache();
+                        state.leaveWorkspace();
                         state.session=std::move(next);
+                        state.workspaceId=reply.at("workspaceId").get<std::string>();
+                        state.importId=reply.at("importId").get<std::string>();
+                        const auto ref=directoryIdentity(false);
+                        reply["runStart"]={{"sequenceId",reply.at("sequenceId")},{"workspaceId",state.workspaceId},
+                            {"importId",state.importId},{"skillId",ref.skillId},{"skillVersion",ref.version},{"skillDigest",ref.digest}};
+                        reply["nextAction"]="Call manduo_run_start with runStart, then observe, preview and commit one independent shot at a time. Keep linked media together.";
                         state.session->clearRunBinding();
                         reply["sequences"]=state.session->store().sequenceIds();
                     }
@@ -1420,6 +1466,7 @@ Json handle(const Json& request, ServerState& state) {
                 const int width = arguments.value("width", 1920);
                 const int height = arguments.value("height", 1080);
                 state.clearProgramCache();
+                state.leaveWorkspace();
                 state.session = SessionRegistry::instance().create(
                     manduo::pathFromUtf8(arguments.at("path").get<std::string>()), arguments.at("projectId").get<std::string>(),
                     arguments.value("name", "Untitled"), rate, width, height);
@@ -1434,6 +1481,7 @@ Json handle(const Json& request, ServerState& state) {
                                  {"sequences", state.session->store().sequenceIds()}});
             } else if (name == "manduo_open_project") {
                 state.clearProgramCache();
+                state.leaveWorkspace();
                 state.session = SessionRegistry::instance().openExisting(manduo::pathFromUtf8(arguments.at("path").get<std::string>()));
                 state.session->clearRunBinding();
                 bindIfRequested(*state.session, arguments);
@@ -1495,10 +1543,21 @@ Json handle(const Json& request, ServerState& state) {
                             result = okCall({{"ok", false}, {"code", "invalid_arguments"},
                                              {"message", "batch.operations must contain at least one edit."}});
                         } else {
-                            const auto preview = store.preview(agentEditBatch(store, b));
+                            prepareVisualEdit(state,b,false);
                             Json changes = Json::array();
-                            for (const auto& ch : preview.changes) changes.push_back(manduo::changeToJson(ch));
-                            Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", changes}};
+                            const auto preview = store.preview(agentEditBatch(store,b),nullptr,nullptr,&changes);
+                            Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", Json::array()}};
+                            for (const auto& change : preview.changes) out["changes"].push_back(manduo::changeToJson(change));
+                            if (b.contains("runId")) {
+                                const auto rid=b.at("runId").get<std::string>();
+                                Runs runs(store);
+                                if (!runs.workspaceId(rid).empty()) {
+                                    auto event=runs.preview(rid,b.at("requestId").get<std::string>(),preview.unchangedRevision,changes,preview.ok);
+                                    if (!event.value("ok",false)) throw std::runtime_error(event.value("code","preview_refused"));
+                                    out["runId"]=rid;
+                                    if (!preview.ok) state.closeAutomatic();
+                                }
+                            }
                             if (preview.ok) {
                                 const std::string batchDigest = manduo::project::sha256Bytes(b.dump());
                                 const std::string previewRef = "prv_" + manduo::project::sha256Bytes(instanceKey + "|" + batchDigest + "|" + std::to_string(preview.unchangedRevision)).substr(0, 16);
@@ -1540,7 +1599,12 @@ Json handle(const Json& request, ServerState& state) {
                         batchJson = arguments.at("batch");
                     }
                     if (resolvedOk) {
-                        if (arguments.contains("runId")) batchJson["runId"] = arguments.at("runId");
+                        if (arguments.contains("runId")) {
+                            if (batchJson.contains("runId") && batchJson.at("runId")!=arguments.at("runId"))
+                                throw std::runtime_error("managed_write_refused");
+                            batchJson["runId"] = arguments.at("runId");
+                        }
+                        prepareVisualEdit(state,batchJson,true);
                         const auto runId = batchJson.value("runId", "");
                         const auto sequenceId = batchJson.value("sequenceId", "");
                         if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
@@ -1548,27 +1612,38 @@ Json handle(const Json& request, ServerState& state) {
                         } else {
                             auto& store = session->store();
                             Json fullOut = commitOut(store.commit(agentEditBatch(store, batchJson)));
+                            if (!runId.empty()) fullOut["runId"]=runId;
+                            if (!runId.empty() && state.automaticRun==runId) {
+                                if (fullOut.value("ok",false)) {
+                                    try { confirmRun(state,runId,true); fullOut["presentation"]="synchronized"; }
+                                    catch (const std::exception& ex) { fullOut["presentation"]=ex.what(); }
+                                }
+                                state.closeAutomatic(fullOut.value("ok",false));
+                            }
                             result = okCall(fullOut);
                         }
                     }
                 }
             } else if (name == "manduo_run_start") {
                 auto& session = requireSession(state);
-                manduo::application::RoughCutRun run(session->store());
                 manduo::application::RoughCutSkillRef skill;
                 skill.skillId = arguments.at("skillId").get<std::string>();
                 skill.version = arguments.at("skillVersion").get<std::string>();
                 skill.digest = arguments.at("skillDigest").get<std::string>();
                 std::optional<std::string> host;
                 if (arguments.contains("hostTaskId")) host = arguments.at("hostTaskId").get<std::string>();
-                auto started = run.start(arguments.at("sequenceId").get<std::string>(), skill, host);
-                if (started.value("ok", false) && started.contains("run"))
-                    session->bindRun(started["run"].value("sequenceId", ""), started["run"].value("runId", ""));
-                result = okCall(started);
+                result=okCall(startSessionRun(state,arguments,skill,host,false));
             } else if (name == "manduo_run_status") {
                 auto& session = requireSession(state);
                 manduo::application::RoughCutRun run(session->store());
-                auto status = run.status(arguments.at("runId").get<std::string>(), arguments.value("afterEventSeq", 0));
+                const auto rid=arguments.at("runId").get<std::string>();
+                const int offset=arguments.value("changeOffset",0),limit=arguments.value("changeLimit",128);
+                if (offset<0 || limit<1 || limit>256) return failure(id,-32602,"Invalid change page");
+                auto status = run.status(rid, arguments.value("afterEventSeq", int64_t{}),offset,limit);
+                if (status.value("ok",false) && !run.workspaceId(rid).empty()) {
+                    status["workspaceId"]=run.workspaceId(rid);
+                    if (arguments.value("bind",false)) confirmRun(state,rid,false);
+                }
                 if (arguments.value("bind", false) && status.value("ok", false)) {
                     const auto& snap = status.at("run");
                     if (snap.value("projectId", "") == session->projectId())
@@ -1579,6 +1654,8 @@ Json handle(const Json& request, ServerState& state) {
                 auto& store = requireSession(state)->store();
                 const auto before = store.currentRevision();
                 manduo::application::RoughCutRun run(store);
+                const auto observedId=arguments.at("runId").get<std::string>();
+                if (!run.workspaceId(observedId).empty()) confirmRun(state,observedId,true);
                 auto observed = run.observe(arguments.at("runId").get<std::string>(), arguments.at("observation"));
                 observed["revisionUnchanged"] = store.currentRevision() == before;
                 result = okCall(observed);
@@ -1597,6 +1674,8 @@ Json handle(const Json& request, ServerState& state) {
                 auto& store = session->store();
                 const auto runId = arguments.at("runId").get<std::string>();
                 manduo::application::RoughCutRun run(store);
+                if (!arguments.value("failed",false) && run.isWritable(runId) && !run.workspaceId(runId).empty())
+                    confirmRun(state,runId,true);
                 auto res = run.finish(runId, arguments.value("failed", false),
                                       arguments.value("error", ""));
                 if (res.value("ok", false) && session->boundRunId() && *session->boundRunId() == runId) {
@@ -3296,13 +3375,19 @@ Json handle(const Json& request, ServerState& state) {
         } catch (const std::exception& ex) {
             const std::string message = ex.what();
             std::string code = "exception";
-            if (message == "partial_snapshot_cannot_refresh") code = message;
+            if (name=="manduo_preview_edit" || name=="manduo_commit_edit") {
+                try { state.closeAutomatic(); } catch (...) {}
+            }
+            if (message.starts_with("workspace_") || message=="run_not_writable" || message=="managed_write_refused" ||
+                message=="presentation_timeout" || message=="run_conflict" || message=="partial_snapshot_cannot_refresh") code=message;
             result = okCall(withNext({{"ok", false}, {"code", code}, {"message", message}}));
         }
     } else if (method == "resources/list") {
         result = {{"resources",
                    Json::array({{{"uri", guideUri}, {"name", "bgxiong-manduo MCP connect guide"}, {"mimeType", "text/markdown"}},
                                 {{"uri", editBatchUri}, {"name", "edit-batch.schema.json"}, {"mimeType", "application/schema+json"}},
+                                {{"uri", eventUri}, {"name", "event.schema.json"}, {"mimeType", "application/schema+json"}},
+                                {{"uri", runUri}, {"name", "run.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", observationUri}, {"name", "observation.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", canvasUri}, {"name", "canvas-snapshot.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", mediaReadUri}, {"name", "media-read.schema.json"}, {"mimeType", "application/schema+json"}},
@@ -3316,6 +3401,10 @@ Json handle(const Json& request, ServerState& state) {
             result = {{"contents", Json::array({{{"uri", guideUri}, {"mimeType", "text/markdown"}, {"text", connectionGuide}}})}};
         } else if (uri == editBatchUri) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", editBatchSchemaText}}})}};
+        } else if (uri == eventUri) {
+            result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", eventSchemaText}}})}};
+        } else if (uri == runUri) {
+            result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", runSchemaText}}})}};
         } else if (uri == observationUri) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", observationSchemaText}}})}};
         } else if (uri == canvasUri) {

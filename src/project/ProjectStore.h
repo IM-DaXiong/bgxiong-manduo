@@ -202,6 +202,7 @@ public:
     std::filesystem::path exportsDir() const { return root_ / "exports"; }
 
     Sequence loadSequence(const Id& sequenceId) const;
+    void preferSequence(const Id& id);
     std::vector<Id> sequenceIds() const;
     int64_t currentRevision() const;
     // Cross-process, nonblocking. Closing the handle releases the gesture.
@@ -211,7 +212,7 @@ public:
     // and records an idempotent receipt keyed by requestId.
     PreviewResult preview(const EditBatch& batch) const;
     PreviewResult preview(const EditBatch& batch, const SoundInsertion* sound,
-                          nlohmann::json* detail = nullptr) const;
+                          nlohmann::json* detail = nullptr, nlohmann::json* changes = nullptr) const;
     CommitResult commit(const EditBatch& batch);
     CommitResult commit(const EditBatch& batch, const SoundInsertion* sound);
     CommitResult undo(const Id& undoToken, const Id& requestId);
@@ -292,6 +293,7 @@ private:
     mutable std::unique_ptr<std::recursive_mutex> mutex_{std::make_unique<std::recursive_mutex>()};
     std::filesystem::path root_;
     Id projectId_;
+    Id preferredSequence_;
     DbPtr db_;
     HistoryStack undo_;
     HistoryStack redo_;

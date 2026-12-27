@@ -8,10 +8,104 @@ Rectangle {
     id: root
     objectName: "timeline"
     color: backend.displaySkin.bg
-    border.width: backend.agentRunActive && backend.agentFollowLive ? 2 : 0
+    border.width: backend.agentRunActive && backend.agentWatching ? 2 : 0
     border.color: backend.displaySkin.accentFill
 
+    property bool english: false
     signal editCaption(int index)
+
+    // Project the immutable receipt onto the current viewport. Never add ghost
+    // clips to the sequence, its hit test model or the export range.
+    Item {
+        id: receiptLayer
+        objectName: "agentTimelineOverlay"
+        anchors.fill: parent
+        z: 36
+        clip: true
+        enabled: false
+        readonly property var step: backend.agentStep
+        readonly property bool preview: step.phase === "preview"
+        readonly property var outlines: {
+            if (!backend.agentWatching || !(preview ? step.ok : step.phase === "committed")) return []
+            const spans = []
+            function add(c,span,old) {
+                if (!span) return
+                const id = old && c.beforeTrackId ? c.beforeTrackId : c.trackId
+                const caption = id === "captions"
+                const index = caption ? (root.seq.captions || []).findIndex(cue =>
+                    cue.begin === span.begin && cue.end === span.end) : 0
+                const audio = root.audioTracks.some(t => t.trackId === id)
+                const names = root.english
+                    ? {gainDb:"Gain",fadeInFrames:"Fade in",fadeOutFrames:"Fade out",fadeIn:"Fade in",fadeOut:"Fade out",pan:"Pan",opacity:"Opacity"}
+                    : {gainDb:"增益",fadeInFrames:"淡入",fadeOutFrames:"淡出",fadeIn:"淡入",fadeOut:"淡出",pan:"声像",opacity:"不透明度"}
+                const params = Object.keys(c.parameters || {}).filter(k => names[k])
+                    .map(k => names[k] + " " + c.parameters[k].after).join(" · ")
+                const label = preview ? (root.english ? "Preview" : "预演") : params
+                spans.push({begin:span.begin,end:span.end,trackId:id,index:Math.max(index,0),
+                    kind:caption ? "caption" : audio ? "audio" : "video", old, label})
+            }
+            for (const c of step.changes || []) {
+                if (c.before && (!c.after || c.beforeTrackId !== c.trackId ||
+                    c.before.begin !== c.after.begin || c.before.end !== c.after.end)) add(c,c.before,true)
+                add(c,c.after,false)
+            }
+            return spans
+        }
+        Connections {
+            target: backend
+            function onAgentPresentationChanged() {
+                if (!backend.agentWatching || !receiptLayer.outlines.length) return
+                const entry = receiptLayer.outlines.find(e => !e.old) || receiptLayer.outlines[0]
+                root.flowRect(entry,receiptLayer,true)
+            }
+        }
+        Repeater {
+            model: receiptLayer.outlines
+            delegate: Item {
+                required property var modelData
+                readonly property rect slot: {
+                    void root.width; void root.height; void root.seq
+                    void videoPane.contentY; void audioPane.contentY; void captionLanes.contentY
+                    return root.flowRect(modelData,receiptLayer,false)
+                }
+                x: slot.x; y: slot.y; width: slot.width; height: slot.height
+                visible: width > 0 && height > 0
+                opacity: modelData.old ? 0.65 : 1
+                Shape {
+                    id: outline
+                    anchors.fill: parent
+                    ShapePath {
+                        strokeWidth: 2
+                        strokeColor: modelData.old ? backend.displaySkin.text : backend.displaySkin.accentFill
+                        fillColor: "transparent"
+                        strokeStyle: receiptLayer.preview || modelData.old ? ShapePath.DashLine : ShapePath.SolidLine
+                        dashPattern: [4,2]
+                        startX: 1; startY: 1
+                        PathLine { x: outline.width-1; y: 1 }
+                        PathLine { x: outline.width-1; y: outline.height-1 }
+                        PathLine { x: 1; y: outline.height-1 }
+                        PathLine { x: 1; y: 1 }
+                    }
+                }
+                Rectangle {
+                    visible: modelData.label.length > 0 && parent.width > 34 && parent.height >= 17
+                    x: 2; y: 1
+                    width: Math.min(parent.width-4,operation.implicitWidth+8)
+                    height: 16
+                    color: backend.displaySkin.bgRaised
+                    Text {
+                        id: operation
+                        text: modelData.label
+                        font.pixelSize: 12
+                        anchors.centerIn: parent
+                        width: parent.width-6
+                        elide: Text.ElideRight
+                        color: backend.displaySkin.text
+                    }
+                }
+            }
+        }
+    }
     property var seq: ({})
     property string sequenceText
     property string sequenceProject
@@ -693,7 +787,10 @@ Rectangle {
     // Keep one viewport of overscan. Preserve the captured delegate during edge scroll.
     property bool clipCaptured: false
     property bool reloadDeferred: false
-    onClipCapturedChanged: if (!clipCaptured && reloadDeferred) reload()
+    onClipCapturedChanged: {
+        if (clipCaptured) backend.pauseAgentFollow(true)
+        else if (reloadDeferred) reload()
+    }
     property int heldPage: 0
     // A commit can destroy the delegate before the next event loop turn.
     Timer { id: releaseCapture; interval: 0; onTriggered: root.clipCaptured=false }

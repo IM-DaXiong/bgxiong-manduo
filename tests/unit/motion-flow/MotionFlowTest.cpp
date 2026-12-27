@@ -51,8 +51,12 @@ int main(int argc, char **argv) {
             function run() {
                 const rows = []
                 for(let i = 0; i < 12; ++i)
-                    rows.push({kind: ["video","image","audio","caption"][i%4], thumbUrl: fixture, label: "Scene " + i})
+                    rows.push({id:"asset-" + i, kind: ["video","image","audio","caption"][i%4],
+                               thumbUrl:i === 0 ? "" : fixture, label: "Scene " + i})
                 flow.play(rows, batchTotal)
+                flow.updateThumb("asset-0", fixture)
+                flow.updateThumb("asset-0", fixture)
+                flow.updateThumb("unknown", fixture)
                 sampledRate = flow.launchRate
             }
             function cancel() { flow.prepare(2); run(); flow.stop() }

@@ -275,8 +275,8 @@ struct GainKeyGrid {
     // Sample all guards before inserting any new group. Otherwise the mixer
     // can extend one group's last key into the next group's outside level.
     bool protectGroup(manduo::Transform& curve,const manduo::Transform& duplicate,
-                      const std::set<int64_t>& planned) const {
-        const auto& keys=clip.transform.keys;
+                      const std::set<int64_t>& planned,const manduo::Transform& baseline) const {
+        const auto& keys=baseline.keys;
         const auto pos=std::lower_bound(keys.begin(),keys.end(),duplicate.keys.front().frame,
             [](const auto& k,int64_t frame){ return k.frame<frame; });
         const bool changing=pos!=keys.begin() && pos!=keys.end() && std::prev(pos)->gainDb!=pos->gainDb;
@@ -284,7 +284,7 @@ struct GainKeyGrid {
             const auto& edge=duplicate.keys[i];
             const auto f=edge.frame+(i==0 ? -1 : 1);
             if (f<0 || local(f)<0 || local(f)>=clip.timeline.duration() || planned.contains(f)) continue;
-            if (changing || std::abs(manduo::motionAt(clip.transform,edge.frame).gainDb-edge.gainDb)>1e-7)
+            if (changing || std::abs(manduo::motionAt(baseline,edge.frame).gainDb-edge.gainDb)>1e-7)
                 if (!insertGainPoint(curve,f)) return false;
         }
         return true;
@@ -503,7 +503,7 @@ struct GainKeyGrid {
             for (const auto& k:part.mapped.keys) highlights.insert(k.frame);
         if (!same) {
             for (const auto& part:parts)
-                if (!protectGroup(curve,part.mapped,highlights))
+                if (!protectGroup(curve,part.mapped,highlights,clip.transform))
                     return reject(QStringLiteral("无法保留目标两侧音量"));
         }
         for (auto& part:parts) {
@@ -629,6 +629,8 @@ struct GainKeyGrid {
 };
 }
 
+#include "BackendGainMarquee.inc"
+
 QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision,const QString& action,
                                       qint64 sourceFrame,double relativeFrame,double db,const QString& targetClipId,
                                       const QVariantList& selectedGroups) {
@@ -656,6 +658,10 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     // The timeline holds the lease throughout the drag. No SQL on mouse moves.
     if (preview && !timelineLease_) return {};
     const auto& seq=(read || preview || cancel) ? stripSequence_ : viewSequence();
+    if (batch && selectedGroups.front().canConvert<QVariantMap>()) {
+        if (stripRevision_!=expectedRevision) { cancelGainMarquee(); return {}; }
+        return editGainMarquee(seq,selectedGroups,sourceId,sourceFrame,relativeFrame,db,id,copying,preview);
+    }
     const auto it=stripClips_.find(id);
     if (stripRevision_!=expectedRevision || it==stripClips_.end()) return {};
     const auto& c=*it->second;

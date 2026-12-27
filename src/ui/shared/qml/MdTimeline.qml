@@ -165,7 +165,9 @@ Rectangle {
         target: backend
         function onSelectionChanged() {
             if (root.speedClipId && root.speedClipId !== backend.selectedClipId) root.closeSpeedLane()
-            if (root.gainRange && root.gainRange.id !== backend.selectedClipId) root.gainRange = null
+            const range = root.gainRange
+            if (range && range.id !== backend.selectedClipId && !range.spans?.[backend.selectedClipId])
+                root.gainRange = null
         }
     }
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
@@ -1107,28 +1109,38 @@ Rectangle {
         required property Item area
         readonly property string clipId: area.gestureClip.clipId
         readonly property real duration: Math.max(1, area.gestureClip.timeline.end - area.gestureClip.timeline.begin)
-        readonly property var selection: root.gainRange?.id === clipId ? root.gainRange : null
+        readonly property var selection: root.gainRange?.spans
+            ? root.gainRange.spans[clipId] || null : root.gainRange?.id === clipId ? root.gainRange : null
         readonly property var savedCurve: area.gestureClip.transform?.keys?.length
             ? backend.timelineGainKeys(clipId, root.seq.revision, "read", -1, 0, 0) : ({})
         // A waveform range doubles as a group marquee only when it fully
         // contains at least two independent quartets, including both fades.
         readonly property var batch: {
             if (!selection) return null
+            // Groups on separate clips can have identical source times.
+            // Only use this clip's members for hit-testing and highlighting.
+            const groups = root.gainRange?.groups
+            if (groups && groups.length < 2) return null
+            const members = groups ? new Set(groups.filter(g => g.id === clipId).map(g => g.inner)) : null
+            if (members && !members.size) return null
             const saved = savedCurve.points || []
             const inner = [], selected = new Set()
             let begin = 0, end = 0
             for (let i = 1; i + 2 < saved.length; ++i) {
-                if (!saved[i].group || saved[i-1].frame < selection.begin ||
-                        saved[i+2].frame > selection.end) continue
+                if (!saved[i].group) continue
+                if (members ? !members.has(saved[i].source) :
+                        saved[i-1].frame < selection.begin || saved[i+2].frame > selection.end) continue
                 if (!inner.length) begin = saved[i-1].frame
                 end = saved[i+2].frame
                 inner.push(saved[i].source)
                 for (let j = i-1; j <= i+2; ++j) selected.add(saved[j].source)
             }
+            if (groups && inner.length) return {inner: groups, selected, begin, end, marquee: true}
             return inner.length > 1 ? {inner, selected, begin, end} : null
         }
         property var draft: null
-        readonly property var receiving: root.gainDrop?.id === clipId ? root.gainDrop : null
+        readonly property var receiving: root.gainDrop?.views
+            ? root.gainDrop.views[clipId] || null : root.gainDrop?.id === clipId ? root.gainDrop : null
         readonly property var displayed: receiving?.view || draft || savedCurve
         readonly property var points: displayed.points || []
         readonly property var samples: displayed.samples || []
@@ -1182,10 +1194,11 @@ Rectangle {
                         const b = points[i], c = points[i+1]
                         if (b.group && frame > b.frame && frame < c.frame && batch.selected.has(b.source))
                             return {left: b.source, right: c.source, frame, group: true,
-                                    begin: batch.begin, end: batch.end, batch: batch.inner}
+                                    begin: batch.begin, end: batch.end, batch: batch.inner, marquee: batch.marquee}
                     }
                 }
-                return { range: selection, frame: frame, db: Math.max(-96, Math.min(24, stored + automationAt(px))) }
+                if (!root.gainRange?.spans)
+                    return { range: selection, frame: frame, db: Math.max(-96, Math.min(24, stored + automationAt(px))) }
             }
             for (let i = 1; i < points.length; ++i) {
                 if (frame >= points[i].frame) continue
@@ -1201,7 +1214,9 @@ Rectangle {
         }
         function clearDrop(committed) {
             if (!root.gainDrop) return
-            if (!committed && root.gainDrop.id && area.ownerId === backend.projectId && area.ownerPath === backend.projectPath)
+            if (!committed && root.gainDrop.views)
+                backend.cancelGainMarquee()
+            else if (!committed && root.gainDrop.id && area.ownerId === backend.projectId && area.ownerPath === backend.projectPath)
                 backend.timelineGainKeys(root.gainDrop.id, area.pressRevision, "cancel", -1, 0, 0)
             root.gainDrop = null
         }
@@ -1210,8 +1225,8 @@ Rectangle {
             const id = target?.clipId || ""
             const error = !target ? "请拖到音频片段" : hit.track.locked ? "目标音轨已锁定"
                         : target.enabled === false ? "目标片段已停用" : ""
-            if (root.gainDrop && (root.gainDrop.id !== id || error)) clearDrop(false)
             const segment = area.gainSegment
+            if (!segment.marquee && root.gainDrop && (root.gainDrop.id !== id || error)) clearDrop(false)
             // A trackpad can pan the timeline while the mouse is held.
             // Use the current hit time for both preview and release.
             const offset = hit ? hit.frame - area.gestureClip.timeline.begin - segment.frame : 0
@@ -1220,6 +1235,14 @@ Rectangle {
             const result = error ? {} : backend.timelineGainKeys(area.pressClipId, area.pressRevision,
                 action, segment.left, segment.frame, offset, id, segment.batch || [])
             if (!preview) return !!result.ok
+            if (segment.marquee) {
+                if (!result.views) backend.cancelGainMarquee()
+                root.gainDrop = {views: result.views || {}, offset: result.offset ?? offset,
+                    tip: body.mapToItem(root, point.x, point.y),
+                    error: error || result.copyError || (result.views?.[id] ? "" :
+                        area.copyIntent ? "无法复制到这里" : "无法移动到这里")}
+                return false
+            }
             if (!result.points && root.gainDrop) clearDrop(false)
             // Crossing the clip boundary supersedes any provisional vertical
             // gain change. On a miss restore the source as well as the target.
@@ -1288,7 +1311,7 @@ Rectangle {
             objectName: "timelineGainRange." + level.clipId
             // A moving outline also shows the proposed span while it
             // overlaps the source and there is no audible copy yet.
-            readonly property var span: level.receiving || level.selection
+            readonly property var span: level.receiving?.begin !== undefined ? level.receiving : level.selection
             visible: !!span
             x: span ? span.begin * level.width / level.duration : 0
             width: span ? Math.max(1, (span.end - span.begin) * level.width / level.duration) : 0
@@ -1328,7 +1351,7 @@ Rectangle {
                     PathPolyline { path: gainCurve.vertices }
                 }
                 ShapePath {
-                    strokeColor: level.receiving && !level.dropError || (level.hot && !level.transferring)
+                    strokeColor: level.receiving?.begin !== undefined && !level.dropError || (level.hot && !level.transferring)
                                  ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
                     fillColor: "transparent"
                     strokeWidth: 2
@@ -1575,10 +1598,22 @@ Rectangle {
         property bool waveCandidate: false
         property bool selectingWave: false
         property real waveStart: 0
-        function selectWave(px) {
-            const frame = Math.max(0, Math.min(gainLine.duration, px * gainLine.duration / gainLine.width))
-            root.gainRange = { id: pressClipId, begin: Math.floor(Math.min(waveStart, frame)),
-                               end: Math.ceil(Math.max(waveStart, frame)) }
+        function selectWave(point) {
+            // Keep the press anchored to the original clip. The other end
+            // may cross gaps, track dividers and clips outside the viewport.
+            const row = audioPane.rowAt(point.y, true) || originRow
+            const at = Math.max(0, (point.x - root.nameWidth + root.scrollX) / root.pixelsPerFrame)
+            const start = gestureClip.timeline.begin + waveStart
+            const begin = Math.floor(Math.min(start, at))
+            const end = Math.ceil(Math.max(start, at))
+            if (row === originRow && begin >= gestureClip.timeline.begin && end <= gestureClip.timeline.end) {
+                root.gainRange = { id: pressClipId, begin: begin - gestureClip.timeline.begin,
+                                   end: end - gestureClip.timeline.begin }
+                return
+            }
+            const first = Math.min(originRow.index, row.index), last = Math.max(originRow.index, row.index)
+            const result = backend.timelineGainSelection(pressRevision, begin, end, first, last)
+            root.gainRange = {id: pressClipId, begin, end, spans: result.spans || {}, groups: result.groups || []}
         }
         property var gainSegment: null
         property bool groupCandidate: false
@@ -1674,8 +1709,9 @@ Rectangle {
             // a copy into a move. A click without a drag still adds one key.
             copyIntent = !!(mouse.modifiers & Qt.AltModifier)
             groupCandidate = (gainSegment?.group || gainSegment?.blocked || false) &&
-                             (copyIntent || !!gainSegment?.batch || Math.abs(mouse.y - gainLine.lineY) <= 2.5)
+                             (copyIntent || Math.abs(mouse.y - gainLine.lineY) <= 2.5)
             if (groupCandidate) waveCandidate = false
+            else if (waveCandidate && gainSegment?.batch) gainCandidate = false
             slidingGroup = false
             if (!gainSegment?.range && !gainSegment?.batch) root.gainRange = null
             // Selecting the first audio clip can reflow the toolbar above the tracks.
@@ -1703,15 +1739,15 @@ Rectangle {
         onPositionChanged: function(mouse) {
             if (!pressed || canceledDrag) return
             const point = mapToItem(body, mouse.x, mouse.y)
-            // Use the waveform for horizontal range selection. The label and
-            // the gain line still serve as handles for moving the whole clip.
+            // A marquee can start vertically towards another audio track.
+            // Keep vertical dB adjustment when starting on the line itself.
             if (waveCandidate && (!hasMoved || selectingWave)) {
                 const dx = Math.abs(point.x - pressPoint.x)
                 const dy = Math.abs(gainStartY - mapToItem(null, mouse.x, mouse.y).y)
-                if (selectingWave || (dx >= 4 && dx >= dy)) {
+                if (selectingWave || (!gainCandidate && Math.max(dx, dy) >= 4) || (dx >= 4 && dx >= dy)) {
                     selectingWave = true
                     hasMoved = true
-                    selectWave(mouse.x + x)
+                    selectWave(point)
                     return
                 }
                 if (dx >= dy || dy < (gainCandidate ? 2 : 4)) return
@@ -1762,7 +1798,7 @@ Rectangle {
             updated=false
             if (canceledDrag || ownerId!==backend.projectId || ownerPath!==backend.projectPath) {abortMove();return}
             if (selectingWave) {
-                selectWave(mouse.x + x)
+                selectWave(mapToItem(body, mouse.x, mouse.y))
                 selectingWave = false
                 backend.endTimelineGesture()
                 if (root.gainRange.begin === root.gainRange.end || pressRevision !== backend.revision)
@@ -1856,12 +1892,13 @@ Rectangle {
             for (const row of rows.children) if (row.modelData && row.modelData.trackId===id) return row
             return null
         }
-        function rowAt(bodyY) {
+        function rowAt(bodyY, selecting) {
             const position = mapFromItem(body, 0, bodyY)
-            if (position.y < 0 || position.y >= height) return null
-            const rowY = rows.mapFromItem(body, 0, bodyY).y
+            if (!selecting && (position.y < 0 || position.y >= height)) return null
+            const y = selecting ? Math.max(0, Math.min(height - .5, position.y)) : position.y
+            const rowY = rows.mapFromItem(pane, 0, y).y
             const row = rows.childAt(1, rowY)
-            return row && rowY - row.y < row.mediaHeight ? row : null
+            return row && (selecting || rowY - row.y < row.mediaHeight) ? row : null
         }
 
         Column {

@@ -511,6 +511,7 @@ void Backend::rebuildEngine(bool deferProgram) {
     scrubGraph_.reset();
     programGainEdits_.clear();
     programGainCurves_.clear();
+    marqueeListening_.clear();
     programGraphReady_ = false;
     programBuildPending_ = false;
     if (!deferProgram) {
@@ -830,6 +831,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     if (!key.isEmpty() && !lease)
         lease = sameProjectDir(projectPath(),incoming) && libraryLease_ ? libraryLease_ : manduo::library::acquire(key);
     endTimelineGesture();
+    cancelGainMarquee();
     endThumbBatch();
     invalidateNames();
     stripRevision_=-1;

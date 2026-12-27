@@ -355,6 +355,9 @@ public:
     Q_INVOKABLE bool setClipGain(double gainDb);
     Q_INVOKABLE bool setTimelineGain(const QString& clipId, double gainDb, int expectedRevision);
     Q_INVOKABLE void previewTimelineGain(const QString& clipId, double gainDb);
+    Q_INVOKABLE QVariantMap timelineGainSelection(int revision, double begin, double end,
+                                                 int firstRow, int lastRow) const;
+    Q_INVOKABLE void cancelGainMarquee();
     Q_INVOKABLE QVariantMap timelineGainKeys(const QString& clipId, int expectedRevision, const QString& action,
                                             qint64 sourceFrame, double relativeFrame, double db,
                                             const QString& targetClipId = QString(),
@@ -530,6 +533,9 @@ private:
     bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
     bool extractTimeline(bool gap,bool preview=false);
     manduo::project::DbPtr timelineLease_;
+    QVariantMap editGainMarquee(const manduo::Sequence& seq, const QVariantList& selection,
+                                const manduo::Id& grabbed, int64_t inner, double at, double offset,
+                                const manduo::Id& target, bool copying, bool preview);
     struct GestureCheck { int expected; bool preview; };
     const GestureCheck* gestureCheck_ = nullptr;
     std::vector<manduo::Command> rangeOps_;
@@ -696,6 +702,7 @@ private:
     // Committed gains since the immutable scrub/preview graph was built.
     std::unordered_map<manduo::Id, double> programGainEdits_;
     std::unordered_map<manduo::Id, manduo::Transform> programGainCurves_;
+    std::vector<manduo::Id> marqueeListening_;
 #endif
     QString renderTargetIssue(const QString& path, const QJsonObject& expected = {});
     struct RenderJob {

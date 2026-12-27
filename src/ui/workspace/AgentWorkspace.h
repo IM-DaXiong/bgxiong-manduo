@@ -88,7 +88,7 @@ class AgentWorkspace final : public QObject {
         if (!QDir::isAbsolutePath(path) || !QFileInfo(path).isDir() || path.contains(QChar::Null))
             return reply(socket,{{"ok",false},{"code","invalid_directory"}});
         directoryPending_ = true;
-        if (!editor_.importDirectory(path)) {
+        if (!editor_.importDirectory(path,true)) {
             directoryPending_ = false;
             return reply(socket,{{"ok",false},{"code","directory_rejected"},{"message",editor_.statusText()}});
         }
@@ -128,17 +128,17 @@ class AgentWorkspace final : public QObject {
         if (analysis) {
             analysis_=socket;
             editor_.shotAnalysisBusy_=true;
-            emit editor_.agentAnalysisProgress(QStringLiteral("正在分析素材"),0,total);
+            emit editor_.agentAnalysisProgress(QStringLiteral("正在分析素材"),0,total,true);
         } else {
             assets_=socket;
-            emit editor_.importFlowStarted(QStringLiteral("正在导入素材"));
+            emit editor_.importFlowStarted(QStringLiteral("正在导入素材"),true);
         }
         auto receive=[this,socket,analysis,current,total,ids]{
             while (socket->canReadLine()) {
                 const auto row=QJsonDocument::fromJson(socket->readLine()).object();
                 if (!current()) continue;
                 if (analysis && socket==analysis_ && row.contains("done"))
-                    emit editor_.agentAnalysisProgress(QStringLiteral("正在分析素材"),std::clamp(row.value("done").toInt(),0,total),total);
+                    emit editor_.agentAnalysisProgress(QStringLiteral("正在分析素材"),std::clamp(row.value("done").toInt(),0,total),total,true);
                 else if (!analysis && socket==assets_) {
                     const auto id=row.value("asset").toString();
                     if (!id.isEmpty()) ids->append(id);
@@ -151,7 +151,7 @@ class AgentWorkspace final : public QObject {
             if (analysis && socket==analysis_) {
                 analysis_.clear();
                 editor_.shotAnalysisBusy_=false;
-                if (current()) emit editor_.agentAnalysisProgress({},0,0);
+                if (current()) emit editor_.agentAnalysisProgress({},0,0,true);
             } else if (!analysis && socket==assets_) {
                 assets_.clear();
                 if (current()) {

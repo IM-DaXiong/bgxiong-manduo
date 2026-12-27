@@ -11,7 +11,6 @@ Rectangle {
     border.width: 1
     border.color: allowed ? backend.displaySkin.accentFill : backend.displaySkin.danger
     color: backend.displaySkin.clipVideo
-    Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
 
     Text {
         anchors.fill: parent

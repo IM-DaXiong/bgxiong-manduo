@@ -15,6 +15,7 @@ Item {
     readonly property bool preparingEdit: phase === "handoff" || phase === "planning"
     Timer { id: planTimeout; interval: 120000; onTriggered: root.endPlanning() }
     property string analysis: ""
+    property bool agentAnalysis: false
     property int completed: 0
     property int total: 0
     property bool skipped: false
@@ -30,8 +31,8 @@ Item {
     property int failedItems: 0
     property var pending: new Map()
     property int revision: 0
-    property string project: ""
-    property var previous: null
+    readonly property bool manualEdit: timeline.assetGesture || timeline.clipCaptured || !!timeline.pendingClipEdit
+    onManualEditChanged: if (manualEdit && presenting) skip()
     readonly property bool inPool: phase === "pool"
     onInPoolChanged: backend.agentPoolBusy(inPool)
     onCompletedChanged: if (inPool) backend.agentPoolCompleted(completed)
@@ -44,7 +45,7 @@ Item {
         phase === "analysis" ? "素材分析" : preparingEdit ? qsTr("智能体") : "导入素材"
 
     function showPlanning() {
-        if (!planningRun || phase || skipped || !backend.agentWatching || backend.playing) return
+        if (!planningRun || phase || skipped || manualEdit || !backend.agentWatching || backend.playing) return
         stage = qsTr("正在准备剪辑")
         phase = "planning"
         effect.prepare(0)
@@ -117,7 +118,7 @@ Item {
         else if (analysis) {
             phase = "analysis"
             stage = analysis
-            effect.prepare(0)
+            if (agentAnalysis) effect.prepare(0)
         } else showPlanning()
     }
 
@@ -125,7 +126,7 @@ Item {
         return failedItems ? qsTr("正在送入媒体池 · 已跳过 %1 项无法读取的素材").arg(failedItems) : qsTr("正在送入媒体池")
     }
     function registeredItem(item) {
-        if (skipped || !backend.agentWatching || registered.has(item.id)) return
+        if (skipped || manualEdit || !backend.agentWatching || (!inPool && phase !== "prepare") || registered.has(item.id)) return
         registering = true
         registered.set(item.id, item)
         if (!inPool) {
@@ -160,7 +161,7 @@ Item {
         const seq = timeline.seq || {}
         const tracks = (seq.videoTracks || []).concat(seq.audioTracks || [])
         const seen = new Set()
-        if (!skipped && backend.agentWatching) {
+        if (!skipped && !manualEdit && backend.agentWatching && !backend.playing) {
             for (const change of step.changes || []) {
                 const span = change.after
                 if (!span) continue
@@ -192,52 +193,13 @@ Item {
         else start(entries, "cut")
     }
 
-    // A switch establishes a baseline. Reopening a saved project never replays its old edits.
-    function sequenceChanged() {
-        const path = backend.projectPath
-        const seq = timeline.seq
-        const baseline = previous
-        previous = seq
-        if (path !== project || !baseline) {
-            project = path
-            oldAssets = new Set()
-            analysis = ""
-            if (phase !== "prepare") clear()
-            return
-        }
-        if (!path || skipped || backend.agentVisualRun || !backend.agentWatching) return
-        const old = new Map(), additions = []
-        for (const track of (baseline.videoTracks || []).concat(baseline.audioTracks || []))
-            for (const clip of track.clips || []) old.set(clip.clipId, clip.assetVersionId)
-        for (const track of (seq.videoTracks || []).concat(seq.audioTracks || [])) {
-            for (const clip of track.clips || []) {
-                if (old.get(clip.clipId) === clip.assetVersionId) continue
-                const kind = track.kind === "audio" ? "audio" : "video"
-                additions.push({ id:"clip:" + clip.clipId, trackId:track.trackId, kind,
-                    begin:clip.timeline.begin, end:clip.timeline.end,
-                    thumbUrl:backend.existingThumbUrl(clip.assetVersionId),
-                    label:backend.assetDisplayName(clip.assetVersionId) })
-            }
-        }
-        const cues = new Set((baseline.captions || []).map(c => JSON.stringify([c.language,c.begin,c.end,c.text,c.title])))
-        ;(seq.captions || []).forEach((c,i) => {
-            if (!cues.has(JSON.stringify([c.language,c.begin,c.end,c.text,c.title])))
-                additions.push({ id:"cue:" + i, index:i, kind:"caption", begin:c.begin, end:c.end, label:c.text })
-        })
-        if (!additions.length) return
-        if (phase === "prepare" || batch.length) {
-            for (const e of additions) pending.set("cut/" + e.id, true)
-            const queued = new Map(deferred.map(e => [e.id, e]))
-            for (const entry of additions) queued.set(entry.id, entry)
-            deferred = Array.from(queued.values())
-            ++revision
-        } else start(additions, "cut")
+    // A sequence refresh has no actor identity. Only an agent receipt may
+    // schedule a flight, including after a manual undo or a project switch.
+    property string projectPath: backend.projectPath
+    onProjectPathChanged: {
+        analysis = ""
+        if (phase !== "prepare") clear()
     }
-    Connections {
-        target: root.timeline
-        function onSeqChanged() { root.sequenceChanged() }
-    }
-    Component.onCompleted: sequenceChanged()
     Connections {
         target: backend
         function onPlayingChanged() {
@@ -247,7 +209,7 @@ Item {
         function onAgentRunChanged() {
             if (root.planningRun && (!backend.agentRunActive || !backend.agentWatching ||
                                      backend.agentRunId !== root.planningRun)) root.endPlanning()
-            if (!backend.agentWatching && (root.liveStep || root.inPool)) root.skip()
+            if (!backend.agentWatching && root.presenting) root.skip()
         }
         function onAgentFollowLiveChanged() {
             if (!backend.agentFollowLive) root.skip()
@@ -258,15 +220,15 @@ Item {
             if (!active) {
                 // Let a synchronous scan take over the already spinning field.
                 Qt.callLater(() => { if (token === generation && root.phase === "handoff") root.clear() })
-            } else if (backend.agentFollowLive && !backend.playing && !root.phase) {
+            } else if (backend.agentWatching && !root.manualEdit && !backend.playing && !root.phase) {
                 root.skipped = false
                 root.phase = "handoff"
                 root.stage = qsTr("正在准备剪辑")
                 effect.prepare(0)
             }
         }
-        function onImportFlowStarted(message) {
-            if (!backend.agentFollowLive && !backend.preparingTrailer) return
+        function onImportFlowStarted(message,byAgent) {
+            if (root.manualEdit || backend.playing || (!(byAgent && backend.agentWatching) && !backend.preparingTrailer)) return
             if (root.phase !== "prepare") {
                 if (root.phase !== "handoff") root.clear()
                 root.oldAssets = new Set(root.bin.hits.map(row=>row.assetVersionId))
@@ -302,8 +264,9 @@ Item {
             // before registration. Nonempty completions never replay items.
             if (!items.length && root.phase === "prepare") root.advance()
         }
-        function onAgentAnalysisProgress(message, done, size) {
-            if (!backend.agentFollowLive) return
+        function onAgentAnalysisProgress(message, done, size, byAgent) {
+            if (message && (!backend.agentWatching || root.manualEdit || backend.playing)) return
+            root.agentAnalysis = byAgent
             root.analysis = message
             if (root.phase && root.phase !== "analysis" && !root.preparingEdit) return
             if (!message) {
@@ -312,7 +275,7 @@ Item {
                 root.showPlanning()
                 return
             }
-            if (!root.phase) effect.prepare(size)
+            if (!root.phase && byAgent) effect.prepare(size)
             root.phase = "analysis"
             root.stage = message
             root.total = size
@@ -431,7 +394,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Text { text: root.count; color: backend.displaySkin.text; font.pixelSize: 14; Layout.fillWidth: true }
-                MdButton { objectName: "skipMotion"; visible: !backend.preparingTrailer; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
+                MdButton { objectName: "skipMotion"; visible: !backend.preparingTrailer && effect.running; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
             }
         }
     }

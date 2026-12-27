@@ -1942,6 +1942,7 @@ bool Backend::rippleDeleteSelected() {
 
 bool Backend::beginTimelineGesture() {
     if (!session_) return false;
+    agentMonitor_.pauseFollow(true);
     if (timelineLease_) return true;
     try {
         timelineLease_ = session_->store().tryTimelineLease();
@@ -1988,7 +1989,7 @@ QVariantMap Backend::finishTimelineGesture(const QVariantMap& draft, int expecte
     } else if (edge=="asset" && !asset.isEmpty()) {
         const auto token=draft.value("token").toString();
         if (token.isEmpty()) {
-            ok=dropOnTimeline(asset,begin,track);
+            ok=insertAssetAt(asset,begin,0,track,draft.value("paired").toString());
             if (ok && !preview) activateMonitor("program");
         } else {
             ok=dropSource(token,begin,track,draft.value("paired").toString());
@@ -2297,6 +2298,66 @@ bool Backend::precisionEdit(const QString& mode,int delta,bool preview) {
     return commitOps(std::move(shrink),mode,&seq);
 }
 
+// Clip intervals are sorted and disjoint. Dragging near the end of a long
+// cut must not scan its entire history on each pointer move.
+static auto firstDropClip(const manduo::Track& track, manduo::HalfOpenRange range) {
+    return std::upper_bound(track.clips.begin(),track.clips.end(),range.begin,
+        [](auto frame,const auto& clip){ return frame<clip.timeline.end; });
+}
+
+// Only pointer placement can clear space. Split at the far edge first so
+// both tracks keep matching right-hand links, speed curves and source clocks.
+static void clearDropRange(std::vector<manduo::Command>& ops, const manduo::Track& track,
+                           manduo::HalfOpenRange range, const manduo::Clip* moving=nullptr) {
+    for (auto it=firstDropClip(track,range);it!=track.clips.end() && it->timeline.begin<range.end;++it) {
+        const auto& old=*it;
+        if (moving && (old.clipId==moving->clipId ||
+            (moving->linkGroupId && old.linkGroupId==moving->linkGroupId))) continue;
+        auto freshId=[] { return "cut-"+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(); };
+        if (old.timeline.end > range.end)
+            ops.emplace_back(manduo::SplitClip{old.clipId,range.end,freshId()});
+        auto removed=old.clipId;
+        if (old.timeline.begin < range.begin) {
+            removed=freshId();
+            ops.emplace_back(manduo::SplitClip{old.clipId,range.begin,removed});
+        }
+        ops.emplace_back(manduo::DeleteClip{removed});
+    }
+}
+
+// On an implicit audio destination, protect unrelated dialogue and music.
+// Match the old picture's sound before considering an empty track.
+static const manduo::Track* dropPartner(const manduo::Sequence& seq, const manduo::Track& video,
+                                       manduo::HalfOpenRange range) {
+    std::set<manduo::Id> links;
+    for (auto it=firstDropClip(video,range);it!=video.clips.end() && it->timeline.begin<range.end;++it)
+        if (it->linkGroupId) links.insert(*it->linkGroupId);
+    const bool targeted=std::any_of(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& a){return a.target;});
+    const manduo::Track *free=nullptr, *paired=nullptr;
+    for (const auto& a:seq.audioTracks) {
+        bool matching=false, other=false;
+        for (auto it=firstDropClip(a,range);it!=a.clips.end() && it->timeline.begin<range.end;++it) {
+            if (it->linkGroupId && links.contains(*it->linkGroupId)) matching=true;
+            else other=true;
+        }
+        const bool usable=!a.locked && !a.muted && !a.hidden && (!targeted || a.target);
+        if (matching) {
+            if (paired || !usable || (other && !a.target)) return nullptr;
+            paired=&a;
+        } else if (!free && usable && (!other || a.target)) free=&a;
+    }
+    return paired ? paired : free;
+}
+
+QString Backend::pairedDropTrack(const QString& videoTrack,int begin,int length) const {
+    // sequenceJson populated this snapshot. No database or decoder in pointer moves.
+    if (!session_ || begin<0 || length<=0 || begin>INT_MAX-length) return {};
+    const auto* video=manduo::findTrack(stripSequence_,videoTrack.toStdString());
+    if (!video || video->locked || video->kind!=manduo::TrackKind::Video) return {};
+    const auto* audio=dropPartner(stripSequence_,*video,{begin,begin+length});
+    return audio ? QString::fromStdString(audio->trackId) : QString{};
+}
+
 bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
     if (selectedClips_.size()>1) return selectionEdit("move",toBegin,toTrackId);
     if (!session_) return false;
@@ -2313,6 +2374,11 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
         const auto destTrack = (c.clipId == target->clipId) ? trackId : c.trackId;
         const auto destBegin = c.timeline.begin + delta;
         if (destBegin<0) {refresh(QStringLiteral("链接片段不能移到时间线之前"));return false;}
+        if (gestureCheck_) {
+            const auto* dest=manduo::findTrack(seq,destTrack);
+            if (!dest || dest->locked || destBegin>INT_MAX-c.timeline.duration()) return false;
+            clearDropRange(ops,*dest,{destBegin,destBegin+c.timeline.duration()},&c);
+        }
         ops.emplace_back(manduo::MoveClip{c.clipId, destTrack, destBegin});
     }
     return commitOps(std::move(ops), "Move", &seq);
@@ -2468,25 +2534,40 @@ bool Backend::dropSource(const QString& token,int frame,const QString& track,con
         !asset || !asset->originalPath || !QFileInfo::exists(QString::fromStdString(*asset->originalPath))) {
         refresh(QStringLiteral("工程或素材已变化，请重新拖入"));return false;
     }
-    const manduo::HalfOpenRange range{frame,frame+drag.length};
-    std::vector<manduo::Command> ops;
-    const auto link=drag.linked?std::optional<std::string>(newClipId("link")):std::nullopt;
-    auto add=[&](const QString& id, bool audio) {
-        const auto* dest=manduo::findTrack(seq,id.toStdString());
-        if (!dest || dest->locked || (dest->kind==manduo::TrackKind::Audio)!=audio ||
-            manduo::hasCollision(*dest,range)) return false;
-        ops.emplace_back(manduo::InsertClip{dest->trackId,newClipId(audio?"drop-a":"drop-v"),asset->assetVersionId,range,drag.start,drag.end,link});
-        return true;
-    };
-    if (!add(track,drag.audio) || (drag.linked && !add(paired,true))) {
-        refresh(QStringLiteral("请拖到未锁定且有足够空位的匹配轨道"));return false;
-    }
-    pause();
-    if (!commitOps(std::move(ops),QStringLiteral("拖入原片"),&seq)) return false;
+    if (!placeDrop(seq,track,paired,asset->assetVersionId,{frame,frame+drag.length},
+                   drag.start,drag.end,drag.audio,drag.linked)) return false;
     if (gestureCheck_ && gestureCheck_->preview) return true;
     sourceDrag_={};
     activateMonitor("program");
-    setPlayhead(frame);
+    return true;
+}
+
+bool Backend::placeDrop(const manduo::Sequence& seq,const QString& track,const QString& paired,
+                        const std::string& asset,manduo::HalfOpenRange range,manduo::SourceTime start,
+                        manduo::SourceTime end,bool audio,bool linked) {
+    const auto* dest=manduo::findTrack(seq,track.toStdString());
+    if (!dest || dest->locked || (dest->kind==manduo::TrackKind::Audio)!=audio) {
+        refresh(tr("请拖到类型匹配的未锁定轨道"));
+        return false;
+    }
+    const auto* partner=linked ? dropPartner(seq,*dest,range) : nullptr;
+    if (linked && (!partner || ((!paired.isEmpty() || gestureCheck_) && paired.toStdString()!=partner->trackId))) {
+        refresh(tr("原声音轨不可用，请检查音轨锁定和目标轨道"));
+        return false;
+    }
+    const auto link=linked ? std::optional<std::string>(newClipId("link")) : std::nullopt;
+    std::vector<manduo::Command> ops;
+    auto place=[&](const manduo::Track& lane) {
+        clearDropRange(ops,lane,range);
+        const auto id=newClipId(lane.kind==manduo::TrackKind::Audio ? "drop-a" : "drop-v");
+        ops.emplace_back(manduo::InsertClip{lane.trackId,id,asset,range,start,end,link});
+    };
+    place(*dest);
+    if (partner) place(*partner);
+    const bool preview=gestureCheck_ && gestureCheck_->preview;
+    if (!preview) pause();
+    if (!commitOps(std::move(ops),tr("拖入素材"),&seq)) return false;
+    if (!preview) setPlayhead(int(range.begin));
     return true;
 }
 
@@ -3553,7 +3634,7 @@ QStringList urlsToPaths(const QVariant& urls) {
     return paths;
 }
 
-bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId) {
+bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId, const QString& paired) {
     if (!session_) return false;
     if (!assetId.isEmpty() && assetId != selectedAssetId_) selectAsset(assetId);
     auto& store = session_->store();
@@ -3573,45 +3654,21 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
         if (dur <= 0) dur = rec->frames({session_->store().frameRateNum(),session_->store().frameRateDen()});
         preferAudio=rec->kind ? rec->kind==manduo::project::MediaKind::Audio :
             rec->originalPath && looksAudioPath(QString::fromStdString(*rec->originalPath));
-        linkAudio=!rec->kind || rec->hasAudio;
+        linkAudio=!rec->kind || (rec->kind==manduo::project::MediaKind::Video && rec->hasAudio);
         if (rec->kind && (dur<=0 || !rec->originalPath || !QFileInfo::exists(QString::fromStdString(*rec->originalPath)))) {
             refresh(QStringLiteral("素材不可用或不足一帧"));return false;
         }
     }
+    else { refresh(tr("素材已变化，请重新拖入")); return false; }
     if (dur <= 0) { refresh(QStringLiteral("无法读取素材时长，请重新关联")); return false; }
     auto* dest = pickTrack(seq, trackId, preferAudio);
-    if (!dest) {
-        refresh("No unlocked track for this drop");
+    if (!dest || atFrame<0 || atFrame>INT_MAX-dur) {
+        refresh(tr("请检查目标轨道和落点"));
         return false;
     }
-    if (dest->locked) {
-        refresh("Track is locked");
-        return false;
-    }
-    const int at = std::max(0, atFrame);
-    if (!gestureCheck_ || !gestureCheck_->preview) {
-        playhead_ = at;
-        emit playheadChanged();
-    }
-    manduo::HalfOpenRange timeline{at, at + dur};
-    const auto srcStart = sourceFromFrames(0, seq.frameRate);
-    const auto srcEnd = sourceFromFrames(dur, seq.frameRate);
-    std::vector<manduo::Command> ops;
-    const bool isVideo = !preferAudio && dest->kind != manduo::TrackKind::Audio;
-    std::optional<std::string> link;
-    if (isVideo && linkAudio) {
-        auto* audioDest = pickTrack(seq, {}, true);
-        if (audioDest && audioDest->kind == manduo::TrackKind::Audio && !audioDest->locked
-            && !manduo::hasCollision(*audioDest, timeline)) {
-            link = "lnk-" + newClipId("g");
-        }
-    }
-    ops.emplace_back(manduo::InsertClip{dest->trackId, newClipId("ins-v"), id, timeline, srcStart, srcEnd, link});
-    if (link) {
-        auto* audioDest = pickTrack(seq, {}, true);
-        ops.emplace_back(manduo::InsertClip{audioDest->trackId, newClipId("ins-a"), id, timeline, srcStart, srcEnd, link});
-    }
-    return commitOps(std::move(ops), "Insert asset");
+    return placeDrop(seq,QString::fromStdString(dest->trackId),paired,id,{atFrame,atFrame+dur},
+                     sourceFromFrames(0,seq.frameRate),sourceFromFrames(dur,seq.frameRate),
+                     preferAudio,!preferAudio && linkAudio);
 }
 
 
@@ -4717,7 +4774,8 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
     registered_=0;
     importIssues_.clear();
     registering_=true;
-    emit importFlowStarted(QStringLiteral("正在分析 %1 项素材").arg(paths.size()));
+    const auto dropRevision=atFrame>=0 ? revision() : -1;
+    if (!fromDirectory) emit importFlowStarted(QStringLiteral("正在分析 %1 项素材").arg(paths.size()));
     refresh(QStringLiteral("正在读取 %1 项素材").arg(paths.size()));
     struct Batch {
         int count = 0, next = 0;
@@ -4761,7 +4819,7 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
             cancelImport();
         }
     });
-    connect(job,&Job::finished,this,[this,job,batch,cancel,target,atFrame,trackId,total=paths.size(),fromDirectory] {
+    connect(job,&Job::finished,this,[this,job,batch,cancel,target,atFrame,trackId,dropRevision,total=paths.size(),fromDirectory] {
         job->deleteLater();
         if (session_!=target || importCancel_!=cancel) return;
         importCancel_.reset();
@@ -4776,7 +4834,8 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
             else if (batch->count!=total)
                 refresh(QStringLiteral("已导入 %1 项，%2 项无法读取，请检查文件后重试").arg(batch->count).arg(total-batch->count));
             else if (atFrame>=0) {
-                if (dropOnTimeline(batch->lastId,atFrame,trackId)) activateMonitor("program");
+                if (revision()!=dropRevision) refresh(tr("时间线已变化，请从媒体池重新拖入素材"));
+                else if (dropOnTimeline(batch->lastId,atFrame,trackId)) activateMonitor("program");
             } else refresh(QStringLiteral("已导入 %1 项到素材箱").arg(batch->count));
         } catch (const std::exception& e) {
             refresh(QString::fromUtf8(e.what()));

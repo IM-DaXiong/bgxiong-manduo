@@ -554,6 +554,7 @@ Rectangle {
     property int snapGuideFrame: -1
     property var pendingClipEdit: null
     property bool assetGesture: false
+    readonly property bool showingDrop: dragGhost.shown
     MdDialog {
         id: conflict
         objectName: "timelineConflict"
@@ -764,7 +765,12 @@ Rectangle {
     function xOf(frame) { return nameWidth + frame * pixelsPerFrame - scrollX }
     function panTo(x) { scrollX = Math.max(0, Math.min(maxScroll, x)) }
     property real stripScale: pixelsPerFrame
+    function takeOver() {
+        if (backend.agentWatching) backend.pauseAgentFollow(true)
+        if (presentation.presenting) presentation.skip()
+    }
     function zoomAt(next, x) {
+        takeOver()
         if (!saveZoom.running) stripScale = pixelsPerFrame
         const frame = Math.max(0, (x - nameWidth + scrollX) / pixelsPerFrame)
         pixelsPerFrame = Math.max(0.001, Math.min(8, next))
@@ -850,7 +856,8 @@ Rectangle {
         return false
     }
     function canSnapClip(track, clip, begin, end, edge) {
-        if (begin < 0 || begin >= end || overlaps(track, begin, end, clip)) return false
+        if (begin < 0 || begin >= end || track.locked ||
+            (edge !== "move" && overlaps(track, begin, end, clip))) return false
         const delta = begin - clip.timeline.begin
         if (edge === "in" && clip.sourceStart && clip.sourceStart.timeBase) {
             const tb = clip.sourceStart.timeBase
@@ -862,7 +869,8 @@ Rectangle {
             if (member.clipId === clip.clipId || !sameGroup(clip, member)) return false
             const linkedBegin = member.timeline.begin + delta
             const duration = edge === "move" ? member.timeline.end - member.timeline.begin : end - begin
-            return linkedBegin < 0 || overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip)
+            return linkedBegin < 0 || otherTrack.locked
+                || (edge !== "move" && overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip))
                 || (otherTrack === track && begin < linkedBegin + duration && end > linkedBegin)
         })
     }
@@ -937,26 +945,34 @@ Rectangle {
         snapGuideFrame = -1
         const length = Math.max(1, duration || 1)
         const paired=info && info.linked
-        const explicit=paired ? audioTracks.filter(track=>track.target) : []
         function partner(start) {
-            return (explicit.length?explicit:audioTracks).find(t=>!overlaps(t,start,start+length,null))
+            return paired ? backend.pairedDropTrack(row.modelData.trackId,start,length) : ""
         }
         function fits(start) {
-            return start>=0 && !overlaps(row.modelData,start,start+length,null) && (!paired || !!partner(start))
+            return start>=0 && (!paired || !!partner(start))
         }
         if (allowed) {
             if (!info || !info.noSnap) frame += snapOffset(duration > 0 ? [frame, frame + duration] : [frame], null,delta=>fits(frame+delta))
-            allowed = fits(frame)
         }
-        const audio=allowed && paired ? partner(frame) : null
-        const second=audio ? audioPane.trackItem(audio.trackId) : null
-        showGhost(row, frame, duration > 0 ? Math.max(4, duration * pixelsPerFrame) : 100, label, allowed)
+        const audio=allowed ? partner(frame) : ""
+        if (paired && !audio) allowed=false
+        showGhost(row, frame, duration > 0 ? Math.max(4, duration * pixelsPerFrame) : 100,
+                  !allowed && paired && row && !row.modelData.locked && row.modelData.kind==="video"
+                    ? (english ? "Check source audio track" : "请检查原声音轨") : label, allowed)
+        showPartner(audio,frame,length)
+        return allowed ? {frame:frame,trackId:row.modelData.trackId,partner:audio} : null
+    }
+    function showPartner(id,begin,length) {
+        const second=id ? audioPane.trackItem(id) : null
         audioGhost.shown=!!second
-        if (second) {
-            audioGhost.y=second.mapToItem(body,0,0).y
-            audioGhost.height=second.mediaHeight-2
-        }
-        return allowed ? {frame: frame, trackId: row.modelData.trackId,partner:audio?audio.trackId:""} : null
+        if (!second) return
+        const top=second.mapToItem(audioPane,0,0).y
+        if (top<0 || top+second.mediaHeight>audioPane.height)
+            audioPane.panTo(audioPane.contentY+top)
+        audioGhost.x=root.xOf(begin)
+        audioGhost.width=Math.max(4,length*pixelsPerFrame)
+        audioGhost.y=second.mapToItem(body,0,0).y
+        audioGhost.height=second.mediaHeight-2
     }
     function previewAssetDrag(scenePosition, alias, duration, info) {
         const point = body.mapFromItem(null, scenePosition.x, scenePosition.y)
@@ -1036,6 +1052,12 @@ Rectangle {
             trimDraft = allowed ? {clip:clip, shift:begin-clip.timeline.begin, duration:end-begin} : null
         }
         showGhost(row, begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed)
+        const partner=allowed && edge==="move" && track.kind==="video" && clip.linkGroupId
+            ? (links.get(clip.linkGroupId)||[]).find(entry=>entry.track.kind==="audio") : null
+        if (partner) {
+            const span=partner.clip.timeline
+            showPartner(partner.track.trackId,span.begin+begin-clip.timeline.begin,span.end-span.begin)
+        } else audioGhost.shown=false
         return {begin: begin, end: end, track: track, allowed: allowed}
     }
 
@@ -1717,6 +1739,7 @@ Rectangle {
             objectName: "timelineBody"
             function panGesture(y, dx, dy) {
                 if (root.Overlay.overlay.visible) return false
+                root.takeOver()
                 const pane = y < audioPane.mapToItem(body, 0, 0).y ? videoPane : audioPane
                 root.panTo(root.scrollX - dx)
                 pane.panTo(pane.contentY - dy)
@@ -1779,8 +1802,7 @@ Rectangle {
             MdDragGhost {
                 id: audioGhost
                 objectName: "pairedAudioDrop"
-                x: dragGhost.x
-                width: dragGhost.width
+                color: backend.displaySkin.clipAudio
                 label: dragGhost.label
                 z: 1
             }
@@ -1992,6 +2014,7 @@ Rectangle {
                 property Item pane
                 onActiveChanged: {
                     if (!active) return
+                    root.takeOver()
                     startX = root.scrollX
                     pane = centroid.pressPosition.y < audioPane.mapToItem(body, 0, 0).y ? videoPane : audioPane
                     startY = pane.contentY
@@ -2014,6 +2037,7 @@ Rectangle {
             WheelHandler {
                 acceptedModifiers: Qt.ShiftModifier
                 onWheel: function(event) {
+                    root.takeOver()
                     const row = root.rowAt(event.y)
                     if (row) {
                         const id = row.modelData.trackId
@@ -2028,7 +2052,7 @@ Rectangle {
                 objectName: "timelineDrop"
                 anchors.fill: parent
                 keys: ["text/uri-list"]
-                onEntered: function(drop) { root.previewAsset(drop.x, drop.y, "") }
+                onEntered: function(drop) { root.takeOver(); root.previewAsset(drop.x, drop.y, "") }
                 onPositionChanged: function(drop) { root.previewAsset(drop.x, drop.y, "") }
                 onExited: root.cancelAssetDrag()
                 onDropped: function(drop) {

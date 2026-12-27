@@ -2093,8 +2093,10 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         lane->y()!=lane->parentItem()->property("mediaHeight").toReal()) return 458;
     backend.selectClip("first");
     if (lane->isVisible()) return 459;
+    // The speed editor hides immediately, but Qt Quick lays the rows out
+    // at polish. A stale V1 center can still fall inside A1 on this frame.
+    if (!waitFor([&]{return filled();},1500)) return 491;
     std::cout<<"PASS V2 speed lane follows explicit icon only"<<std::endl;
-    QCoreApplication::processEvents();
     for (const auto* id : {"first", "audio-clip"}) {
         const auto name = QByteArray("timelineClip.") + id;
         for (int i=0; i<10; ++i) {
@@ -3472,7 +3474,7 @@ int main(int argc, char* argv[]) {
             auto gate=std::make_shared<QSemaphore>();
             backend.setImportTailGateForTest(gate);
             const auto dir=arguments.last();
-            if (!backend.importDirectory(dir)) return 461;
+            if (!backend.importDirectory(dir,true)) return 461;
             const bool first=waitUntil(backend,[&]{
                 return flow->property("phase").toString()=="pool" && flow->property("completed").toInt()==1;
             },9000);
@@ -3487,7 +3489,8 @@ int main(int argc, char* argv[]) {
             gate->release();
             const auto summary=backend.importSummary();
             if (summary["registered"].toInt()!=1 || summary["cancelled"].toInt()!=1 || backend.importing()) return 463;
-            if (!backend.importDirectory(dir) || !waitUntil(backend,[&]{return !backend.importing();}) ||
+            if (!backend.importDirectory(dir) || flow->property("presenting").toBool() ||
+                !waitUntil(backend,[&]{return !backend.importing();}) || flow->property("presenting").toBool() ||
                 count()!=2 || path==backend.projectPath()) return 464;
             if (!backend.openProject(path) || count()!=1 || !flow->property("phase").toString().isEmpty()) return 465;
             return 0;
@@ -3596,7 +3599,7 @@ int main(int argc, char* argv[]) {
                     QCoreApplication::sendEvent(win,&event);
                 }
             };
-            if (!backend.importDirectory(arguments.last()) ||
+            if (!backend.importDirectory(arguments.last(),true) ||
                 !waitUntil(backend,[&]{return flow->property("phase")=="pool" && visible("binAsset");})) return 430;
             if (backend.playing()) return 431;
             auto* status=visible("workspaceStatus");
@@ -3651,7 +3654,7 @@ int main(int argc, char* argv[]) {
                 return button && button->isVisible() && button->isEnabled() && QMetaObject::invokeMethod(button,"clicked");
             };
             auto phase = [flow]{return flow->property("phase").toString();};
-            if (!backend.importDirectory(arguments.last()) || phase()!="prepare") return 420;
+            if (!backend.importDirectory(arguments.last(),true) || phase()!="prepare") return 420;
             if (!waitUntil(backend,[&]{return phase()=="pool";}) || !click("skipMotion") || !phase().isEmpty()) return 421;
             const auto rows=QJsonDocument::fromJson(backend.binJson("current","",1).toUtf8()).array();
             if (rows.isEmpty()) return 422;
@@ -4190,20 +4193,25 @@ int main(int argc, char* argv[]) {
                     return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()[name].toArray()
                         .first().toObject()["clips"].toArray();
                 };
-                auto drop=[&](QString track,int frame,bool expectPair){
+                auto* flow=win->findChild<QQuickItem*>("workspaceFlow");
+                auto drop=[&](QString track,int frame,bool expectPair,QQuickItem* origin=nullptr){
+                    if (!origin) origin=source;
                     auto* row=lookup(root,"timelineTrack."+track);
                     if (!row) return false;
-                    auto from=source->mapToScene({source->width()*.45,source->height()*.5});
+                    auto from=origin->mapToScene({origin->width()*.45,origin->height()*.5});
                     auto to=row->mapToScene({timeline->property("nameWidth").toDouble()+frame*1.6,row->height()*.5});
                     pointer(QEvent::MouseButtonPress,from);
                     for(int i=1;i<=8;++i) pointer(QEvent::MouseMove,from+(to-from)*i/8.);
                     settle();
                     auto* shadow=lookup(root,"pairedAudioDrop");
                     bool paired=shadow && shadow->property("shown").toBool();
-                    if (expectPair && frame==264 && !win->grabWindow().save(QDir(layoutOut).filePath("pair.png"))) return false;
+                    if (paired && lookup(root,"binDragGhost")) return false;
+                    if (expectPair && !win->grabWindow().save(QDir(layoutOut).filePath(
+                        frame==264 ? "pair.png" : origin==source ? "source-preview.png" : "bin-preview.png"))) return false;
                     pointer(QEvent::MouseButtonRelease,to);
                     settle();
-                    return paired==expectPair;
+                    return paired==expectPair && flow && flow->property("phase").toString().isEmpty();
+
                 };
                 backend.activateMonitor("source");
                 backend.setSourcePlayhead(30);
@@ -4229,6 +4237,66 @@ int main(int argc, char* argv[]) {
                     return 377;
                 }
                 if (!backend.undo() || tracks("videoTracks").size()!=1 || tracks("audioTracks").size()!=1) return 378;
+                const auto original=tracks("videoTracks");
+                const auto sound=tracks("audioTracks");
+                auto checkMiddle=[&] {
+                    const auto v=tracks("videoTracks"), a=tracks("audioTracks");
+                    if (v.size()!=3 || a.size()!=3) return false;
+                    const int ends[]={0,72,120,240};
+                    QSet<QString> groups;
+                    for (int i=0;i<3;++i) {
+                        const auto picture=v[i].toObject(), audio=a[i].toObject();
+                        const auto span=picture["timeline"].toObject();
+                        const auto group=picture["linkGroupId"].toString();
+                        if (span["begin"].toInt()!=ends[i] || span["end"].toInt()!=ends[i+1] ||
+                            picture["timeline"]!=audio["timeline"] || group.isEmpty() || groups.contains(group) ||
+                            group!=audio["linkGroupId"].toString() || picture["sourceStart"]!=audio["sourceStart"] ||
+                            picture["sourceEnd"]!=audio["sourceEnd"]) return false;
+                        groups.insert(group);
+                    }
+                    return v[2].toObject()["sourceStart"].toObject()["pts"].toInt()==120;
+                };
+                if (!drop("V1",72,true) || !checkMiddle() ||
+                    tracks("videoTracks")[1].toObject()["sourceStart"].toObject()["pts"].toInt()!=30 ||
+                    !capture("source-middle.png") || !backend.undo() ||
+                    tracks("videoTracks")!=original || tracks("audioTracks")!=sound) return 481;
+                if (arguments.contains("--verify-bin-overwrite")) {
+                    const auto shortFile=arguments.at(arguments.indexOf("--verify-bin-overwrite")+1);
+                    if (!backend.importFiles({shortFile})) return 482;
+                    const auto id=backend.selectedAssetId();
+                    settle();
+                    QVector<QQuickItem*> tiles;
+                    collectNamed(root,"binAsset",tiles);
+                    QQuickItem* tile=nullptr;
+                    for (auto* item:tiles)
+                        if (item->isVisible() && item->width()>0 && item->property("assetId")==id) tile=item;
+                    if (!tile || !drop("V1",72,true,tile) || !checkMiddle() ||
+                        tracks("videoTracks")[1].toObject()["assetVersionId"].toString()!=id ||
+                        !capture("bin-middle.png")) return 483;
+                    const auto output=QDir(layoutOut).filePath("overwritten.mp4");
+                    if (!backend.exportMediaFile(output) || !waitUntil(backend,[&]{return !backend.exporting();},60000)
+                        || !QFileInfo::exists(output)) return 486;
+                    const auto middle=tracks("videoTracks")[1].toObject()["clipId"].toString();
+                    auto* item=lookup(root,"timelineClip."+middle);
+                    if (!item || !drag(item,24,24+96*1.6) ||
+                        tracks("videoTracks").size()!=4 || tracks("audioTracks").size()!=4 ||
+                        !backend.undo() || !checkMiddle() || !backend.undo() ||
+                        tracks("videoTracks")!=original || tracks("audioTracks")!=sound) return 484;
+                    if (!backend.redo() || !checkMiddle() || !backend.undo()) return 485;
+                    if (!backend.setTrackLocked("A1",true)) return 487;
+                    const auto locked=backend.revision();
+                    if (backend.dropOnTimeline(id,72,"V1") || backend.revision()!=locked ||
+                        !backend.setTrackLocked("A1",false)) return 488;
+                    if (!backend.dropOnTimeline(id,72,"V1") || !backend.dropOnTimeline(id,96,"V1") ||
+                        tracks("videoTracks").size()!=4 || tracks("audioTracks").size()!=4 ||
+                        tracks("videoTracks")[3].toObject()["timeline"].toObject()["begin"].toInt()!=144 ||
+                        !backend.undo() || !checkMiddle() || !backend.undo()) return 489;
+                    if (!backend.queueImport(QVariantList{QUrl::fromLocalFile(shortFile)},72,"V1") ||
+                        flow->property("presenting").toBool() ||
+                        !waitUntil(backend,[&]{return !backend.importing();},10000) ||
+                        flow->property("presenting").toBool() || !checkMiddle() || !backend.undo()) return 490;
+                    std::cout<<"PASS source, bin, file and linked move overwrites, locked audio, cross-cut, undo and redo"<<std::endl;
+                }
                 const auto path=arguments.at(arguments.indexOf("--self-test-source-drop")+1);
                 if (!backend.importFiles({path})) return 379;
                 backend.activateMonitor("source");
@@ -4246,7 +4314,7 @@ int main(int argc, char* argv[]) {
                 range=audio["timeline"].toObject();
                 if (range["begin"].toInt()!=264 || range["end"].toInt()!=288 ||
                     audio["sourceEnd"].toObject()["pts"].toInt()!=48000 || tracks("videoTracks").size()!=1) return 385;
-                // Track insertion precedes the workspace animation releasing the new clip for interaction.
+                // Manual drops must be interactive without waiting for a flight.
                 const auto waveId = "timelineClip."+audio["clipId"].toString();
                 if (!waitUntil(backend,[&] {
                     auto* wave=lookup(root,waveId);

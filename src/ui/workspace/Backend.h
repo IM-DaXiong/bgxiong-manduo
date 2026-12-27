@@ -247,14 +247,16 @@ public:
     Q_INVOKABLE bool applyRangeEdit();
     Q_INVOKABLE void cancelRangeEdit() {rangeOps_.clear();}
     Q_INVOKABLE bool insertFromMarks();
-    Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {});
+    Q_INVOKABLE QString pairedDropTrack(const QString& videoTrack, int begin, int length) const;
+    Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {},
+                                   const QString& paired = {});
     Q_INVOKABLE bool overwriteFromMarks();
     bool importing() const { return bool(importCancel_); }
     Q_INVOKABLE void cancelImport();
     Q_INVOKABLE bool queueImport(const QVariant& urls, int atFrame=-1, const QString& trackId={});
     Q_INVOKABLE bool importPrompt();
     Q_INVOKABLE bool importDirectoryPrompt();
-    Q_INVOKABLE bool importDirectory(const QString& directory);
+    Q_INVOKABLE bool importDirectory(const QString& directory, bool byAgent=false);
     QJsonObject importSummary() const;
     void prepareImportThumbs(const QStringList& ids);
     Q_INVOKABLE QVariantList projectLibrary() const;
@@ -437,7 +439,7 @@ signals:
     void importingChanged();
     void preparingTrailerChanged();
     void agentPreparing(bool active);
-    void importFlowStarted(QString stage);
+    void importFlowStarted(QString stage, bool byAgent=false);
     void importRegistered(QVariantMap item);
     void importSkipped(int index,QString reason);
     void importRowsFinished(bool cancelled);
@@ -456,7 +458,7 @@ signals:
     void agentRunChanged();
     void agentPresentationChanged();
     void agentRecordsChanged();
-    void agentAnalysisProgress(QString stage,int done,int total);
+    void agentAnalysisProgress(QString stage,int done,int total,bool byAgent=false);
     void shotAnalysisFinished(QString result);
     void agentFollowLiveChanged();
     void speedDraftChanged(const QString& clipId, const QString& draftJson);
@@ -510,6 +512,9 @@ private:
     void nextThumb();
     bool writeAssetThumb(const manduo::project::AssetVersionRecord& rec);
     void applyShuttleTimer();
+    bool placeDrop(const manduo::Sequence& seq, const QString& track, const QString& paired,
+                   const std::string& asset, manduo::HalfOpenRange range, manduo::SourceTime start,
+                   manduo::SourceTime end, bool audio, bool linked);
     bool commitOps(std::vector<manduo::Command> ops, const QString& label,
                    const manduo::Sequence* finishingTimelineGesture = nullptr);
     const manduo::Clip* resolveTargetClip(const manduo::Sequence& seq, manduo::Track** trackOut = nullptr,

@@ -95,6 +95,12 @@ QImage makeBackdrop(QSize size, QColor matte, QColor warm, QColor cool) {
                           blend(matte.blue(),warm.blue(),cool.blue()));
         }
     }
+    QRandomGenerator sky(727);
+    for (int i=0;i<size.width()*size.height()/560;++i) {
+        const int x=sky.bounded(size.width()), y=sky.bounded(size.height());
+        const int light=sky.bounded(15,52);
+        image.setPixel(x,y,qRgb(light,light+6,light+18));
+    }
     return image;
 }
 } // namespace
@@ -110,7 +116,7 @@ QVariantMap MotionFlow::configure(int count, const QColor &accent) {
     anchors_.clear();
     accent_ = accent;
     angle_ = 0;
-    rotatePlanes();
+    orientGalaxy();
     setAssetCount(count);
     return settings_;
 }
@@ -121,50 +127,51 @@ void MotionFlow::setAssetCount(int count) {
                                   settings_.value("minParticles").toDouble(),
                                   settings_.value("maxParticles").toDouble());
     auto random = [] { return QRandomGenerator::global()->generateDouble(); };
+    auto bell = [&] { return random()+random()+random()-1.5; };
     particles_.resize(std::min(particles_.size(), static_cast<size_t>(amount)));
     while (particles_.size() < static_cast<size_t>(amount)) {
-        const auto selector=random();
-        const int ring=selector<.64 ? 0 : selector<.86 ? 1 : 2;
-        const auto thickness=random()<.14 ? .145 : .043;
-        auto scatter=[&] { return (random()+random()+random()-1.5)*thickness; };
-        particles_.push_back({random()*tau, .83+random()*.34+ring*.13,
-            std::clamp(scatter(),-.18,.08), .43+random()*1.06, ring, scatter()});
+        // A spheroidal bulge, an extended halo and three loosely wound arms.
+        // Scatter is in world space and stays attached as the viewpoint tilts.
+        const auto population=random();
+        const auto light=random();
+        const auto size=.38+1.12*light*light*light;
+        if (population<.44) {
+            const bool core=population<.16;
+            const auto r=core ? .34*std::pow(random(),.76) : .99*std::cbrt(random());
+            const auto z=2*random()-1;
+            particles_.push_back({random()*tau,.09+.27*random(),r*std::sqrt(1-z*z),
+                size*(core ? 1. : .84),z*r,core ? 0 : int(random()*4)});
+        } else {
+            const auto r=.055+.91*std::pow(random(),.86);
+            const auto arm=std::floor(random()*3);
+            const auto phase=arm*tau/3.-5.7*std::log1p(2.7*r)+bell()*(.32+.07/r);
+            const auto tint=r<.33 ? 0 : random()<.24 ? 1 : arm==1 ? 3 : 2;
+            particles_.push_back({phase,.32,r,size,bell()*(.17-.095*r),tint});
+        }
     }
     update();
 }
 
 void MotionFlow::advance(qreal milliseconds) {
     angle_ += milliseconds * settings_.value("rotationRadiansPerSecond").toDouble() / 1000;
-    rotatePlanes();
+    orientGalaxy();
     update();
 }
 
-// Precession changes the normal of each orbit. Rotate its orthonormal
-// basis once per frame, not once per particle or stroke subdivision.
-void MotionFlow::rotatePlanes() {
-    const auto turn=QQuaternion::fromAxisAndAngle(0,1,0,29*std::sin(angle_*.39)) *
-                    QQuaternion::fromAxisAndAngle(1,0,0,13*std::sin(angle_*.57));
-    const auto orbit=[&](int ring,qreal roll,qreal tilt,qreal radius) {
-        const auto q=turn * QQuaternion::fromAxisAndAngle(0,0,1,roll)
-                          * QQuaternion::fromAxisAndAngle(1,0,0,tilt);
-        planes_[ring]={q.rotatedVector({1,0,0}),q.rotatedVector({0,1,0}),
-                       q.rotatedVector({0,0,1}),radius};
-    };
-    orbit(0,-19+13*std::sin(angle_*.28),59,.95);
-    orbit(1, 29+16*std::sin(angle_*.44),-57,.84);
-    orbit(2, 78-24*std::sin(angle_*.33),68,.67);
+void MotionFlow::orientGalaxy() {
+    const auto q=QQuaternion::fromAxisAndAngle(0,0,1,-24+14*std::sin(angle_*.19)) *
+                 QQuaternion::fromAxisAndAngle(1,0,0,32+12*std::sin(angle_*.27));
+    axisX_=q.rotatedVector({1,0,0});
+    axisY_=q.rotatedVector({0,1,0});
+    axisZ_=q.rotatedVector({0,0,1});
 }
 
-MotionFlow::Projection MotionFlow::project(const Particle &particle,qreal offset) const {
-    const auto& plane=planes_[particle.ring];
-    const qreal a=particle.phase+angle_*particle.speed+offset;
-    const auto xyz=(plane.u*std::cos(a)+plane.v*std::sin(a))*(plane.radius+particle.spread)
-                   +plane.normal*particle.elevation;
-    constexpr qreal camera=2.95;
+MotionFlow::Projection MotionFlow::project(const Particle &particle) const {
+    const auto a=particle.phase+angle_*particle.speed;
+    const auto xyz=(axisX_*std::cos(a)+axisY_*std::sin(a))*particle.distance+axisZ_*particle.elevation;
+    constexpr qreal camera=3.4;
     const qreal scale=camera/(camera-xyz.z());
-    // World radius <= 1.054 gives a projected bound < 1.13, including
-    // particles off the orbital plane. Leave room for the illuminated rim.
-    const qreal radius=.423*std::min(width(),height());
+    const qreal radius=.446*std::min(width(),height());
     return {QPointF(xyz.x(),xyz.y())*(radius*scale),xyz.z(),scale};
 }
 
@@ -217,64 +224,33 @@ void MotionFlow::paint(QPainter *p) {
     p->translate(width() / 2, height() / 2);
     p->setPen(Qt::NoPen);
 
-    // Depth-sort the luminous heads together with small segments of their
-    // wakes. At a crossing only the nearer segment covers the distant orbit.
-    struct Fragment {
-        QPointF a,b;
-        qreal depth,radius,alpha;
-        enum Kind { Dust, Ember, Streak, Comet, Trail } kind;
-        int tint;
-    };
-    std::vector<Fragment> draw;
-    draw.reserve(particles_.size()+260);
-    const auto unit=std::min(1.65,std::min(width(),height())/330.);
-    const auto brightness=[](qreal depth) { return std::clamp(.66+.35*depth,.25,1.); };
-    int i=0;
+    // Starlight is additive. This keeps the near and far dust visible
+    // together and avoids sorting thousands of fragments per frame.
+    p->setCompositionMode(QPainter::CompositionMode_Plus);
+    const auto unit=std::min(1.65,std::min(width(),height())/350.);
+    const QColor palette[]{QColor(255,183,103),QColor(245,246,255),
+                           QColor(settings_.value("videoColor").toString()),
+                           QColor(settings_.value("captionColor").toString())};
+    glow(*p,{},unit*96,withAlpha(accent_,.22));
+    glow(*p,{},unit*42,withAlpha(palette[0],.42));
+    glow(*p,{},unit*18,withAlpha(palette[1],.64));
     for (const auto &star:particles_) {
         const auto v=project(star);
-        const auto size=star.radius*unit*v.scale*(star.ring ? .85 : 1.);
-        const auto alpha=brightness(v.depth)*(.79+.21*std::sin(angle_*3+star.phase*6));
-        const auto kind=i%23==0 ? Fragment::Ember : i%7==0 ? Fragment::Streak : Fragment::Dust;
-        const auto tail=kind==Fragment::Streak ? project(star,-.012-star.radius*.02).point : v.point;
-        draw.push_back({v.point,tail,v.depth,size,alpha,kind,i%4==0 ? 2 : i%3==0 ? 1 : 0});
-        ++i;
-    }
-    for (int j=0; j<6; ++j) {
-        const int ring=j<3 ? 0 : j<5 ? 1 : 2;
-        const Particle spark{j*tau/(3-ring)+.21*ring,1.12+ring*.17,.012*(j%3-1),2,ring,0};
-        auto head=project(spark);
-        draw.push_back({head.point,{},head.depth,2.1*unit*head.scale,brightness(head.depth),Fragment::Comet,2});
-        constexpr int pieces=42;
-        for (int k=1; k<=pieces; ++k) {
-            const auto tail=project(spark,-1.82*k/pieces);
-            const auto t=1.-qreal(k-1)/pieces;
-            const auto depth=(head.depth+tail.depth)*.5;
-            draw.push_back({head.point,tail.point,depth,unit*head.scale*(.32+.92*t),
-                            brightness(depth)*t*t,Fragment::Trail,1});
-            head=tail;
-        }
-    }
-    std::sort(draw.begin(),draw.end(),[](const auto& a,const auto& b){return a.depth<b.depth;});
-    const QColor palette[]{accent_,accent_.lighter(135),accent_.lighter(175)};
-    for (const auto& f:draw) {
-        const auto ink=withAlpha(palette[f.tint],f.alpha);
-        if (f.kind==Fragment::Trail || f.kind==Fragment::Streak) {
-            if (f.kind==Fragment::Trail) {
-                p->setPen(QPen(withAlpha(accent_,f.alpha*.14),f.radius*4,Qt::SolidLine,Qt::FlatCap));
-                p->drawLine(f.a,f.b);
+        const auto radius=star.radius*unit*v.scale;
+        const auto pulse=.87+.13*std::sin(angle_*1.7+star.phase*8);
+        const auto alpha=std::clamp((.74+.34*v.depth)*pulse,.25,1.);
+        const auto& tint=palette[star.tint];
+        if (star.radius>1.28) {
+            glow(*p,v.point,radius*6.,withAlpha(tint,alpha*.38));
+            if (star.radius>1.46) {
+                p->setPen(QPen(withAlpha(tint,alpha*.54),unit*.6));
+                const QPointF x(radius*2.9,0),y(0,radius*2.9);
+                p->drawLine(v.point-x,v.point+x);
+                p->drawLine(v.point-y,v.point+y);
+                p->setPen(Qt::NoPen);
             }
-            p->setPen(QPen(ink,f.radius,Qt::SolidLine,Qt::FlatCap));
-            p->drawLine(f.a,f.b);
-            p->setPen(Qt::NoPen);
-            continue;
         }
-        if (f.kind==Fragment::Comet || f.kind==Fragment::Ember) {
-            const auto margin=std::min(width()*.5-std::abs(f.a.x()),height()*.5-std::abs(f.a.y()));
-            const auto halo=std::min(margin,f.radius*(f.kind==Fragment::Comet ? 11. : 6.));
-            glow(*p,f.a,halo,withAlpha(accent_,f.alpha*.52));
-            if (f.kind==Fragment::Comet) glow(*p,f.a,halo*.34,withAlpha(palette[1],f.alpha));
-        }
-        p->setBrush(ink);
-        p->drawEllipse(f.a,f.radius,f.radius);
+        p->setBrush(withAlpha(star.radius>1.28 ? palette[1] : tint,alpha));
+        p->drawEllipse(v.point,radius,radius);
     }
 }

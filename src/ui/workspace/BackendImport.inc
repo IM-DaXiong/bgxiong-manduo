@@ -23,7 +23,7 @@ bool Backend::importDirectoryPrompt() {
     return !path.isEmpty() && importDirectory(path);
 }
 
-bool Backend::importDirectory(const QString& directory) {
+bool Backend::importDirectory(const QString& directory,bool byAgent) {
     QString reason;
     if (switchBlockedByBusy(&reason) || pendingSwitch_.purpose!=SwitchPurpose::None || canvasDirty()) {
         refresh(reason.isEmpty()?QStringLiteral("请先保存当前画布剪辑，再导入目录"):reason);
@@ -41,7 +41,7 @@ bool Backend::importDirectory(const QString& directory) {
     importIssues_.clear();
     pendingDirectory_=true;
     emit importingChanged();
-    emit importFlowStarted(QStringLiteral("正在扫描目录"));
+    emit importFlowStarted(QStringLiteral("正在扫描目录"),byAgent);
     refresh(QStringLiteral("正在扫描素材目录"));
     auto* scan=new QFutureWatcher<QStringList>(this);
     connect(scan,&QFutureWatcher<QStringList>::finished,this,[this,scan,root,cancel]{
@@ -57,10 +57,10 @@ bool Backend::importDirectory(const QString& directory) {
         emit importThumbsPrepared({});
         emit directoryImportFinished(false,statusText());
     });
-    connect(scan,&QFutureWatcher<QStringList>::progressValueChanged,this,[this,cancel](int found){
+    connect(scan,&QFutureWatcher<QStringList>::progressValueChanged,this,[this,cancel,byAgent](int found){
         if (cancel!=importCancel_ || found<=discovered_) return;
         discovered_=found;
-        emit importFlowStarted(tr("正在扫描目录 · 已发现 %1 项").arg(found));
+        emit importFlowStarted(tr("正在扫描目录 · 已发现 %1 项").arg(found),byAgent);
     });
     scan->setFuture(QtConcurrent::run([root,cancel](QPromise<QStringList>& promise){
         promise.setProgressRange(0,std::numeric_limits<int>::max());

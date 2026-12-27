@@ -196,6 +196,8 @@ Rectangle {
         onPressed: function(mouse) {
             pressPoint = area.mapToItem(ghost.parent, mouse.x, mouse.y)
             info={projectId:backend.projectId,revision:backend.revision,audio:tile.modelData.mediaKind==="audio",
+                  linked:tile.modelData.mediaKind!=="audio" && tile.modelData.hasAudio!==false
+                         && tile.modelData.mediaKind!=="image",
                   duration:tile.modelData.durationFrames||0}
             ghost.assetId = tile.assetId
             ghost.label = tile.modelData.displayName || tile.modelData.alias || ""
@@ -230,6 +232,7 @@ Rectangle {
     MdDragGhost {
         id: ghost
         objectName: "binDragGhost"
+        visible: shown && !root.presentation.timeline.showingDrop
         parent: root.Window.window ? root.Window.window.contentItem : root
         property string assetId
         width: 120

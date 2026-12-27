@@ -1,6 +1,6 @@
 {
-  "minParticles": 420,
-  "maxParticles": 1080,
+  "minParticles": 3200,
+  "maxParticles": 4096,
   "particlesPerAsset": 48,
   "rotationRadiansPerSecond": 1.26,
   "cardWidthRatio": 0.225,

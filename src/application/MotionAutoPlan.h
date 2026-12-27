@@ -37,12 +37,16 @@ inline Json checkedCards(const Json& plan, const Json& request, const Json& medi
     const auto& cards=plan.at("cards");
     if (!cards.is_object() || cards.empty()) throw std::runtime_error("motion_empty_plan");
     const bool visual=request.value("visionEnabled",false);
+    const bool defaultVision=visual && !request.contains("director") && !request.contains("templateSequence");
     std::map<std::string,std::string> digests;
     for (const auto& m:media)
         if (m.value("sourceKind","")=="manduoLibrary" && m.value("readability","")=="ready" &&
             m.value("mediaKind","")=="video")
             digests.emplace(m.at("assetId").get<std::string>(),m.at("contentDigest").get<std::string>());
     std::map<int64_t,std::string> order;
+    // The same source can be registered with several asset IDs. For natural
+    // language selection retain its half-open intervals across all cards.
+    std::multimap<std::string,std::pair<int64_t,int64_t>> segments;
     Json expected=Json::object();
     for (const auto& [id,card]:cards.items()) {
         const auto name=card.at("templateId").get<std::string>();
@@ -51,7 +55,7 @@ inline Json checkedCards(const Json& plan, const Json& request, const Json& medi
             throw std::runtime_error("motion_template_sequence_changed");
         std::set<std::string> slots;
         std::set<std::string> shots;
-        std::multimap<std::string,std::pair<int64_t,int64_t>> segments;
+        if (!defaultVision) segments.clear();
         if (card.contains("bindings") && !card.at("bindings").is_array())
             throw std::runtime_error("motion_invalid_binding");
         for (const auto& b:card.value("bindings",Json::array())) {
@@ -63,13 +67,15 @@ inline Json checkedCards(const Json& plan, const Json& request, const Json& medi
                 const auto shot=b.value("shotId","");
                 const auto begin=b.at("sourceIn").get<int64_t>();
                 const auto end=b.at("sourceOut").get<int64_t>();
-                if (b.value("evidenceKind","")!="visualShot" || shot.empty() || !shots.insert(shot).second ||
+                if (b.value("evidenceKind","")!="visualShot" || shot.empty() ||
                     begin<0 || begin>=end) throw std::runtime_error("motion_visual_evidence_missing");
+                if (!shots.insert(shot).second)
+                    throw std::runtime_error(defaultVision ? "motion_duplicate_shot" : "motion_visual_evidence_missing");
                 const auto& digest=digests.at(key);
                 const auto [first,last]=segments.equal_range(digest);
                 for (auto it=first;it!=last;++it)
                     if (it->second.first<end && begin<it->second.second)
-                        throw std::runtime_error("motion_invalid_binding");
+                        throw std::runtime_error(defaultVision ? "motion_duplicate_shot" : "motion_invalid_binding");
                 segments.emplace(digest,std::make_pair(begin,end));
             }
         }

@@ -29,27 +29,34 @@ Item {
             backend.motionFinished(panel.token, JSON.stringify(result))
             wait(15)
         }
-        function openProject() {
+        function openProject(capabilities) {
             panel.open()
             tryCompare(panel, "opened", true)
             finish({ok:true, actions:["motion.project.open","motion.packaging.plan.create",
                         "motion.packaging.preview","motion.packaging.preflight","motion.storage.reconcile","motion.packaging.capabilities"],
                     automaticAvailable:true, timelineVideoAssetIds:["video"], hostConnected:true,
                     projectId:"mp", sequenceId:"seq", expectedRevision:7})
+            compare(backend.last.action,"motion.packaging.capabilities")
+            const loading=backend.calls
+            panel.applyAutomatically()
+            compare(backend.calls,loading)
+            finish({ok:true,data:capabilities || {}})
             finish({ok:true,data:{references:[]}})
             finish({ok:true,data:{status:"notFound"}})
             const go=findChild(panel,"motionAutoPlace")
-            verify(go && go.visible && go.enabled)
+            verify(go && go.visible)
             verify(go.x+go.width<=panel.availableWidth+1)
             return go
         }
         function test_auto() {
             const go=openProject()
+            verify(go.enabled)
             findChild(panel,"motionAutoBrief").text="采访"
             mouseClick(go)
             compare(backend.last.action,"local.autoPlan")
             compare(backend.last.params.assetIds[0],"video")
             compare(backend.last.params.userBrief,"采访")
+            verify(!("visionEnabled" in backend.last.params))
             verify(!go.enabled)
             const n=backend.calls
             panel.applyAutomatically()
@@ -127,22 +134,58 @@ Item {
             wait(1900)
             compare(backend.calls,finalCount)
         }
+        function test_default_vision() {
+            const go=openProject({defaultVision:true,defaultModelLabel:"Vision QA"})
+            const label=findChild(panel,"motionChooseDirector")
+            const warning=findChild(panel,"motionSampleNotice")
+            verify(go.enabled && warning.visible && warning.text.includes("发送视频采样画面"))
+            verify(label.text.includes("默认模型") && label.text.includes("Vision QA") && label.text.includes("识别画面"))
+            findChild(panel,"motionAutoBrief").text="采访对比"
+            for (const item of [["MOTION_REVIEW_MODEL_REQUIRED","请选择模型"], ["MOTION_DUPLICATE_SHOT","片段重复"],
+                                ["motion_duplicate_shot","片段重复"], ["MOTION_DUPLICATE_KEYWORD","关键词重复"]]) {
+                mouseClick(go)
+                compare(backend.last.action,"local.autoPlan")
+                compare(backend.last.params.visionEnabled,true)
+                verify(!("director" in backend.last.params) && !("templateSequence" in backend.last.params))
+                compare(backend.last.params.userBrief,"采访对比")
+                finish({ok:false,code:item[0]})
+                verify(panel.status.includes(item[1]))
+            }
+            panel.close()
+            tryCompare(panel,"opened",false)
+        }
+        function test_missing_default() {
+            const go=openProject({defaultVision:false,defaultModelLabel:""})
+            verify(!go.enabled)
+            verify(findChild(panel,"motionChooseDirector").text.includes("不可用"))
+            verify(!findChild(panel,"motionSampleNotice").visible)
+            panel.chosenDirector={bindingId:"manual",modelId:"id",supportsVision:true}
+            verify(go.enabled)
+            mouseClick(go)
+            compare(backend.last.params.director.modelId,"id")
+            verify(!("visionEnabled" in backend.last.params))
+            finish({ok:true,data:{status:"zeroCandidates"}})
+            panel.close()
+            tryCompare(panel,"opened",false)
+        }
         function test_ordered_selection() {
-            const go=openProject()
+            const go=openProject({templateSequence:true,defaultVision:true,defaultModelLabel:"Vision QA",
+                templates:[{templateId:"first",displayName:"One",sequenceEligible:true,spec:{slots:[]}},
+                           {templateId:"shot",displayName:"Two",sequenceEligible:true,spec:{slots:["video"]}},
+                           {templateId:"other",displayName:"Other",sequenceEligible:false,spec:{slots:[]}}],
+                directors:[{bindingId:"engine",modelId:"vision",displayName:"Local",supportsVision:true}]})
             const t=findChild(panel,"motionChooseTemplate")
             const d=findChild(panel,"motionChooseDirector")
             verify(t.enabled && d.enabled)
             mouseClick(t)
-            compare(backend.last.action,"motion.packaging.capabilities")
-            finish({ok:true,data:{templateSequence:true,
-                templates:[{templateId:"first",displayName:"One",sequenceEligible:true,spec:{slots:[]}},
-                           {templateId:"shot",displayName:"Two",sequenceEligible:true,spec:{slots:["video"]}},
-                           {templateId:"other",displayName:"Other",sequenceEligible:false,spec:{slots:[]}}],
-                directors:[{bindingId:"engine",modelId:"vision",displayName:"Local",supportsVision:true}]}})
             function pick(id) {
                 const item=findChild(panel,id)
                 verify(!!item,id)
                 tryCompare(item,"visible",true)
+                // Items now exist before opening, so visibility alone does
+                // not prove that the popup is ready for pointer input.
+                tryCompare(item.menu,"opened",true)
+                waitForRendering(item,1000)
                 // Wait for the dynamically inserted row to move below the default entry.
                 if (id.startsWith("motionDirector-")) tryVerify(() => item.y>0)
                 verify(item.enabled)
@@ -151,6 +194,8 @@ Item {
             }
             verify(!findChild(panel,"motionTemplate-other"))
             pick("motionTemplate-first")
+            compare(panel.orderedTemplates.length,1)
+            verify(!findChild(panel,"motionSampleNotice").visible)
             mouseClick(t)
             pick("motionTemplate-shot")
             verify(!go.enabled)

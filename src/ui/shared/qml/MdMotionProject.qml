@@ -39,7 +39,11 @@ MdDialog {
     property var chosenDirector: null
     property string pendingMenu: ""
     readonly property bool wantsShots: orderedTemplates.some(t => (t.spec?.slots || []).length > 0)
-    readonly property bool canGenerate: !wantsShots || !!chosenDirector?.supportsVision
+    readonly property bool useDefault: !chosenDirector && !orderedTemplates.length
+    readonly property string defaultName: (packaging?.defaultModelLabel || "").trim()
+    readonly property bool defaultMissing: useDefault && packaging?.defaultVision === false && !defaultName
+    readonly property bool sendSamples: useDefault && packaging?.defaultVision === true && !!defaultName
+    readonly property bool canGenerate: !!packaging && !defaultMissing && (!wantsShots || !!chosenDirector?.supportsVision)
     function choose(menu) {
         pendingMenu = menu
         if (!packaging) run("motion.packaging.capabilities")
@@ -60,6 +64,9 @@ MdDialog {
     }
     function directorLabel() {
         if (chosenDirector) return chosenDirector.displayName || chosenDirector.modelId
+        if (defaultMissing) return label("默认模型不可用，请选择模型", "Default unavailable. Choose a model")
+        if (sendSamples) return label("默认模型 · 识别画面 · ", "Default · Vision · ") + defaultName
+        if (useDefault && defaultName) return label("默认模型 · ", "Default · ") + defaultName
         return wantsShots ? label("选择视觉模型", "Choose vision model") : label("默认模型", "Default model")
     }
     readonly property var automaticVideos: chosenVideos !== null ? chosenVideos : (caps.timelineVideoAssetIds || [])
@@ -74,7 +81,7 @@ MdDialog {
             params.director = {bindingId:chosenDirector.bindingId, modelId:chosenDirector.modelId}
             if (typeof chosenDirector.thinking === "boolean") params.director.thinking = chosenDirector.thinking
         }
-        if (wantsShots) params.visionEnabled = true
+        if (wantsShots || sendSamples) params.visionEnabled = true
         run("local.autoPlan", params)
     }
     function resetPreview() {
@@ -213,6 +220,14 @@ MdDialog {
             const action = panel.busy
             panel.busy = ""
             const r = JSON.parse(response)
+            if (action === "motion.packaging.capabilities" && panel.pendingMenu === "initial") {
+                panel.pendingMenu = ""
+                // Only a successful reply can enable submission. Older hosts
+                // return capabilities without the two default model fields.
+                if (r.ok) panel.packaging = r.data
+                panel.run("local.references")
+                return
+            }
             if (panel.checkingAfterAdd) {
                 panel.checkingAfterAdd = false
                 panel.notice = r.ok && !r.pending ? ["已添加到时间线", "Added to timeline"] :
@@ -221,7 +236,12 @@ MdDialog {
             }
             if (!r.ok) {
                 panel.autoApplying = false
-                panel.notice = r.code === "motion_sequence_unsupported" ? ["请更新比格熊以使用模板顺序", "Update BGXiong to use the template order."] :
+                const reasons = [r.code, r.error?.code, r.error?.message, r.error, r.message].filter(x => typeof x === "string")
+                const has = code => reasons.some(x => x.toUpperCase().includes(code))
+                panel.notice = has("MOTION_REVIEW_MODEL_REQUIRED") ? ["请选择模型，或在比格熊设置默认文本模型后刷新", "Choose a model or set the default text model in BGXiong and refresh."] :
+                               has("MOTION_DUPLICATE_SHOT") ? ["选中的片段重复，请更换视频或减少用片要求", "Clips overlap. Choose different videos or request fewer clips."] :
+                               has("MOTION_DUPLICATE_KEYWORD") ? ["关键词重复，请指定不同的关键词或减少关键词卡", "Use distinct keywords or request fewer keyword cards."] :
+                               r.code === "motion_sequence_unsupported" ? ["请更新比格熊以使用模板顺序", "Update BGXiong to use the template order."] :
                                r.code === "motion_invalid_template_sequence" ? ["请刷新并重新选择已安装模板", "Refresh and choose installed templates again."] :
                                r.code === "motion_template_sequence_changed" ? ["图卡与所选模板不符，未添加", "Cards do not match your selection. Nothing added."] :
                                r.code === "motion_invalid_binding" || r.code === "motion_visual_evidence_missing" ? ["分镜依据不完整，未添加", "Shot evidence incomplete. Nothing added."] :
@@ -238,7 +258,10 @@ MdDialog {
             }
             if (action === "capabilities") {
                 panel.caps = r
-                panel.run("local.references")
+                if (r.automaticAvailable && panel.can("motion.packaging.capabilities")) {
+                    panel.pendingMenu = "initial"
+                    panel.run("motion.packaging.capabilities")
+                } else panel.run("local.references")
             } else if (action === "local.references") {
                 const state = !panel.caps.hostConnected ? ["离线", "Offline"]
                             : panel.caps.readOnly ? ["只读", "Read-only"] : ["已连接", "Connected"]
@@ -422,6 +445,7 @@ MdDialog {
                 Layout.fillWidth:true
                 Layout.minimumWidth:80
                 text:panel.directorLabel()
+                tooltipText:text
                 primary:!panel.canGenerate
                 enabled:panel.can("motion.packaging.capabilities")
                 onClicked:panel.choose("director")
@@ -465,6 +489,16 @@ MdDialog {
                 enabled:!panel.busy && !panel.autoApplying
                 onClicked:panel.orderedTemplates=panel.orderedTemplates.slice(0,-1)
             }
+        }
+        Text {
+            objectName:"motionSampleNotice"
+            Layout.fillWidth:true
+            visible:panel.caps.automaticAvailable === true && !panel.sharedDraft && panel.sendSamples
+            text:panel.label("一键包装将向默认模型发送视频采样画面，用于选片。", "Auto-placement sends sampled video frames to the default model for clip selection.")
+            textFormat:Text.PlainText
+            wrapMode:Text.Wrap
+            color:backend.displaySkin.text
+            font.pixelSize:14
         }
         RowLayout {
             visible:panel.caps.automaticAvailable === true && !panel.sharedDraft

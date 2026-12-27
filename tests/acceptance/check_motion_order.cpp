@@ -20,6 +20,20 @@ int main(int argc,char** argv) {
     const auto& scenes=receipt.at("data").at("scenes");
     // Confirm this is a readable producer receipt before testing the guards.
     checkScenes(checkedCards(plan,Json::object(),items,Json::object()),scenes);
+    if (std::string(argv[4])=="default-overlap") {
+        const Json visual={{"visionEnabled",true}};
+        Json ordered=visual;
+        ordered["templateSequence"]=sequence;
+        checkScenes(checkedCards(plan,ordered,items,Json::object()),scenes);
+        std::cout<<"explicit order accepted\n";
+        try {
+            checkedCards(plan,visual,items,Json::object());
+        } catch (const std::runtime_error& e) {
+            std::cout<<e.what()<<'\n';
+            return std::string(e.what())=="motion_duplicate_shot" ? 0 : 2;
+        }
+        return 2;
+    }
     const bool accepted=std::string(argv[4])=="accepted";
     if (!accepted && std::string(argv[4])!="rejected") return 1;
     auto run=[&](const Json& options,const std::string& reason) {

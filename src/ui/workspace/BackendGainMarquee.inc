@@ -87,11 +87,12 @@ struct MarqueeClip {
 }
 
 QVariantMap Backend::editGainMarquee(const manduo::Sequence& seq,const QVariantList& selection,
-                                     const manduo::Id& grabbed,int64_t inner,double at,double offset,
-                                     const manduo::Id& target,bool copying,bool preview) {
+                                     const manduo::Id& grabbed,int64_t inner,double at,double change,
+                                     const manduo::Id& target,MarqueeEdit edit,bool preview) {
+    const bool levels=edit==MarqueeEdit::Levels;
     auto reject=[&](const QString& reason)->QVariantMap {
         cancelGainMarquee();
-        return {{"copyError",reason},{"offset",offset},{"views",QVariantMap{}}};
+        return {{"copyError",reason},{"offset",levels?0.:change},{"delta",0.},{"views",QVariantMap{}}};
     };
     const auto invalid=QStringLiteral("请重新框选完整的音量组");
     const auto outside=QStringLiteral("部分音量组超出音频片段");
@@ -136,41 +137,74 @@ QVariantMap Backend::editGainMarquee(const manduo::Sequence& seq,const QVariantL
     }
     if (!parts.front().pivot) return reject(invalid);
 
-    // Snap the grabbed quartet once. Every other group uses its absolute
-    // start plus the same delta, even when two different clips share B.
-    double applied=offset;
-    for (const auto& part:parts) {
-        const auto& grid=part.from->grid;
-        auto* to=receiver;
-        if (!part.pivot) {
-            const int row=part.from->row+rows;
-            if (row<0 || row>=int(seq.audioTracks.size())) return reject(outside);
-            const auto& clips=seq.audioTracks[row].clips;
-            const double start=grid.clip.timeline.begin+grid.local(part.keys[0].frame)+applied;
-            auto it=std::lower_bound(clips.begin(),clips.end(),start,
-                [](const auto& c,double t){return c.timeline.end<=t;});
-            if (it==clips.end() || it->timeline.begin>start) return reject(outside);
-            to=get(it->clipId);
-            if (!to) return reject(locked);
+    double applied=change;
+    if (levels) {
+        const auto* pivot=parts.front().keys;
+        if (at<=origin->grid.local(pivot[1].frame) || at>=origin->grid.local(pivot[2].frame))
+            return reject(invalid);
+        // Intersect all B/C limits before touching any curve. Clamping each
+        // group separately would alter both the balance and sloped plateaus.
+        double low=-120.,high=120.;
+        for (const auto& part:parts) {
+            for (int i:{1,2}) {
+                const auto db=part.keys[i].gainDb;
+                low=std::max(low,-96.-db);
+                high=std::min(high,24.-db);
+            }
         }
-        const auto& dest=to->grid;
-        const auto first=std::max<int64_t>(0,int64_t(std::ceil(dest.source(0)-1e-7)));
-        const auto last=int64_t(std::ceil(dest.source(dest.clip.timeline.duration())-1e-7))-1;
-        const double hit=part.pivot ? at : (grid.local(part.keys[1].frame)+grid.local(part.keys[2].frame))*.5;
-        auto& mapped=to->arrivals.emplace_back();
-        const auto placed=dest.mapGroup(mapped,grid,part.keys,hit,applied,first,last);
-        if (!placed.error.isEmpty()) return reject(placed.error);
-        if (part.pivot) applied=placed.offset;
-        else if (std::abs(applied-placed.offset)>1e-6)
-            return reject(QStringLiteral("目标变速无法保持组间距"));
-        for (const auto& k:mapped.keys) to->highlights.insert(k.frame);
-    }
-    if (!copying) {
-        if (!rows && std::abs(applied)<1e-7) return reject({});
-        for (auto& [id,d]:drafts) {
-            for (auto b:d.selected) {
-                if (!d.grid.liftGroup(d.curve,b)) return reject(QStringLiteral("无法保留原片段的其他关键帧"));
-                d.keep.erase(b);
+        applied=std::clamp(change,low,high);
+        if (!preview && applied==0.) return reject({});
+        for (const auto& part:parts) {
+            auto& clip=*part.from;
+            const auto first=part.keys-clip.grid.clip.transform.keys.data();
+            for (int i:{1,2}) {
+                auto& k=clip.curve.keys[first+i];
+                clip.highlights.insert(k.frame);
+                if (applied==0.) continue;
+                k.gainDb=std::clamp(k.gainDb+applied,-96.,24.);
+                // Preserve the identity of manually drawn groups even if
+                // one inner point now meets or crosses the outside level.
+                auto& volume=gainProperty(k);
+                volume.gainRangeBegin=part.keys[0].frame;
+                volume.gainRangeEnd=part.keys[3].frame;
+            }
+        }
+    } else {
+        // Snap the grabbed quartet once. Every other group uses its absolute
+        // start plus the same delta, even when two different clips share B.
+        for (const auto& part:parts) {
+            const auto& grid=part.from->grid;
+            auto* to=receiver;
+            if (!part.pivot) {
+                const int row=part.from->row+rows;
+                if (row<0 || row>=int(seq.audioTracks.size())) return reject(outside);
+                const auto& clips=seq.audioTracks[row].clips;
+                const double start=grid.clip.timeline.begin+grid.local(part.keys[0].frame)+applied;
+                auto it=std::lower_bound(clips.begin(),clips.end(),start,
+                    [](const auto& c,double t){return c.timeline.end<=t;});
+                if (it==clips.end() || it->timeline.begin>start) return reject(outside);
+                to=get(it->clipId);
+                if (!to) return reject(locked);
+            }
+            const auto& dest=to->grid;
+            const auto first=std::max<int64_t>(0,int64_t(std::ceil(dest.source(0)-1e-7)));
+            const auto last=int64_t(std::ceil(dest.source(dest.clip.timeline.duration())-1e-7))-1;
+            const double hit=part.pivot ? at : (grid.local(part.keys[1].frame)+grid.local(part.keys[2].frame))*.5;
+            auto& mapped=to->arrivals.emplace_back();
+            const auto placed=dest.mapGroup(mapped,grid,part.keys,hit,applied,first,last);
+            if (!placed.error.isEmpty()) return reject(placed.error);
+            if (part.pivot) applied=placed.offset;
+            else if (std::abs(applied-placed.offset)>1e-6)
+                return reject(QStringLiteral("目标变速无法保持组间距"));
+            for (const auto& k:mapped.keys) to->highlights.insert(k.frame);
+        }
+        if (edit==MarqueeEdit::Move) {
+            if (!rows && std::abs(applied)<1e-7) return reject({});
+            for (auto& [id,d]:drafts) {
+                for (auto b:d.selected) {
+                    if (!d.grid.liftGroup(d.curve,b)) return reject(QStringLiteral("无法保留原片段的其他关键帧"));
+                    d.keep.erase(b);
+                }
             }
         }
     }
@@ -187,7 +221,8 @@ QVariantMap Backend::editGainMarquee(const manduo::Sequence& seq,const QVariantL
     }
     const bool live=playing_;
     if (!preview) {
-        const auto label=copying ? QStringLiteral("复制音量关键帧") : QStringLiteral("移动音量关键帧");
+        const auto label=levels ? QStringLiteral("调整多组音量") :
+            edit==MarqueeEdit::Copy ? QStringLiteral("复制音量关键帧") : QStringLiteral("移动音量关键帧");
         if (ops.empty() || !commitOps(std::move(ops),label,&seq,live)) return reject(invalid);
         // commitOps refreshes stripSequence_. Only use owned ids and curves below.
     }
@@ -208,6 +243,7 @@ QVariantMap Backend::editGainMarquee(const manduo::Sequence& seq,const QVariantL
     if (!preview && live)
         for (const auto& [id,d]:drafts) programGainCurves_[id]=d.curve;
 #endif
+    if (levels) return {{"ok",true},{"views",views},{"delta",applied}};
     if (!preview) return {{"ok",true}};
     return {{"views",views},{"offset",applied}};
 }

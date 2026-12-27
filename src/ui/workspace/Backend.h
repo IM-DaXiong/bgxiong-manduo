@@ -533,9 +533,10 @@ private:
     bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
     bool extractTimeline(bool gap,bool preview=false);
     manduo::project::DbPtr timelineLease_;
+    enum class MarqueeEdit { Move, Copy, Levels };
     QVariantMap editGainMarquee(const manduo::Sequence& seq, const QVariantList& selection,
-                                const manduo::Id& grabbed, int64_t inner, double at, double offset,
-                                const manduo::Id& target, bool copying, bool preview);
+                                const manduo::Id& grabbed, int64_t inner, double at, double change,
+                                const manduo::Id& target, MarqueeEdit edit, bool preview);
     struct GestureCheck { int expected; bool preview; };
     const GestureCheck* gestureCheck_ = nullptr;
     std::vector<manduo::Command> rangeOps_;

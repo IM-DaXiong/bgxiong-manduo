@@ -1151,7 +1151,9 @@ Rectangle {
         readonly property bool movingSegment: area.adjustingGain && !!area.gainSegment
         readonly property bool sliding: movingSegment && area.slidingGroup
         readonly property bool transferring: sliding && !!root.gainDrop
-        readonly property string dropError: transferring || receiving ? (root.gainDrop?.error || "") : ""
+        readonly property bool leveling: movingSegment && !sliding && !!area.gainSegment.batch
+        readonly property real levelDelta: leveling ? (root.gainDrop?.delta ?? 0) : 0
+        readonly property string dropError: transferring || leveling || receiving ? (root.gainDrop?.error || "") : ""
         readonly property real offset: sliding ? (root.gainDrop?.offset ?? draft?.offset ?? 0) : 0
         readonly property bool shaping: movingSegment && area.gainSegment.bend !== undefined
         property real proposedBend: 0
@@ -1160,7 +1162,7 @@ Rectangle {
             (proposedBend === 0 ? "平滑" :
              (proposedBend > 0 ? "先快后慢 " : "先慢后快 ") + Math.round(Math.abs(proposedBend)*100) + "%")
         readonly property real db: area.adjustingGain && !movingSegment ? proposed : stored
-        readonly property bool hot: root.gainDrop ? transferring : !!activeKey || area.adjustingGain ||
+        readonly property bool hot: root.gainDrop ? transferring || leveling : !!activeKey || area.adjustingGain ||
                                     (area.containsMouse && area.nearGain && (!area.pressed || (area.gainCandidate && !area.hasMoved)))
         readonly property real radius: Math.max(1, height / 2 - 3)
         readonly property real cursorX: movingSegment ? (area.gainSegment.frame + offset) * width / duration
@@ -1194,6 +1196,7 @@ Rectangle {
                         const b = points[i], c = points[i+1]
                         if (b.group && frame > b.frame && frame < c.frame && batch.selected.has(b.source))
                             return {left: b.source, right: c.source, frame, group: true,
+                                    db: automationAt(px),
                                     begin: batch.begin, end: batch.end, batch: batch.inner, marquee: batch.marquee}
                     }
                 }
@@ -1283,6 +1286,19 @@ Rectangle {
                 return shape.ok
             }
             const delta = Math.round((shifted(segment.db, dy) - segment.db) * 10) / 10
+            if (segment.batch) {
+                // Only the pressed plateau maps pointer travel to dB. The
+                // backend limits the same delta against every selected pair.
+                const groups = segment.marquee ? segment.batch :
+                    segment.batch.map(inner => ({id: area.pressClipId, inner}))
+                const result = backend.timelineGainKeys(area.pressClipId, area.pressRevision,
+                    preview ? "previewLevels" : "moveLevels", segment.left, segment.frame, delta, "", groups)
+                if (!preview) return !!result.ok
+                if (!result.views) backend.cancelGainMarquee()
+                root.gainDrop = {views: result.views || {}, delta: result.delta ?? 0,
+                    error: result.copyError || (result.views || delta === 0 ? "" : "无法调整所选音量组")}
+                return false
+            }
             const result = segment.range
                 ? backend.timelineGainKeys(area.pressClipId, area.pressRevision,
                     preview ? "previewRange" : "moveRange", segment.range.begin, segment.range.end, delta)
@@ -1568,6 +1584,9 @@ Rectangle {
                     color: backend.displaySkin.accentText
                     text: level.sliding && level.area.gainSegment.blocked ? "需要四个独立且可见的关键帧"
                         : level.dropError ? level.dropError
+                        : level.leveling
+                        ? (level.levelDelta > 0 ? "+" : "") + level.levelDelta.toFixed(1) +
+                          " dB · " + level.area.gainSegment.batch.length + " 组"
                         : level.sliding
                         ? (level.transferring ? (level.area.copyIntent ? "复制 " : "移动 ") : "") +
                           (level.offset > 0 ? "+" : "") +
@@ -1754,17 +1773,19 @@ Rectangle {
                 waveCandidate = false
                 if (!gainCandidate) backend.activateMonitor("program")
             }
-            // Within a clip, keep the chosen axis. Crossing into another
-            // audio clip always carries the original four points together.
             if (gainCandidate && (!hasMoved || adjustingGain)) {
                 const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
                 const dx = Math.abs(point.x - pressPoint.x)
-                // A copy can start straight down to the track below. Don't
-                // let the first couple of pixels change the source's gain.
-                const carry = groupCandidate && (copyIntent || !!gainSegment?.batch)
-                if (carry && !adjustingGain && Math.max(dx, Math.abs(dy)) < 4) return
+                const vertical = Math.abs(dy) >= 2 && Math.abs(dy) > dx
                 const hit = groupCandidate ? root.gainDestination(point) : null
-                const across = groupCandidate && hit && hit.clip.clipId !== pressClipId
+                // Lock a batch's vertical drag even when it later passes over
+                // another track. A single-clip selection can still jump straight
+                // to a different clip on its first motion. Alt always copies.
+                const levels = gainSegment?.batch && !copyIntent && !slidingGroup &&
+                    (adjustingGain || (vertical && (gainSegment.marquee || hit?.clip.clipId === pressClipId)))
+                const carry = groupCandidate && !levels && (copyIntent || !!gainSegment?.batch)
+                if (carry && !adjustingGain && Math.max(dx, Math.abs(dy)) < 4) return
+                const across = groupCandidate && !levels && hit && hit.clip.clipId !== pressClipId
                 if (slidingGroup || carry || across || (groupCandidate && !adjustingGain && dx >= 4 && dx >= Math.abs(dy))) {
                     if (gainSegment.batch) root.gainRange = null
                     slidingGroup = true
@@ -1773,7 +1794,7 @@ Rectangle {
                     hasMoved = true
                     return
                 }
-                if (adjustingGain || (Math.abs(dy) >= 2 && Math.abs(dy) > dx)) {
+                if (adjustingGain || vertical) {
                     if (gainSegment) gainLine.shiftSegment(dy, true)
                     else {
                         gainLine.adjust(dy)
@@ -1811,7 +1832,7 @@ Rectangle {
                     backend.endTimelineGesture()
                     const point = mapToItem(body, mouse.x, mouse.y)
                     const hit = groupCandidate ? root.gainDestination(point) : null
-                    const across = groupCandidate && hit && hit.clip.clipId !== pressClipId
+                    const across = groupCandidate && !gainSegment.batch && hit && hit.clip.clipId !== pressClipId
                     gainLine.finishSegment(pressClipId === gestureClip.clipId &&
                         (slidingGroup || across ? gainLine.slideGroup(point, hit, false) : gainLine.shiftSegment(dy, false)))
                     adjustingGain = false

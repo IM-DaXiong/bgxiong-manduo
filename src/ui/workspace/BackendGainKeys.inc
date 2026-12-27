@@ -635,12 +635,17 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
                                       qint64 sourceFrame,double relativeFrame,double db,const QString& targetClipId,
                                       const QVariantList& selectedGroups) {
     if (!session_ || !std::isfinite(relativeFrame) || !std::isfinite(db)) return {};
-    const bool preview=action=="preview" || action=="previewSegment" || action=="previewRange" ||
+    const bool levels=action=="previewLevels" || action=="moveLevels";
+    const bool preview=action=="previewLevels" || action=="preview" || action=="previewSegment" || action=="previewRange" ||
                        action=="previewShape" || action=="previewGroup" || action=="previewCopy";
     const bool copying=action=="previewCopy" || action=="copyGroup";
     const bool sliding=copying || action=="previewGroup" || action=="moveGroup";
     const bool batch=!selectedGroups.isEmpty();
-    if (batch && !sliding) return {};
+    if ((batch && !sliding && !levels) ||
+        (levels && (!batch || !targetClipId.isEmpty() || !selectedGroups.front().canConvert<QVariantMap>()))) {
+        if (levels) cancelGainMarquee();
+        return {};
+    }
     const bool transfer=sliding && !targetClipId.isEmpty() && targetClipId!=clipId;
     const bool relocating=transfer && !copying;
     const auto sourceId=clipId.toStdString();
@@ -660,7 +665,8 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     const auto& seq=(read || preview || cancel) ? stripSequence_ : viewSequence();
     if (batch && selectedGroups.front().canConvert<QVariantMap>()) {
         if (stripRevision_!=expectedRevision) { cancelGainMarquee(); return {}; }
-        return editGainMarquee(seq,selectedGroups,sourceId,sourceFrame,relativeFrame,db,id,copying,preview);
+        const auto edit=levels ? MarqueeEdit::Levels : copying ? MarqueeEdit::Copy : MarqueeEdit::Move;
+        return editGainMarquee(seq,selectedGroups,sourceId,sourceFrame,relativeFrame,db,id,edit,preview);
     }
     const auto it=stripClips_.find(id);
     if (stripRevision_!=expectedRevision || it==stripClips_.end()) return {};

@@ -248,6 +248,9 @@ public:
 
     // With replaceExisting=false, an existing row is kept atomically and the call returns false.
     bool upsertAnalysis(const AnalysisRecord& record, bool replaceExisting = true);
+    // Atomically append the immutable revision and update its head iff the old payload still matches.
+    bool commitAnalysisRevision(const AnalysisRecord& head, const AnalysisRecord& revision,
+                                const std::optional<std::string>& previous);
     std::optional<AnalysisRecord> getAnalysis(const Id& analysisId) const;
     std::vector<AnalysisRecord> listAnalysis(const Id& assetVersionId = {}, const std::string& kind = {}) const;
 

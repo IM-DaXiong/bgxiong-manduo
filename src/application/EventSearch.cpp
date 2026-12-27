@@ -1,5 +1,6 @@
 #include "EventSearch.h"
 #include "common/PathUtf8.h"
+#include "media/CutDetector.h"
 #include "media/Engine.h"
 #include "media/MediaProbe.h"
 #include "media/SourceClock.h"
@@ -92,7 +93,7 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
         return {{"ok", false}, {"code", "media_offline"}, {"message", "media file missing on disk"}};
     }
 
-    const auto clock = media::SourceClock::fromFile(file);
+    const auto clock = media::analysisClock(file);
     const int64_t totalFrames = clock.frameCount();
     if (totalFrames <= 0) {
         return {{"ok", false}, {"code", "probe_failed"}, {"message", "cannot probe video media"}};
@@ -156,7 +157,7 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
     std::vector<FrameMetrics> samples;
     std::vector<uint8_t> prevRgb;
     const double step = 1.0 / sampleFps;
-    for (double t = s0; t <= s1 + 1e-6; t += step) {
+    for (double t = s0; t < s1; t += step) {
         const auto ms = static_cast<int64_t>(std::llround(t * 1000.0));
         const auto timing = clock.frameAtSeconds(Rational{ms, 1000});
         const int64_t f = timing.frameIndex;
@@ -188,7 +189,7 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
             {"beginPts", std::to_string(a.relPts)},
             {"endPts", std::to_string(b.relPts)},
             {"beginSec", a.sec},
-            {"endSec", std::max(a.sec + step, b.sec)},
+            {"endSec", std::min(s1, std::max(a.sec + step, b.sec))},
             {"confidence", std::clamp(conf, 0.0, 1.0)},
             {"similarityGroup", "color-" + std::to_string(a.colorBucket)},
             {"similarityHintOnly", true},
@@ -235,8 +236,10 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
     const auto manualAnns = loadManualAnnotations();
     for (const auto& ann : manualAnns) {
         if (!ann.is_object()) continue;
-        const double bSec = ann.value("beginSec", 0.0);
-        const double eSec = ann.value("endSec", bSec + 1.0);
+        const double start=ann.value("beginSec",0.0);
+        const double bSec=std::max(s0,start);
+        const double eSec=std::min(s1,ann.value("endSec",start+1.0));
+        if (eSec<=bSec) continue;
         const auto bt = clock.frameAtSeconds(Rational{static_cast<int64_t>(std::llround(bSec * 1000.0)), 1000});
         const auto et = clock.frameAtSeconds(Rational{static_cast<int64_t>(std::llround(eSec * 1000.0)), 1000});
         events.push_back({

@@ -23,7 +23,7 @@ def make_vfr_mkv(out_path: Path, frame_colors_and_durations_ms: list[tuple[str, 
         seg = tmp_dir / f"s{idx}.mp4"
         subprocess.run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"color=c={color}:s=160x120:r=1000:d=0.001",
+            "-f", "lavfi", "-i", f"color=c={color}:s=160x120:r=1000/{dur_ms}:d={dur_ms / 1000:.6f}",
             "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "1",
             "-video_track_timescale", "1000", str(seg)
         ], check=True)
@@ -36,6 +36,20 @@ def make_vfr_mkv(out_path: Path, frame_colors_and_durations_ms: list[tuple[str, 
         "-fps_mode", "passthrough", "-c:v", "copy",
         str(out_path)
     ], check=True)
+
+    # Concat's duration directive positions the NEXT packet, so the final packet
+    # must have its own non-trivial duration. Check the exact fixture before MCP.
+    probe = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "stream=time_base:format=duration:frame=pts,duration",
+        "-of", "json", str(out_path)
+    ], text=True))
+    assert probe["streams"][0]["time_base"] == "1/1000", probe
+    expected = []
+    for _, duration in frame_colors_and_durations_ms:
+        expected.append((sum(d for _, d in expected), duration))
+    assert [(int(frame["pts"]), int(frame["duration"])) for frame in probe["frames"]] == expected, probe
+    assert float(probe["format"]["duration"]) == 0.160, probe
+
 
 def make_av_video(out_path: Path):
     """3-second 24fps video (red, white, blue) + 440Hz sine audio track."""
@@ -148,6 +162,15 @@ def main():
         })
         assert rev2["ok"] and rev2["revision"] == 2 and "A-002a" in rev2["affectedShotIds"], rev2
         # Stale baseRevision must fail
+        locked = cli.call("manduo_shot_frames_export", {
+            "analysisRef": ref, "revision": 2, "shotIds": ["A-001"], "roles": ["representative"]
+        })
+        assert locked["ok"] and [x["frame"] for x in locked["frames"]] == [12], locked
+        edited = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "revision": 2, "view": "shots"})
+        assert [s["shotId"] for s in edited["items"]] == ["A-001", "A-002a", "A-002b", "A-003"], edited
+        assert edited["items"][0]["review"] == "approved" and edited["items"][0]["label"] == "opening"
+        assert edited["items"][1]["outPts"] == edited["items"][2]["inPts"]
+
         stale_rev = cli.call("manduo_shot_analysis_revise", {
             "analysisRef": ref, "baseRevision": 1, "actions": [{"op": "set_label", "shotId": "A-001", "review": "rejected"}]
         })
@@ -194,6 +217,15 @@ def main():
         qb_b = cli.call("manduo_shot_frames_export", {
             "analysisRef": vfr_ref, "itemId": "VB", "explicitTimesMs": [25], "format": "png"
         })
+        for result in (qa, qb, qb_b):
+            assert result["ok"] and not result["failures"], result
+            for target in result["frames"]:
+                start, end = target["displayIntervalMs"]
+                assert start <= target["requestedMs"] < end, target
+        outside = cli.call("manduo_shot_frames_export", {
+            "analysisRef": vfr_ref, "itemId": "VA", "explicitTimesMs": [160], "format": "png"
+        })
+        assert not outside["ok"] and outside["code"] == "time_out_of_range", outside
         frames_a = [x["frame"] for x in qa["frames"]]
         frames_b = [x["frame"] for x in qb["frames"]]
         assert frames_a == [0, 1, 2, 3], f"RV25-03 Source A expected [0,1,2,3] (A/B/C/D), got {frames_a} ({qa})"

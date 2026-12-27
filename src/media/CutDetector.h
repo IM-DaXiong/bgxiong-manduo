@@ -7,6 +7,9 @@
 
 namespace manduo::media {
 
+struct SourceClock;
+SourceClock analysisClock(const std::filesystem::path& media);
+
 struct CutMark {
     int64_t frame{0};
     int64_t pts{0};
@@ -35,6 +38,7 @@ struct CutReport {
     std::vector<CutMark> lowConfidenceCandidates;
 };
 
-CutReport detectCuts(const std::filesystem::path& media, double threshold = 0.35);
+CutReport detectCuts(const std::filesystem::path& media, double threshold = 0.35,
+                     int64_t rangeIn=0, int64_t rangeOut=-1);
 
 }  // namespace manduo::media

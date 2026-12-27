@@ -16,6 +16,8 @@ struct ShotSpan {
     double outSec{0.0};
 };
 
+void updateShotPacing(nlohmann::json& rhythm, const std::vector<ShotSpan>& shots);
+
 // M06: Compute shot-length rhythm, per-track audio loudness/silence/VAD summary,
 // cross-cut dialogue spans (preserving original full sentence ranges), and optional beat evidence.
 nlohmann::json analyzeShotRhythm(const project::ProjectStore& store, const std::string& assetVersionId,

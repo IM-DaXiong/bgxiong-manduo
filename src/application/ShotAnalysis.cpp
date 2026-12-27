@@ -7,6 +7,7 @@
 #include "media/SourceClock.h"
 #include "project/Sha256.h"
 #include <algorithm>
+#include <set>
 #include <iomanip>
 #include <map>
 #include <sstream>
@@ -49,7 +50,7 @@ bool decodeCursor(const std::string& cursor, const std::string& expectedRef, int
     try {
         if (std::stoll(parts[1]) != expectedRev) return false;
         outOffset = static_cast<size_t>(std::stoull(parts[3]));
-        return true;
+        return encodeCursor(expectedRef,expectedRev,expectedView,outOffset)==cursor;
     } catch (...) {
         return false;
     }
@@ -58,16 +59,18 @@ bool decodeCursor(const std::string& cursor, const std::string& expectedRef, int
 nlohmann::json loadManifestRevision(const project::ProjectStore& store, const std::string& analysisRef,
                                     int64_t requestedRev, int64_t& resolvedRev) {
     auto head = store.getAnalysis(analysisRef);
-    if (!head) return nlohmann::json();
+    if (!head || head->kind != "shot_manifest" || requestedRev < 0) return nlohmann::json();
     auto headDoc = nlohmann::json::parse(head->payload, nullptr, false);
-    if (headDoc.is_discarded()) return nlohmann::json();
+    if (!headDoc.is_object() || headDoc.value("analysisRef", "") != analysisRef) return nlohmann::json();
     const int64_t latestRev = headDoc.value("revision", int64_t{1});
     resolvedRev = (requestedRev > 0) ? requestedRev : latestRev;
     if (resolvedRev == latestRev) return headDoc;
     auto revRow = store.getAnalysis(makeRevisionRowId(analysisRef, resolvedRev));
-    if (!revRow) return nlohmann::json();
+    if (!revRow || revRow->kind != "shot_manifest_revision") return nlohmann::json();
     auto revDoc = nlohmann::json::parse(revRow->payload, nullptr, false);
-    return revDoc.is_discarded() ? nlohmann::json() : revDoc;
+    if (!revDoc.is_object() || revDoc.value("analysisRef", "") != analysisRef ||
+        revDoc.value("revision", int64_t{0}) != resolvedRev) return nlohmann::json();
+    return revDoc;
 }
 
 }  // namespace
@@ -77,33 +80,26 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
         return {{"ok", false}, {"code", "empty_scope"}, {"message", "items must not be empty"}};
     }
 
-    // Build deterministic analysisRef from requestId or ordered items
-    std::ostringstream seed;
-    seed << req.requestId << "|";
-    for (const auto& it : req.items) {
-        seed << it.itemId << ":" << it.assetVersionId << ":" << it.sourceInFrame << ":" << it.sourceOutFrame
-             << ":" << std::fixed << std::setprecision(3) << it.threshold << ";";
+    // The request key determines the identity, all operation inputs determine whether replay is safe.
+    auto parameters = nlohmann::json::array();
+    std::set<std::string> itemIds;
+    for (const auto& item : req.items) {
+        const auto id = item.itemId.empty() ? "item-" + std::to_string(parameters.size()+1) : item.itemId;
+        if (!itemIds.insert(id).second) return {{"ok",false},{"code","duplicate_item_id"}};
+        parameters.push_back({id,item.assetVersionId,item.sourceInFrame,item.sourceOutFrame,item.threshold,
+                              item.audioTrack,item.includeAudio,item.includeEvents});
     }
-    const std::string hash = project::sha256Bytes(seed.str()).substr(0, 16);
+    const auto digest = project::sha256Bytes(parameters.dump());
+    const auto hash = project::sha256Bytes(req.requestId.empty() ? "input:"+digest : "request:"+req.requestId).substr(0,16);
     const std::string analysisRef = "sa-" + hash;
     const std::string jobId = "job-sa-" + hash;
-
-    // Idempotent replay by requestId
-    if (!req.requestId.empty()) {
-        if (auto existing = store.getAnalysis(analysisRef)) {
-            auto doc = nlohmann::json::parse(existing->payload, nullptr, false);
-            if (!doc.is_discarded() && doc.value("requestId", "") == req.requestId) {
-                return {
-                    {"ok", true},
-                    {"idempotentReplay", true},
-                    {"jobId", jobId},
-                    {"analysisRef", analysisRef},
-                    {"revision", doc.value("revision", int64_t{1})},
-                    {"items", doc.value("items", nlohmann::json::array())},
-                    {"shotCount", static_cast<int64_t>(doc.value("shots", nlohmann::json::array()).size())}
-                };
-            }
-        }
+    if (auto existing = store.getAnalysis(analysisRef)) {
+        auto doc = nlohmann::json::parse(existing->payload, nullptr, false);
+        if (!doc.is_object() || doc.value("requestId","") != req.requestId || doc.value("parametersDigest","") != digest)
+            return {{"ok",false},{"code","request_conflict"}};
+        return {{"ok",true},{"idempotentReplay",true},{"jobId",jobId},{"analysisRef",analysisRef},
+                {"revision",doc.at("revision")},{"items",doc.at("items")},{"shotCount",doc.at("shots").size()},
+                {"missingCount",doc.at("missing").size()}};
     }
 
     nlohmann::json itemsOut = nlohmann::json::array();
@@ -111,16 +107,17 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
     nlohmann::json audioOut = nlohmann::json::array();
     nlohmann::json eventsOut = nlohmann::json::array();
     nlohmann::json missingOut = nlohmann::json::array();
+    nlohmann::json candidates = nlohmann::json::array();
 
-    // Content dedup map: sha256 -> first itemId
-    std::map<std::string, std::string> seenContent;
+    // Dedup only compatible source intervals and analysis options.
+    std::map<std::string,std::pair<std::string,ShotAnalysisItemInput>> seenContent;
     std::string primaryAssetId;
 
     for (size_t idx = 0; idx < req.items.size(); ++idx) {
         if (idx && req.onProgress) req.onProgress(idx);
         const auto& item = req.items[idx];
         const std::string itemId = item.itemId.empty() ? ("item-" + std::to_string(idx + 1)) : item.itemId;
-        if (primaryAssetId.empty()) primaryAssetId = item.assetVersionId;
+
 
         auto asset = store.getAsset(item.assetVersionId);
         if (!asset) {
@@ -129,6 +126,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
             missingOut.push_back({{"itemId", itemId}, {"assetVersionId", item.assetVersionId}, {"reason", "asset_not_found"}});
             continue;
         }
+        if (primaryAssetId.empty()) primaryAssetId = item.assetVersionId;
         const auto media = resolveMediaPath(store, *asset);
         if (media.empty() || !std::filesystem::exists(media)) {
             itemsOut.push_back({{"itemId", itemId}, {"assetVersionId", item.assetVersionId}, {"status", "failed"},
@@ -137,17 +135,24 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
             continue;
         }
 
-        // Content dedup check (preserve user order, skip duplicate decode when exact same media + range)
-        const std::string contentKey = (asset->sha256 && !asset->sha256->empty() ? *asset->sha256 : pathToUtf8(media)) +
-                                       "|" + std::to_string(item.sourceInFrame) + "|" + std::to_string(item.sourceOutFrame);
-        if (auto it = seenContent.find(contentKey); it != seenContent.end()) {
-            itemsOut.push_back({{"itemId", itemId}, {"assetVersionId", item.assetVersionId}, {"status", "deduplicated"},
-                                {"duplicateOfItemId", it->second}, {"shotCount", 0}});
+        // A previous richer result can satisfy a subset, never a different requested track.
+        const auto contentKey = nlohmann::json::array({
+            asset->sha256 && !asset->sha256->empty() ? *asset->sha256 : pathToUtf8(media),
+            item.sourceInFrame,item.sourceOutFrame,item.threshold,item.audioTrack
+        }).dump();
+        if (auto it=seenContent.find(contentKey); it!=seenContent.end()
+             && (!item.includeAudio || it->second.second.includeAudio)
+             && (!item.includeEvents || it->second.second.includeEvents)) {
+            itemsOut.push_back({{"itemId",itemId},{"assetVersionId",item.assetVersionId},{"status","deduplicated"},
+                                {"duplicateOfItemId",it->second.first},{"shotCount",0}});
             continue;
         }
-        seenContent[contentKey] = itemId;
-
-        const auto clock = media::SourceClock::fromFile(media);
+        auto failItem = [&](const char* reason) {
+            itemsOut.push_back({{"itemId",itemId},{"assetVersionId",item.assetVersionId},{"status","failed"},
+                                {"errorCode",reason},{"shotCount",0}});
+            missingOut.push_back({{"itemId",itemId},{"assetVersionId",item.assetVersionId},{"reason",reason}});
+        };
+        const auto clock = media::analysisClock(media);
         const int64_t totalFrames = clock.frameCount();
         if (totalFrames <= 0) {
             itemsOut.push_back({{"itemId", itemId}, {"assetVersionId", item.assetVersionId}, {"status", "failed"},
@@ -156,10 +161,33 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
             continue;
         }
 
-        const int64_t rangeIn = (item.sourceInFrame >= 0) ? std::min(item.sourceInFrame, totalFrames - 1) : 0;
-        const int64_t rangeOut = (item.sourceOutFrame > rangeIn) ? std::min(item.sourceOutFrame, totalFrames) : totalFrames;
-
-        const auto cutReport = media::detectCuts(media, item.threshold);
+        const int64_t rangeIn = item.sourceInFrame == -1 ? 0 : item.sourceInFrame;
+        const int64_t rangeOut = item.sourceOutFrame == -1 ? totalFrames : item.sourceOutFrame;
+        if (rangeIn<0 || rangeOut<=rangeIn || rangeOut>totalFrames) {
+            failItem("invalid_frame_range");
+            continue;
+        }
+        if (item.includeAudio) {
+            const auto streams = media::probeAudioStreams(media);
+            if ((streams.empty() && item.audioTrack!=0) || (!streams.empty() &&
+                std::none_of(streams.begin(),streams.end(),[&](const auto& st){return st.ordinal==item.audioTrack;}))) {
+                failItem("audio_track_unavailable");
+                continue;
+            }
+        }
+        const auto cutReport = media::detectCuts(media, item.threshold,rangeIn,rangeOut);
+        if (!cutReport.totalFrames) {
+            failItem("video_decode_failed");
+            continue;
+        }
+        seenContent[contentKey] = {itemId, item};
+        for (const auto& mark : cutReport.lowConfidenceCandidates) {
+            candidates.push_back({
+                {"itemId", itemId}, {"type", mark.type}, {"frame", mark.frame},
+                {"pts", std::to_string(mark.pts)}, {"score", mark.confidence},
+                {"transitionStartFrame", mark.transitionStartFrame}, {"transitionEndFrame", mark.transitionEndFrame}
+            });
+        }
 
         // Build shot boundaries within [rangeIn, rangeOut)
         std::vector<int64_t> bounds;
@@ -194,6 +222,8 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
                     {"frame", mit->second.frame},
                     {"pts", std::to_string(mit->second.pts)},
                     {"score", mit->second.confidence},
+                    {"transitionStartFrame", mit->second.transitionStartFrame},
+                    {"transitionEndFrame", mit->second.transitionEndFrame},
                     {"algorithm", cutReport.algorithm}
                 };
             } else {
@@ -204,6 +234,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
                 {"itemId", itemId},
                 {"assetVersionId", item.assetVersionId},
                 {"analysisRevision", 1},
+                {"streamIndex", clock.streamIndex},
                 {"shotId", sid.str()},
                 {"ordinal", ordinal},
                 {"tombstone", false},
@@ -237,8 +268,19 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
         if (item.includeEvents) {
             EventIndexOptions eopts;
             eopts.assetVersionId = item.assetVersionId;
+            eopts.startSec = itemSpans.front().inSec;
+            eopts.endSec = itemSpans.back().outSec;
             auto ev = indexAssetEvents(store, eopts);
             ev["itemId"] = itemId;
+            if (ev.contains("events")) {
+                for (size_t k = shotsOut.size() - itemSpans.size(); k < shotsOut.size(); ++k) {
+                    auto& shot = shotsOut[k];
+                    for (const auto& event : ev.at("events")) {
+                        if (event.at("beginFrame") < shot.at("outFrame") && event.at("endFrame") > shot.at("inFrame"))
+                            shot["eventRefs"].push_back(event.at("eventId"));
+                    }
+                }
+            }
             eventsOut.push_back(std::move(ev));
         }
 
@@ -248,6 +290,9 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
             {"status", "ok"},
             {"shotCount", ordinal},
             {"totalFrames", totalFrames},
+            {"sourceInFrame",rangeIn},{"sourceOutFrame",rangeOut},{"streamIndex",clock.streamIndex},
+            {"threshold",item.threshold},{"audioTrack",item.audioTrack},
+            {"includeAudio",item.includeAudio},{"includeEvents",item.includeEvents},
             {"variableFrameRate", clock.variable},
             {"timestampQuality", clock.timestampQuality},
             {"timeBase", {{"num", clock.timeBase.num}, {"den", clock.timeBase.den}}}
@@ -259,28 +304,31 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
         {"jobId", jobId},
         {"revision", 1},
         {"requestId", req.requestId},
+        {"parametersDigest",digest},
         {"items", itemsOut},
         {"shots", shotsOut},
         {"audio", audioOut},
         {"events", eventsOut},
+        {"candidates", candidates},
         {"missing", missingOut},
         {"lineage", nlohmann::json::array()}
     };
 
+    if (primaryAssetId.empty()) return {{"ok",false},{"code","asset_not_found"},{"items",itemsOut}};
     project::AnalysisRecord headRec;
     headRec.analysisId = analysisRef;
-    headRec.assetVersionId = primaryAssetId.empty() ? "multi" : primaryAssetId;
+    headRec.assetVersionId = primaryAssetId;
     headRec.kind = "shot_manifest";
     headRec.algorithmVersion = "shot-manifest-v1";
     headRec.confidence = 1.0;
     headRec.timeBase = {1, 1000};
     headRec.payload = manifest.dump();
-    store.upsertAnalysis(headRec);
+
 
     project::AnalysisRecord revRec = headRec;
     revRec.analysisId = makeRevisionRowId(analysisRef, 1);
     revRec.kind = "shot_manifest_revision";
-    store.upsertAnalysis(revRec);
+    if (!store.commitAnalysisRevision(headRec,revRec,std::nullopt)) return {{"ok",false},{"code","request_conflict"}};
     if (req.onProgress) req.onProgress(req.items.size());
 
     return {
@@ -327,6 +375,7 @@ nlohmann::json readShotAnalysis(const project::ProjectStore& store, const ShotAn
 
     nlohmann::json arr = nlohmann::json::array();
     if (view == "shots") arr = doc.value("shots", nlohmann::json::array());
+    else if (view == "candidates") arr = doc.value("candidates", nlohmann::json::array());
     else if (view == "events") arr = doc.value("events", nlohmann::json::array());
     else if (view == "audio") arr = doc.value("audio", nlohmann::json::array());
     else if (view == "missing") arr = doc.value("missing", nlohmann::json::array());
@@ -334,6 +383,7 @@ nlohmann::json readShotAnalysis(const project::ProjectStore& store, const ShotAn
 
     nlohmann::json page = nlohmann::json::array();
     const size_t total = arr.size();
+    if (offset>total) return {{"ok",false},{"code","cursor_scope_mismatch"}};
     const size_t end = std::min(total, offset + static_cast<size_t>(limit));
     for (size_t i = offset; i < end; ++i) page.push_back(arr[i]);
     const std::string nextCursor = (end < total) ? encodeCursor(req.analysisRef, rev, view, end) : "";
@@ -350,147 +400,231 @@ nlohmann::json readShotAnalysis(const project::ProjectStore& store, const ShotAn
     };
 }
 
+namespace {
+using Json = nlohmann::json;
+
+void applyLocks(Json& selected, const Json& locks) {
+    for (const auto& lock : locks) {
+        const auto old = std::find_if(selected.begin(), selected.end(),
+            [&](const Json& frame) { return frame.at("role") == lock.at("role"); });
+        if (old == selected.end()) selected.push_back(lock);
+        else *old = lock;
+    }
+}
+
+bool inside(const Json& shot, int64_t frame) {
+    return frame >= shot.at("inFrame").get<int64_t>() && frame < shot.at("outFrame").get<int64_t>();
+}
+
+bool refreshShot(Json& shot, const std::filesystem::path& path, const media::SourceClock& clock,
+                 const Json& indexes, int64_t revision) {
+    const auto lo = shot.at("inFrame").get<int64_t>();
+    const auto hi = shot.at("outFrame").get<int64_t>();
+    if (lo < 0 || hi <= lo || hi > clock.frameCount()) return false;
+    std::set<std::string> roles;
+    for (auto& lock : shot["manualLocks"]) {
+        const auto frame = lock.at("frame").get<int64_t>();
+        if (!inside(shot, frame) || !roles.insert(lock.at("role").get<std::string>()).second) return false;
+        const auto t = clock.frameAt(frame);
+        lock["assetVersionId"] = shot.at("assetVersionId");
+        lock["streamIndex"] = clock.streamIndex;
+        lock["pts"] = lock["inPts"] = std::to_string(t.inPts);
+        lock["outPts"] = std::to_string(t.outPts);
+    }
+    shot["analysisRevision"] = revision;
+    shot["streamIndex"] = clock.streamIndex;
+    shot["inPts"] = std::to_string(clock.frameAt(lo).inPts);
+    shot["outPts"] = std::to_string(clock.frameAt(hi - 1).outPts);
+    shot["frames"] = selectShotRepresentativeFrames(path, clock, lo, hi);
+    applyLocks(shot["frames"], shot["manualLocks"]);
+    shot["eventRefs"] = Json::array();
+    for (const auto& index : indexes) {
+        if (index.at("itemId") != shot.at("itemId") || !index.contains("events")) continue;
+        for (const auto& event : index.at("events")) {
+            if (event.at("beginFrame") < hi && event.at("endFrame") > lo)
+                shot["eventRefs"].push_back(event.at("eventId"));
+        }
+    }
+    return true;
+}
+} // namespace
+
 nlohmann::json reviseShotAnalysis(project::ProjectStore& store, const ShotAnalysisReviseRequest& req) {
     auto head = store.getAnalysis(req.analysisRef);
-    if (!head) return {{"ok", false}, {"code", "analysis_not_found"}, {"message", req.analysisRef}};
-    auto doc = nlohmann::json::parse(head->payload, nullptr, false);
-    if (doc.is_discarded()) return {{"ok", false}, {"code", "invalid_payload"}, {"message", "corrupt manifest"}};
+    if (!head || head->kind != "shot_manifest") return {{"ok", false}, {"code", "analysis_not_found"}};
+    const auto previous = head->payload;
+    auto doc = Json::parse(previous, nullptr, false);
+    if (!doc.is_object() || doc.value("analysisRef", "") != req.analysisRef)
+        return {{"ok", false}, {"code", "invalid_payload"}};
+    auto currentRev = doc.at("revision").get<int64_t>();
+    const auto fail = [&](const char* code) -> Json {
+        return {{"ok", false}, {"code", code}, {"baseRevision", req.baseRevision},
+                {"currentRevision", currentRev}, {"conflicts", Json::array({{{"code", code}}})}};
+    };
+    const auto digest = project::sha256Bytes(Json::array({req.baseRevision, req.actions}).dump());
+    const auto receiptOrConflict = [&](const Json& receipts) -> Json {
+        if (req.requestId.empty() || !receipts.contains(req.requestId)) return fail("revision_conflict");
+        const auto& receipt = receipts.at(req.requestId);
+        if (receipt.at("digest") != digest) return fail("request_conflict");
+        auto replay = receipt.at("response");
+        replay["idempotentReplay"] = true;
+        return replay;
+    };
+    auto& receipts = doc["revisionReceipts"];
+    if (currentRev != req.baseRevision || (!req.requestId.empty() && receipts.contains(req.requestId)))
+        return receiptOrConflict(receipts);
+    if (!req.actions.is_array() || req.actions.empty()) return fail("invalid_actions");
 
-    const int64_t currentRev = doc.value("revision", int64_t{1});
-    if (req.baseRevision != currentRev) {
-        return {{"ok", false},
-                {"code", "revision_conflict"},
-                {"message", "baseRevision does not match current analysis revision"},
-                {"baseRevision", req.baseRevision},
-                {"currentRevision", currentRev}};
+    const auto nextRev = currentRev + 1;
+    auto& shots = doc["shots"];
+    shots.erase(std::remove_if(shots.begin(), shots.end(), [](const Json& s) {
+        return s.value("tombstone", false);
+    }), shots.end());
+    auto& lineage = doc["lineage"];
+    auto affected = Json::array();
+    std::set<std::string> changed;
+    std::map<std::string, std::pair<std::filesystem::path, media::SourceClock>> sources;
+    for (const auto& act : req.actions) {
+        if (!act.is_object() || !act.contains("op") || !act.at("op").is_string()) return fail("invalid_action");
+        const auto op = act.value("op", "");
+        const auto id = act.value(op == "merge_shots" ? "leftShotId" : "shotId", "");
+        const auto left = std::find_if(shots.begin(), shots.end(), [&](const Json& s) {
+            return s.at("shotId") == id;
+        });
+        if (left == shots.end()) return fail("shot_not_found");
+        affected.push_back(id);
+        if (op == "set_label") {
+            if (!act.contains("review") && !act.contains("label")) return fail("invalid_label");
+            for (const auto key : {"review", "label"}) {
+                if (!act.contains(key)) continue;
+                if (!act.at(key).is_string()) return fail("invalid_label");
+                (*left)[key] = act.at(key);
+            }
+            (*left)["analysisRevision"] = nextRev;
+            continue;
+        }
+        const auto assetId = left->at("assetVersionId").get<std::string>();
+        const auto itemId = left->at("itemId").get<std::string>();
+        if (sources.find(assetId) == sources.end()) {
+            const auto asset = store.getAsset(assetId);
+            if (!asset) return fail("asset_not_found");
+            const auto mediaPath = resolveMediaPath(store, *asset);
+            if (mediaPath.empty()) return fail("media_offline");
+            sources.emplace(assetId, std::make_pair(mediaPath, media::analysisClock(mediaPath)));
+        }
+        const auto& [path, clock] = sources.at(assetId);
+        if (left->value("streamIndex", clock.streamIndex) != clock.streamIndex ||
+            left->at("streamStartPts") != std::to_string(clock.streamStartPts) ||
+            left->at("timeBase").at("num") != clock.timeBase.num ||
+            left->at("timeBase").at("den") != clock.timeBase.den)
+            return fail("source_clock_changed");
+        const auto refresh = [&](Json& s) { return refreshShot(s, path, clock, doc["events"], nextRev); };
+        if (op == "lock_frame") {
+            const auto role = act.value("role", "representative");
+            if (role != "representative" && role != "first_stable" && role != "last_stable" &&
+                role != "sharp_subject" && role != "peak_change") return fail("invalid_role");
+            if (!act.contains("frame") || !act.at("frame").is_number_integer() ||
+                !inside(*left, act.at("frame").get<int64_t>())) return fail("frame_out_of_range");
+            auto& locks = (*left)["manualLocks"];
+            locks.erase(std::remove_if(locks.begin(), locks.end(), [&](const Json& lock) {
+                return lock.at("role") == role;
+            }), locks.end());
+            locks.push_back({{"role", role}, {"frame", act.at("frame")}, {"revision", nextRev}});
+            if (!refresh(*left)) return fail("lock_conflict");
+        } else if (op == "split_shot") {
+            if (!act.contains("splitFrame") || !act.at("splitFrame").is_number_integer())
+                return fail("split_out_of_range");
+            const auto frame = act.at("splitFrame").get<int64_t>();
+            if (!inside(*left, frame) || frame == left->at("inFrame")) return fail("split_out_of_range");
+            const auto a = id + "a", b = id + "b";
+            Json right = *left;
+            (*left)["shotId"] = a;
+            right["shotId"] = b;
+            (*left)["parentShotId"] = right["parentShotId"] = id;
+            left->erase("parentShotIds");
+            right.erase("parentShotIds");
+            (*left)["outFrame"] = right["inFrame"] = frame;
+            (*left)["boundaryOut"] = {{"type", "manual"}, {"frame", frame},
+                                      {"pts", std::to_string(clock.frameAt(frame).inPts)}};
+            for (Json* part : {&*left, &right}) {
+                auto& locks = (*part)["manualLocks"];
+                locks.erase(std::remove_if(locks.begin(), locks.end(), [&](const Json& lock) {
+                    return !inside(*part, lock.at("frame").get<int64_t>());
+                }), locks.end());
+                if (!refresh(*part)) return fail("lock_conflict");
+            }
+            shots.insert(left + 1, right);
+            lineage.push_back({{"op", "split"}, {"parentShotId", id}, {"children", {a, b}}, {"revision", nextRev}});
+            affected.push_back(a);
+            affected.push_back(b);
+            changed.insert(itemId);
+        } else if (op == "merge_shots") {
+            const auto rid = act.value("rightShotId", "");
+            const auto right = left + 1;
+            if (right == shots.end() || right->at("shotId") != rid || right->at("itemId") != itemId ||
+                right->at("assetVersionId") != assetId || right->value("streamIndex", clock.streamIndex) != clock.streamIndex ||
+                right->at("timeBase") != left->at("timeBase") || right->at("streamStartPts") != left->at("streamStartPts") ||
+                right->at("inFrame") != left->at("outFrame") ||
+                right->at("inPts") != left->at("outPts")) return fail("incompatible_shots");
+            for (const auto key : {"review", "label"}) {
+                if (!right->contains(key) || (std::string(key) == "review" && right->at(key) == "pending")) continue;
+                if (left->contains(key) && left->at(key) != right->at(key) &&
+                    !(std::string(key) == "review" && left->at(key) == "pending")) return fail("label_conflict");
+                (*left)[key] = right->at(key);
+            }
+            const auto merged = id + "+" + rid;
+            (*left)["shotId"] = merged;
+            (*left)["parentShotId"] = id;
+            (*left)["parentShotIds"] = {id, rid};
+            (*left)["outFrame"] = right->at("outFrame");
+            (*left)["boundaryOut"] = right->at("boundaryOut");
+            for (const auto& lock : right->at("manualLocks")) (*left)["manualLocks"].push_back(lock);
+            if (!refresh(*left)) return fail("lock_conflict");
+            shots.erase(right);
+            lineage.push_back({{"op", "merge"}, {"parents", {id, rid}}, {"child", merged}, {"revision", nextRev}});
+            affected.push_back(rid);
+            affected.push_back(merged);
+            changed.insert(itemId);
+        } else return fail("unknown_action");
     }
 
-    auto& shots = doc["shots"];
-    auto& lineage = doc["lineage"];
-    const int64_t nextRev = currentRev + 1;
-    nlohmann::json affected = nlohmann::json::array();
-    nlohmann::json conflicts = nlohmann::json::array();
-
-    for (const auto& act : req.actions) {
-        if (!act.is_object()) continue;
-        const std::string op = act.value("op", "");
-        if (op == "lock_frame") {
-            const std::string shotId = act.value("shotId", "");
-            const int64_t frame = act.value("frame", int64_t{0});
-            const std::string role = act.value("role", "representative");
-            bool found = false;
-            for (auto& sh : shots) {
-                if (sh.value("shotId", "") == shotId && !sh.value("tombstone", false)) {
-                    sh["manualLocks"].push_back({{"role", role}, {"frame", frame}, {"revision", nextRev}});
-                    sh["analysisRevision"] = nextRev;
-                    affected.push_back(shotId);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) conflicts.push_back({{"op", op}, {"shotId", shotId}, {"code", "shot_not_found"}});
-        } else if (op == "set_label") {
-            const std::string shotId = act.value("shotId", "");
-            bool found = false;
-            for (auto& sh : shots) {
-                if (sh.value("shotId", "") == shotId && !sh.value("tombstone", false)) {
-                    if (act.contains("review")) sh["review"] = act["review"];
-                    if (act.contains("label")) sh["label"] = act["label"];
-                    sh["analysisRevision"] = nextRev;
-                    affected.push_back(shotId);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) conflicts.push_back({{"op", op}, {"shotId", shotId}, {"code", "shot_not_found"}});
-        } else if (op == "split_shot") {
-            const std::string shotId = act.value("shotId", "");
-            const int64_t splitFrame = act.value("splitFrame", int64_t{-1});
-            bool found = false;
-            for (size_t i = 0; i < shots.size(); ++i) {
-                if (shots[i].value("shotId", "") == shotId && !shots[i].value("tombstone", false)) {
-                    const int64_t inF = shots[i].value("inFrame", int64_t{0});
-                    const int64_t outF = shots[i].value("outFrame", int64_t{0});
-                    if (splitFrame <= inF || splitFrame >= outF) {
-                        conflicts.push_back({{"op", op}, {"shotId", shotId}, {"code", "split_out_of_range"}});
-                        found = true;
-                        break;
-                    }
-                    nlohmann::json left = shots[i];
-                    nlohmann::json right = shots[i];
-                    const std::string leftId = shotId + "a";
-                    const std::string rightId = shotId + "b";
-                    left["shotId"] = leftId;
-                    left["parentShotId"] = shotId;
-                    left["outFrame"] = splitFrame;
-                    left["analysisRevision"] = nextRev;
-                    right["shotId"] = rightId;
-                    right["parentShotId"] = shotId;
-                    right["inFrame"] = splitFrame;
-                    right["analysisRevision"] = nextRev;
-                    shots[i]["tombstone"] = true;
-                    shots[i]["replacedBy"] = {leftId, rightId};
-                    shots.push_back(left);
-                    shots.push_back(right);
-                    lineage.push_back({{"op", "split"}, {"parentShotId", shotId}, {"children", {leftId, rightId}}, {"revision", nextRev}});
-                    affected.push_back(shotId);
-                    affected.push_back(leftId);
-                    affected.push_back(rightId);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) conflicts.push_back({{"op", op}, {"shotId", shotId}, {"code", "shot_not_found"}});
-        } else if (op == "merge_shots") {
-            const std::string leftId = act.value("leftShotId", "");
-            const std::string rightId = act.value("rightShotId", "");
-            int li = -1, ri = -1;
-            for (size_t i = 0; i < shots.size(); ++i) {
-                if (shots[i].value("tombstone", false)) continue;
-                if (shots[i].value("shotId", "") == leftId) li = static_cast<int>(i);
-                if (shots[i].value("shotId", "") == rightId) ri = static_cast<int>(i);
-            }
-            if (li < 0 || ri < 0 || li == ri) {
-                conflicts.push_back({{"op", op}, {"leftShotId", leftId}, {"rightShotId", rightId}, {"code", "shot_not_found"}});
-            } else {
-                nlohmann::json merged = shots[static_cast<size_t>(li)];
-                const std::string mergedId = leftId + "+" + rightId;
-                merged["shotId"] = mergedId;
-                merged["parentShotId"] = leftId;
-                merged["parentShotIds"] = {leftId, rightId};
-                merged["outFrame"] = shots[static_cast<size_t>(ri)]["outFrame"];
-                merged["outPts"] = shots[static_cast<size_t>(ri)]["outPts"];
-                merged["boundaryOut"] = shots[static_cast<size_t>(ri)]["boundaryOut"];
-                merged["analysisRevision"] = nextRev;
-                shots[static_cast<size_t>(li)]["tombstone"] = true;
-                shots[static_cast<size_t>(ri)]["tombstone"] = true;
-                shots.push_back(merged);
-                lineage.push_back({{"op", "merge"}, {"parents", {leftId, rightId}}, {"child", mergedId}, {"revision", nextRev}});
-                affected.push_back(leftId);
-                affected.push_back(rightId);
-                affected.push_back(mergedId);
-            }
+    for (auto& item : doc["items"]) {
+        const auto itemId = item.at("itemId").get<std::string>();
+        if (!changed.count(itemId)) continue;
+        const auto assetId = item.at("assetVersionId").get<std::string>();
+        const auto& clock = sources.at(assetId).second;
+        std::vector<ShotSpan> spans;
+        for (auto& s : shots) {
+            if (s.at("itemId") != itemId) continue;
+            s["ordinal"] = spans.size() + 1;
+            const auto lo = s.at("inFrame").get<int64_t>(), hi = s.at("outFrame").get<int64_t>();
+            spans.push_back({s.at("shotId").get<std::string>(), lo, hi,
+                             clock.frameAt(lo).inPts * clock.timeBase.toDouble(),
+                             clock.frameAt(hi - 1).outPts * clock.timeBase.toDouble()});
+        }
+        item["shotCount"] = spans.size();
+        for (auto& audio : doc["audio"]) {
+            if (audio.at("itemId") == itemId) updateShotPacing(audio, spans);
         }
     }
 
     doc["revision"] = nextRev;
+    Json response = {{"ok", true}, {"analysisRef", req.analysisRef}, {"baseRevision", req.baseRevision},
+                     {"revision", nextRev}, {"affectedShotIds", affected}, {"conflicts", Json::array()},
+                     {"lineage", lineage}};
+    if (!req.requestId.empty()) receipts[req.requestId] = {{"digest", digest}, {"response", response}};
     head->payload = doc.dump();
-    store.upsertAnalysis(*head);
-
-    project::AnalysisRecord revRec = *head;
+    auto revRec = *head;
     revRec.analysisId = makeRevisionRowId(req.analysisRef, nextRev);
     revRec.kind = "shot_manifest_revision";
-    store.upsertAnalysis(revRec);
-
-    return {
-        {"ok", true},
-        {"analysisRef", req.analysisRef},
-        {"baseRevision", req.baseRevision},
-        {"revision", nextRev},
-        {"affectedShotIds", affected},
-        {"conflicts", conflicts},
-        {"lineage", lineage}
-    };
+    if (!store.commitAnalysisRevision(*head, revRec, previous)) {
+        // Another writer committed between the read and BEGIN IMMEDIATE.
+        // Report the winner's revision, or its existing receipt for an identical replay.
+        const auto winner = loadManifestRevision(store, req.analysisRef, 0, currentRev);
+        if (!winner.is_object()) return fail("analysis_not_found");
+        return receiptOrConflict(winner.value("revisionReceipts", Json::object()));
+    }
+    return response;
 }
 
 nlohmann::json exportShotAnalysisFrames(project::ProjectStore& store, const ShotAnalysisExportFramesRequest& req) {
@@ -506,14 +640,17 @@ nlohmann::json exportShotAnalysisFrames(project::ProjectStore& store, const Shot
     // Direct explicit time/frame query on an item (for VFR display-interval verification!)
     if (!req.explicitTimesMs.empty() || !req.explicitFrames.empty()) {
         std::string avId;
+        ShotFrameExportRequest freq;
         for (const auto& it : doc.value("items", nlohmann::json::array())) {
+            if (it.value("status", "") != "ok") continue;
             if (req.itemId.empty() || it.value("itemId", "") == req.itemId) {
+                if (!avId.empty()) return {{"ok", false}, {"code", "ambiguous_item"}};
+                freq.shotInFrame = it.value("sourceInFrame", int64_t{0});
+                freq.shotOutFrame = it.value("sourceOutFrame", int64_t{0});
                 avId = it.value("assetVersionId", "");
-                break;
             }
         }
         if (avId.empty()) return {{"ok", false}, {"code", "item_not_found"}, {"message", req.itemId}};
-        ShotFrameExportRequest freq;
         freq.assetVersionId = avId;
         freq.analysisRef = req.analysisRef;
         freq.analysisRevision = rev;
@@ -525,7 +662,12 @@ nlohmann::json exportShotAnalysisFrames(project::ProjectStore& store, const Shot
         return exportShotFrames(store, freq);
     }
 
-    const auto& shots = doc.value("shots", nlohmann::json::array());
+    const auto& shots = doc.at("shots");
+    std::set<std::string> requested(req.shotIds.begin(), req.shotIds.end());
+    for (const auto& sh : shots) {
+        if (!sh.value("tombstone", false)) requested.erase(sh.at("shotId").get<std::string>());
+    }
+    if (!requested.empty()) return {{"ok", false}, {"code", "shot_not_found"}, {"missingShotIds", requested}};
     for (const auto& sh : shots) {
         if (sh.value("tombstone", false)) continue;
         const std::string sid = sh.value("shotId", "");
@@ -540,6 +682,8 @@ nlohmann::json exportShotAnalysisFrames(project::ProjectStore& store, const Shot
         freq.shotInFrame = sh.value("inFrame", int64_t{0});
         freq.shotOutFrame = sh.value("outFrame", int64_t{0});
         freq.roles = req.roles;
+        freq.selectedFrames = sh.value("frames", Json::array());
+        applyLocks(freq.selectedFrames, sh.value("manualLocks", Json::array()));
         freq.format = req.format;
         freq.maxWidth = req.maxWidth;
         auto res = exportShotFrames(store, freq);

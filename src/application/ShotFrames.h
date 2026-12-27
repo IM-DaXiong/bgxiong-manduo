@@ -20,6 +20,7 @@ struct ShotFrameExportRequest {
     std::vector<double> explicitTimesMs;    // optional explicit source timestamps in milliseconds (VFR display-interval query)
     std::string format{"png"};              // "png" or "jpeg"
     int maxWidth{1280};
+    nlohmann::json selectedFrames = nlohmann::json::array(); // frozen revision with manual locks
 };
 
 // Export representative or explicitly requested source frames to atomic project export area with sha256 & scoped artifactRef.

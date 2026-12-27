@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <deque>
+#include <string_view>
 #include <vector>
 
 extern "C" {
@@ -13,6 +15,80 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/pixfmt.h>
 }
+
+namespace manduo::media {
+namespace {
+// MOV/MP4 AVC/HEVC samples carry presentation times even with reordered B frames.
+// Use only complete, unique tables with one timed sample per declared frame.
+std::vector<int64_t> sampleTimes(const std::filesystem::path& file, const SourceInfo& info) {
+    AVFormatContext* raw = nullptr;
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    const int rc = avformat_open_input(&raw, pathToUtf8(file).c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    if (rc < 0) return {};
+    auto close = [](AVFormatContext* fmt) { avformat_close_input(&fmt); };
+    std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
+    if (!raw->iformat || !std::string_view(raw->iformat->name).starts_with("mov,") ||
+        info.streamIndex < 0 || static_cast<unsigned>(info.streamIndex) >= raw->nb_streams) return {};
+    const auto* stream = raw->streams[info.streamIndex];
+    const auto codec = stream->codecpar->codec_id;
+    if ((codec != AV_CODEC_ID_H264 && codec != AV_CODEC_ID_HEVC) || stream->nb_frames <= 0 ||
+        stream->time_base.num != info.timeBase.num || stream->time_base.den != info.timeBase.den) return {};
+    auto release = [](AVPacket* p) { av_packet_free(&p); };
+    std::unique_ptr<AVPacket, decltype(release)> packet(av_packet_alloc(), release);
+    if (!packet) return {};
+    std::vector<int64_t> pts;
+    int status;
+    while ((status = av_read_frame(raw, packet.get())) >= 0) {
+        if (packet->stream_index == info.streamIndex) {
+            if (packet->pts == AV_NOPTS_VALUE || packet->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT))
+                return {};
+            pts.push_back(packet->pts - info.start);
+        }
+        av_packet_unref(packet.get());
+    }
+    if (status != AVERROR_EOF || pts.size() != static_cast<size_t>(stream->nb_frames)) return {};
+    std::sort(pts.begin(), pts.end());
+    if (pts.front() != 0 || pts.back() >= info.duration ||
+        std::adjacent_find(pts.begin(), pts.end()) != pts.end()) return {};
+    pts.push_back(info.duration);
+    return pts;
+}
+} // namespace
+
+SourceClock analysisClock(const std::filesystem::path& file) {
+    // Keep only the timing index, never full-resolution decoded frames.
+    struct CachedClock {
+        std::filesystem::path file;
+        std::filesystem::file_time_type modified;
+        uintmax_t size;
+        SourceClock clock;
+    };
+    thread_local std::deque<CachedClock> recent;
+    std::error_code ec;
+    const auto modified = std::filesystem::last_write_time(file, ec);
+    if (ec) return {};
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec) return {};
+    for (const auto& entry : recent) {
+        if (entry.file == file && entry.modified == modified && entry.size == size) return entry.clock;
+    }
+    auto info = probeLocal(file, {25, 1});
+    auto pts = sampleTimes(file, info);
+    if (pts.empty() && info.video && info.duration > 0) {
+        auto probe = info;
+        probe.variable = true;
+        pts = presentationTimes(file, probe);
+    }
+    auto clock = SourceClock::fromPresentationTimes(info, std::move(pts));
+    if (clock.frameCount() > 0) {
+        if (recent.size() >= 3) recent.pop_back();
+        recent.push_front({file, modified, size, clock});
+    }
+    return clock;
+}
+} // namespace manduo::media
 
 namespace manduo::media::detail {
 
@@ -192,7 +268,7 @@ static PairDelta compareFeatures(const FrameFeature& a, const FrameFeature& b) {
 }
 
 bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
-                              std::vector<FrameFeature>& outFeatures) {
+                              std::vector<FrameFeature>& outFeatures, int64_t rangeIn, int64_t rangeOut) {
     AVFormatContext* raw = nullptr;
     AVDictionary* options = nullptr;
     av_dict_set(&options, "protocol_whitelist", "file", 0);
@@ -226,6 +302,10 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
     int64_t frameIndex = 0;
     const int64_t startPts = (st->start_time != AV_NOPTS_VALUE) ? st->start_time : clock.streamStartPts;
     bool formatUnsupported = false;
+    const bool sought = rangeIn>0 && clock.hasExactPresentationTimes &&
+        av_seek_frame(raw,vIdx,clock.frameAt(rangeIn).absInPts,AVSEEK_FLAG_BACKWARD)>=0;
+    if (sought) avcodec_flush_buffers(dec.get());
+    bool done = false;
 
     auto drain = [&](AVPacket* input) {
         if (avcodec_send_packet(dec.get(), input) < 0) return false;
@@ -233,6 +313,20 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
             const int r = avcodec_receive_frame(dec.get(), fr.get());
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return true;
             if (r < 0) return false;
+            if (sought) {
+                if (fr->best_effort_timestamp==AV_NOPTS_VALUE) return false;
+                frameIndex=clock.frameAtRelPts(fr->best_effort_timestamp-startPts).frameIndex;
+            }
+            if (rangeOut>=0 && frameIndex>=rangeOut) {
+                av_frame_unref(fr.get());
+                done=true;
+                return true;
+            }
+            if (frameIndex<rangeIn) {
+                ++frameIndex;
+                av_frame_unref(fr.get());
+                continue;
+            }
             if (!extractAvFrameThumb(fr.get(), thumbRgb, tw, th)) {
                 formatUnsupported = true;
                 av_frame_unref(fr.get());
@@ -251,7 +345,7 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
     };
 
     int readRc = 0;
-    while ((readRc = av_read_frame(raw, pkt.get())) >= 0) {
+    while (!done && (readRc = av_read_frame(raw, pkt.get())) >= 0) {
         if (pkt->stream_index == vIdx) {
             if (!drain(pkt.get())) {
                 av_packet_unref(pkt.get());
@@ -382,9 +476,9 @@ void classifyBoundaries(const std::vector<FrameFeature>& features, double thresh
 
 
 bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
-                                double threshold, CutReport& report) {
+                                double threshold, CutReport& report, int64_t rangeIn, int64_t rangeOut) {
     std::vector<FrameFeature> features;
-    if (!decodeFeaturesWithFfmpeg(media, clock, features) || features.empty()) return false;
+    if (!decodeFeaturesWithFfmpeg(media, clock, features,rangeIn,rangeOut) || features.empty()) return false;
     classifyBoundaries(features, threshold, report);
     return true;
 }

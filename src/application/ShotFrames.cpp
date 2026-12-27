@@ -1,5 +1,6 @@
 #include "ShotFrames.h"
 #include "common/PathUtf8.h"
+#include "media/CutDetector.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <chrono>
@@ -114,7 +115,7 @@ struct DecodedRgb {
 
 // Decode a set of exact 0-based presentation-order frame indices from media via FFmpeg.
 std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& media,
-                                                  const std::set<int64_t>& wantedFrames,
+                                                  const std::set<int64_t>& wantedFrames, const media::SourceClock& clock,
                                                   int maxW, int maxH) {
     std::map<int64_t, DecodedRgb> result;
     if (wantedFrames.empty()) return result;
@@ -169,11 +170,28 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
     if (!pkt || !fr) return result;
 
     const int64_t maxWanted = *wantedFrames.rbegin();
+    const auto first = *wantedFrames.begin();
+    const bool seeking = first > 0 && clock.hasExactPresentationTimes &&
+        streamIdx == clock.streamIndex &&
+        av_seek_frame(raw, streamIdx, clock.frameAt(first).absInPts, AVSEEK_FLAG_BACKWARD) >= 0;
+    if (seeking) avcodec_flush_buffers(dec.get());
     int64_t decodedIdx = 0;
     auto drain = [&]() {
         while (true) {
             const int r = avcodec_receive_frame(dec.get(), fr.get());
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF || r < 0) break;
+            if (seeking) {
+                const auto pts = fr->best_effort_timestamp;
+                if (pts == AV_NOPTS_VALUE) {
+                    av_frame_unref(fr.get());
+                    continue;
+                }
+                decodedIdx = clock.frameAtRelPts(pts - clock.streamStartPts).frameIndex;
+                if (clock.frameAt(decodedIdx).absInPts != pts) {
+                    av_frame_unref(fr.get());
+                    continue;
+                }
+            }
             if (wantedFrames.count(decodedIdx)) {
                 DecodedRgb d;
                 if (avFrameToRgbScaled(fr.get(), maxW, maxH, d.rgb, d.width, d.height)) {
@@ -417,7 +435,7 @@ nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media
         if (wanted.insert(f).second) orderedWanted.push_back(f);
     }
 
-    const auto decoded = decodeFramesByIndex(media, wanted, 160, 160);
+    const auto decoded = decodeFramesByIndex(media, wanted, clock, 160, 160);
     struct Sample {
         int64_t frame{0};
         double luma{0};
@@ -505,7 +523,7 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
         return {{"ok", false}, {"code", "media_offline"}, {"message", "source media not found"}};
     }
 
-    const auto clock = media::SourceClock::fromFile(media);
+    const auto clock = media::analysisClock(media);
     if (clock.frameCount() <= 0) {
         return {{"ok", false}, {"code", "probe_failed"}, {"message", "cannot probe source media"}};
     }
@@ -517,29 +535,32 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
     };
     std::vector<Target> targets;
 
+    const auto inF = req.shotInFrame;
+    const auto outF = req.shotOutFrame == 0 ? clock.frameCount() : req.shotOutFrame;
+    if (inF < 0 || inF >= outF || outF > clock.frameCount())
+        return {{"ok", false}, {"code", "invalid_frame_range"}};
     for (double ms : req.explicitTimesMs) {
-        const auto msInt = static_cast<int64_t>(std::llround(ms * 1000.0));
-        const auto timing = clock.frameAtSeconds(Rational{msInt, 1000000});
+        if (!std::isfinite(ms) || ms < 0 ||
+            ms >= clock.frameAt(outF - 1).outPts * clock.timeBase.toDouble() * 1000.0)
+            return {{"ok", false}, {"code", "time_out_of_range"}};
+        const auto timing = clock.frameAtSeconds(Rational{static_cast<int64_t>(std::llround(ms * 1000.0)), 1000000});
         targets.push_back({"explicit_time", timing.frameIndex, ms});
     }
-    for (int64_t f : req.explicitFrames) {
-        const int64_t clamped = std::clamp<int64_t>(f, 0, clock.frameCount() - 1);
-        targets.push_back({"explicit_frame", clamped, -1.0});
-    }
+    for (int64_t f : req.explicitFrames) targets.push_back({"explicit_frame", f, -1.0});
     if (targets.empty()) {
-        const auto inF = std::max<int64_t>(0, req.shotInFrame);
-        const auto outF = (req.shotOutFrame > inF) ? req.shotOutFrame : clock.frameCount();
-        const auto reps = selectShotRepresentativeFrames(media, clock, inF, outF);
+        const auto reps = req.selectedFrames.empty()
+            ? selectShotRepresentativeFrames(media, clock, inF, outF) : req.selectedFrames;
         for (const auto& r : reps) {
             const std::string role = r.value("role", "representative");
-            if (!req.roles.empty() && std::find(req.roles.begin(), req.roles.end(), role) == req.roles.end()) {
+            if (!req.roles.empty() && std::find(req.roles.begin(), req.roles.end(), role) == req.roles.end())
                 continue;
-            }
-            targets.push_back({role, r.value("frame", int64_t{0}), -1.0});
+            targets.push_back({role, r.value("frame", int64_t{-1}), -1.0});
         }
-        if (targets.empty() && !reps.empty()) {
-            targets.push_back({reps[0].value("role", "representative"), reps[0].value("frame", int64_t{0}), -1.0});
-        }
+        if (targets.empty()) return {{"ok", false}, {"code", "requested_role_unavailable"}};
+    }
+    for (const auto& target : targets) {
+        if (target.frame < inF || target.frame >= outF)
+            return {{"ok", false}, {"code", "frame_out_of_range"}};
     }
 
     const std::string fmt = (req.format == "jpeg" || req.format == "jpg") ? "jpeg" : "png";
@@ -552,7 +573,7 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
 
     std::set<int64_t> wantedFrames;
     for (const auto& tgt : targets) wantedFrames.insert(tgt.frame);
-    const auto decoded = decodeFramesByIndex(media, wantedFrames, maxW, targetH);
+    const auto decoded = decodeFramesByIndex(media, wantedFrames, clock, maxW, targetH);
 
     const auto exportDir = store.root() / "exports" / "shot-frames";
     std::error_code ec;
@@ -592,6 +613,8 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
         nlohmann::json entry = {
             {"artifactRef", artifactRef},
             {"shotId", req.shotId},
+            {"streamIndex", clock.streamIndex},
+            {"assetVersionId", req.assetVersionId},
             {"role", tgt.role},
             {"frame", timing.frameIndex},
             {"pts", std::to_string(timing.inPts)},

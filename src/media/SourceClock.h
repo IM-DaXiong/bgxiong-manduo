@@ -129,8 +129,14 @@ struct SourceClock {
 
     // Build SourceClock from a media file using exact FFmpeg presentation timestamps when available.
     static SourceClock fromFile(const std::filesystem::path& file, Rational projectRate = {25, 1}) {
-        SourceClock clock;
         const auto info = probeLocal(file, projectRate);
+        auto probeInfo = info;
+        if (probeInfo.video && probeInfo.duration > 0) probeInfo.variable = true;
+        return fromPresentationTimes(info, presentationTimes(file, probeInfo));
+    }
+
+    static SourceClock fromPresentationTimes(const SourceInfo& info, std::vector<int64_t> pts) {
+        SourceClock clock;
         clock.fps = (info.fps.num > 0 && info.fps.den > 0) ? info.fps.reduced() : Rational{24, 1};
         clock.timeBase = (info.timeBase.num > 0 && info.timeBase.den > 0) ? info.timeBase.reduced() : Rational{1, 24};
         clock.streamIndex = info.streamIndex;
@@ -141,7 +147,6 @@ struct SourceClock {
         clock.rotation = info.rotation;
         clock.variable = info.variable;
 
-        auto probeInfo = info; if (probeInfo.video && probeInfo.duration > 0) probeInfo.variable = true; auto pts = presentationTimes(file, probeInfo);
         if (pts.size() >= 2) {
             clock.ptsTable = std::move(pts);
             clock.hasExactPresentationTimes = true;

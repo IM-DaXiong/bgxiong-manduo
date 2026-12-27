@@ -21,7 +21,8 @@ namespace manduo::media {
 namespace {
 template<class T> T sample(const uint8_t* p) {T value;std::memcpy(&value,p,sizeof(T));return value;}
 
-template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int* streamIndex=nullptr) {
+template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int* streamIndex=nullptr,int requestedStream=-1,
+                                   SourceTime start={}, SourceTime end={}) {
     AVFormatContext* raw=nullptr;
     AVDictionary* options=nullptr;
     av_dict_set(&options,"protocol_whitelist","file",0);
@@ -32,7 +33,8 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
     std::unique_ptr<AVFormatContext,decltype(close)> context(raw,close);
     if (avformat_find_stream_info(raw,nullptr)<0) return false;
     const AVCodec* codec=nullptr;
-    int stream=av_find_best_stream(raw,AVMEDIA_TYPE_AUDIO,-1,-1,&codec,0);
+    int stream=av_find_best_stream(raw,AVMEDIA_TYPE_AUDIO,requestedStream,-1,&codec,0);
+    if (requestedStream>=0 && stream!=requestedStream) return false;
     if (stream<0 || !codec) return false;
     if (streamIndex) *streamIndex=stream;
     auto release=[](AVCodecContext* c){avcodec_free_context(&c);};
@@ -49,6 +51,25 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
     if (!packet || !frame) return false;
     // Anchor to stream time, including any intentional gaps between packets.
     int64_t cursor=0, origin=audio->start_time;
+    const bool bounded = requestedStream >= 0 && end.pts > 0;
+    int64_t until = INT64_MAX;
+    if (bounded) {
+        const int video = av_find_best_stream(raw, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (video < 0 || decoder->sample_rate <= 0) return false;
+        const auto* source = raw->streams[video];
+        origin = source->start_time == AV_NOPTS_VALUE ? 0 :
+            av_rescale_q(source->start_time, source->time_base, audio->time_base);
+        const auto rate = decoder->sample_rate;
+        cursor = mulDivRound(start.pts, start.timeBase.num * rate, start.timeBase.den);
+        until = mulDivRound(end.pts, end.timeBase.num * rate, end.timeBase.den);
+        if (cursor < 0 || cursor >= until) return false;
+        // Allow a decoder priming interval, but suppress every sample outside the selected range.
+        if (cursor > rate) {
+            const auto seekPts = origin + av_rescale_q(cursor - rate, AVRational{1, rate}, audio->time_base);
+            if (av_seek_frame(raw, stream, seekPts, AVSEEK_FLAG_BACKWARD) >= 0)
+                avcodec_flush_buffers(decoder.get());
+        }
+    }
     auto receive=[&](AVPacket* input) {
         if (avcodec_send_packet(decoder.get(),input)<0) return false;
         for (;;) {
@@ -63,6 +84,7 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
             if (stride<=0 || channels<=0 || channels>32 || frame->sample_rate<=0) return false;
             const int rate=frame->sample_rate;
             const auto pts=frame->best_effort_timestamp;
+            if (bounded && (pts == AV_NOPTS_VALUE || rate != decoder->sample_rate)) return false;
             int skip=0;
             if (pts!=AV_NOPTS_VALUE) {
                 const AVRational samples{1,rate};
@@ -74,14 +96,15 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
                 const auto delta=av_sat_sub64(target,cursor);
                 if (delta>tolerance) {
                     if (delta>int64_t(rate)*600) return false;
-                    for (;cursor<target;++cursor) for(int c=0;c<channels;++c)
+                    for (;cursor<target && cursor<until;++cursor) for(int c=0;c<channels;++c)
                         if (!emit(0.f,rate,channels,c)) return false;
                 } else if (delta < -tolerance) {
                     skip=delta<=-frame->nb_samples ? frame->nb_samples : int(-delta);
                 }
             }
-            cursor+=frame->nb_samples-skip;
-            for(int i=skip;i<frame->nb_samples;++i) for(int c=0;c<channels;++c) {
+            const int count = int(std::min<int64_t>(frame->nb_samples-skip, until-cursor));
+            cursor += count;
+            for(int i=skip;i<skip+count;++i) for(int c=0;c<channels;++c) {
                 const uint8_t* ptr=frame->extended_data[planar?c:0]+stride*(planar?i:i*channels+c);
                 double value{};
                 switch(packed) {
@@ -96,11 +119,13 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
                 if (!std::isfinite(value) || !emit(float(std::clamp(value,-1.,1.)),frame->sample_rate,channels,c)) return false;
             }
             av_frame_unref(frame.get());
+            if (cursor >= until) return true;
         }
     };
     while ((rc=av_read_frame(raw,packet.get()))>=0) {
         if (packet->stream_index==stream && !receive(packet.get())) return false;
         av_packet_unref(packet.get());
+        if (cursor >= until) return true;
     }
     return rc==AVERROR_EOF && receive(nullptr);
 }
@@ -297,15 +322,39 @@ std::vector<float> alignmentEnvelope(const std::filesystem::path& path, int wind
 }
 
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,
-                                    int width,SourceTime start,SourceTime end) try {
+                                    int width,SourceTime start,SourceTime end,int requestedStream) try {
     if (width<=0 || width>16384) return {};
+    // A source analysis selects one physical stream and a finite video interval.
+    // Keep the editor's full-waveform cache separate and avoid decoding the rest of the file.
+    if (requestedStream >= 0 && end.pts > 0) {
+        if (start.pts < 0 || end.timeBase.den <= 0 || start.timeBase.den <= 0 ||
+            end.timeBase.num <= 0 || start.timeBase.num <= 0) return {};
+        std::vector<Envelope> bins(width);
+        int64_t count = 0, pos = 0;
+        const auto ok = decode(path, [&](float v, int rate, int channels, int channel) {
+            if (!count) {
+                count = mulDivRound(end.pts,end.timeBase.num*rate,end.timeBase.den)
+                      - mulDivRound(start.pts,start.timeBase.num*rate,start.timeBase.den);
+                if (count <= 0) return false;
+            }
+            if (pos >= count) return false;
+            bins[static_cast<size_t>((pos * width) / count)].add(v);
+            if (channel == channels - 1) ++pos;
+            return true;
+        }, nullptr, requestedStream, start, end);
+        if (!ok || !pos) return {};
+        // Trailing packets can stop before the final video frame. Absent audio is not silence.
+        while (!bins.empty() && !bins.back().count) bins.pop_back();
+        return bins;
+    }
     static std::mutex mutex;
+    const auto key=pathToUtf8(path)+"|"+identity+"|"+std::to_string(requestedStream);
     static std::deque<Summary> cache;
     std::lock_guard guard(mutex);
-    auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& data){return data.key==identity;});
+    auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& data){return data.key==key;});
     if (found==cache.end()) {
-        Summary next;next.key=identity;
-        if (!decode(path,[&](float v,int rate,int channels,int c){return next.append(v,rate,channels,c);}) || !next.frames) return {};
+        Summary next;next.key=key;
+        if (!decode(path,[&](float v,int rate,int channels,int c){return next.append(v,rate,channels,c);},nullptr,requestedStream) || !next.frames) return {};
         next.finish();
         if (cache.size()>=3) cache.pop_back();
         cache.push_front(std::move(next));
@@ -342,7 +391,7 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
         }
         if(channel==n-1) ++pos;
         return true;
-    }) || pos!=data.frames) return {};
+    },nullptr,requestedStream) || pos!=data.frames) return {};
     for (int i=width-2;i>=0;--i)
         if (boundary(i)==boundary(i+1)) result[i]=result[i+1];
     return result;

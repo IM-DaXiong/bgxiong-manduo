@@ -16,24 +16,24 @@
 
 namespace manduo::media::detail {
 bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
-                                double threshold, CutReport& report);
+                                double threshold, CutReport& report, int64_t rangeIn, int64_t rangeOut);
 }  // namespace manduo::media::detail
 
 namespace manduo::media {
 
-CutReport detectCuts(const std::filesystem::path& media, double threshold) {
+CutReport detectCuts(const std::filesystem::path& media, double threshold, int64_t rangeIn, int64_t rangeOut) {
     CutReport report;
     report.source = media;
     report.algorithm = "shot-boundary-v2";
 
-    const auto clock = SourceClock::fromFile(media);
+    const auto clock = rangeOut < 0 ? SourceClock::fromFile(media) : analysisClock(media);
     report.timeBase = clock.timeBase;
     report.fps = clock.fps;
     report.streamStartPts = clock.streamStartPts;
     report.variableFrameRate = clock.variable;
     report.timestampQuality = clock.timestampQuality;
 
-    if (detail::detectBoundariesWithFfmpeg(media, clock, threshold, report)) {
+    if (detail::detectBoundariesWithFfmpeg(media, clock, threshold, report,rangeIn,rangeOut)) {
         return report;
     }
 
@@ -58,7 +58,7 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold) {
     report.totalFrames = length;
     std::vector<double> prevLuma(16, 0), prevR(16, 0), prevG(16, 0), prevB(16, 0);
     bool havePrev = false;
-    for (mlt_position i = 0; i < length; ++i) {
+    for (mlt_position i = static_cast<mlt_position>(rangeIn); i < length && (rangeOut<0 || i<rangeOut); ++i) {
         mlt_producer_seek(prod, i);
         mlt_frame fr = nullptr;
         mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);

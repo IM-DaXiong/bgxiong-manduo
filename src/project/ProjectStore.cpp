@@ -2269,10 +2269,8 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
 }
 
 
-bool ProjectStore::upsertAnalysis(const AnalysisRecord& record, bool replaceExisting) {
-    std::lock_guard lock(*mutex_);
-    Transaction tx(db_.get());
-    auto stmt = prepare(db_.get(),
+static bool writeAnalysis(sqlite3* db, const AnalysisRecord& record, bool replaceExisting) {
+    auto stmt = prepare(db,
                         "INSERT INTO analysis(analysis_id,asset_version_id,kind,algorithm_version,confidence,"
                         "start_pts,end_pts,time_base_num,time_base_den,payload) VALUES(?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(analysis_id) DO UPDATE SET asset_version_id=excluded.asset_version_id, "
@@ -2290,10 +2288,30 @@ bool ProjectStore::upsertAnalysis(const AnalysisRecord& record, bool replaceExis
     bindInt64(stmt.get(), 9, record.timeBase.den);
     bindText(stmt.get(), 10, record.payload);
     bindInt64(stmt.get(), 11, replaceExisting ? 1 : 0);
-    check(sqlite3_step(stmt.get()), db_.get(), "analysis upsert");
-    const bool written = sqlite3_changes(db_.get()) != 0;
+    check(sqlite3_step(stmt.get()), db, "analysis upsert");
+    return sqlite3_changes(db) != 0;
+}
+
+bool ProjectStore::upsertAnalysis(const AnalysisRecord& record, bool replaceExisting) {
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    const bool written = writeAnalysis(db_.get(), record, replaceExisting);
     tx.commit();
     return written;
+}
+
+bool ProjectStore::commitAnalysisRevision(const AnalysisRecord& head, const AnalysisRecord& revision,
+                                          const std::optional<std::string>& previous) {
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    if (previous) {
+        auto current = prepare(db_.get(), "SELECT payload FROM analysis WHERE analysis_id=?");
+        bindText(current.get(), 1, head.analysisId);
+        if (sqlite3_step(current.get()) != SQLITE_ROW || columnText(current.get(), 0) != *previous) return false;
+    }
+    if (!writeAnalysis(db_.get(), revision, false) || !writeAnalysis(db_.get(), head, previous.has_value())) return false;
+    tx.commit();
+    return true;
 }
 
 static AnalysisRecord readAnalysisRow(sqlite3_stmt* stmt) {

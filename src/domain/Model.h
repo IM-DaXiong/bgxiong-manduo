@@ -17,6 +17,8 @@ struct PropertyCurve {
     std::string lastPreset{};
     BezierHandle outHandle{};
     BezierHandle inHandle{};
+    // Inner volume keys refer to the two fixed source frames of their range.
+    int64_t gainRangeBegin{-1}, gainRangeEnd{-1};
     friend bool operator==(const PropertyCurve&, const PropertyCurve&) = default;
 };
 

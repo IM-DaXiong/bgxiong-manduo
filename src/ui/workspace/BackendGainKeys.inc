@@ -1,6 +1,60 @@
 // Audio keys use the same absolute source-frame grid as export, including
 // after a trim, a split or a speed change. Only the displayed x is clip-local.
 namespace {
+using GainRange = std::pair<int64_t,int64_t>;
+
+void clearGainRange(manduo::MotionKey& key) {
+    if (auto v=key.propCurves.find("volume"); v!=key.propCurves.end())
+        v->second.gainRangeBegin=v->second.gainRangeEnd=-1;
+}
+
+// Resolve before filtering trimmed keys. Searching visible slopes alone can
+// incorrectly join the recovery of one dip to the start of the next one.
+std::map<GainRange,GainRange> gainRampPairs(const manduo::Transform& curve) {
+    const auto& keys=curve.keys;
+    std::map<GainRange,GainRange> pairs;
+    if (keys.size()<4) return pairs;
+    auto volume=[](const manduo::MotionKey& k)->const manduo::PropertyCurve* {
+        const auto it=k.propCurves.find("volume");
+        return it==k.propCurves.end()?nullptr:&it->second;
+    };
+    for (const auto& k:keys) {
+        const auto* v=volume(k);
+        if (!v || v->gainRangeBegin<0 || k.frame<=v->gainRangeBegin || k.frame>=v->gainRangeEnd) continue;
+        auto& p=pairs[{v->gainRangeBegin,v->gainRangeEnd}];
+        if (!p.first) p.first=k.frame;
+        else p.second=p.second ? -1 : k.frame;
+    }
+    auto present=[&](int64_t f) {
+        const auto k=std::lower_bound(keys.begin(),keys.end(),f,
+            [](const auto& key,int64_t frame){return key.frame<frame;});
+        return k!=keys.end() && k->frame==f;
+    };
+    std::erase_if(pairs,[&](const auto& entry) {
+        return entry.second.second<=entry.second.first || !present(entry.first.first) || !present(entry.first.second);
+    });
+    // Old range edits left easeInOut on A and C without a manual preset.
+    // Consume the whole group, allowing the next group to start at D.
+    auto automatic=[&](const auto& k) {
+        const auto* v=volume(k);
+        return v && v->curve=="easeInOut" && v->lastPreset.empty();
+    };
+    auto tagged=[&](const auto& k) {
+        const auto* v=volume(k);
+        return v && v->gainRangeBegin>=0;
+    };
+    for (size_t i=0;i+3<keys.size();++i) {
+        const auto& a=keys[i]; const auto& b=keys[i+1];
+        const auto& c=keys[i+2]; const auto& d=keys[i+3];
+        if (tagged(a) || tagged(b) || tagged(c) || tagged(d)) continue;
+        if (automatic(a) && !automatic(b) && automatic(c)) {
+            pairs.emplace(GainRange{a.frame,d.frame},GainRange{b.frame,c.frame});
+            i+=2;
+        }
+    }
+    return pairs;
+}
+
 #include "GainKeyInsert.inc"
 
 struct GainKeyGrid {
@@ -27,8 +81,13 @@ struct GainKeyGrid {
         const auto d=std::min<int64_t>(last,std::floor(source(end)+1e-7));
         if (d-a<3) return false;
         ramp=std::min(ramp,(end-begin)/3.);
-        const auto b=std::clamp<int64_t>(std::llround(source(begin+ramp)),a+1,d-2);
-        const auto c=std::clamp<int64_t>(std::llround(source(end-ramp)),b+1,d-1);
+        auto b=std::clamp<int64_t>(std::llround(source(begin+ramp)),a+1,d-2);
+        auto c=std::clamp<int64_t>(std::llround(source(end-ramp)),b+1,d-1);
+        const auto pairs=gainRampPairs(curve);
+        if (const auto pair=pairs.find({a,d});pair!=pairs.end()) {
+            b=pair->second.first;
+            c=pair->second.second;
+        }
         for (const auto f:{a,b,c,d})
             if (!insertGainPoint(curve,f)) return false;
 
@@ -47,10 +106,14 @@ struct GainKeyGrid {
         for (auto& k:curve.keys) {
             if (k.frame<a || k.frame>=d) continue;
             k.gainDb=std::clamp(k.gainDb+delta*weight(k.frame),-96.,24.);
-            if (k.frame<b || k.frame>=c) {
+            if (k.frame<=b || k.frame>=c) {
                 auto& volume=k.propCurves.try_emplace("volume",manduo::PropertyCurve{
                     {},{},k.outHandle,k.inHandle}).first->second;
-                volume.curve="easeInOut";
+                if (k.frame!=b) volume.curve="easeInOut";
+                if (k.frame==b || k.frame==c) {
+                    volume.gainRangeBegin=a;
+                    volume.gainRangeEnd=d;
+                }
             }
         }
         return true;
@@ -59,11 +122,21 @@ struct GainKeyGrid {
     QVariantMap project(const manduo::Transform& curve) const {
         const double duration=double(clip.timeline.duration());
         QVariantList points,samples;
+        std::map<int64_t,int64_t> anchors;
+        for (const auto& [edges,inner]:gainRampPairs(curve)) {
+            anchors[inner.first]=edges.first;
+            anchors[inner.second]=edges.second;
+        }
         std::vector<double> bounds{0};
         for (const auto& key:curve.keys) {
             const auto t=local(double(key.frame));
             if (t<0 || t>=duration) continue;
-            points.append(QVariantMap{{"frame",t},{"source",qint64(key.frame)},{"db",key.gainDb}});
+            QVariantMap point{{"frame",t},{"source",qint64(key.frame)},{"db",key.gainDb}};
+            if (const auto a=anchors.find(key.frame); a!=anchors.end()) {
+                const auto edge=local(double(a->second));
+                if (edge>=0 && edge<duration) point.insert("rampEdge",edge);
+            }
+            points.append(point);
             if (t>bounds.back()) bounds.push_back(t);
         }
         bounds.push_back(duration);
@@ -129,11 +202,19 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     } else if (action=="add") {
         if (key!=keys.end() && key->frame==dest) return {};
         auto value=manduo::motionAt(curve,double(dest));
+        clearGainRange(value);
         value.frame=dest;
         keys.insert(key,std::move(value));
     } else {
         if (key==keys.end() || key->frame!=sourceFrame || sourceFrame<first || sourceFrame>last) return {};
-        if (action=="remove") keys.erase(key);
+        if (action=="remove") {
+            keys.erase(key);
+            for (auto& k:keys) {
+                const auto v=k.propCurves.find("volume");
+                if (v!=k.propCurves.end() && (v->second.gainRangeBegin==sourceFrame ||
+                    v->second.gainRangeEnd==sourceFrame)) clearGainRange(k);
+            }
+        }
         else if (segment) {
             // The press time is fixed throughout the gesture. Only the two
             // visible neighbours bracketing it may change in this revision.
@@ -148,6 +229,12 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
             const auto left=key==keys.begin() ? first : std::max(first,std::prev(key)->frame+1);
             const auto right=std::next(key)==keys.end() ? last : std::min(last,std::next(key)->frame-1);
             key->frame=std::clamp(dest,left,right);
+            if (key->frame!=sourceFrame) for (auto& k:keys) {
+                auto v=k.propCurves.find("volume");
+                if (v==k.propCurves.end()) continue;
+                if (v->second.gainRangeBegin==sourceFrame) v->second.gainRangeBegin=key->frame;
+                if (v->second.gainRangeEnd==sourceFrame) v->second.gainRangeEnd=key->frame;
+            }
             key->gainDb=std::clamp(db,-96.,24.);
         } else return {};
     }

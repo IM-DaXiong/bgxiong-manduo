@@ -20,6 +20,7 @@
 #include "ProjectLibrary.h"
 #include <QDirIterator>
 #include <mutex>
+#include <map>
 #include <nlohmann/json.hpp>
 #include "application/ProgramUpdate.h"
 #include "application/RulePackUpdate.h"

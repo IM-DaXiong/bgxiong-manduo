@@ -1093,6 +1093,7 @@ Rectangle {
         readonly property var points: (draft || savedCurve).points || []
         readonly property var samples: (draft || savedCurve).samples || []
         property Item activeKey: null
+        readonly property bool timing: !!activeKey && activeKey.timing
         readonly property real stored: Number(area.gestureClip.audio.gainDb || 0)
         property real proposed: 0
         readonly property bool movingSegment: area.adjustingGain && !!area.gainSegment
@@ -1218,7 +1219,10 @@ Rectangle {
                 id: grip
                 required property int index
                 readonly property var knot: level.points[index] || {frame:0,db:0}
-                readonly property bool highlighted: containsMouse || pressed || (level.movingSegment &&
+                property bool retiming: false
+                readonly property bool timing: retiming || (!original && rampHandle.containsMouse)
+                readonly property bool entering: knot.rampEdge < knot.frame
+                readonly property bool highlighted: timing || containsMouse || pressed || (level.movingSegment &&
                     (level.area.gainSegment.range
                      ? knot.frame > level.area.gainSegment.range.begin && knot.frame < level.area.gainSegment.range.end
                      : knot.source === level.area.gainSegment.left || knot.source === level.area.gainSegment.right))
@@ -1240,6 +1244,60 @@ Rectangle {
                     border.color: backend.displaySkin.mediaMatte
                     color: grip.highlighted ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
                 }
+                // Place the timing grip on the opposite edge from the gain
+                // diamond. The bar spans the transition up to its fixed end.
+                MouseArea {
+                    id: rampHandle
+                    parent: level
+                    objectName: (grip.entering ? "timelineGainRampIn." : "timelineGainRampOut.") +
+                                level.clipId + "." + grip.index
+                    visible: grip.knot.rampEdge !== undefined && !level.movingSegment && !level.selection
+                    enabled: grip.enabled
+                    width: 14
+                    height: Math.min(12, level.height / 2)
+                    readonly property real inner: grip.knot.frame * level.width / level.duration
+                    readonly property real edge: (grip.knot.rampEdge ?? 0) * level.width / level.duration
+                    x: Math.max(0, Math.min(level.width-width, inner - width/2))
+                    y: grip.y + grip.height/2 >= level.height/2 ? 0 : level.height - height
+                    readonly property color ink: grip.timing ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
+                    hoverEnabled: true
+                    preventStealing: true
+                    cursorShape: Qt.SizeHorCursor
+                    Rectangle {
+                        x: Math.min(rampHandle.edge,rampHandle.inner) - rampHandle.x
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.abs(rampHandle.inner-rampHandle.edge)
+                        height: 2
+                        color: rampHandle.ink
+                        Rectangle {
+                            x: grip.entering ? 0 : parent.width-width
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 2
+                            height: 6
+                            color: parent.color
+                        }
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 9
+                        height: Math.min(10,parent.height)
+                        color: rampHandle.ink
+                        border.color: backend.displaySkin.mediaMatte
+                        radius: 2
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 1
+                            height: Math.max(1,parent.height - 4)
+                            color: backend.displaySkin.mediaMatte
+                        }
+                    }
+                    onEntered: if (!grip.original) level.activeKey = grip
+                    onExited: if (!grip.original && level.activeKey === grip) level.activeKey = null
+                    onPressed: mouse => grip.begin(mouse, rampHandle)
+                    onPositionChanged: mouse => { if (pressed) grip.preview(mouse) }
+                    onReleased: mouse => { grip.preview(mouse); grip.finish(true) }
+                    onCanceled: grip.finish(false)
+                }
                 property point start
                 property var original: null
                 property real frame
@@ -1254,9 +1312,9 @@ Rectangle {
                 }
                 function preview(mouse) {
                     if (!original || deleting || !sameClip()) return
-                    const p = mapToItem(null, mouse.x, mouse.y)
+                    const p = (retiming ? rampHandle : grip).mapToItem(null, mouse.x, mouse.y)
                     frame = original.frame + (p.x - start.x) * level.duration / level.width
-                    const dy = start.y - p.y
+                    const dy = retiming ? 0 : start.y - p.y
                     gain = dy === 0 ? original.db : level.shifted(level.stored + original.db, dy) - level.stored
                     const result = backend.timelineGainKeys(ownerClip, revision, "preview", original.source, frame, gain)
                     if (result.points) level.draft = result
@@ -1274,17 +1332,20 @@ Rectangle {
                             backend.timelineGainKeys(ownerClip, revision, "cancel", source, 0, 0)
                     }
                     level.draft = null
-                    if (!containsMouse) level.activeKey = null
+                    retiming = false
+                    if (!containsMouse && !rampHandle.containsMouse) level.activeKey = null
                 }
                 onEntered: level.activeKey = grip
                 onExited: if (!original && level.activeKey === grip) level.activeKey = null
-                onPressed: function(mouse) {
+                onPressed: mouse => begin(mouse, grip)
+                function begin(mouse, target) {
                     if (root.pendingClipEdit || root.assetGesture || !backend.beginTimelineGesture()) {
                         mouse.accepted = false
                         return
                     }
                     root.gainRange = null
-                    start = mapToItem(null, mouse.x, mouse.y)
+                    retiming = target === rampHandle
+                    start = target.mapToItem(null, mouse.x, mouse.y)
                     ownerId = backend.projectId
                     ownerPath = backend.projectPath
                     ownerClip = level.clipId
@@ -1335,7 +1396,10 @@ Rectangle {
                     font.pixelSize: 12
                     font.bold: true
                     color: backend.displaySkin.accentText
-                    text: (level.displayDb > 0 ? "+" : "") + level.displayDb.toFixed(1) + " dB"
+                    text: level.timing
+                        ? (level.activeKey.entering ? "前过渡 " : "后过渡 ") +
+                          (Math.abs(level.activeKey.knot.frame - level.activeKey.knot.rampEdge) / root.frameRate).toFixed(2) + " 秒"
+                        : (level.displayDb > 0 ? "+" : "") + level.displayDb.toFixed(1) + " dB"
                 }
             }
         }

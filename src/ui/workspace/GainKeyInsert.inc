@@ -7,6 +7,7 @@ inline bool insertGainPoint(manduo::Transform& curve, int64_t frame) {
         [](const auto& key, int64_t f) { return key.frame < f; });
     if (right != keys.end() && right->frame == frame) return true;
     auto mid = manduo::motionAt(curve, double(frame));
+    clearGainRange(mid);
     if (!std::isfinite(mid.gainDb) || mid.gainDb < -96 || mid.gainDb > 24) return false;
     mid.frame = frame;
     if (right != keys.begin() && right != keys.end()) {

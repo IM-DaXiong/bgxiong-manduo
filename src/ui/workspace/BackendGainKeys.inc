@@ -236,6 +236,62 @@ struct GainKeyGrid {
         return applied;
     }
 
+    struct CopyPreview {
+        double offset{};
+        GainRange frames{-1,-1};
+        QString error;
+    };
+
+    CopyPreview copyGroup(manduo::Transform& curve,size_t b,double at,double offset,
+                          int64_t first,int64_t last,const std::set<int64_t>& originalGroups) const {
+        auto& keys=curve.keys;
+        const auto a=keys[b-1].frame,d=keys[b+2].frame;
+        const auto outside=QStringLiteral("超出片段范围");
+        const auto occupied=QStringLiteral("与已有关键帧重叠");
+        if (at+offset<0 || at+offset>=clip.timeline.duration())
+            return {offset,{-1,-1},outside};
+        const auto delta=std::llround(source(at+offset)-source(at));
+        const GainRange target{a+delta,d+delta};
+        if (target.first<first || target.second>last)
+            return {offset,{-1,-1},outside};
+
+        // Test the entire destination, not the path to it. A free space
+        // beyond another group is valid, a gap inside a group is not.
+        const auto pos=std::lower_bound(keys.begin(),keys.end(),target.first,
+            [](const auto& k,int64_t frame){ return k.frame<frame; });
+        if (pos!=keys.end() && pos->frame<=target.second)
+            return {offset,{-1,-1},occupied};
+        for (const auto& key:keys) {
+            auto it=key.propCurves.find("volume");
+            if (it!=key.propCurves.end() && it->second.gainRangeBegin>=0 &&
+                it->second.gainRangeBegin<=target.second && it->second.gainRangeEnd>=target.first)
+                return {offset,{-1,-1},occupied};
+        }
+
+        // Isolate the four source keys so that the ordinary slide's speed
+        // and duration checks apply without clamping to intervening keys.
+        manduo::Transform duplicate;
+        duplicate.keys.assign(keys.begin()+b-1,keys.begin()+b+3);
+        const auto applied=slide(duplicate,1,at,offset,first,last);
+        if (duplicate.keys.front().frame!=target.first)
+            return {offset,{-1,-1},QStringLiteral("变速区无法保持过渡时长")};
+        // Give even a manual copy its own anchors. The source quartet
+        // must remain byte-for-byte intact and independently editable.
+        for (int i:{1,2}) {
+            auto& volume=gainProperty(duplicate.keys[i]);
+            volume.gainRangeBegin=target.first;
+            volume.gainRangeEnd=target.second;
+        }
+        const auto added=keys.insert(pos,duplicate.keys.begin(),duplicate.keys.end());
+        const auto after=groups(curve,gainRampPairs(curve));
+        if (!after.contains(duplicate.keys[1].frame) ||
+            !std::includes(after.begin(),after.end(),originalGroups.begin(),originalGroups.end())) {
+            keys.erase(added,added+4);
+            return {offset,{-1,-1},occupied};
+        }
+        return {applied,target,{}};
+    }
+
     // Select in timeline time, then quantize the four anchors on the same
     // source grid used by the live mix and by export. Keep both fades inside.
     bool adjustRange(manduo::Transform& curve, double begin, double end, double ramp,
@@ -283,7 +339,7 @@ struct GainKeyGrid {
         return true;
     }
 
-    QVariantMap project(const manduo::Transform& curve) const {
+    QVariantMap project(const manduo::Transform& curve,GainRange copied={-1,-1}) const {
         const double duration=double(clip.timeline.duration());
         QVariantList points,samples;
         std::map<int64_t,int64_t> anchors;
@@ -301,6 +357,8 @@ struct GainKeyGrid {
             const auto t=local(double(key.frame));
             if (t<0 || t>=duration) continue;
             QVariantMap point{{"frame",t},{"source",qint64(key.frame)},{"db",key.gainDb}};
+            if (copied.first>=0 && key.frame>=copied.first && key.frame<=copied.second)
+                point.insert("copied",true);
             if (movable.contains(key.frame)) point.insert("group",true);
             else if (blocked.contains(key.frame)) point.insert("groupBlocked",true);
             if (!points.isEmpty()) {
@@ -340,8 +398,10 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     if (!session_ || !std::isfinite(relativeFrame) || !std::isfinite(db)) return {};
     const auto id=clipId.toStdString();
     const bool preview=action=="preview" || action=="previewSegment" || action=="previewRange" ||
-                       action=="previewShape" || action=="previewGroup";
-    const bool sliding=action=="previewGroup" || action=="moveGroup";
+                       action=="previewShape" || action=="previewGroup" || action=="previewCopy";
+    const bool copying=action=="previewCopy" || action=="copyGroup";
+    const bool sliding=copying || action=="previewGroup" || action=="moveGroup";
+    GainKeyGrid::CopyPreview copy;
     double appliedOffset=0.;
     const bool shaping=action=="previewShape" || action=="moveShape";
     const bool range=action=="previewRange" || action=="moveRange";
@@ -406,10 +466,15 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
             if (right==keys.end() || right->frame>last ||
                 relativeFrame<=grid.local(key->frame) || relativeFrame>=grid.local(right->frame)) return {};
             if (sliding) {
-                if (!grid.groups(curve,gainRampPairs(curve)).contains(sourceFrame)) return {};
+                const auto groups=grid.groups(curve,gainRampPairs(curve));
+                if (!groups.contains(sourceFrame)) return {};
                 // For group gestures the final argument carries horizontal
                 // timeline displacement, always relative to the pressed frame.
-                appliedOffset=grid.slide(curve,size_t(key-keys.begin()),relativeFrame,db,first,last);
+                const auto index=size_t(key-keys.begin());
+                if (copying) {
+                    copy=grid.copyGroup(curve,index,relativeFrame,db,first,last,groups);
+                    appliedOffset=copy.offset;
+                } else appliedOffset=grid.slide(curve,index,relativeFrame,db,first,last);
             } else if (shaping) {
                 const auto slopes=gainSlopes(curve,gainRampPairs(curve));
                 const auto slope=slopes.find(sourceFrame);
@@ -456,14 +521,18 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
         } else return {};
     }
     if (preview) {
+        // An invalid drop after a valid one must also replace the audible
+        // preview and remove its temporary points, even before release.
         listen(curve);
-        auto view=grid.project(curve);
+        auto view=grid.project(curve,copy.frames);
         if (sliding) view.insert("offset",appliedOffset);
+        if (!copy.error.isEmpty()) view.insert("copyError",copy.error);
         return view;
     }
     if (curve==c.transform) { listen(curve); return {}; }
     const bool live=playing_;
-    if (!commitOps({manduo::SetTransform{id,curve}},QStringLiteral("音量关键帧"),&seq,live)) return {};
+    const auto label=copying ? QStringLiteral("复制音量关键帧") : QStringLiteral("音量关键帧");
+    if (!commitOps({manduo::SetTransform{id,curve}},label,&seq,live)) return {};
 #ifdef MANDUO_HAS_MEDIA
     if (live) {
         programGainCurves_[id]=curve;

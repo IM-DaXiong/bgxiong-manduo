@@ -4185,7 +4185,8 @@ int main(int argc, char* argv[]) {
             if (arguments.contains("--self-test-gain-line") || arguments.contains("--self-test-live-gain")
                 || arguments.contains("--self-test-gain-keys") || arguments.contains("--self-test-gain-segment")
                 || arguments.contains("--self-test-gain-range") || arguments.contains("--self-test-gain-ramps")
-                || arguments.contains("--self-test-gain-shapes") || arguments.contains("--self-test-gain-slide")) {
+                || arguments.contains("--self-test-gain-shapes") || arguments.contains("--self-test-gain-slide")
+                || arguments.contains("--self-test-gain-copy")) {
                 auto* timeline=lookup(root,"timeline");
                 if (!timeline) return 501;
                 timeline->setProperty("pixelsPerFrame",2.);
@@ -4201,6 +4202,7 @@ int main(int argc, char* argv[]) {
                     auto* line=lookup(root,"clipGainLine."+id);
                     return line?line->mapToScene({line->width()*.4,line->height()/2}):QPointF{};
                 };
+#include "GainCopySelfTest.inc"
 #include "GainSlideSelfTest.inc"
 #include "GainShapesSelfTest.inc"
 #include "GainRampsSelfTest.inc"

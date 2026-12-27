@@ -130,6 +130,112 @@ struct GainKeyGrid {
     double source(double t) const { return speed ? speed->sourceAtTimeline(t) : origin+t; }
     double local(double u) const { return speed ? speed->timelineAtSource(u) : u-origin; }
 
+    // Index a complete A-B-C-D by B, before trimming the projected points.
+    // A shared boundary belongs to both edits and cannot move with just one.
+    std::set<int64_t> groups(const manduo::Transform& curve,
+                             std::map<GainRange,GainRange> ranges) const {
+        const auto& keys=curve.keys;
+        std::set<int64_t> result;
+        if (keys.size()<4) return result;
+        for (const auto& key:keys) {
+            const auto v=key.propCurves.find("volume");
+            if (v==key.propCurves.end() || v->second.gainRangeBegin<0) continue;
+            // Reserve incomplete ranges too, so deleting a point cannot
+            // cause its neighbours to be mistaken for a manual group.
+            ranges.try_emplace(GainRange{v->second.gainRangeBegin,v->second.gainRangeEnd},GainRange{-1,-1});
+        }
+        const auto visible=[&](size_t i) {
+            return local(keys[i].frame)>=0 && local(keys[i+3].frame)<clip.timeline.duration();
+        };
+        auto manual=[&](size_t begin,size_t end) {
+            // A stand-alone manual quartet may slope. For several unmarked
+            // groups only accept complete, separate dips or boosts.
+            if ((end-begin)%4) return;
+            for (auto i=begin;i<end;i+=4) {
+                const auto level=keys[i].gainDb;
+                if (end-begin>4 && (keys[i+3].gainDb!=level ||
+                    (keys[i+1].gainDb-level)*(keys[i+2].gainDb-level)<=0)) continue;
+                if (visible(i)) result.insert(keys[i+1].frame);
+            }
+        };
+        size_t i=0;
+        int64_t reserved=-1;
+        for (auto it=ranges.begin();it!=ranges.end();++it) {
+            const auto& [edge,inner]=*it;
+            const auto begin=i;
+            while (i<keys.size() && keys[i].frame<edge.first) ++i;
+            manual(begin,i);
+            const auto j=i;
+            while (i<keys.size() && keys[i].frame<=edge.second) ++i;
+            const auto next=std::next(it);
+            if (edge.first>reserved && (next==ranges.end() || next->first.first>edge.second) &&
+                i-j==4 && keys[j].frame==edge.first && keys[j+3].frame==edge.second &&
+                keys[j+1].frame==inner.first && keys[j+2].frame==inner.second && visible(j))
+                result.insert(inner.first);
+            reserved=std::max(reserved,edge.second);
+        }
+        manual(i,keys.size());
+        return result;
+    }
+
+    // One source offset preserves every span and both normalised handles.
+    // Bound it to the same uniform-speed region so the *heard* durations
+    // cannot stretch when the clip contains speed ramps or held frames.
+    double slide(manduo::Transform& curve,size_t b,double at,double offset,
+                 int64_t first,int64_t last) const {
+        auto& keys=curve.keys;
+        const auto a=keys[b-1].frame, d=keys[b+2].frame;
+        if (b>1) first=std::max(first,keys[b-2].frame+1);
+        if (b+3<keys.size()) last=std::min(last,keys[b+3].frame-1);
+        if (speed) {
+            const double rate=speed->speedAtTimeline(at);
+            if (rate<=0.) return 0.;
+            // Test each speed interval separately. A varying interval
+            // cannot be crossed even when its average speed matches.
+            for (const auto& k:clip.speed->keys) {
+                if (k.holdFrames<=0) continue;
+                if (k.source<a) first=std::max(first,int64_t(std::floor(k.source))+1);
+                else if (k.source>d) last=std::min(last,int64_t(std::ceil(k.source))-1);
+                else return 0.;
+            }
+            auto bound=[&](double from,double to) {
+                if (to<=from) return;
+                if (std::abs(speed->speedAtSource(from+(to-from)*.25)-rate)<1e-9 &&
+                    std::abs(speed->speedAtSource(from+(to-from)*.75)-rate)<1e-9 &&
+                    std::abs(local(to)-local(from)-(to-from)/rate)<1e-6) return;
+                if (to<=a) first=std::max(first,int64_t(std::ceil(to)));
+                else if (from>=d) last=std::min(last,int64_t(std::floor(from)));
+                else last=d-1; // A varying interval already overlaps this group.
+            };
+            double from=first;
+            for (const auto& k:clip.speed->keys) {
+                if (k.source<=from || k.source>last) continue;
+                bound(from,k.source);
+                from=k.source;
+            }
+            bound(from,last);
+        }
+        if (first>a || last<d) return 0.;
+        const double t=std::clamp(at+offset,0.,double(clip.timeline.duration()));
+        const auto delta=std::clamp<int64_t>(std::llround(source(t)-source(at)),first-a,last-d);
+        if (!delta) return 0.;
+        const double applied=local(a+delta)-local(a);
+        if (speed) for (size_t j=b;j<=b+2;++j) {
+            const auto frame=keys[j].frame;
+            if (std::abs(local(frame+delta)-local(frame)-applied)>1e-6) return 0.;
+        }
+        for (size_t j=b-1;j<=b+2;++j) {
+            auto& key=keys[j];
+            key.frame+=delta;
+            const auto v=key.propCurves.find("volume");
+            if (v!=key.propCurves.end() && v->second.gainRangeBegin==a && v->second.gainRangeEnd==d) {
+                v->second.gainRangeBegin+=delta;
+                v->second.gainRangeEnd+=delta;
+            }
+        }
+        return applied;
+    }
+
     // Select in timeline time, then quantize the four anchors on the same
     // source grid used by the live mix and by export. Keep both fades inside.
     bool adjustRange(manduo::Transform& curve, double begin, double end, double ramp,
@@ -183,15 +289,20 @@ struct GainKeyGrid {
         std::map<int64_t,int64_t> anchors;
         const auto pairs=gainRampPairs(curve);
         const auto slopes=gainSlopes(curve,pairs);
+        const auto movable=groups(curve,pairs);
+        std::set<int64_t> blocked;
         for (const auto& [edges,inner]:pairs) {
             anchors[inner.first]=edges.first;
             anchors[inner.second]=edges.second;
+            if (!movable.contains(inner.first)) blocked.insert(inner.first);
         }
         std::vector<double> bounds{0};
         for (const auto& key:curve.keys) {
             const auto t=local(double(key.frame));
             if (t<0 || t>=duration) continue;
             QVariantMap point{{"frame",t},{"source",qint64(key.frame)},{"db",key.gainDb}};
+            if (movable.contains(key.frame)) point.insert("group",true);
+            else if (blocked.contains(key.frame)) point.insert("groupBlocked",true);
             if (!points.isEmpty()) {
                 auto prev=points.last().toMap();
                 const auto slope=slopes.find(prev.value("source").toLongLong());
@@ -228,7 +339,10 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
                                       qint64 sourceFrame,double relativeFrame,double db) {
     if (!session_ || !std::isfinite(relativeFrame) || !std::isfinite(db)) return {};
     const auto id=clipId.toStdString();
-    const bool preview=action=="preview" || action=="previewSegment" || action=="previewRange" || action=="previewShape";
+    const bool preview=action=="preview" || action=="previewSegment" || action=="previewRange" ||
+                       action=="previewShape" || action=="previewGroup";
+    const bool sliding=action=="previewGroup" || action=="moveGroup";
+    double appliedOffset=0.;
     const bool shaping=action=="previewShape" || action=="moveShape";
     const bool range=action=="previewRange" || action=="moveRange";
     const bool segment=action=="previewSegment" || action=="moveSegment";
@@ -285,13 +399,18 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
                     v->second.gainRangeEnd==sourceFrame)) clearGainRange(k);
             }
         }
-        else if (segment || shaping) {
-            // The press time is fixed throughout the gesture. Only the two
-            // visible neighbours bracketing it may change in this revision.
+        else if (segment || shaping || sliding) {
+            // Revalidate the same visible segment as on press, even if
+            // the pointer has since crossed one or both of its ends.
             const auto right=std::next(key);
             if (right==keys.end() || right->frame>last ||
                 relativeFrame<=grid.local(key->frame) || relativeFrame>=grid.local(right->frame)) return {};
-            if (shaping) {
+            if (sliding) {
+                if (!grid.groups(curve,gainRampPairs(curve)).contains(sourceFrame)) return {};
+                // For group gestures the final argument carries horizontal
+                // timeline displacement, always relative to the pressed frame.
+                appliedOffset=grid.slide(curve,size_t(key-keys.begin()),relativeFrame,db,first,last);
+            } else if (shaping) {
                 const auto slopes=gainSlopes(curve,gainRampPairs(curve));
                 const auto slope=slopes.find(sourceFrame);
                 if (slope==slopes.end() || key->gainDb==right->gainDb) return {};
@@ -338,7 +457,9 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     }
     if (preview) {
         listen(curve);
-        return grid.project(curve);
+        auto view=grid.project(curve);
+        if (sliding) view.insert("offset",appliedOffset);
+        return view;
     }
     if (curve==c.transform) { listen(curve); return {}; }
     const bool live=playing_;

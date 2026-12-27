@@ -78,6 +78,8 @@ struct MonitorGain {
     double trackLevel = 1;
     std::atomic<float> target{1};
     float applied = 1;
+    std::atomic<std::shared_ptr<const Transform>> targetCurve;
+    std::shared_ptr<const Transform> appliedCurve;
 };
 
 namespace {
@@ -122,10 +124,14 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     const double gain = live ? live->target.load(std::memory_order_relaxed)
                              : mlt_properties_get_double(props, "amplitude");
     const double from = live ? live->applied : gain;
-    const int ramp = from == gain ? 0 : std::min(*samples, std::max(1,*rate / 200));
-    if (live) live->applied = static_cast<float>(gain);
+    // The decoder takes one snapshot per frame. A null live curve means that
+    // the last point was removed, not that we should reuse the original curve.
+    auto snapshot = live ? live->targetCurve.load(std::memory_order_acquire) : nullptr;
+    const auto* curve = live ? snapshot.get()
+                             : static_cast<const Transform*>(mlt_properties_get_data(props,"automation",nullptr));
+    const auto* previous = live ? live->appliedCurve.get() : curve;
+    const int ramp = from == gain && previous == curve ? 0 : std::min(*samples, std::max(1,*rate / 200));
     const double pan=mlt_properties_get_double(props,"pan");
-    const auto* curve=static_cast<const Transform*>(mlt_properties_get_data(props,"automation",nullptr));
     const auto* smap=static_cast<const SpeedMap*>(mlt_properties_get_data(props,"speedMap",nullptr));
     const double source=mlt_properties_get_double(props,"start");
     const double length = mlt_properties_get_double(props, "lengthFrames");
@@ -134,9 +140,16 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     for (int i = 0; i < *samples; ++i) {
         const double x = offset + double(i) / *samples;
         const double srcPos = smap ? smap->sourceAtTimeline(x) : (source + x);
-        const double automation=curve?std::pow(10.,motionAt(*curve,srcPos).gainDb/20.):1.;
-        const double levelNow = i < ramp ? from + (gain - from) * (i + 1) / ramp : gain;
-        const double envelope = levelNow * automation * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
+        const auto automation = [srcPos](const Transform* t) {
+            return t ? std::pow(10.,motionAt(*t,srcPos).gainDb/20.) : 1.;
+        };
+        const double factor = automation(curve);
+        double levelNow = gain * factor;
+        if (i < ramp) {
+            const double oldLevel = from * (previous == curve ? factor : automation(previous));
+            levelNow = oldLevel + (levelNow - oldLevel) * (i + 1) / ramp;
+        }
+        const double envelope = levelNow * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
                                   * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
         for (int c = 0; c < *channels; ++c) {
             const double level=envelope*(*channels<2?1.0:c==0?1-std::max(0.,pan):c==1?1+std::min(0.,pan):1.0);
@@ -149,6 +162,10 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
                 static_cast<int32_t*>(*buffer)[k] = static_cast<int32_t>(std::clamp(static_cast<int32_t*>(*buffer)[k]*level,-2147483648.,2147483647.));
             else return 1;
         }
+    }
+    if (live) {
+        live->applied = static_cast<float>(gain);
+        live->appliedCurve = std::move(snapshot);
     }
     return 0;
 }
@@ -1284,6 +1301,20 @@ bool Engine::setListenClipGain(const std::string& clipId, double db) {
     return true;
 }
 
+bool Engine::setListenClipAutomation(const std::string& clipId, const Transform& transform) {
+    const auto found = clipGains_.find(clipId);
+    if (found == clipGains_.end()) return false;
+    int64_t last = -1;
+    for (const auto& key : transform.keys) {
+        if (key.frame <= last || !std::isfinite(key.gainDb) || key.gainDb < -96 || key.gainDb > 24)
+            return false;
+        last = key.frame;
+    }
+    found->second->targetCurve.store(transform.keys.empty() ? nullptr : std::make_shared<const Transform>(transform),
+                                     std::memory_order_release);
+    return true;
+}
+
 int64_t Engine::listenSamples() const {
     auto* s = static_cast<MonitorStream*>(listener_);
     return s && !s->failed && SDL_GetAudioDeviceStatus(s->device)==SDL_AUDIO_PLAYING ? s->read.load() : -1;
@@ -1632,7 +1663,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 if (!vol) ++failed;
                 else {
                     auto p = MLT_FILTER_PROPERTIES(vol);
-                    if (!tr.keys.empty()) mlt_properties_set_data(p,"automation",new Transform(tr),0,
+                    if (!adjustable && !tr.keys.empty()) mlt_properties_set_data(p,"automation",new Transform(tr),0,
                         [](void* ptr){delete static_cast<Transform*>(ptr);},nullptr);
                     if (clipSpeedMap) mlt_properties_set_data(p,"speedMap",new SpeedMap(*clipSpeedMap),0,
                         [](void* ptr){delete static_cast<SpeedMap*>(ptr);},nullptr);
@@ -1643,6 +1674,10 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                         slot->trackLevel = muted ? 0. : std::pow(10.,track.gainDb/20.);
                         slot->applied = float(amplitude);
                         slot->target.store(slot->applied);
+                        if (!tr.keys.empty()) {
+                            slot->appliedCurve = std::make_shared<const Transform>(tr);
+                            slot->targetCurve.store(slot->appliedCurve);
+                        }
                         auto [control, inserted] = clipGains_.emplace(clip.clipId,std::move(slot));
                         if (!inserted) ++failed;
                         mlt_properties_set_data(p,"monitorGain",control->second.get(),0,nullptr,nullptr);

@@ -4182,7 +4182,8 @@ int main(int argc, char* argv[]) {
                 std::cout<<"PASS history preview, revert, undo, redo and three exchange formats"<<std::endl;
                 return 0;
             }
-            if (arguments.contains("--self-test-gain-line") || arguments.contains("--self-test-live-gain")) {
+            if (arguments.contains("--self-test-gain-line") || arguments.contains("--self-test-live-gain")
+                || arguments.contains("--self-test-gain-keys")) {
                 auto* timeline=lookup(root,"timeline");
                 if (!timeline) return 501;
                 timeline->setProperty("pixelsPerFrame",2.);
@@ -4198,6 +4199,7 @@ int main(int argc, char* argv[]) {
                     auto* line=lookup(root,"clipGainLine."+id);
                     return line?line->mapToScene({line->width()*.4,line->height()/2}):QPointF{};
                 };
+#include "GainKeysSelfTest.inc"
                 if (arguments.contains("--self-test-live-gain")) {
                     // Capture the real device mix. The first track is 440 Hz, the other is 980 Hz.
                     const auto control=arguments.value(arguments.indexOf("--self-test-live-gain")+1);

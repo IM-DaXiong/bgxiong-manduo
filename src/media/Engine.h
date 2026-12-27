@@ -113,6 +113,7 @@ public:
     bool listen(int start, int begin, int end, bool loop, double volume, const std::string& device = {});
     void setListenVolume(double volume);
     bool setListenClipGain(const std::string& clipId, double db);
+    bool setListenClipAutomation(const std::string& clipId, const Transform& transform);
     int64_t listenSamples() const;
     int64_t lastPulse() const;
     float busPeak() const;

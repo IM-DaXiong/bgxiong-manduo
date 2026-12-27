@@ -355,6 +355,8 @@ public:
     Q_INVOKABLE bool setClipGain(double gainDb);
     Q_INVOKABLE bool setTimelineGain(const QString& clipId, double gainDb, int expectedRevision);
     Q_INVOKABLE void previewTimelineGain(const QString& clipId, double gainDb);
+    Q_INVOKABLE QVariantMap timelineGainKeys(const QString& clipId, int expectedRevision, const QString& action,
+                                            qint64 sourceFrame, double relativeFrame, double db);
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
@@ -691,6 +693,7 @@ private:
     std::unique_ptr<manduo::media::Engine> listener_;
     // Committed gains since the immutable scrub/preview graph was built.
     std::unordered_map<manduo::Id, double> programGainEdits_;
+    std::unordered_map<manduo::Id, manduo::Transform> programGainCurves_;
 #endif
     QString renderTargetIssue(const QString& path, const QJsonObject& expected = {});
     struct RenderJob {

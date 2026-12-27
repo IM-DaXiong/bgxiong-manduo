@@ -509,6 +509,7 @@ void Backend::rebuildEngine(bool deferProgram) {
     pendingProgramScrub_ = pendingSourceScrub_ = false;
     scrubGraph_.reset();
     programGainEdits_.clear();
+    programGainCurves_.clear();
     programGraphReady_ = false;
     programBuildPending_ = false;
     if (!deferProgram) {
@@ -1148,10 +1149,12 @@ void Backend::applyShuttleTimer() {
             engine->setMediaInputs(scrubGraph_->originals);
             // A later play, seek or device change needs the saved gains without
             // modifying a snapshot that the picture workers may still be using.
-            if (!programGainEdits_.empty()) {
+            if (!programGainEdits_.empty() || !programGainCurves_.empty()) {
                 for (auto& track : seq.audioTracks) for (auto& clip : track.clips) {
                     const auto edit = programGainEdits_.find(clip.clipId);
                     if (edit != programGainEdits_.end()) clip.audio.gainDb = edit->second;
+                    const auto curve = programGainCurves_.find(clip.clipId);
+                    if (curve != programGainCurves_.end()) clip.transform = curve->second;
                 }
             }
         }
@@ -3055,6 +3058,8 @@ bool Backend::setMix(bool track,const QString& id,double db,double pan,bool mute
                                 manduo::EditTrack{key,"pan",std::to_string(pan)}},QStringLiteral("轨道混音"));
     return commitOps({manduo::SetAudioParams{key,{db,fadeIn,fadeOut,mute,pan}}},QStringLiteral("片段混音"));
 }
+
+#include "BackendGainKeys.inc"
 
 void Backend::previewTimelineGain(const QString& clipId, double gainDb) {
 #ifdef MANDUO_HAS_MEDIA

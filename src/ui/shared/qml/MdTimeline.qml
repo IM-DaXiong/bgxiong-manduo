@@ -1075,27 +1075,58 @@ Rectangle {
     component AudioGainLine: Item {
         id: level
         required property Item area
+        readonly property string clipId: area.gestureClip.clipId
+        readonly property real duration: Math.max(1, area.gestureClip.timeline.end - area.gestureClip.timeline.begin)
+        readonly property var savedCurve: area.gestureClip.transform?.keys?.length
+            ? backend.timelineGainKeys(clipId, root.seq.revision, "read", -1, 0, 0) : ({})
+        property var draft: null
+        readonly property var points: (draft || savedCurve).points || []
+        readonly property var samples: (draft || savedCurve).samples || []
+        property Item activeKey: null
         readonly property real stored: Number(area.gestureClip.audio.gainDb || 0)
         property real proposed: 0
         readonly property real db: area.adjustingGain ? proposed : stored
-        readonly property bool hot: area.adjustingGain || (area.containsMouse && area.nearGain &&
+        readonly property bool hot: !!activeKey || area.adjustingGain || (area.containsMouse && area.nearGain &&
                                     (!area.pressed || (area.gainCandidate && !area.hasMoved)))
         readonly property real radius: Math.max(1, height / 2 - 3)
-        readonly property real lineY: Math.round(height / 2 - position(db) * radius)
+        readonly property real cursorX: activeKey ? activeKey.x + activeKey.width/2 : area.x + area.mouseX
+        readonly property real displayDb: db + (activeKey ? activeKey.knot.db : automationAt(cursorX))
+        readonly property real lineY: yAt(displayDb)
+        function yAt(value) {
+            return height / 2 - Math.max(-1, Math.min(1, position(value))) * radius
+        }
+        function automationAt(px) {
+            if (samples.length < 2) return 0
+            const frame = Math.min(1, Math.max(0, px / Math.max(1,width))) * duration
+            let a = 0, b = samples.length - 1
+            while (b - a > 1) {
+                const m = (a + b) >> 1
+                if (samples[m].x <= frame) a = m
+                else b = m
+            }
+            const left = samples[a], right = samples[b]
+            return left.y + (right.y - left.y) * (frame - left.x) / (right.x - left.x)
+        }
+        function add(px) {
+            if (!area.originRow.modelData.locked && !root.pendingClipEdit && !root.assetGesture)
+                backend.timelineGainKeys(clipId, root.seq.revision, "add", -1, px / width * duration, 0)
+        }
         // Allocate the most space to small changes near unity, keeping the full mixer range.
         function position(value) {
             return Math.sign(value) * Math.log(1 + Math.abs(value) / 6) / Math.log(value < 0 ? 17 : 5)
         }
-        function adjust(dy) {
-            const t = Math.max(-1, Math.min(1, position(stored) + dy / Math.max(24, radius)))
+        function shifted(value, dy) {
+            const t = Math.max(-1, Math.min(1, position(value) + dy / Math.max(24, radius)))
             const next = Math.sign(t) * 6 * (Math.pow(t < 0 ? 17 : 5, Math.abs(t)) - 1)
-            proposed = dy === 0 ? stored : Math.round(next * 10) / 10
+            return dy === 0 ? value : Math.round(next * 10) / 10
         }
+        function adjust(dy) { proposed = shifted(stored, dy) }
         Rectangle {
             objectName: "clipGainLine." + level.area.gestureClip.clipId
+            visible: !level.samples.length
             x: 1
             width: parent.width - 2
-            y: level.lineY - 1
+            y: Math.round(level.lineY) - 1
             height: 3
             color: backend.displaySkin.mediaMatte
             opacity: level.hot ? 1 : 0.85
@@ -1107,6 +1138,122 @@ Rectangle {
             }
         }
         Loader {
+            anchors.fill: parent
+            active: level.samples.length > 0
+            sourceComponent: Shape {
+                id: gainCurve
+                readonly property var vertices: level.samples.map(s =>
+                    Qt.point(s.x * level.width / level.duration, level.yAt(level.db + s.y)))
+                ShapePath {
+                    strokeColor: backend.displaySkin.mediaMatte
+                    fillColor: "transparent"
+                    strokeWidth: 4
+                    PathPolyline { path: gainCurve.vertices }
+                }
+                ShapePath {
+                    strokeColor: level.hot ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
+                    fillColor: "transparent"
+                    strokeWidth: 2
+                    PathPolyline { path: gainCurve.vertices }
+                }
+            }
+        }
+        Repeater {
+            // Keep the grabbed item alive as the preview curve changes.
+            model: level.points.length
+            delegate: MouseArea {
+                id: grip
+                required property int index
+                readonly property var knot: level.points[index] || {frame:0,db:0}
+                objectName: "timelineGainKey." + level.clipId + "." + index
+                width: 13
+                height: Math.min(13, level.height)
+                x: Math.max(4, Math.min(level.width - 4, knot.frame * level.width / level.duration)) - width / 2
+                y: level.yAt(level.db + knot.db) - height / 2
+                enabled: !level.area.originRow.modelData.locked
+                hoverEnabled: true
+                preventStealing: true
+                cursorShape: Qt.SizeAllCursor
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: grip.containsMouse || grip.pressed ? 9 : 7
+                    height: width
+                    rotation: 45
+                    border.color: backend.displaySkin.mediaMatte
+                    color: grip.containsMouse || grip.pressed ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
+                }
+                property point start
+                property var original: null
+                property real frame
+                property real gain
+                property int revision
+                property string ownerId
+                property string ownerPath
+                property string ownerClip
+                property bool deleting
+                function sameClip() {
+                    return ownerId === backend.projectId && ownerPath === backend.projectPath && ownerClip === level.clipId
+                }
+                function preview(mouse) {
+                    if (!original || deleting || !sameClip()) return
+                    const p = mapToItem(null, mouse.x, mouse.y)
+                    frame = original.frame + (p.x - start.x) * level.duration / level.width
+                    const dy = start.y - p.y
+                    gain = dy === 0 ? original.db : level.shifted(level.stored + original.db, dy) - level.stored
+                    const result = backend.timelineGainKeys(ownerClip, revision, "preview", original.source, frame, gain)
+                    if (result.points) level.draft = result
+                }
+                function finish(commit) {
+                    if (!original) return
+                    const source = original.source
+                    original = null
+                    backend.endTimelineGesture()
+                    releaseCapture.restart()
+                    if (sameClip()) {
+                        const ok = commit && (deleting || level.draft) &&
+                            backend.timelineGainKeys(ownerClip, revision, deleting ? "remove" : "move", source, frame, gain).ok
+                        if (!ok && level.draft)
+                            backend.timelineGainKeys(ownerClip, revision, "cancel", source, 0, 0)
+                    }
+                    level.draft = null
+                    if (!containsMouse) level.activeKey = null
+                }
+                onEntered: level.activeKey = grip
+                onExited: if (!original && level.activeKey === grip) level.activeKey = null
+                onPressed: function(mouse) {
+                    if (root.pendingClipEdit || root.assetGesture || !backend.beginTimelineGesture()) {
+                        mouse.accepted = false
+                        return
+                    }
+                    start = mapToItem(null, mouse.x, mouse.y)
+                    ownerId = backend.projectId
+                    ownerPath = backend.projectPath
+                    ownerClip = level.clipId
+                    revision = root.seq.revision
+                    original = knot
+                    frame = knot.frame
+                    gain = knot.db
+                    deleting = mouse.button === Qt.RightButton
+                    level.activeKey = grip
+                    releaseCapture.stop()
+                    root.heldPage = root.viewportPage
+                    root.clipCaptured = true
+                    root.takeOver()
+                }
+                onPositionChanged: function(mouse) { if (pressed) preview(mouse) }
+                onReleased: function(mouse) { preview(mouse); finish(true) }
+                onCanceled: finish(false)
+                Shortcut { sequence: "Esc"; enabled: !!grip.original; onActivated: grip.finish(false) }
+                Connections {
+                    target: grip.Window.window
+                    function onActiveChanged() {
+                        if (!grip.Window.window.active) grip.finish(false)
+                    }
+                }
+            }
+        }
+        Loader {
             parent: root
             active: level.hot
             z: 100
@@ -1115,7 +1262,7 @@ Rectangle {
                     // mapToItem doesn't subscribe to ancestor layout changes.
                     void body.y; void audioPane.y; void audioPane.height; void audioPane.contentY
                     void level.area.originRow.y; void root.scrollX
-                    return level.mapToItem(root, level.area.x + level.area.mouseX, level.lineY)
+                    return level.mapToItem(root, level.cursorX, level.lineY)
                 }
                 x: Math.max(2, Math.min(root.width - width - 2, tip.x + 10))
                 y: Math.max(2, tip.y - height - 8)
@@ -1130,7 +1277,7 @@ Rectangle {
                     font.pixelSize: 12
                     font.bold: true
                     color: backend.displaySkin.accentText
-                    text: (level.db > 0 ? "+" : "") + level.db.toFixed(1) + " dB"
+                    text: (level.displayDb > 0 ? "+" : "") + level.displayDb.toFixed(1) + " dB"
                 }
             }
         }
@@ -1201,6 +1348,12 @@ Rectangle {
                      : pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
         preventStealing: true
         acceptedButtons: Qt.LeftButton
+        onDoubleClicked: function(mouse) {
+            if (!nearGain || !gainLine) { mouse.accepted = false; return }
+            backend.endTimelineGesture()
+            releaseCapture.restart()
+            gainLine.add(mouse.x + x)
+        }
         onPressed: function(mouse) {
             if (root.pendingClipEdit || root.assetGesture || !backend.beginTimelineGesture()) {
                 mouse.accepted = false
@@ -1272,7 +1425,9 @@ Rectangle {
             }
             if (!hasMoved) {
                 backend.endTimelineGesture()
-                if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
+                if (gainCandidate && (mouse.modifiers & Qt.AltModifier))
+                    gainLine.add(mouse.x + x)
+                else if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
                     backend.chooseClip(gestureClip.clipId,false,false)
                 return
             }
@@ -1542,12 +1697,6 @@ Rectangle {
                                         gestureClip: clipRect.clipData
                                         originRow: trackRow
                                     }
-                                    Loader {
-                                        id: gainOverlay
-                                        anchors.fill: parent
-                                        active: clipRect.audioClip
-                                        sourceComponent: AudioGainLine { area: clipBody }
-                                    }
                                     ClipDragArea {
                                         width: 6
                                         height: parent.height
@@ -1565,6 +1714,13 @@ Rectangle {
                                         edge: "out"
                                         gestureClip: clipRect.clipData
                                         originRow: trackRow
+                                    }
+                                    Loader {
+                                        id: gainOverlay
+                                        anchors.fill: parent
+                                        active: clipRect.audioClip
+                                        clip: !!item && item.points.length > 0
+                                        sourceComponent: AudioGainLine { area: clipBody }
                                     }
                                     Loader {
                                         // Leave trim grips and the audio fade handle accessible.
@@ -1817,7 +1973,24 @@ Rectangle {
                         MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }
                         MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
                         MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }
-                        MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "关键帧 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
+                        MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "速度 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
+                        MdButton {
+                            objectName: "timelineAddGainKey"
+                            readonly property var audio: clipProperties.audioOnly ? clipProperties.clip : null
+                            readonly property var lane: audio && root.audioTracks.find(t => t.trackId === audio.trackId)
+                            visible: !!audio
+                            enabled: !!lane && !lane.locked && !root.clipCaptured && !root.pendingClipEdit &&
+                                     backend.playhead >= audio.timeline.begin && backend.playhead < audio.timeline.end
+                            flat: true
+                            text: "音量 ◆"
+                            pixelSize: 12
+                            tooltipText: "在播放头处添加音量关键帧"
+                            onClicked: {
+                                root.takeOver()
+                                backend.timelineGainKeys(audio.clipId, root.seq.revision, "add", -1,
+                                                         backend.playhead - audio.timeline.begin, 0)
+                            }
+                        }
                     }
 
                     Row {

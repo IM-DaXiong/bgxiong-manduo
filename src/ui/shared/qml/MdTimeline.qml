@@ -1097,6 +1097,8 @@ Rectangle {
         readonly property real stored: Number(area.gestureClip.audio.gainDb || 0)
         property real proposed: 0
         readonly property bool movingSegment: area.adjustingGain && !!area.gainSegment
+        readonly property bool sliding: movingSegment && area.slidingGroup
+        readonly property real offset: sliding && draft ? draft.offset : 0
         readonly property bool shaping: movingSegment && area.gainSegment.bend !== undefined
         property real proposedBend: 0
         readonly property string bendReading: !shaping ? "" :
@@ -1107,7 +1109,7 @@ Rectangle {
         readonly property bool hot: !!activeKey || area.adjustingGain || (area.containsMouse && area.nearGain &&
                                     (!area.pressed || (area.gainCandidate && !area.hasMoved)))
         readonly property real radius: Math.max(1, height / 2 - 3)
-        readonly property real cursorX: movingSegment ? area.gainSegment.frame * width / duration
+        readonly property real cursorX: movingSegment ? (area.gainSegment.frame + offset) * width / duration
                                        : activeKey ? activeKey.x + activeKey.width/2 : area.x + area.mouseX
         readonly property real displayDb: db + (activeKey && !movingSegment ? activeKey.knot.db : automationAt(cursorX))
         readonly property real lineY: yAt(displayDb)
@@ -1140,10 +1142,19 @@ Rectangle {
                 if (frame <= points[i-1].frame) break
                 const a = points[i-1], b = points[i]
                 return { left: a.source, right: b.source, frame: frame,
+                         group: !!a.group, blocked: !!a.groupBlocked, firstIndex: i-2,
                          bend: a.bend, entering: a.entering, direction: Math.sign(b.db - a.db),
                          db: Math.max(-96, Math.min(24, stored + automationAt(px))) }
             }
             return null
+        }
+        function slideGroup(dx, preview) {
+            const segment = area.gainSegment
+            if (segment.blocked) return false
+            const result = backend.timelineGainKeys(area.pressClipId, area.pressRevision,
+                preview ? "previewGroup" : "moveGroup", segment.left, segment.frame, dx * duration / width)
+            if (preview && result.points) draft = result
+            return result.ok
         }
         function shiftSegment(dy, preview) {
             const segment = area.gainSegment
@@ -1251,7 +1262,9 @@ Rectangle {
                 readonly property bool timing: retiming || (!original && rampHandle.containsMouse)
                 readonly property bool entering: knot.rampEdge < knot.frame
                 readonly property bool highlighted: timing || containsMouse || pressed || (level.movingSegment &&
-                    (level.area.gainSegment.range
+                    (level.sliding && !level.area.gainSegment.blocked
+                     ? index >= level.area.gainSegment.firstIndex && index < level.area.gainSegment.firstIndex+4
+                     : level.area.gainSegment.range
                      ? knot.frame > level.area.gainSegment.range.begin && knot.frame < level.area.gainSegment.range.end
                      : knot.source === level.area.gainSegment.left || knot.source === level.area.gainSegment.right))
                 objectName: "timelineGainKey." + level.clipId + "." + index
@@ -1430,7 +1443,10 @@ Rectangle {
                     font.pixelSize: 12
                     font.bold: true
                     color: backend.displaySkin.accentText
-                    text: level.shaping ? level.bendReading : level.timing
+                    text: level.sliding && level.area.gainSegment.blocked ? "需要四个独立且可见的关键帧"
+                        : level.sliding
+                        ? (level.offset > 0 ? "+" : "") + (level.offset / root.frameRate).toFixed(2) + " 秒"
+                        : level.shaping ? level.bendReading : level.timing
                         ? (level.activeKey.entering ? "前过渡 " : "后过渡 ") +
                           (Math.abs(level.activeKey.knot.frame - level.activeKey.knot.rampEdge) / root.frameRate).toFixed(2) + " 秒"
                         : (level.displayDb > 0 ? "+" : "") + level.displayDb.toFixed(1) + " dB"
@@ -1446,8 +1462,9 @@ Rectangle {
         readonly property bool nearGain: gainLine && !originRow.modelData.locked &&
                                          Math.abs(mouseY - gainLine.lineY) <= Math.min(5, height / 4)
         property bool gainCandidate: false
-        // Keep the generous vertical gain target. A horizontal drag only
-        // moves the clip when it starts on the actual line or the label.
+        // Keep the waveform available for selections outside the line.
+        readonly property bool overGroup: !pressed && nearGain && Math.abs(mouseY - gainLine.lineY) <= 2.5 &&
+                                          !!gainLine.segmentAt(mouseX + x)?.group
         readonly property bool waveZone: !!gainLine && !originRow.modelData.locked &&
                                          mouseY >= Math.min(12, height * .30) &&
                                          Math.abs(mouseY - gainLine.lineY) > 1.5
@@ -1460,6 +1477,8 @@ Rectangle {
                                end: Math.ceil(Math.max(waveStart, frame)) }
         }
         property var gainSegment: null
+        property bool groupCandidate: false
+        property bool slidingGroup: false
         property real gainStartY: 0
         property bool adjustingGain: false
         onAdjustingGainChanged: root.activeGainLine = adjustingGain && !gainSegment ? gainLine : null
@@ -1519,6 +1538,8 @@ Rectangle {
         property string dragLabel
         hoverEnabled: true
         cursorShape: edge !== "move" ? Qt.SizeHorCursor
+                     : adjustingGain && slidingGroup ? Qt.SizeHorCursor
+                     : overGroup ? Qt.SizeAllCursor
                      : (selectingWave || (!pressed && waveZone)) ? Qt.CrossCursor
                      : (adjustingGain || (!pressed && nearGain)) ? Qt.SizeVerCursor
                      : pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
@@ -1541,6 +1562,11 @@ Rectangle {
             waveCandidate = waveZone && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
             if (waveCandidate) waveStart = (mouse.x + x) * gainLine.duration / gainLine.width
             gainSegment = gainCandidate ? gainLine.segmentAt(mouse.x + x) : null
+            groupCandidate = (gainSegment?.group || gainSegment?.blocked || false) &&
+                             Math.abs(mouse.y - gainLine.lineY) <= 2.5 &&
+                             !(mouse.modifiers & Qt.AltModifier)
+            if (groupCandidate) waveCandidate = false
+            slidingGroup = false
             if (!gainSegment?.range) root.gainRange = null
             // Selecting the first audio clip can reflow the toolbar above the tracks.
             if (gainCandidate || waveCandidate) gainStartY = mapToItem(null, mouse.x, mouse.y).y
@@ -1582,10 +1608,19 @@ Rectangle {
                 waveCandidate = false
                 if (!gainCandidate) backend.activateMonitor("program")
             }
-            // Decide once, so horizontal moves starting on the line still move the clip.
+            // Decide once. After the first horizontal move the pointer can
+            // stray vertically or cross the original ends without switching
+            // to a volume, clip, or waveform gesture.
             if (gainCandidate && (!hasMoved || adjustingGain)) {
                 const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
                 const dx = Math.abs(point.x - pressPoint.x)
+                if (slidingGroup || (groupCandidate && !adjustingGain && dx >= 4 && dx >= Math.abs(dy))) {
+                    slidingGroup = true
+                    gainLine.slideGroup(point.x - pressPoint.x, true)
+                    adjustingGain = true
+                    hasMoved = true
+                    return
+                }
                 if (adjustingGain || (Math.abs(dy) >= 2 && Math.abs(dy) > dx)) {
                     if (gainSegment) gainLine.shiftSegment(dy, true)
                     else {
@@ -1622,7 +1657,9 @@ Rectangle {
                 const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
                 if (gainSegment) {
                     backend.endTimelineGesture()
-                    gainLine.finishSegment(pressClipId === gestureClip.clipId && gainLine.shiftSegment(dy, false))
+                    const dx = mapToItem(body, mouse.x, mouse.y).x - pressPoint.x
+                    gainLine.finishSegment(pressClipId === gestureClip.clipId &&
+                        (slidingGroup ? gainLine.slideGroup(dx, false) : gainLine.shiftSegment(dy, false)))
                     adjustingGain = false
                     return
                 }

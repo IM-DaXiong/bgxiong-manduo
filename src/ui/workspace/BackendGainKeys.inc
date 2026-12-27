@@ -404,6 +404,46 @@ struct GainKeyGrid {
                          groups(curve,gainRampPairs(curve)),true);
     }
 
+    // Remove an intact quartet only after the destination has accepted it.
+    // A bare clip returns to its static gain. Existing neighbour keys,
+    // including the guards of a previous cross-clip drop, stay in place.
+    bool liftGroup(manduo::Transform& curve,int64_t inner) const {
+        auto before=groups(curve,gainRampPairs(curve));
+        if (!before.erase(inner)) return false;
+        auto& keys=curve.keys;
+        const auto b=std::lower_bound(keys.begin(),keys.end(),inner,
+            [](const auto& k,int64_t f){return k.frame<f;});
+        const auto a=b-1,d=b+2;
+        // Older projects can have shared motion and audio keys. Never
+        // delete a different property's animation as part of a volume move.
+        for (auto p=a;p<=d;++p) {
+            if (p->scale!=curve.scale || p->rotationDeg!=curve.rotationDeg ||
+                p->x!=curve.x || p->y!=curve.y || p->opacity!=curve.opacity ||
+                std::any_of(p->propCurves.begin(),p->propCurves.end(),
+                    [](const auto& prop){ return prop.first!="volume"; })) return false;
+        }
+        const bool left=a!=keys.begin(),right=d+1!=keys.end();
+        const bool changeLeft=left && a->frame-(a-1)->frame>1 && (a-1)->gainDb!=a->gainDb;
+        const bool changeRight=right && (d+1)->frame-d->frame>1 && (d+1)->gainDb!=d->gainDb;
+        const bool changingBridge=left && right && (a-1)->gainDb!=(d+1)->gainDb &&
+            (a->frame-(a-1)->frame>1 || (d+1)->frame-d->frame>1);
+        if (changeLeft || changeRight || changingBridge) {
+            // The two exterior ramps use A.in and D.out. Preserve them and
+            // bridge A to D without retaining the departing dip's easing.
+            auto& volume=gainProperty(*a);
+            volume.curve="linear";
+            volume.lastPreset.clear();
+            volume.outHandle={};
+            clearGainRange(*a);
+            clearGainRange(*d);
+            keys.erase(b,d);
+        } else {
+            keys.erase(a,d+1);
+        }
+        const auto after=groups(curve,gainRampPairs(curve));
+        return std::includes(after.begin(),after.end(),before.begin(),before.end());
+    }
+
     // Select in timeline time, then quantize the four anchors on the same
     // source grid used by the live mix and by export. Keep both fades inside.
     bool adjustRange(manduo::Transform& curve, double begin, double end, double ramp,
@@ -511,9 +551,13 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     const bool preview=action=="preview" || action=="previewSegment" || action=="previewRange" ||
                        action=="previewShape" || action=="previewGroup" || action=="previewCopy";
     const bool copying=action=="previewCopy" || action=="copyGroup";
-    const bool transfer=copying && !targetClipId.isEmpty() && targetClipId!=clipId;
-    const auto id=(transfer ? targetClipId : clipId).toStdString();
     const bool sliding=copying || action=="previewGroup" || action=="moveGroup";
+    const bool transfer=sliding && !targetClipId.isEmpty() && targetClipId!=clipId;
+    const bool relocating=transfer && !copying;
+    const auto sourceId=clipId.toStdString();
+    const auto id=transfer ? targetClipId.toStdString() : sourceId;
+    std::optional<manduo::Transform> sourceEdit;
+    std::optional<GainKeyGrid> sourceGrid;
     GainKeyGrid::CopyPreview copy;
     double appliedOffset=0.;
     const bool shaping=action=="previewShape" || action=="moveShape";
@@ -531,7 +575,10 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     if (!lane || lane->kind!=manduo::TrackKind::Audio || c.timeline.duration()<1) return {};
     auto listen=[&](const manduo::Transform& curve) {
 #ifdef MANDUO_HAS_MEDIA
-        if (playing_ && activeMonitor_=="program" && listener_) listener_->setListenClipAutomation(id,curve);
+        if (playing_ && activeMonitor_=="program" && listener_) {
+            if (sourceEdit) listener_->setListenClipAutomation(sourceId,*sourceEdit);
+            listener_->setListenClipAutomation(id,curve);
+        }
 #else
         Q_UNUSED(curve);
 #endif
@@ -539,7 +586,7 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     if (cancel) { listen(c.transform); return {}; }
     GainKeyGrid grid(c,seq.frameRate);
     if (read) return grid.project(c.transform);
-    if (lane->locked || (copying && !c.enabled)) return {};
+    if (lane->locked || (sliding && !c.enabled)) return {};
     auto curve=c.transform;
     auto& keys=curve.keys;
     const auto duration=double(c.timeline.duration());
@@ -551,12 +598,20 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     auto key=std::lower_bound(keys.begin(),keys.end(),target,
         [](const auto& item,int64_t frame){return item.frame<frame;});
     if (transfer) {
-        const auto src=stripClips_.find(clipId.toStdString());
+        const auto src=stripClips_.find(sourceId);
         if (src==stripClips_.end() || !src->second->enabled) return {};
         const auto* origin=manduo::findTrack(seq,src->second->trackId);
         if (!origin || origin->locked || origin->kind!=manduo::TrackKind::Audio) return {};
-        copy=grid.transferGroup(curve,GainKeyGrid(*src->second,seq.frameRate),
-                                sourceFrame,relativeFrame,db,first,last);
+        sourceGrid.emplace(*src->second,seq.frameRate);
+        copy=grid.transferGroup(curve,*sourceGrid,sourceFrame,relativeFrame,db,first,last);
+        if (relocating) {
+            sourceEdit=src->second->transform;
+            if (copy.error.isEmpty() && !sourceGrid->liftGroup(*sourceEdit,sourceFrame)) {
+                curve=c.transform;
+                sourceEdit=src->second->transform;
+                copy={db,{-1,-1},QStringLiteral("无法保留原片段的其他关键帧")};
+            }
+        }
         appliedOffset=copy.offset;
     } else if (range) {
         // Both bounds come from the clip-local selection, before any retiming.
@@ -646,17 +701,23 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
         // preview and remove its temporary points, even before release.
         listen(curve);
         auto view=grid.project(curve,copy.frames);
+        if (sourceEdit) view.insert("sourceView",sourceGrid->project(*sourceEdit));
         if (sliding) view.insert("offset",appliedOffset);
         if (!copy.error.isEmpty()) view.insert("copyError",copy.error);
         return view;
     }
     if (curve==c.transform) { listen(curve); return {}; }
     const bool live=playing_;
-    const auto label=copying ? QStringLiteral("复制音量关键帧") : QStringLiteral("音量关键帧");
-    if (!commitOps({manduo::SetTransform{id,curve}},label,&seq,live)) return {};
+    const auto label=copying ? QStringLiteral("复制音量关键帧") :
+                     relocating ? QStringLiteral("移动音量关键帧") : QStringLiteral("音量关键帧");
+    std::vector<manduo::Command> operations{manduo::SetTransform{id,curve}};
+    if (sourceEdit) operations.emplace_back(manduo::SetTransform{sourceId,*sourceEdit});
+    if (!commitOps(std::move(operations),label,&seq,live)) return {};
 #ifdef MANDUO_HAS_MEDIA
     if (live) {
         programGainCurves_[id]=curve;
+        // Even an empty transform must override the pre-edit playback snapshot.
+        if (sourceEdit) programGainCurves_[sourceId]=*sourceEdit;
         listen(curve);
     }
 #endif

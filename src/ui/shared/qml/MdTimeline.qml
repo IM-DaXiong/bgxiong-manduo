@@ -110,7 +110,7 @@ Rectangle {
     property var gainRange: null
     onSeqChanged: {
         gainRange = null
-        gainCopy = null
+        gainDrop = null
     }
     Shortcut {
         sequence: "Esc"
@@ -1084,9 +1084,9 @@ Rectangle {
     }
 
     property Item activeGainLine: null
-    // An Alt gesture is captured by the source. Route its draft by clip ID
+    // A group drag is captured by the source. Route its draft by clip ID
     // so a different delegate can show the live copy without taking focus.
-    property var gainCopy: null
+    property var gainDrop: null
     function gainDestination(point) {
         if (point.x < nameWidth || point.x >= body.width) return null
         const track = audioPane.rowAt(point.y)?.modelData
@@ -1111,7 +1111,7 @@ Rectangle {
         readonly property var savedCurve: area.gestureClip.transform?.keys?.length
             ? backend.timelineGainKeys(clipId, root.seq.revision, "read", -1, 0, 0) : ({})
         property var draft: null
-        readonly property var receiving: root.gainCopy?.id === clipId ? root.gainCopy : null
+        readonly property var receiving: root.gainDrop?.id === clipId ? root.gainDrop : null
         readonly property var displayed: receiving?.view || draft || savedCurve
         readonly property var points: displayed.points || []
         readonly property var samples: displayed.samples || []
@@ -1121,9 +1121,9 @@ Rectangle {
         property real proposed: 0
         readonly property bool movingSegment: area.adjustingGain && !!area.gainSegment
         readonly property bool sliding: movingSegment && area.slidingGroup
-        readonly property bool copying: sliding && area.copyIntent && !area.gainSegment.blocked
-        readonly property string copyError: copying || receiving ? (root.gainCopy?.error || "") : ""
-        readonly property real offset: copying ? (root.gainCopy?.offset || 0) : sliding && draft ? draft.offset : 0
+        readonly property bool transferring: sliding && !!root.gainDrop
+        readonly property string dropError: transferring || receiving ? (root.gainDrop?.error || "") : ""
+        readonly property real offset: sliding ? (root.gainDrop?.offset ?? draft?.offset ?? 0) : 0
         readonly property bool shaping: movingSegment && area.gainSegment.bend !== undefined
         property real proposedBend: 0
         readonly property string bendReading: !shaping ? "" :
@@ -1131,7 +1131,7 @@ Rectangle {
             (proposedBend === 0 ? "平滑" :
              (proposedBend > 0 ? "先快后慢 " : "先慢后快 ") + Math.round(Math.abs(proposedBend)*100) + "%")
         readonly property real db: area.adjustingGain && !movingSegment ? proposed : stored
-        readonly property bool hot: root.gainCopy ? copying : !!activeKey || area.adjustingGain ||
+        readonly property bool hot: root.gainDrop ? transferring : !!activeKey || area.adjustingGain ||
                                     (area.containsMouse && area.nearGain && (!area.pressed || (area.gainCandidate && !area.hasMoved)))
         readonly property real radius: Math.max(1, height / 2 - 3)
         readonly property real cursorX: movingSegment ? (area.gainSegment.frame + offset) * width / duration
@@ -1174,39 +1174,48 @@ Rectangle {
             }
             return null
         }
-        function clearCopy(committed) {
-            if (!root.gainCopy) return
-            if (!committed && root.gainCopy.id && area.ownerId === backend.projectId && area.ownerPath === backend.projectPath)
-                backend.timelineGainKeys(root.gainCopy.id, area.pressRevision, "cancel", -1, 0, 0)
-            root.gainCopy = null
+        function clearDrop(committed) {
+            if (!root.gainDrop) return
+            if (!committed && root.gainDrop.id && area.ownerId === backend.projectId && area.ownerPath === backend.projectPath)
+                backend.timelineGainKeys(root.gainDrop.id, area.pressRevision, "cancel", -1, 0, 0)
+            root.gainDrop = null
         }
-        function copyGroup(point, preview) {
-            const hit = root.gainDestination(point)
+        function dropGroup(point, hit, preview) {
             const target = hit?.clip
             const id = target?.clipId || ""
             const error = !target ? "请拖到音频片段" : hit.track.locked ? "目标音轨已锁定"
                         : target.enabled === false ? "目标片段已停用" : ""
-            if (root.gainCopy && (root.gainCopy.id !== id || error)) clearCopy(false)
+            if (root.gainDrop && (root.gainDrop.id !== id || error)) clearDrop(false)
             const segment = area.gainSegment
             // A trackpad can pan the timeline while the mouse is held.
             // Use the current hit time for both preview and release.
             const offset = hit ? hit.frame - area.gestureClip.timeline.begin - segment.frame : 0
+            const action = area.copyIntent ? (preview ? "previewCopy" : "copyGroup")
+                                           : (preview ? "previewGroup" : "moveGroup")
             const result = error ? {} : backend.timelineGainKeys(area.pressClipId, area.pressRevision,
-                preview ? "previewCopy" : "copyGroup", segment.left, segment.frame, offset, id)
+                action, segment.left, segment.frame, offset, id)
             if (!preview) return !!result.ok
-            if (!result.points && root.gainCopy) clearCopy(false)
+            if (!result.points && root.gainDrop) clearDrop(false)
+            // Crossing the clip boundary supersedes any provisional vertical
+            // gain change. On a miss restore the source as well as the target.
+            if (!result.sourceView && draft)
+                backend.timelineGainKeys(area.pressClipId, area.pressRevision, "cancel", -1, 0, 0)
+            draft = result.sourceView || null
             const applied = result.offset ?? offset
             const shift = applied + area.gestureClip.timeline.begin - (target?.timeline.begin || 0)
-            root.gainCopy = {id: result.points ? id : "", view: result.points ? result : null,
+            root.gainDrop = {id: result.points ? id : "", view: result.points ? result : null,
                 offset: applied, begin: segment.begin + shift, end: segment.end + shift,
                 tip: body.mapToItem(root, point.x, point.y),
-                error: error || result.copyError || (result.points ? "" : "无法复制到这里")}
+                error: error || result.copyError || (result.points ? "" :
+                    area.copyIntent ? "无法复制到这里" : "无法移动到这里")}
             return false
         }
-        function slideGroup(point, preview) {
+        function slideGroup(point, hit, preview) {
             const segment = area.gainSegment
             if (segment.blocked) return false
-            if (area.copyIntent) return copyGroup(point, preview)
+            if (area.copyIntent || hit?.clip.clipId !== area.pressClipId)
+                return dropGroup(point, hit, preview)
+            if (root.gainDrop) clearDrop(false)
             const dx = point.x - area.pressPoint.x
             const result = backend.timelineGainKeys(area.pressClipId, area.pressRevision,
                 preview ? "previewGroup" : "moveGroup", segment.left, segment.frame, dx * duration / width)
@@ -1235,7 +1244,7 @@ Rectangle {
             return result.ok
         }
         function finishSegment(committed) {
-            if (area.copyIntent) clearCopy(committed)
+            clearDrop(committed)
             if (!committed && draft)
                 backend.timelineGainKeys(area.pressClipId, area.pressRevision, "cancel", -1, 0, 0)
             draft = null
@@ -1261,7 +1270,7 @@ Rectangle {
             y: 1
             height: parent.height - 2
             color: "transparent"
-            border.color: level.copyError ? backend.displaySkin.textMuted : backend.displaySkin.accentFill
+            border.color: level.dropError ? backend.displaySkin.textMuted : backend.displaySkin.accentFill
             Rectangle { anchors.fill: parent; color: parent.border.color; opacity: .18 }
         }
         Rectangle {
@@ -1294,7 +1303,7 @@ Rectangle {
                     PathPolyline { path: gainCurve.vertices }
                 }
                 ShapePath {
-                    strokeColor: level.receiving && !level.copyError || (level.hot && !level.copying)
+                    strokeColor: level.receiving && !level.dropError || (level.hot && !level.transferring)
                                  ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
                     fillColor: "transparent"
                     strokeWidth: 2
@@ -1322,7 +1331,7 @@ Rectangle {
                 property bool retiming: false
                 readonly property bool timing: retiming || (!original && rampHandle.containsMouse)
                 readonly property bool entering: knot.rampEdge < knot.frame
-                readonly property bool highlighted: root.gainCopy ? !!knot.copied :
+                readonly property bool highlighted: root.gainDrop ? !!knot.copied :
                     timing || containsMouse || pressed || (level.movingSegment &&
                     (level.sliding && !level.area.gainSegment.blocked
                      ? index >= level.area.gainSegment.firstIndex && index < level.area.gainSegment.firstIndex+4
@@ -1357,7 +1366,8 @@ Rectangle {
                 // diamond. The bar spans the transition up to its fixed end.
                 MouseArea {
                     id: rampHandle
-                    parent: level
+                    // Keep the bar under its knot so both leave the scene
+                    // together when a transfer empties the source curve.
                     objectName: (grip.entering ? "timelineGainRampIn." : "timelineGainRampOut.") +
                                 level.clipId + "." + grip.index
                     visible: grip.knot.rampEdge !== undefined && !level.movingSegment && !level.selection
@@ -1366,14 +1376,15 @@ Rectangle {
                     height: Math.min(12, level.height / 2)
                     readonly property real inner: grip.knot.frame * level.width / level.duration
                     readonly property real edge: (grip.knot.rampEdge ?? 0) * level.width / level.duration
-                    x: Math.max(0, Math.min(level.width-width, inner - width/2))
-                    y: grip.y + grip.height/2 >= level.height/2 ? 0 : level.height - height
+                    readonly property real barLeft: Math.max(0, Math.min(level.width-width, inner - width/2))
+                    x: barLeft - grip.x
+                    y: (grip.y + grip.height/2 >= level.height/2 ? 0 : level.height - height) - grip.y
                     readonly property color ink: grip.timing ? backend.displaySkin.accentFill : backend.displaySkin.clipAudioText
                     hoverEnabled: true
                     preventStealing: true
                     cursorShape: Qt.SizeHorCursor
                     Rectangle {
-                        x: Math.min(rampHandle.edge,rampHandle.inner) - rampHandle.x
+                        x: Math.min(rampHandle.edge,rampHandle.inner) - rampHandle.barLeft
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.abs(rampHandle.inner-rampHandle.edge)
                         height: 2
@@ -1487,7 +1498,7 @@ Rectangle {
             z: 100
             sourceComponent: Rectangle {
                 readonly property point tip: {
-                    if (level.copying && root.gainCopy) return root.gainCopy.tip
+                    if (level.transferring && root.gainDrop) return root.gainDrop.tip
                     // mapToItem doesn't subscribe to ancestor layout changes.
                     void body.y; void audioPane.y; void audioPane.height; void audioPane.contentY
                     void level.area.originRow.y; void root.scrollX
@@ -1507,9 +1518,10 @@ Rectangle {
                     font.bold: true
                     color: backend.displaySkin.accentText
                     text: level.sliding && level.area.gainSegment.blocked ? "需要四个独立且可见的关键帧"
-                        : level.copyError ? level.copyError
+                        : level.dropError ? level.dropError
                         : level.sliding
-                        ? (level.copying ? "复制 " : "") + (level.offset > 0 ? "+" : "") +
+                        ? (level.transferring ? (level.area.copyIntent ? "复制 " : "移动 ") : "") +
+                          (level.offset > 0 ? "+" : "") +
                           (level.offset / root.frameRate).toFixed(2) + " 秒"
                         : level.shaping ? level.bendReading : level.timing
                         ? (level.activeKey.entering ? "前过渡 " : "后过渡 ") +
@@ -1604,8 +1616,9 @@ Rectangle {
         property string dragLabel
         hoverEnabled: true
         cursorShape: edge !== "move" ? Qt.SizeHorCursor
-                     : adjustingGain && slidingGroup && copyIntent
-                       ? (gainLine.copyError || gainSegment.blocked ? Qt.ForbiddenCursor : Qt.DragCopyCursor)
+                     : adjustingGain && slidingGroup && (copyIntent || root.gainDrop)
+                       ? (gainLine.dropError || gainSegment.blocked ? Qt.ForbiddenCursor :
+                          copyIntent ? Qt.DragCopyCursor : Qt.DragMoveCursor)
                      : adjustingGain && slidingGroup ? Qt.SizeHorCursor
                      : overGroup ? Qt.SizeAllCursor
                      : (selectingWave || (!pressed && waveZone)) ? Qt.CrossCursor
@@ -1678,9 +1691,8 @@ Rectangle {
                 waveCandidate = false
                 if (!gainCandidate) backend.activateMonitor("program")
             }
-            // Decide once. After the first horizontal move the pointer can
-            // stray vertically or cross the original ends without switching
-            // to a volume, clip, or waveform gesture.
+            // Within a clip, keep the chosen axis. Crossing into another
+            // audio clip always carries the original four points together.
             if (gainCandidate && (!hasMoved || adjustingGain)) {
                 const dy = gainStartY - mapToItem(null, mouse.x, mouse.y).y
                 const dx = Math.abs(point.x - pressPoint.x)
@@ -1688,9 +1700,11 @@ Rectangle {
                 // let the first couple of pixels change the source's gain.
                 const copy = groupCandidate && copyIntent
                 if (copy && !adjustingGain && Math.max(dx, Math.abs(dy)) < 4) return
-                if (slidingGroup || copy || (groupCandidate && !adjustingGain && dx >= 4 && dx >= Math.abs(dy))) {
+                const hit = groupCandidate ? root.gainDestination(point) : null
+                const across = groupCandidate && hit && hit.clip.clipId !== pressClipId
+                if (slidingGroup || copy || across || (groupCandidate && !adjustingGain && dx >= 4 && dx >= Math.abs(dy))) {
                     slidingGroup = true
-                    gainLine.slideGroup(point, true)
+                    gainLine.slideGroup(point, hit, true)
                     adjustingGain = true
                     hasMoved = true
                     return
@@ -1732,8 +1746,10 @@ Rectangle {
                 if (gainSegment) {
                     backend.endTimelineGesture()
                     const point = mapToItem(body, mouse.x, mouse.y)
+                    const hit = groupCandidate ? root.gainDestination(point) : null
+                    const across = groupCandidate && hit && hit.clip.clipId !== pressClipId
                     gainLine.finishSegment(pressClipId === gestureClip.clipId &&
-                        (slidingGroup ? gainLine.slideGroup(point, false) : gainLine.shiftSegment(dy, false)))
+                        (slidingGroup || across ? gainLine.slideGroup(point, hit, false) : gainLine.shiftSegment(dy, false)))
                     adjustingGain = false
                     return
                 }

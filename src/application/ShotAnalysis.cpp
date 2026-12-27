@@ -73,9 +73,157 @@ nlohmann::json loadManifestRevision(const project::ProjectStore& store, const st
     return revDoc;
 }
 
+using Json = nlohmann::json;
+
+// Only persist the fields consumed by the shot manifest. No frame pixels or
+// decoder objects belong in an engineering project or a job response.
+Json saveMarks(const std::vector<media::CutMark>& marks) {
+    Json result = Json::array();
+    for (const auto& m : marks)
+        result.push_back({m.frame,m.pts,m.type,m.confidence,m.transitionStartFrame,m.transitionEndFrame});
+    return result;
+}
+
+std::vector<media::CutMark> loadMarks(const Json& rows, int64_t lo, int64_t hi) {
+    std::vector<media::CutMark> result;
+    for (const auto& row : rows) {
+        media::CutMark m;
+        m.frame=row.at(0); m.pts=row.at(1); m.type=row.at(2).get<std::string>();
+        m.confidence=row.at(3); m.transitionStartFrame=row.at(4); m.transitionEndFrame=row.at(5);
+        if (m.frame < lo || m.frame >= hi) throw std::runtime_error("invalid boundary checkpoint");
+        result.push_back(std::move(m));
+    }
+    return result;
+}
+
+struct ScanStats {
+    int64_t decoded{}, reused{}, sampled{}, sampleHits{};
+    std::string checkpoint;
+    Json ranges = Json::array();
+};
+
+media::CutReport scanItem(project::ProjectStore& store, const ShotAnalysisStartRequest& req, size_t idx,
+                          const std::string& itemId, const std::filesystem::path& path,
+                          const project::AssetVersionRecord& asset, const media::SourceClock& clock,
+                          int64_t lo, int64_t hi, ScanStats& stats) {
+    const auto& item = req.items[idx];
+    if (!req.onScan) return media::detectCuts(path,item.threshold,lo,hi);
+    project::AnalysisRecord row;
+    row.assetVersionId=item.assetVersionId;
+    row.timeBase=clock.timeBase;
+    row.kind="shot_boundary_checkpoint";
+    row.algorithmVersion="shot-boundary-v3";
+    row.analysisId="sa-block-"+project::sha256Bytes(Json::array({
+        row.algorithmVersion,row.assetVersionId,asset.sha256.value_or(""),pathToUtf8(path),
+        std::filesystem::file_size(path),std::filesystem::last_write_time(path).time_since_epoch().count(),
+        clock.streamIndex,clock.frameCount(),clock.streamStartPts,clock.timeBase.num,clock.timeBase.den,
+        lo,hi,item.threshold
+    }).dump());
+    stats.checkpoint=row.analysisId;
+    media::CutReport prefix;
+    prefix.algorithm=row.algorithmVersion;
+    int64_t cursor=lo;
+    if (auto saved=store.getAnalysis(row.analysisId); saved && saved->kind==row.kind &&
+        saved->algorithmVersion==row.algorithmVersion && saved->assetVersionId==row.assetVersionId) {
+        const auto data=Json::parse(saved->payload);
+        cursor=data.at("until");
+        if (cursor<=lo || cursor>hi) throw std::runtime_error("invalid boundary checkpoint");
+        prefix.cuts=loadMarks(data.at("cuts"),lo,cursor);
+        prefix.lowConfidenceCandidates=loadMarks(data.at("candidates"),lo,cursor);
+        prefix.totalFrames=cursor-lo;
+        stats.reused+=prefix.totalFrames;
+    }
+    auto report = [&](int64_t until, const media::CutReport& part) {
+        const auto fraction=double(until-lo)/double(hi-lo);
+        auto ranges=stats.ranges;
+        if (until>lo) ranges.push_back({{"itemId",itemId},{"sourceInFrame",lo},{"sourceOutFrame",until}});
+        auto preview=Json::array();
+        int64_t start=lo;
+        auto addPreview = [&](const auto& marks) {
+            for (const auto& mark : marks) {
+                if (preview.size()>=10) break;
+                preview.push_back({{"itemId",itemId},{"inFrame",start},{"outFrame",mark.frame}});
+                start=mark.frame;
+            }
+        };
+        addPreview(prefix.cuts);
+        addPreview(part.cuts);
+        req.onScan({{"currentFrame",until-lo},{"totalFrames",hi-lo},{"itemId",itemId},
+                    {"progress",std::min(99.0,100.0*(idx+fraction)/req.items.size())},
+                    {"decodedFrames",stats.decoded+part.decodedFrames},{"reusedFrames",stats.reused},
+                    {"sampleDecodedFrames",stats.sampled},{"completedRanges",ranges},{"previewShots",preview}});
+    };
+    media::CutReport part;
+    report(cursor,part);
+    if (cursor<hi) {
+        media::CutProgress progress;
+        progress.cancelled=req.cancelled;
+        progress.resumeFrame=cursor;
+        progress.scanned=[&](int64_t scanned,int64_t decoded) {
+            req.onScan({{"scannedFrame",scanned},{"decodedFrames",stats.decoded+decoded}});
+        };
+        progress.checkpoint=[&](int64_t until,const media::CutReport& span) {
+            auto cuts=saveMarks(prefix.cuts), candidates=saveMarks(prefix.lowConfidenceCandidates);
+            for (auto& m : saveMarks(span.cuts)) cuts.push_back(std::move(m));
+            for (auto& m : saveMarks(span.lowConfidenceCandidates)) candidates.push_back(std::move(m));
+            row.startPts=clock.frameAt(lo).inPts;
+            row.endPts=clock.frameAt(until-1).outPts;
+            row.payload=Json{{"until",until},{"cuts",cuts},{"candidates",candidates}}.dump();
+            if (!store.upsertAnalysis(row)) throw std::runtime_error("cannot store boundary checkpoint");
+            cursor=until;
+            report(cursor,span);
+        };
+        part=media::detectCuts(path,item.threshold,lo,hi,&progress);
+        if (!part.totalFrames || req.cancelled()) {
+            report(cursor,part);
+            return {};
+        }
+        if (part.algorithm!=prefix.algorithm) {
+            stats.checkpoint.clear();
+            report(hi,part);
+            prefix.algorithm=part.algorithm;
+        }
+        prefix.cuts.insert(prefix.cuts.end(),part.cuts.begin(),part.cuts.end());
+        prefix.lowConfidenceCandidates.insert(prefix.lowConfidenceCandidates.end(),
+                                              part.lowConfidenceCandidates.begin(),part.lowConfidenceCandidates.end());
+        stats.decoded+=part.decodedFrames;
+        prefix.totalFrames=hi-lo;
+    }
+    stats.ranges.push_back({{"itemId",itemId},{"sourceInFrame",lo},{"sourceOutFrame",hi}});
+    return prefix;
+}
+
+std::vector<Json> sampleBatch(project::ProjectStore& store, const std::string& assetId,
+                              const std::filesystem::path& source, const media::SourceClock& clock,
+                              const std::vector<int64_t>& bounds, size_t begin, size_t end, ScanStats& stats) {
+    if (stats.checkpoint.empty()) return selectShotBatch(source,clock,bounds,begin,end,stats.sampled);
+    project::AnalysisRecord row;
+    row.assetVersionId=assetId;
+    row.timeBase=clock.timeBase;
+    row.startPts=clock.frameAt(bounds[begin]).inPts;
+    row.endPts=clock.frameAt(bounds[end]-1).outPts;
+    row.kind="shot_sample_checkpoint";
+    row.algorithmVersion="shot-sample-v1";
+    const std::vector<int64_t> edges(bounds.begin()+begin,bounds.begin()+end+1);
+    row.analysisId="sa-sample-"+project::sha256Bytes(Json::array({
+        row.algorithmVersion,stats.checkpoint,edges
+    }).dump());
+    if (auto saved=store.getAnalysis(row.analysisId); saved && saved->kind==row.kind &&
+        saved->algorithmVersion==row.algorithmVersion && saved->assetVersionId==assetId) {
+        auto samples=Json::parse(saved->payload).get<std::vector<Json>>();
+        if (samples.size()!=end-begin) throw std::runtime_error("invalid sample checkpoint");
+        stats.sampleHits+=static_cast<int64_t>(samples.size());
+        return samples;
+    }
+    auto samples=selectShotBatch(source,clock,bounds,begin,end,stats.sampled);
+    row.payload=Json(samples).dump();
+    if (!store.upsertAnalysis(row)) throw std::runtime_error("cannot store sample checkpoint");
+    return samples;
+}
+
 }  // namespace
 
-nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysisStartRequest& req) {
+nlohmann::json shotAnalysisIdentity(const ShotAnalysisStartRequest& req) {
     if (req.items.empty()) {
         return {{"ok", false}, {"code", "empty_scope"}, {"message", "items must not be empty"}};
     }
@@ -93,6 +241,17 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
     const auto hash = project::sha256Bytes(req.requestId.empty() ? "input:"+digest : "request:"+req.requestId).substr(0,16);
     const std::string analysisRef = "sa-" + hash;
     const std::string jobId = "job-sa-" + hash;
+    return {{"ok",true},{"jobId",jobId},{"analysisRef",analysisRef},{"parametersDigest",digest}};
+}
+
+nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysisStartRequest& req) {
+    const auto identity=shotAnalysisIdentity(req);
+    if (!identity.at("ok").get<bool>()) return identity;
+    const auto digest=identity.at("parametersDigest").get<std::string>();
+    const auto analysisRef=identity.at("analysisRef").get<std::string>();
+    const auto jobId=identity.at("jobId").get<std::string>();
+    const auto cancelled=[&] {return req.cancelled && req.cancelled();};
+    ScanStats stats;
     if (auto existing = store.getAnalysis(analysisRef)) {
         auto doc = nlohmann::json::parse(existing->payload, nullptr, false);
         if (!doc.is_object() || doc.value("requestId","") != req.requestId || doc.value("parametersDigest","") != digest)
@@ -114,6 +273,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
     std::string primaryAssetId;
 
     for (size_t idx = 0; idx < req.items.size(); ++idx) {
+        if (cancelled()) return {{"ok",false},{"code","cancelled"}};
         if (idx && req.onProgress) req.onProgress(idx);
         const auto& item = req.items[idx];
         const std::string itemId = item.itemId.empty() ? ("item-" + std::to_string(idx + 1)) : item.itemId;
@@ -175,7 +335,8 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
                 continue;
             }
         }
-        const auto cutReport = media::detectCuts(media, item.threshold,rangeIn,rangeOut);
+        const auto cutReport = scanItem(store,req,idx,itemId,media,*asset,clock,rangeIn,rangeOut,stats);
+        if (cancelled()) return {{"ok",false},{"code","cancelled"}};
         if (!cutReport.totalFrames) {
             failItem("video_decode_failed");
             continue;
@@ -204,6 +365,8 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
         bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
 
         std::vector<ShotSpan> itemSpans;
+        std::vector<Json> batch;
+        constexpr size_t batchSize=12;
         int ordinal = 0;
         for (size_t b = 0; b + 1 < bounds.size(); ++b) {
             ++ordinal;
@@ -214,7 +377,13 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
             std::ostringstream sid;
             sid << itemId << "-" << std::setw(3) << std::setfill('0') << ordinal;
 
-            const auto reps = selectShotRepresentativeFrames(media, clock, inF, outF);
+            if (cancelled()) return {{"ok",false},{"code","cancelled"}};
+            if (b%batchSize==0) {
+                batch=sampleBatch(store,item.assetVersionId,media,clock,bounds,b,
+                                  std::min(bounds.size()-1,b+batchSize),stats);
+                if (req.onScan) req.onScan({{"sampleDecodedFrames",stats.sampled},{"reusedSampleShots",stats.sampleHits}});
+            }
+            const auto& reps = batch.at(b%batchSize);
             nlohmann::json boundaryOut = nlohmann::json::object();
             if (auto mit = markByFrame.find(outF); mit != markByFrame.end()) {
                 boundaryOut = {
@@ -259,12 +428,14 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
             });
         }
 
+        if (cancelled()) return {{"ok",false},{"code","cancelled"}};
         if (item.includeAudio) {
             auto rhythm = analyzeShotRhythm(store, item.assetVersionId, media, clock, itemSpans, item.audioTrack);
             rhythm["itemId"] = itemId;
             audioOut.push_back(std::move(rhythm));
         }
 
+        if (cancelled()) return {{"ok",false},{"code","cancelled"}};
         if (item.includeEvents) {
             EventIndexOptions eopts;
             eopts.assetVersionId = item.assetVersionId;
@@ -328,6 +499,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
     project::AnalysisRecord revRec = headRec;
     revRec.analysisId = makeRevisionRowId(analysisRef, 1);
     revRec.kind = "shot_manifest_revision";
+    if (cancelled()) return {{"ok",false},{"code","cancelled"}};
     if (!store.commitAnalysisRevision(headRec,revRec,std::nullopt)) return {{"ok",false},{"code","request_conflict"}};
     if (req.onProgress) req.onProgress(req.items.size());
 

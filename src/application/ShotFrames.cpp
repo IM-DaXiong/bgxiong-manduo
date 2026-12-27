@@ -116,7 +116,7 @@ struct DecodedRgb {
 // Decode a set of exact 0-based presentation-order frame indices from media via FFmpeg.
 std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& media,
                                                   const std::set<int64_t>& wantedFrames, const media::SourceClock& clock,
-                                                  int maxW, int maxH) {
+                                                  int maxW, int maxH, int64_t* decoded = nullptr) {
     std::map<int64_t, DecodedRgb> result;
     if (wantedFrames.empty()) return result;
 
@@ -171,15 +171,31 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
 
     const int64_t maxWanted = *wantedFrames.rbegin();
     const auto first = *wantedFrames.begin();
-    const bool seeking = first > 0 && clock.hasExactPresentationTimes &&
+    bool seeking = first > 0 && clock.hasExactPresentationTimes &&
         streamIdx == clock.streamIndex &&
         av_seek_frame(raw, streamIdx, clock.frameAt(first).absInPts, AVSEEK_FLAG_BACKWARD) >= 0;
     if (seeking) avcodec_flush_buffers(dec.get());
     int64_t decodedIdx = 0;
+    auto next = wantedFrames.begin();
+    bool flushing=false;
+    auto advanceToKeyframe = [&](int64_t target) {
+        if (flushing || !clock.hasExactPresentationTimes || streamIdx!=clock.streamIndex ||
+            target-decodedIdx<=12) return false;
+        auto* stream=raw->streams[streamIdx];
+        const auto pts=clock.frameAt(target).absInPts;
+        const auto index=av_index_search_timestamp(stream,pts,AVSEEK_FLAG_BACKWARD);
+        const auto* key=index>=0 ? avformat_index_get_entry(stream,index) : nullptr;
+        // Use the actual GOP index. Scanning is cheaper when the key lies at
+        // or before the current decoder position, or in its immediate vicinity.
+        if (key ? key->timestamp<=clock.frameAt(decodedIdx+12).absInPts : target-decodedIdx<=256)
+            return false;
+        return av_seek_frame(raw,streamIdx,pts,AVSEEK_FLAG_BACKWARD)>=0;
+    };
     auto drain = [&]() {
         while (true) {
             const int r = avcodec_receive_frame(dec.get(), fr.get());
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF || r < 0) break;
+            if (decoded) ++*decoded;
             if (seeking) {
                 const auto pts = fr->best_effort_timestamp;
                 if (pts == AV_NOPTS_VALUE) {
@@ -192,10 +208,20 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
                     continue;
                 }
             }
-            if (wantedFrames.count(decodedIdx)) {
+            while (next != wantedFrames.end() && *next < decodedIdx) ++next;
+            if (next != wantedFrames.end() && *next == decodedIdx) {
+                ++next;
                 DecodedRgb d;
                 if (avFrameToRgbScaled(fr.get(), maxW, maxH, d.rgb, d.width, d.height)) {
                     result[decodedIdx] = std::move(d);
+                }
+                // Sparse samples in a single long shot should not decode all
+                // intervening GOPs. Never re-seek during the keyframe pre-roll.
+                if (next != wantedFrames.end() && advanceToKeyframe(*next)) {
+                    av_frame_unref(fr.get());
+                    avcodec_flush_buffers(dec.get());
+                    seeking = true;
+                    return false;
                 }
             }
             ++decodedIdx;
@@ -216,6 +242,7 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
         }
         av_packet_unref(pkt.get());
     }
+    flushing=true;
     avcodec_send_packet(dec.get(), nullptr);
     drain();
     return result;
@@ -405,10 +432,16 @@ std::filesystem::path resolveAssetMedia(const project::ProjectStore& store, cons
     return {};
 }
 
-}  // namespace
+std::set<int64_t> sampleFrames(int64_t lo, int64_t hi) {
+    std::set<int64_t> wanted;
+    const auto count = std::min<int64_t>(hi - lo, 9);
+    if (count > 1)
+        for (int64_t k = 0; k < count; ++k) wanted.insert(lo + k * (hi - lo - 1) / (count - 1));
+    return wanted;
+}
 
-nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media, const media::SourceClock& clock,
-                                              int64_t inFrame, int64_t outFrame) {
+nlohmann::json chooseFrames(const std::filesystem::path& media, const media::SourceClock& clock,
+                            int64_t inFrame, int64_t outFrame, const std::map<int64_t, DecodedRgb>* batch) {
     const int64_t total = clock.frameCount();
     if (total <= 0) return nlohmann::json::array();
     const int64_t lo = std::clamp<int64_t>(inFrame, 0, total - 1);
@@ -427,15 +460,10 @@ nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media
         }});
     }
 
-    const int64_t sampleCount = std::min<int64_t>(len, 9);
-    std::set<int64_t> wanted;
-    std::vector<int64_t> orderedWanted;
-    for (int64_t k = 0; k < sampleCount; ++k) {
-        const int64_t f = (sampleCount == 1) ? lo : (lo + (k * (len - 1)) / (sampleCount - 1));
-        if (wanted.insert(f).second) orderedWanted.push_back(f);
-    }
-
-    const auto decoded = decodeFramesByIndex(media, wanted, clock, 160, 160);
+    const auto orderedWanted = sampleFrames(lo, hi);
+    std::map<int64_t, DecodedRgb> local;
+    if (!batch) local = decodeFramesByIndex(media, orderedWanted, clock, 160, 160);
+    const auto& decoded = batch ? *batch : local;
     struct Sample {
         int64_t frame{0};
         double luma{0};
@@ -513,6 +541,25 @@ nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media
         out.push_back(makeEntry("peak_change", *peakIt));
     }
     return out;
+}
+
+}  // namespace
+
+nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media, const media::SourceClock& clock,
+                                              int64_t inFrame, int64_t outFrame) {
+    return chooseFrames(media, clock, inFrame, outFrame, nullptr);
+}
+
+std::vector<nlohmann::json> selectShotBatch(const std::filesystem::path& media, const media::SourceClock& clock,
+                                           const std::vector<int64_t>& bounds, size_t begin, size_t end,
+                                           int64_t& decoded) {
+    std::set<int64_t> wanted;
+    for (size_t i=begin; i<end; ++i) wanted.merge(sampleFrames(bounds[i],bounds[i+1]));
+    const auto frames = decodeFramesByIndex(media, wanted, clock, 160, 160, &decoded);
+    std::vector<nlohmann::json> result;
+    for (size_t i=begin; i<end; ++i)
+        result.push_back(chooseFrames(media, clock, bounds[i], bounds[i+1], &frames));
+    return result;
 }
 
 nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExportRequest& req) {

@@ -2,6 +2,7 @@
 #include "domain/Rational.h"
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -36,9 +37,18 @@ struct CutReport {
     std::string timestampQuality{"exact"};
     std::vector<CutMark> cuts;
     std::vector<CutMark> lowConfidenceCandidates;
+    int64_t decodedFrames{0};
+};
+
+struct CutProgress {
+    std::function<bool()> cancelled;
+    std::function<void(int64_t,int64_t)> scanned;
+    // Publish only complete classification spans, in original source coordinates.
+    std::function<void(int64_t, const CutReport&)> checkpoint;
+    int64_t resumeFrame{0};
 };
 
 CutReport detectCuts(const std::filesystem::path& media, double threshold = 0.35,
-                     int64_t rangeIn=0, int64_t rangeOut=-1);
+                     int64_t rangeIn=0, int64_t rangeOut=-1, const CutProgress* progress=nullptr);
 
 }  // namespace manduo::media

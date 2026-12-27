@@ -33,6 +33,7 @@
 #ifdef MANDUO_CAPTIONS
 #include "agent/WorkspaceClient.h"
 #include <QGuiApplication>
+#include <QLockFile>
 #include <cstdlib>
 #endif
 #include "media/MediaProbe.h"
@@ -64,6 +65,19 @@ using manduo::application::Session;
 using manduo::application::SessionRegistry;
 
 namespace {
+#ifdef MANDUO_CAPTIONS
+constexpr bool asyncShotAnalysis = true;
+struct AsyncShotTask {
+    std::atomic<bool> stop{false}, finished{false};
+    std::thread worker;
+    ~AsyncShotTask() {
+        stop.store(true);
+        if (worker.joinable()) worker.join();
+    }
+};
+#else
+constexpr bool asyncShotAnalysis = false;
+#endif
 constexpr auto serverId = "bgxiong-manduo";
 constexpr auto statusTool = "manduo_connection_status";
 constexpr auto motionInstructions =
@@ -124,6 +138,7 @@ struct AsyncExportTask {
 
 struct ServerState {
 #ifdef MANDUO_CAPTIONS
+    std::unordered_map<std::string, std::unique_ptr<AsyncShotTask>> asyncShots;
     bool shortLived=false;
     std::unique_ptr<QLocalSocket> preparation;
 #endif
@@ -188,6 +203,10 @@ struct ServerState {
     std::unordered_map<std::string, ScopedPreviewRef> previews;
     std::unordered_map<std::string, ScopedReceiptRef> receipts;
     ~ServerState() {
+#ifdef MANDUO_CAPTIONS
+        for (auto& [id,task] : asyncShots) task->stop.store(true);
+        asyncShots.clear();
+#endif
         try { closeAutomatic(); } catch (...) {}
         for (auto& [id, task] : asyncExports) {
             if (task) {
@@ -218,6 +237,7 @@ bool supportsView(const std::string& name) {
 }
 
 Json deliveryView(ServerState& state,const std::string& name,const Json& full) {
+    if (name=="manduo_job_status" && full.value("kind","")=="shot_analysis") return full;
     if(!full.value("ok",false) || !state.session || (full.value("async",false) && !full.value("done",false)))
         return full;
     auto& store=state.session->store();
@@ -442,6 +462,141 @@ std::string recordJob(manduo::project::ProjectStore& store, const std::string& k
 std::string jobKey(const manduo::project::ProjectStore& store,const std::string& id) {
     return Json::array({manduo::pathToUtf8(store.root()),store.projectId(),id}).dump();
 }
+
+#ifdef MANDUO_CAPTIONS
+// Share the project job table with exports. The worker owns a separate connection.
+// A process lease makes a crashed worker restartable without stealing a live job.
+void updateShotJob(manduo::project::ProjectStore& store, const Json& status) {
+    using namespace manduo::project;
+    auto stmt=prepare(store.raw(),
+        "UPDATE job SET status=?,result=?,updated_at=? WHERE job_id=? AND kind='shot_analysis'");
+    bindText(stmt.get(),1,status.at("status").get<std::string>());
+    bindText(stmt.get(),2,status.dump());
+    bindText(stmt.get(),3,nowIsoUtc());
+    bindText(stmt.get(),4,status.at("jobId").get<std::string>());
+    check(sqlite3_step(stmt.get()),store.raw(),"update shot job");
+    if (sqlite3_changes(store.raw())!=1) throw std::runtime_error("shot job no longer writable");
+}
+
+Json shotJobStatus(manduo::project::ProjectStore& store, const std::string& jobId, Json status) {
+    using namespace manduo::project;
+    if (status.value("done",false) || jobId.size()!=23 || !jobId.starts_with("job-sa-") ||
+        jobId.find_first_not_of("0123456789abcdef",7)!=std::string::npos) return status;
+    QLockFile lease(QString::fromStdString(manduo::pathToUtf8(store.root() / (jobId+".lock"))));
+    lease.setStaleLockTime(0);
+    if (!lease.tryLock(0)) return status;
+    // Recheck under the lease in case the worker finished just before acquisition.
+    auto stmt=prepare(store.raw(),"SELECT result FROM job WHERE job_id=? AND kind='shot_analysis'");
+    bindText(stmt.get(),1,jobId);
+    if (sqlite3_step(stmt.get())!=SQLITE_ROW) return status;
+    status=Json::parse(columnText(stmt.get(),0));
+    stmt.reset();
+    if (!status.value("done",false)) {
+        status["done"]=true;
+        status["status"]="cancelled";
+        status["result"]={{"ok",false},{"code","worker_interrupted"}};
+        updateShotJob(store,status);
+    }
+    return status;
+}
+
+Json startShotJob(ServerState& state, manduo::project::ProjectStore& store,
+                  manduo::application::ShotAnalysisStartRequest req, bool asynchronous) {
+    using namespace manduo::project;
+    const auto identity=manduo::application::shotAnalysisIdentity(req);
+    if (!identity.value("ok",false)) return identity;
+    const auto jobId=identity.at("jobId").get<std::string>();
+    const auto ref=identity.at("analysisRef").get<std::string>();
+    const auto key=jobKey(store,jobId);
+    const Json request={{"requestId",req.requestId},{"parametersDigest",identity.at("parametersDigest")}};
+    std::erase_if(state.asyncShots,[](const auto& e){return e.second->finished.load();});
+    auto lease=std::make_unique<QLockFile>(QString::fromStdString(
+        manduo::pathToUtf8(store.root() / (jobId+".lock"))));
+    lease->setStaleLockTime(0);
+    const bool owned=lease->tryLock(0);
+    bool existing=false;
+    {
+        auto stmt=prepare(store.raw(),"SELECT kind,request,result FROM job WHERE job_id=?");
+        bindText(stmt.get(),1,jobId);
+        if (sqlite3_step(stmt.get())==SQLITE_ROW) {
+            existing=true;
+            if (columnText(stmt.get(),0)!="shot_analysis" || Json::parse(columnText(stmt.get(),1))!=request)
+                return {{"ok",false},{"code","request_conflict"}};
+            if (!owned && asynchronous) return Json::parse(columnText(stmt.get(),2));
+        }
+    }
+    if (!owned) return {{"ok",false},{"code","job_owned_elsewhere"},{"jobId",jobId}};
+    if (!asynchronous) return manduo::application::startShotAnalysis(store,req);
+    Json status={{"ok",true},{"kind","shot_analysis"},{"async",true},{"jobId",jobId},{"analysisRef",ref},
+                 {"status","running"},{"progress",0},{"done",false},{"currentFrame",0},{"totalFrames",0},
+                 {"completedRanges",Json::array()},{"decodedFrames",0},{"reusedFrames",0},
+                 {"sampleDecodedFrames",0},{"reusedSampleShots",0}};
+    // A successful synchronous run may already have produced this manifest.
+    if (store.getAnalysis(ref)) {
+        req.onProgress={};
+        auto result=manduo::application::startShotAnalysis(store,req);
+        if (!result.value("ok",false)) return result;
+        result["status"]="succeeded";
+        for (const auto& item : result.at("items")) {
+            if (item.value("status","")!="ok") continue;
+            const auto lo=item.at("sourceInFrame").get<int64_t>(), hi=item.at("sourceOutFrame").get<int64_t>();
+            status["completedRanges"].push_back({{"itemId",item.at("itemId")},{"sourceInFrame",lo},{"sourceOutFrame",hi}});
+            status["reusedFrames"]=status["reusedFrames"].get<int64_t>()+hi-lo;
+            status["currentFrame"]=status["totalFrames"]=hi-lo;
+        }
+        status["done"]=true;
+        status["status"]="succeeded";
+        status["progress"]=100;
+        status["reusedSampleShots"]=result.at("shotCount");
+        status["result"]=std::move(result);
+    }
+    if (existing) updateShotJob(store,status);
+    else recordJob(store,"shot_analysis",status.at("status").get<std::string>(),store.currentRevision(),request,status,jobId);
+    if (status.value("done",false)) return status;
+    auto task=std::make_unique<AsyncShotTask>();
+    auto* control=task.get();
+    req.onProgress={}; // The synchronous request's activity scope ends on return.
+    req.cancelled=[control]{return control->stop.load();};
+    const auto root=store.root();
+    state.asyncShots.insert_or_assign(key,std::move(task));
+    try {
+        control->worker=std::thread([control,root,status,req=std::move(req),lease=std::move(lease)]() mutable {
+            try {
+                auto owner=ProjectStore::open(root);
+                req.onScan=[&](const Json& fields) {
+                    status.update(fields);
+                    if (control->stop.load()) status["status"]="cancelling";
+                    updateShotJob(owner,status);
+                };
+                Json result;
+                try {
+                    result=manduo::application::startShotAnalysis(owner,req);
+                } catch (const std::exception& e) {
+                    result={{"ok",false},{"code","analysis_failed"},{"message",e.what()}};
+                }
+                if (result.value("ok",false)) {
+                    status["status"]="succeeded";
+                    status["progress"]=100;
+                } else status["status"]=result.value("code","")=="cancelled" ? "cancelled" : "failed";
+                status["done"]=true;
+                status["result"]=std::move(result);
+                updateShotJob(owner,status);
+            } catch (const std::exception& e) {
+                std::cerr << "[shot_analysis] " << e.what() << std::endl;
+            }
+            lease.reset();
+            control->finished.store(true);
+        });
+    } catch (...) {
+        state.asyncShots.erase(key);
+        status["status"]="failed";
+        status["done"]=true;
+        updateShotJob(store,status);
+        throw;
+    }
+    return status;
+}
+#endif
 
 std::filesystem::path resolveAssetPath(const manduo::project::ProjectStore& store,
                                        const manduo::project::AssetVersionRecord& rec) {
@@ -789,6 +944,7 @@ Json handle(const Json& request, ServerState& state) {
             {{"type", "object"},
              {"properties",
               {{"requestId", {{"type", "string"}}},
+               {"async", {{"type","boolean"},{"default",false}}},
                {"items",
                 {{"type", "array"},
                  {"items",
@@ -2118,7 +2274,7 @@ Json handle(const Json& request, ServerState& state) {
                                  {"serverId", serverId},
                                  {"sameStoreAsCli", true},
                                  {"motionTemplates", motionCapabilities()},
-                                 {"compile", {{"media", compiledMedia}, {"speedRamp", true}, {"batchImport", true}, {"hwAccelExport", compiledMedia}, {"asyncExport", compiledMedia}, {"programEngineCache", compiledMedia}}},
+                                 {"compile", {{"media", compiledMedia}, {"speedRamp", true}, {"batchImport", true}, {"hwAccelExport", compiledMedia}, {"asyncExport", compiledMedia}, {"asyncShotAnalysis", compiledMedia && asyncShotAnalysis}, {"programEngineCache", compiledMedia}}},
                                  {"runtime", runtimeObj},
                                  {"mediaEngine", compiledMedia ? "mlt-ffmpeg" : "absent"},
                                  {"editCommands", Json::array({"split", "ripple_delete", "overwrite", "insert", "move", "trim", "slip", "slide", "disable", "lock_track"})},
@@ -2229,7 +2385,13 @@ Json handle(const Json& request, ServerState& state) {
                         sreq.items.push_back(std::move(item));
                     }
                 }
-                result = okCall(manduo::application::startShotAnalysis(store, sreq));
+#ifdef MANDUO_CAPTIONS
+                result=okCall(startShotJob(state,store,std::move(sreq),arguments.value("async",false)));
+#else
+                if (arguments.value("async",false)) {
+                    result=okCall({{"ok",false},{"code","async_not_supported"}});
+                } else result = okCall(manduo::application::startShotAnalysis(store, sreq));
+#endif
             } else if (name == "manduo_shot_analysis_read") {
                 auto& store = requireSession(state)->store();
                 manduo::application::ShotAnalysisReadRequest rreq;
@@ -2609,7 +2771,15 @@ Json handle(const Json& request, ServerState& state) {
                                 {"result", Json::parse(col(5), nullptr, false)},
                                 {"createdAt", col(6)}, {"updatedAt", col(7)}
                             };
-                            result = okCall(out);
+                            if (out.at("kind")=="shot_analysis") {
+                                sqlite3_finalize(stmt);
+                                stmt=nullptr;
+#ifdef MANDUO_CAPTIONS
+                                result=okCall(shotJobStatus(store,jobId,out.at("result")));
+#else
+                                result=okCall(out.at("result"));
+#endif
+                            } else result = okCall(out);
                         } else {
                             result = okCall(withNext({{"ok", false}, {"code", "job_not_found"}, {"message", "jobId not found"}}));
                         }
@@ -2777,6 +2947,13 @@ Json handle(const Json& request, ServerState& state) {
                 auto& store = requireSession(state)->store();
                 const auto jid = arguments.at("jobId").get<std::string>();
                 auto ait = state.asyncExports.find(jobKey(store,jid));
+#ifdef MANDUO_CAPTIONS
+                auto shot=state.asyncShots.find(jobKey(store,jid));
+                if (shot!=state.asyncShots.end() && !shot->second->finished.load()) {
+                    shot->second->stop.store(true);
+                    result=okCall({{"ok",true},{"jobId",jid},{"status","cancelling"},{"cancelRequested",true}});
+                } else
+#endif
                 if (ait != state.asyncExports.end() && ait->second) {
                     auto& task = ait->second;
                     if (task->done.load()) {

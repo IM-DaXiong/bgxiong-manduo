@@ -278,7 +278,8 @@ static PairDelta compareFeatures(const FrameFeature& a, const FrameFeature& b) {
 }
 
 bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
-                              std::vector<FrameFeature>& outFeatures, int64_t rangeIn, int64_t rangeOut) {
+                              std::vector<FrameFeature>& outFeatures, int64_t rangeIn, int64_t rangeOut,
+                              int64_t& decoded, const CutProgress* progress, const std::function<void()>& advance) {
     AVFormatContext* raw = nullptr;
     AVDictionary* options = nullptr;
     av_dict_set(&options, "protocol_whitelist", "file", 0);
@@ -323,6 +324,8 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
             const int r = avcodec_receive_frame(dec.get(), fr.get());
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return true;
             if (r < 0) return false;
+            ++decoded;
+            if (progress && progress->cancelled()) return false;
             if (sought) {
                 if (fr->best_effort_timestamp==AV_NOPTS_VALUE) return false;
                 frameIndex=clock.frameAtRelPts(fr->best_effort_timestamp-startPts).frameIndex;
@@ -349,6 +352,7 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
                 relPts = clock.frameAt(frameIndex).inPts;
             }
             outFeatures.push_back(extractFeatureFromRgb(thumbRgb.data(), tw, th, tw * 3, frameIndex, relPts));
+            if (progress) advance();
             ++frameIndex;
             av_frame_unref(fr.get());
         }
@@ -364,7 +368,7 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
         }
         av_packet_unref(pkt.get());
     }
-    if (readRc == AVERROR_EOF) drain(nullptr);
+    if (readRc == AVERROR_EOF && !drain(nullptr)) return false;
     return !formatUnsupported && !outFeatures.empty();
 }
 
@@ -566,10 +570,46 @@ void classifyBoundaries(const std::vector<FrameFeature>& features, double thresh
 
 
 bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
-                                double threshold, CutReport& report, int64_t rangeIn, int64_t rangeOut) {
+                                double threshold, CutReport& report, int64_t rangeIn, int64_t rangeOut,
+                                const CutProgress* progress) {
     std::vector<FrameFeature> features;
-    if (!decodeFeaturesWithFfmpeg(media, clock, features,rangeIn,rangeOut) || features.empty()) return false;
-    classifyBoundaries(features, threshold, report);
+    auto first = progress ? std::max(rangeIn, progress->resumeFrame) : rangeIn;
+    // Five deltas on either side need six past frames. A quiet delta resets the
+    // gradual-transition scan. Exclude flash carry from the preceding delta too.
+    constexpr int64_t context = 6;
+    const auto decodeIn = std::max(rangeIn, first - context);
+    auto emitSpan = [&](int64_t until) {
+        CutReport part;
+        classifyBoundaries(features, threshold, part);
+        auto append = [&](auto& dst, const auto& src) {
+            for (const auto& mark : src)
+                if (first <= mark.frame && mark.frame < until) dst.push_back(mark);
+        };
+        append(report.cuts, part.cuts);
+        append(report.lowConfidenceCandidates, part.lowConfidenceCandidates);
+        report.algorithm = part.algorithm;
+        report.totalFrames += until - first;
+        first = until;
+        progress->checkpoint(until, report);
+    };
+    auto advance = [&] {
+        if (progress->scanned && report.decodedFrames%512==0)
+            progress->scanned(features.back().frameIndex+1,report.decodedFrames);
+        if (features.size() < 1024 + context) return;
+        const auto i = features.size() - context;
+        if (features[i].frameIndex - first < 1024 ||
+            compareFeatures(features[i-1], features[i]).combined >= std::min(0.03, threshold * 0.65) ||
+            compareFeatures(features[i-2], features[i-1]).combined >= threshold * 0.65) return;
+        emitSpan(features[i].frameIndex);
+        features.erase(features.begin(), features.begin() + (i - context));
+    };
+    if (!decodeFeaturesWithFfmpeg(media, clock, features, decodeIn, rangeOut,
+                                  report.decodedFrames, progress, advance) || features.empty()) return false;
+    if (!progress) classifyBoundaries(features, threshold, report);
+    else {
+        if (progress->cancelled() || features.back().frameIndex + 1 != rangeOut) return false;
+        emitSpan(rangeOut);
+    }
     return true;
 }
 

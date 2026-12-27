@@ -30,4 +30,9 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
 nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media, const media::SourceClock& clock,
                                               int64_t inFrame, int64_t outFrame);
 
+// Sample a bounded group of consecutive spans with one sorted decoder pass.
+std::vector<nlohmann::json> selectShotBatch(const std::filesystem::path& media, const media::SourceClock& clock,
+                                           const std::vector<int64_t>& bounds, size_t begin, size_t end,
+                                           int64_t& decoded);
+
 }  // namespace manduo::application

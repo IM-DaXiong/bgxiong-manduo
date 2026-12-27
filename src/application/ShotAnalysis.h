@@ -22,6 +22,8 @@ struct ShotAnalysisStartRequest {
     std::string requestId;
     std::vector<ShotAnalysisItemInput> items;
     std::function<void(size_t)> onProgress;
+    std::function<bool()> cancelled;
+    std::function<void(const nlohmann::json&)> onScan;
 };
 
 struct ShotAnalysisReadRequest {
@@ -51,6 +53,7 @@ struct ShotAnalysisExportFramesRequest {
     int maxWidth{1280};
 };
 
+nlohmann::json shotAnalysisIdentity(const ShotAnalysisStartRequest& req);
 nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysisStartRequest& req);
 nlohmann::json readShotAnalysis(const project::ProjectStore& store, const ShotAnalysisReadRequest& req);
 nlohmann::json reviseShotAnalysis(project::ProjectStore& store, const ShotAnalysisReviseRequest& req);

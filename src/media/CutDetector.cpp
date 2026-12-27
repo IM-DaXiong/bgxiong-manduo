@@ -16,12 +16,14 @@
 
 namespace manduo::media::detail {
 bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
-                                double threshold, CutReport& report, int64_t rangeIn, int64_t rangeOut);
+                                double threshold, CutReport& report, int64_t rangeIn, int64_t rangeOut,
+                                const CutProgress* progress);
 }  // namespace manduo::media::detail
 
 namespace manduo::media {
 
-CutReport detectCuts(const std::filesystem::path& media, double threshold, int64_t rangeIn, int64_t rangeOut) {
+CutReport detectCuts(const std::filesystem::path& media, double threshold, int64_t rangeIn, int64_t rangeOut,
+                     const CutProgress* progress) {
     CutReport report;
     report.source = media;
     report.algorithm = "shot-boundary-v2";
@@ -33,7 +35,11 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold, int64
     report.variableFrameRate = clock.variable;
     report.timestampQuality = clock.timestampQuality;
 
-    if (detail::detectBoundariesWithFfmpeg(media, clock, threshold, report,rangeIn,rangeOut)) {
+    if (detail::detectBoundariesWithFfmpeg(media, clock, threshold, report,rangeIn,rangeOut,progress)) {
+        return report;
+    }
+    if (progress && (progress->cancelled() || progress->resumeFrame>rangeIn || report.totalFrames)) {
+        report.totalFrames=0;
         return report;
     }
 
@@ -59,6 +65,7 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold, int64
     std::vector<double> prevLuma(16, 0), prevR(16, 0), prevG(16, 0), prevB(16, 0);
     bool havePrev = false;
     for (mlt_position i = static_cast<mlt_position>(rangeIn); i < length && (rangeOut<0 || i<rangeOut); ++i) {
+        if (progress && progress->cancelled()) { report.totalFrames=0; break; }
         mlt_producer_seek(prod, i);
         mlt_frame fr = nullptr;
         mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);
@@ -70,6 +77,7 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold, int64
             mlt_frame_close(fr);
             continue;
         }
+        ++report.decodedFrames;
         std::vector<double> hl(16, 0), hr(16, 0), hg(16, 0), hb(16, 0);
         const int stride = w * 3;
         const int step = std::max(1, w / 64);

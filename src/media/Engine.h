@@ -14,6 +14,8 @@ struct SwsContext;
 
 namespace manduo::media {
 
+struct MonitorGain;
+
 std::filesystem::path defaultMltPrefix();
 
 struct EncodeSettings {
@@ -110,6 +112,7 @@ public:
     static std::vector<std::string> outputDevices();
     bool listen(int start, int begin, int end, bool loop, double volume, const std::string& device = {});
     void setListenVolume(double volume);
+    bool setListenClipGain(const std::string& clipId, double db);
     int64_t listenSamples() const;
     int64_t lastPulse() const;
     float busPeak() const;
@@ -127,7 +130,8 @@ public:
     void setMinFrames(int64_t frames);
     void startPreview(int first,int end,int maxDimension);
     void stopPreview();
-    bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {});
+    bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {},
+                    bool liveClipGains = false);
     bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
     bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                      int maxDimension = 0);
@@ -150,6 +154,7 @@ public:
 
 private:
     void* listener_{nullptr};
+    std::unordered_map<std::string,std::unique_ptr<MonitorGain>> clipGains_;
     void* profile_{nullptr};
     void* tractor_{nullptr};
     void* sourceProfile_{nullptr};

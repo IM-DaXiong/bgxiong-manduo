@@ -72,6 +72,14 @@ extern "C" {
 #endif
 
 namespace manduo::media {
+// Only the program listener owns these controls. UI writes the target; the
+// decoder alone advances the ramp. Filters borrow them until the tractor closes.
+struct MonitorGain {
+    double trackLevel = 1;
+    std::atomic<float> target{1};
+    float applied = 1;
+};
+
 namespace {
 // The bundled avformat consumer packs the final planar AAC samples with
 // a short stride but submits 1024 samples to the encoder. Complete that
@@ -110,7 +118,12 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     *fmt = mlt_audio_f32le;
     const int rc = mlt_frame_get_audio(frame, buffer, fmt, rate, channels, samples);
     if (rc || !*buffer || *samples <= 0) return rc;
-    const double gain = mlt_properties_get_double(props, "amplitude");
+    auto* live = static_cast<MonitorGain*>(mlt_properties_get_data(props,"monitorGain",nullptr));
+    const double gain = live ? live->target.load(std::memory_order_relaxed)
+                             : mlt_properties_get_double(props, "amplitude");
+    const double from = live ? live->applied : gain;
+    const int ramp = from == gain ? 0 : std::min(*samples, std::max(1,*rate / 200));
+    if (live) live->applied = static_cast<float>(gain);
     const double pan=mlt_properties_get_double(props,"pan");
     const auto* curve=static_cast<const Transform*>(mlt_properties_get_data(props,"automation",nullptr));
     const auto* smap=static_cast<const SpeedMap*>(mlt_properties_get_data(props,"speedMap",nullptr));
@@ -122,7 +135,8 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
         const double x = offset + double(i) / *samples;
         const double srcPos = smap ? smap->sourceAtTimeline(x) : (source + x);
         const double automation=curve?std::pow(10.,motionAt(*curve,srcPos).gainDb/20.):1.;
-        const double envelope = gain * automation * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
+        const double levelNow = i < ramp ? from + (gain - from) * (i + 1) / ramp : gain;
+        const double envelope = levelNow * automation * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
                                   * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
         for (int c = 0; c < *channels; ++c) {
             const double level=envelope*(*channels<2?1.0:c==0?1-std::max(0.,pan):c==1?1+std::min(0.,pan):1.0);
@@ -1136,6 +1150,7 @@ namespace {
 // not advance the edit clock.
 struct MonitorStream {
     static constexpr int capacity = 16384;
+    bool liveGains = false;
     std::atomic<int64_t> pulse{-1};
     // ITU-R BS.1770 K-weighting at 48 kHz. The 400 ms window is
     // momentary loudness, independent of the monitor fader and mute.
@@ -1207,7 +1222,10 @@ struct MonitorStream {
             int n = mlt_audio_calculate_frame_samples(float(fps),48000,producedFrames++);
             if (n <= 0 || n > capacity) { failed = true; return; }
             const auto offset = written.load();
-            while (offset + n - read.load() > capacity) {
+            // Already mixed samples cannot follow a clip fader. Queue at most
+            // three SDL blocks plus the frame being decoded for live mixes.
+            const auto ahead = liveGains ? std::min(capacity - n, 3 * 512) : capacity - n;
+            while (offset - read.load() > ahead) {
                 if (stopping) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
@@ -1256,6 +1274,14 @@ void Engine::stopListening() {
 void Engine::setListenVolume(double volume) {
     if (auto* stream = static_cast<MonitorStream*>(listener_))
         stream->gain = float(std::clamp(volume,0.,1.));
+}
+
+bool Engine::setListenClipGain(const std::string& clipId, double db) {
+    const auto found = clipGains_.find(clipId);
+    if (found == clipGains_.end() || !std::isfinite(db) || db < -96 || db > 24) return false;
+    auto& gain = *found->second;
+    gain.target.store(float(gain.trackLevel * std::pow(10., db / 20.)), std::memory_order_relaxed);
+    return true;
 }
 
 int64_t Engine::listenSamples() const {
@@ -1330,6 +1356,7 @@ bool Engine::listen(int start, int begin, int end, bool loop, double volume, con
     if (!tractor_ || !profile_ || start<begin || start>=end || !completeGraph_) return false;
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
     auto s = std::make_unique<MonitorStream>();
+    s->liveGains = !clipGains_.empty();
     s->origin = start;
     s->fps = mlt_profile_fps(static_cast<mlt_profile>(profile_));
     s->gain = float(std::clamp(volume,0.,1.));
@@ -1362,7 +1389,8 @@ Engine::~Engine() {
     mlt_service_cache_purge(nullptr);
 }
 
-bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio) {
+bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio,
+                        bool liveClipGains) {
     if (!ok_) return false;
     stopPreview();
     stopListening();
@@ -1371,6 +1399,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
         mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
         tractor_ = nullptr;
     }
+    clipGains_.clear();
     if (profile_) {
         mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
         profile_ = nullptr;
@@ -1597,7 +1626,8 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             const double gain = clip.audio.gainDb + track.gainDb;
             const bool muted = clip.audio.muted || track.muted || (solo && !track.solo);
             const double pan=std::clamp(clip.audio.pan+track.pan,-1.,1.);
-            if (!tr.keys.empty() || muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
+            const bool adjustable = liveClipGains && !isVideo;
+            if (adjustable || !tr.keys.empty() || muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
                 auto vol = mlt_filter_new();
                 if (!vol) ++failed;
                 else {
@@ -1607,7 +1637,16 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                     if (clipSpeedMap) mlt_properties_set_data(p,"speedMap",new SpeedMap(*clipSpeedMap),0,
                         [](void* ptr){delete static_cast<SpeedMap*>(ptr);},nullptr);
                     mlt_properties_set_double(p,"pan",pan);
-                    mlt_properties_set_double(p, "amplitude", muted ? 0. : std::pow(10., gain / 20.));
+                    const auto amplitude = muted ? 0. : std::pow(10., gain / 20.);
+                    if (adjustable) {
+                        auto slot = std::make_unique<MonitorGain>();
+                        slot->trackLevel = muted ? 0. : std::pow(10.,track.gainDb/20.);
+                        slot->applied = float(amplitude);
+                        slot->target.store(slot->applied);
+                        auto [control, inserted] = clipGains_.emplace(clip.clipId,std::move(slot));
+                        if (!inserted) ++failed;
+                        mlt_properties_set_data(p,"monitorGain",control->second.get(),0,nullptr,nullptr);
+                    } else mlt_properties_set_double(p, "amplitude", amplitude);
                     mlt_properties_set_double(p, "start", double(start));
                     mlt_properties_set_double(p, "lengthFrames", double(clip.timeline.duration()));
                     mlt_properties_set_double(p, "attack", double(clip.audio.fadeInFrames));

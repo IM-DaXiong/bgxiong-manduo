@@ -1160,6 +1160,8 @@ Rectangle {
         property bool updated: false
         property bool canceledDrag: false
         function abortMove() {
+            if (adjustingGain && gainLine && ownerId === backend.projectId && ownerPath === backend.projectPath)
+                backend.previewTimelineGain(pressClipId, gainLine.stored)
             adjustingGain=false
             backend.endTimelineGesture()
             root.clipCaptured=false
@@ -1227,7 +1229,7 @@ Rectangle {
             else if (backend.selectedClipId !== gestureClip.clipId)
                 backend.focusSelectedClip(gestureClip.clipId)
             pressSelection=Array.from(backend.selectedClips)
-            backend.activateMonitor("program")
+            if (!gainCandidate || !backend.playing) backend.activateMonitor("program")
         }
         onPositionChanged: function(mouse) {
             if (!pressed || canceledDrag) return
@@ -1240,9 +1242,11 @@ Rectangle {
                     gainLine.adjust(dy)
                     adjustingGain = true
                     hasMoved = true
+                    backend.previewTimelineGain(pressClipId, gainLine.proposed)
                     return
                 }
                 if (dx < 4) return
+                backend.activateMonitor("program")
             }
             hasMoved = hasMoved || (edge==="move"
                 ? Math.abs(point.x - pressPoint.x) >= 4 || Math.abs(point.y - pressPoint.y) >= 4
@@ -1258,10 +1262,12 @@ Rectangle {
             if (adjustingGain) {
                 gainLine.adjust(gainStartY - mapToItem(null, mouse.x, mouse.y).y)
                 const db = gainLine.proposed
+                const stored = gainLine.stored
                 adjustingGain = false
                 backend.endTimelineGesture()
-                if (pressClipId === gestureClip.clipId && db !== gainLine.stored)
-                    backend.setTimelineGain(pressClipId, db, pressRevision)
+                if (pressClipId !== gestureClip.clipId || db === stored ||
+                        !backend.setTimelineGain(pressClipId, db, pressRevision))
+                    backend.previewTimelineGain(pressClipId, stored)
                 return
             }
             if (!hasMoved) {

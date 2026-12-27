@@ -4182,7 +4182,7 @@ int main(int argc, char* argv[]) {
                 std::cout<<"PASS history preview, revert, undo, redo and three exchange formats"<<std::endl;
                 return 0;
             }
-            if (arguments.contains("--self-test-gain-line")) {
+            if (arguments.contains("--self-test-gain-line") || arguments.contains("--self-test-live-gain")) {
                 auto* timeline=lookup(root,"timeline");
                 if (!timeline) return 501;
                 timeline->setProperty("pixelsPerFrame",2.);
@@ -4193,6 +4193,95 @@ int main(int argc, char* argv[]) {
                 auto clip=[&]{
                     return tracks("audioTracks").first().toObject()["clips"].toArray().first().toObject();
                 };
+                const auto id=clip()["clipId"].toString();
+                auto point=[&] {
+                    auto* line=lookup(root,"clipGainLine."+id);
+                    return line?line->mapToScene({line->width()*.4,line->height()/2}):QPointF{};
+                };
+                if (arguments.contains("--self-test-live-gain")) {
+                    // Capture the real device mix. The first track is 440 Hz, the other is 980 Hz.
+                    const auto control=arguments.value(arguments.indexOf("--self-test-live-gain")+1);
+                    if (qEnvironmentVariable("SDL_AUDIODRIVER")!="disk" || !backend.importFiles({control}) ||
+                        !backend.dropOnTimeline(backend.selectedAssetId(),0,"A2")) return 521;
+                    const auto original=clip(), reference=tracks("audioTracks").at(1).toObject();
+                    const auto revision=backend.revision();
+                    backend.activateMonitor("program");
+                    backend.monitorOptions(true,0,100,false);
+                    backend.setPlayhead(0);
+                    settle();
+                    auto start=[&](QString file) {
+                        qputenv("SDL_DISKAUDIOFILE",QDir(layoutOut).filePath(file).toLocal8Bit());
+                        backend.togglePlay();
+                        return waitUntil(backend,[&]{return backend.deviceSamples()>=14400;},4000);
+                    };
+                    if (!start("playback.raw")) return 522;
+                    QJsonArray events;
+                    bool restarted=false;
+                    QObject guard;
+                    QObject::connect(&backend,&Backend::playingChanged,&guard,[&]{restarted=true;});
+                    auto record=[&](QString name,qint64 at,double db) {
+                        events.append(QJsonObject{{"name",name},{"sample",at},{"db",db}});
+                        const auto pos=backend.playhead();
+                        auto last=at;
+                        bool continuous=true;
+                        const bool done=waitUntil(backend,[&]{
+                            const auto now=backend.deviceSamples();
+                            if (now<last || restarted || !backend.playing()) continuous=false;
+                            last=now;
+                            return !continuous || now>=at+21600;
+                        },3000);
+                        std::cout<<name.toStdString()<<" sample "<<at<<" -> "<<last<<" playhead "<<pos
+                                 <<" -> "<<backend.playhead()<<" gain "<<db<<std::endl;
+                        return done && continuous && backend.playhead()>pos;
+                    };
+                    if (!record("unity",backend.deviceSamples(),0)) return 523;
+                    auto press=[&] {
+                        const auto p=point();
+                        pointer(QEvent::MouseMove,p);
+                        pointer(QEvent::MouseButtonPress,p);
+                        return p;
+                    };
+                    auto move=[&](QString name,QPointF p,double& db) {
+                        const auto at=backend.deviceSamples();
+                        pointer(QEvent::MouseMove,p);
+                        auto* label=lookup(root,"timelineGainReading");
+                        if (!label) return false;
+                        db=label->property("text").toString().section(' ',0,0).toDouble();
+                        return record(name,at,db);
+                    };
+                    const auto p=press();
+                    double up=0,down=0;
+                    if (p.isNull() || !move("up",p-QPointF(0,10),up) || up<2 ||
+                        !move("down",p+QPointF(0,8),down) || down>-2 ||
+                        backend.revision()!=revision || clip()!=original) return 524;
+                    const auto cancel=backend.deviceSamples();
+                    for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                        QKeyEvent event(type,Qt::Key_Escape,Qt::NoModifier);
+                        QCoreApplication::sendEvent(win,&event);
+                    }
+                    pointer(QEvent::MouseButtonRelease,p+QPointF(0,8));
+                    if (!record("cancel",cancel,0) || backend.revision()!=revision) return 525;
+                    const auto q=press()-QPointF(0,8);
+                    if (!move("preview",q,up) || up<2 || backend.revision()!=revision) return 526;
+                    const auto commit=backend.deviceSamples();
+                    pointer(QEvent::MouseButtonRelease,q);
+                    if (!record("commit",commit,up) || backend.revision()!=revision+1 ||
+                        clip()["audio"].toObject()["gainDb"].toDouble()!=up ||
+                        tracks("audioTracks").at(1).toObject()!=reference) return 527;
+                    QObject::disconnect(&backend,nullptr,&guard,nullptr);
+                    backend.pause();
+                    QFile file(QDir(layoutOut).filePath("events.json"));
+                    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(events).toJson())<1) return 528;
+                    file.close();
+                    for (bool undo:{false,true}) {
+                        if (undo && (!backend.undo() || clip()!=original)) return 529;
+                        backend.setPlayhead(0);
+                        if (!start(undo?"undo.raw":"replay.raw")) return 530;
+                        backend.pause();
+                    }
+                    std::cout<<"PASS uninterrupted gain gesture, cancel, save and replay"<<std::endl;
+                    return 0;
+                }
                 auto remove=[&](const QString& id) {
                     settle();
                     auto* row=lookup(root,"timelineTrack."+id);
@@ -4215,7 +4304,6 @@ int main(int argc, char* argv[]) {
                         backend.revision()!=rev+1 || tracks(kind).size()!=original.size()-1 ||
                         !backend.undo() || tracks(kind)!=original) return video?502:503;
                 }
-                const auto id=clip()["clipId"].toString();
                 backend.setPlayhead(12);
                 settle();
                 auto exportAt=[&](QString name) {
@@ -4226,10 +4314,6 @@ int main(int argc, char* argv[]) {
                 const auto original=clip();
                 const auto video=tracks("videoTracks");
                 if (!capture("unity.png") || !exportAt("unity")) return 504;
-                auto point=[&] {
-                    auto* line=lookup(root,"clipGainLine."+id);
-                    return line?line->mapToScene({line->width()*.4,line->height()/2}):QPointF{};
-                };
                 auto adjust=[&](int dy,bool cancel,QString name) {
                     settle();
                     const auto start=point(), end=start+QPointF(0,dy);

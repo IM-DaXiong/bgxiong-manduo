@@ -354,6 +354,7 @@ public:
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
     Q_INVOKABLE bool setTimelineGain(const QString& clipId, double gainDb, int expectedRevision);
+    Q_INVOKABLE void previewTimelineGain(const QString& clipId, double gainDb);
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
@@ -517,7 +518,7 @@ private:
                    const std::string& asset, manduo::HalfOpenRange range, manduo::SourceTime start,
                    manduo::SourceTime end, bool audio, bool linked);
     bool commitOps(std::vector<manduo::Command> ops, const QString& label,
-                   const manduo::Sequence* finishingTimelineGesture = nullptr);
+                   const manduo::Sequence* finishingTimelineGesture = nullptr, bool liveGain = false);
     const manduo::Clip* resolveTargetClip(const manduo::Sequence& seq, manduo::Track** trackOut = nullptr,
                                            bool atPlayhead = false) const;
     manduo::SourceTime sourceAtFrame(const manduo::SourceTime& start, int64_t frames, const manduo::Rational& rate) const;
@@ -688,6 +689,8 @@ private:
     void updateSourceLength();
 #ifdef MANDUO_HAS_MEDIA
     std::unique_ptr<manduo::media::Engine> listener_;
+    // Committed gains since the immutable scrub/preview graph was built.
+    std::unordered_map<manduo::Id, double> programGainEdits_;
 #endif
     QString renderTargetIssue(const QString& path, const QJsonObject& expected = {});
     struct RenderJob {

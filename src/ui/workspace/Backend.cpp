@@ -508,6 +508,7 @@ void Backend::rebuildEngine(bool deferProgram) {
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
     scrubGraph_.reset();
+    programGainEdits_.clear();
     programGraphReady_ = false;
     programBuildPending_ = false;
     if (!deferProgram) {
@@ -1143,7 +1144,17 @@ void Backend::applyShuttleTimer() {
         }
         auto engine = std::make_unique<manduo::media::Engine>();
         auto seq = scrubGraph_->sequence;
-        if (program) engine->setMediaInputs(scrubGraph_->originals);
+        if (program) {
+            engine->setMediaInputs(scrubGraph_->originals);
+            // A later play, seek or device change needs the saved gains without
+            // modifying a snapshot that the picture workers may still be using.
+            if (!programGainEdits_.empty()) {
+                for (auto& track : seq.audioTracks) for (auto& clip : track.clips) {
+                    const auto edit = programGainEdits_.find(clip.clipId);
+                    if (edit != programGainEdits_.end()) clip.audio.gainDb = edit->second;
+                }
+            }
+        }
         else {
             seq.frameRate = sourceRate_;
             seq.videoTracks.clear();
@@ -1156,7 +1167,7 @@ void Backend::applyShuttleTimer() {
             seq.audioTracks.push_back(audio);
             engine->setMediaInputs({{"input",{sourceMedia_,"audio",true}}});
         }
-        if (engine->ok() && engine->buildGraph(seq) && engine->listen(pos, clockBegin_, clockEnd_, option.loop != 0, option.level(), outputDevice_.toStdString()))
+        if (engine->ok() && engine->buildGraph(seq, {}, program) && engine->listen(pos, clockBegin_, clockEnd_, option.loop != 0, option.level(), outputDevice_.toStdString()))
             listener_ = std::move(engine);
         else refresh(QStringLiteral("无法监听，请在「更多播放选项 → 音频输出」中选择设备"));
     }
@@ -1841,7 +1852,7 @@ const manduo::Clip* Backend::resolveTargetClip(const manduo::Sequence& seq, mand
 }
 
 bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
-                        const manduo::Sequence* finishingTimelineGesture) {
+                        const manduo::Sequence* finishingTimelineGesture, bool liveGain) {
     if (!session_) {
         refresh(QStringLiteral("未打开"));
         return false;
@@ -1870,7 +1881,7 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
         return false;
     }
     const auto dbMs=traceTimer.restart();
-    if (result.ok && finishingTimelineGesture) rebuildEngine(true);
+    if (result.ok && finishingTimelineGesture && !liveGain) rebuildEngine(true);
     const auto engineMs=traceTimer.restart();
     refresh(result.ok ? (label + " revision " + QString::number(result.newRevision))
                       : QString::fromStdString(result.error ? result.error->message : "edit failed"));
@@ -3045,6 +3056,16 @@ bool Backend::setMix(bool track,const QString& id,double db,double pan,bool mute
     return commitOps({manduo::SetAudioParams{key,{db,fadeIn,fadeOut,mute,pan}}},QStringLiteral("片段混音"));
 }
 
+void Backend::previewTimelineGain(const QString& clipId, double gainDb) {
+#ifdef MANDUO_HAS_MEDIA
+    if (playing_ && activeMonitor_ == "program" && listener_)
+        listener_->setListenClipGain(clipId.toStdString(), gainDb);
+#else
+    Q_UNUSED(clipId);
+    Q_UNUSED(gainDb);
+#endif
+}
+
 bool Backend::setTimelineGain(const QString& clipId, double gainDb, int expectedRevision) {
     if (!session_ || !std::isfinite(gainDb) || gainDb < -96 || gainDb > 24) return false;
     const auto& seq = viewSequence();
@@ -3055,7 +3076,16 @@ bool Backend::setTimelineGain(const QString& clipId, double gainDb, int expected
         return false;
     auto audio = clip->audio;
     audio.gainDb = gainDb;
-    return commitOps({manduo::SetAudioParams{clip->clipId, audio}}, QStringLiteral("片段音量"), &seq);
+    const bool live = playing_;
+    if (!commitOps({manduo::SetAudioParams{clip->clipId, audio}}, QStringLiteral("片段音量"), &seq, live))
+        return false;
+#ifdef MANDUO_HAS_MEDIA
+    if (live) {
+        programGainEdits_[clipId.toStdString()] = gainDb;
+        previewTimelineGain(clipId, gainDb);
+    }
+#endif
+    return true;
 }
 
 bool Backend::setClipGain(double gainDb) {

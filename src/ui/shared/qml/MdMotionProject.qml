@@ -30,7 +30,18 @@ MdDialog {
     property var media: []
     property int attempts: 0
     property bool edited: false
+    property bool autoApplying: false
+    property var chosenVideos: []
+    readonly property var automaticVideos: chosenVideos.length ? chosenVideos : (caps.timelineVideoAssetIds || [])
+    function applyAutomatically() {
+        if (busy || autoApplying || edited || sharedDraft || !automaticVideos.length) return
+        resetPreview()
+        autoApplying = true
+        run("local.autoPlan", {requestId:"manduo-auto-"+Date.now()+"-"+token,
+            assetIds:automaticVideos, userBrief:autoBrief.text.trim()})
+    }
     function resetPreview() {
+        autoApplying = false
         poll.stop()
         ready = null
         previewParams = null
@@ -59,13 +70,14 @@ MdDialog {
             panel.run("motion.packaging.preview",panel.previewParams)
     }
 
-    function can(name) { return !busy && !!caps.actions?.includes(name) }
+    function can(name) { return !busy && !autoApplying && !!caps.actions?.includes(name) }
     property bool checkingAfterAdd: false
     function run(action, params, afterAdd) {
         if (busy) return
         checkingAfterAdd = action === "motion.storage.reconcile" && afterAdd === true
         busy = action
         notice = checkingAfterAdd ? ["已添加到时间线，正在核对素材…", "Added to timeline. Checking media…"] :
+            action === "local.autoPlan" ? ["正在选片和编排图卡…", "Selecting clips and planning cards…"] :
             action === "local.place" ? ["正在添加…", "Adding to timeline…"] :
             action === "motion.packaging.preview" ? ["正在制作预览…", "Preparing preview…"] :
             action.endsWith(".save") || action.endsWith(".update") ? ["正在保存…", "Saving…"] : ["正在读取…", "Loading…"]
@@ -83,6 +95,9 @@ MdDialog {
         rows = []
         resetPreview()
         media = []
+        chosenVideos = []
+        sharedDraft = false
+        edited = false
         activePlan = ""
         targetBinding = ""
         planRevision = 0
@@ -139,7 +154,11 @@ MdDialog {
                 return
             }
             if (!r.ok) {
-                panel.notice = r.code === "motion_revision_changed" ? ["工程已变化，请刷新", "Project changed. Refresh to continue."] :
+                panel.autoApplying = false
+                panel.notice = r.code === "motion_existing_placement" ? ["时间线已有图卡，请先检查原投放", "Check the cards already on the timeline."] :
+                               r.code === "motion_caption_outside_video" ? ["请检查超出视频范围的字幕", "Check captions outside the video."] :
+                               r.code === "motion_asset_excluded" ? ["请重新选择可用视频", "Select available videos again."] :
+                               r.code === "motion_revision_changed" ? ["工程已变化，请刷新", "Project changed. Refresh to continue."] :
                                r.code === "motion_overlapping_clip" ? ["图卡与已有片段重叠，请调整图卡时间", "Card overlaps an existing clip. Adjust the card timing."] :
                                r.code === "motion_read_only" ? ["当前为只读", "Read-only access"] :
                                r.code === "motion_outcome_unknown" ? ["结果待确认，请重新读取", "Result unconfirmed. Load again to check."] :
@@ -176,6 +195,7 @@ MdDialog {
                                 "Local media available: " + panel.media.length]
                 if (panel.media.length) mediaMenu.popup()
             } else if (action === "motion.packaging.media.index") {
+                panel.chosenVideos = r.data.items.filter(x => x.readability === "ready" && x.mediaKind === "video").map(x => x.assetId)
                 const count = r.data.items.filter(x => x.readability === "ready").length
                 panel.notice = ["可用素材 " + count, "Media available: " + count]
             } else if (action === "motion.packaging.plan.get") {
@@ -193,15 +213,40 @@ MdDialog {
                 }
                 panel.notice = ["草稿版本 " + panel.draftRevision + " · 方案版本 " + panel.planRevision,
                                 "Draft " + panel.draftRevision + " · Plan " + panel.planRevision]
+            } else if (action === "local.autoPlan") {
+                if (r.data.status === "zeroCandidates") {
+                    panel.resetPreview()
+                    panel.notice = ["没有适合添加的图卡", "No suitable cards"]
+                    return
+                }
+                const params = r.previewParams
+                panel.draft = r.draft
+                projectInput.text = params.motionProjectId
+                sourceInput.text = params.sourceId
+                panel.draftRevision = params.draftRevision
+                panel.planRevision = params.planRevision
+                plan.text = panel.activePlan = params.packagingPlanId
+                panel.rows = Object.keys(r.data.plan.cards)
+                panel.selected = panel.rows[0] || ""
+                titleInput.text = r.data.plan.cards[panel.selected]?.props?.title || ""
+                panel.previewParams = params
+                panel.run("motion.packaging.preview", params)
             } else if (action === "motion.packaging.preview") {
                 if (r.data.status === "ready") {
+                    if (panel.autoApplying) {
+                        panel.run("local.place",Object.assign({},panel.previewParams,{confirmedBundleId:r.data.bundleId}))
+                        return
+                    }
                     panel.ready = r.data
                     panel.notice = [r.data.scenes.length + " 张图卡可添加",
                                 "Cards ready to add: " + r.data.scenes.length]
                 } else if (r.data.status === "rendering" && ++panel.attempts < 90) {
                     panel.notice = ["正在制作预览…", "Preparing preview…"]
                     poll.restart()
-                } else panel.notice = ["预览尚未完成，请稍后再查", "Preview not ready. Check again later."]
+                } else {
+                    panel.autoApplying = false
+                    panel.notice = ["预览尚未完成，请稍后再查", "Preview not ready. Check again later."]
+                }
             } else if (action === "local.place") {
                 panel.resetPreview()
                 panel.caps.expectedRevision = r.revision
@@ -213,7 +258,7 @@ MdDialog {
     component Field: TextField {
         Layout.fillWidth: true
         selectByMouse: true
-        enabled: !panel.busy
+        enabled: !panel.busy && !panel.autoApplying
         color: backend.displaySkin.text
         placeholderTextColor: backend.displaySkin.textMuted
         background: Rectangle { color: backend.displaySkin.bgSunken; radius: 4; border.color: backend.displaySkin.border }
@@ -225,10 +270,10 @@ MdDialog {
             Layout.fillWidth: true
             Layout.preferredHeight: implicitHeight
             spacing: 6
-            MdButton { id:refresh; text:panel.label("刷新", "Refresh"); enabled:!panel.busy; onClicked:panel.reload() }
+            MdButton { id:refresh; text:panel.label("刷新", "Refresh"); enabled:!panel.busy && !panel.autoApplying; onClicked:panel.reload() }
             MdButton {
                 text:panel.draft && panel.can("motion.packaging.media.index") ? panel.label("添加本地素材", "Add local media") : panel.label("本地素材", "Local media")
-                enabled:!panel.busy
+                enabled:!panel.busy && !panel.autoApplying
                 onClicked:panel.run("local.media")
                 MdMenu {
                     id:mediaMenu
@@ -260,6 +305,22 @@ MdDialog {
                 objectName: "motionLanguage"
                 text: panel.label("English", "中文")
                 onClicked: panel.english = !panel.english
+            }
+        }
+        RowLayout {
+            visible:panel.caps.automaticAvailable === true && !panel.sharedDraft
+            Field {
+                id:autoBrief
+                objectName:"motionAutoBrief"
+                placeholderText:panel.chosenVideos.length ? panel.label("用所选视频包装", "Use selected videos")
+                                                         : panel.label("用时间线视频包装", "Use timeline videos")
+            }
+            MdButton {
+                objectName:"motionAutoPlace"
+                text:panel.label("一键包装入轨", "Auto-place cards")
+                primary:true
+                enabled:panel.can("motion.packaging.plan.create") && !panel.edited && !poll.running && panel.automaticVideos.length>0
+                onClicked:panel.applyAutomatically()
             }
         }
         RowLayout {

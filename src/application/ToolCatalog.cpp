@@ -718,6 +718,9 @@ Json handle(const Json& request, ServerState& state) {
             "Select existing Manduo assetIds for motion.packaging.media.index. For motion.packaging.preview "
             "supply motionProjectId/sourceId/packagingPlanId/planRevision/draftRevision. Target comes from "
             "the open sequence. Only after confirmation, call local.place with the same params and confirmedBundleId. "
+            "When automaticAvailable and explicitly asked for automatic motion, local.autoPlan selects cards from "
+            "the current sequence (params: requestId, assetIds of selected local videos, optional userBrief). "
+            "Use local.autoPlace only when automatic placement is authorized. It plans, previews and commits once. "
             "Retry reconciliation after reconnect, never replay a delivery.",
             {{"type","object"},{"properties",{
                 {"action",{{"type","string"},{"minLength",1}}},
@@ -2099,7 +2102,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_motion_project") {
                 auto& session = requireSession(state);
                 const auto action = arguments.value("action", "");
-                const bool edit = action=="local.place" || (manduo::MotionProjectClient::isAllowedHostAction(action)
+                const bool edit = action=="local.place" || action=="local.autoPlan" || action=="local.autoPlace" || (manduo::MotionProjectClient::isAllowedHostAction(action)
                                   && !manduo::MotionProjectClient::readOnlyAction(action));
                 if (auto blocked = managedBlock(*session, "", "", false); edit && blocked.is_object())
                     result = blocked;

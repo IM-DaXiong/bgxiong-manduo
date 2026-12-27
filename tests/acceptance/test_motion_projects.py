@@ -233,6 +233,14 @@ def exercise(runtime, source, bundle, work):
         target["expectedRevision"] = redo["revision"]
         after = dump()
         assert card["assetVersionId"] in after
+        for action in ("local.autoPlan","local.autoPlace"):
+            args=dict(action=action,params=dict(assetIds=["base"],requestId="offline-"+action),**target)
+            blocked=invoke("motion_project",False,**args)
+            assert not blocked["timelineChanged"] and blocked["code"] in ("motion_tool_unavailable", "motion_read_only")
+            args["expectedRevision"]-=1
+            stale=invoke("motion_project",False,**args)
+            assert stale["code"]=="motion_revision_changed" and not stale["timelineChanged"]
+        assert dump()==after
         offline = invoke("motion_project",False,action="motion.storage.reconcile",**target)
         assert not offline["ok"] and offline["pending"]
         refs = offline["data"]["references"]

@@ -12,6 +12,8 @@
 #include <QFileInfo>
 #include <QLockFile>
 #include <QProcess>
+#include <QElapsedTimer>
+#include <QThread>
 #include <QSaveFile>
 #include <set>
 #ifdef Q_OS_WIN
@@ -170,12 +172,139 @@ Json sync(Store& store, const Sequence& seq, int64_t revision, bool send, bool o
     out["pending"] = false;
     return out;
 }
+// Use the same local snapshot for planning, preview and placement. Captions
+// are half-open project frames. Titles and hidden cues are not spoken text.
+int64_t videoEnd(const Sequence& seq) {
+    int64_t end=0;
+    for (const auto& track:seq.videoTracks)
+        for (const auto& clip:track.clips) end=std::max(end,clip.timeline.end);
+    return end;
+}
+
+Json captureSelection(Store& store,const Sequence& seq,int64_t revision) {
+    const auto end=videoEnd(seq);
+    Json cues=Json::array();
+    size_t index=0;
+    for (const auto& cue:seq.captions) {
+        ++index;
+        if (cue.title || !cue.visible || QString::fromStdString(cue.text).trimmed().isEmpty()) continue;
+        if (cue.begin<0 || cue.end<=cue.begin || cue.end>end) throw std::runtime_error("motion_caption_outside_video");
+        cues.push_back({{"cueId","caption-"+std::to_string(index)},{"startFrame",cue.begin},
+            {"endFrame",cue.end},{"text",cue.text}});
+    }
+    if (end<=0) throw std::runtime_error("motion_video_required");
+    return {{"hostKind","manduo"},{"projectId",externalProjectId(store)},{"timelineId",seq.sequenceId},
+        {"revision",revision},{"fpsNum",seq.frameRate.num},{"fpsDen",seq.frameRate.den},{"durationFrames",end},{"cues",cues}};
+}
+
+Json selectedVideoIds(Store& store,const Sequence& seq,const Json& ids) {
+    if (!ids.is_array() || ids.empty()) throw std::runtime_error("motion_select_assets");
+    std::set<std::string> ready;
+    const auto catalog=media(store,seq);
+    for (const auto& m:catalog.at("items")) {
+        const auto id=m.at("assetId").get<std::string>();
+        if (m.at("readability")=="ready" && m.at("mediaKind")=="video" && !id.starts_with("motion-"))
+            ready.insert(id);
+    }
+    for (const auto& id:ids)
+        if (!id.is_string() || !ready.erase(id.get<std::string>())) throw std::runtime_error("motion_asset_excluded");
+    return ids;
+}
+
+Json automatic(Store& store,const Sequence& seq,const Json& args,const Json& params,bool apply) {
+    static const std::set<std::string> fields{"assetIds","requestId","userBrief","density","director","visionEnabled","allowedCategories"};
+    for (const auto& [k,_]:params.items()) if (!fields.contains(k)) return failure("motion_invalid_auto_params");
+    if (!params.contains("requestId") || !params["requestId"].is_string() ||
+        params["requestId"].get_ref<const std::string&>().empty()) return failure("motion_request_required");
+    const auto rev=args.at("expectedRevision").get<int64_t>();
+    auto shot=captureSelection(store,seq,rev);
+    if (!params.contains("assetIds")) return failure("motion_select_assets");
+    const auto ids=selectedVideoIds(store,seq,params.at("assetIds"));
+    const auto track="motion-"+project::sha256Bytes(seq.sequenceId).substr(0,16);
+    for (const auto& t:seq.videoTracks)
+        if (t.trackId==track && !t.clips.empty()) return failure("motion_existing_placement");
+    const auto digest=project::sha256Bytes(shot.dump());
+    auto submit=[&](const char* action,Json input) -> Json {
+        if (store.currentRevision()!=rev || captureSelection(store,store.loadSequence(seq.sequenceId),rev)!=shot)
+            return failure("motion_revision_changed");
+        auto next=args;
+        next["action"]=action;
+        next["params"]=std::move(input);
+        return Client::request(store,next);
+    };
+    auto opened=submit("motion.project.open",{{"createIfMissing",true},{"displayName",store.projectId()}});
+    if (!opened.value("ok",false)) return opened;
+    const auto& current=opened.at("data");
+    const auto& projectRow=current.at("project");
+    if (projectRow.at("hostKind")!="manduo" || projectRow.at("externalProjectUid")!=shot.at("projectId")
+        || projectRow.at("timelineUid")!=seq.sequenceId) return failure("motion_project_changed");
+    const auto& pid=projectRow.at("motionProjectId");
+    const auto& sid=current.at("source").at("sourceId");
+    Json indexInput{{"motionProjectId",pid},{"assetIds",ids}};
+    if (params.contains("visionEnabled")) indexInput["visionEnabled"]=params["visionEnabled"];
+    auto indexed=submit("motion.packaging.media.index",indexInput);
+    if (!indexed.value("ok",false)) return indexed;
+    std::set<std::string> approved;
+    for (const auto& item:indexed.at("data").at("items"))
+        if (item["readability"]=="ready" && item["sourceKind"]=="manduoLibrary" && item["mediaKind"]=="video")
+            approved.insert(item.at("assetId").get<std::string>());
+    for (const auto& id:ids) if (!approved.contains(id.get<std::string>())) return failure("motion_asset_excluded");
+    auto specification=params;
+    specification["motionProjectId"]=pid;
+    specification["sourceId"]=sid;
+    specification["expectedRevision"]=current.at("source").at("draftRevision");
+    if (!specification.contains("density")) specification["density"]="standard";
+    auto plan=submit("motion.packaging.plan.create",specification);
+    if (!plan.value("ok",false)) return plan;
+    const auto& data=plan.at("data");
+    plan["timelineChanged"]=false;
+    if (data.value("status","")=="zeroCandidates") return plan;
+    if (data.at("sourceId")!=sid || data.at("plan").at("cards").empty()) return failure("motion_empty_plan");
+    Json preview{{"motionProjectId",pid},{"sourceId",sid},{"packagingPlanId",data.at("packagingPlanId")},
+        {"draftRevision",data.at("draftRevision")},{"planRevision",data.at("planRevision")},
+        {"localSnapshot",digest},{"requestId",params.at("requestId")}};
+    plan["previewParams"]=preview;
+    if (!apply) {
+        auto active=submit("motion.project.get",{{"motionProjectId",pid},{"sourceId",sid}});
+        if (!active.value("ok",false)) return active;
+        const auto& opened=active.at("data");
+        if (opened.at("source").at("activePlanId")!=data.at("packagingPlanId") ||
+            opened.at("draft").at("latestValidRevision")!=data.at("draftRevision"))
+            return failure("motion_revision_changed");
+        plan["draft"]=opened.at("draft");
+        return plan;
+    }
+    QElapsedTimer elapsed;
+    elapsed.start();
+    for (;;) {
+        auto result=submit("motion.packaging.preview",preview);
+        if (!result.value("ok",false)) return result;
+        const auto& status=result.at("data").at("status");
+        if (status=="ready") {
+            preview["confirmedBundleId"]=result.at("data").at("bundleId");
+            auto placed=submit("local.place",preview);
+            placed["planning"]=data;
+            placed["previewParams"]=preview;
+            return placed;
+        }
+        if (status!="rendering" || elapsed.elapsed()>=300000) {
+            auto pending=failure("motion_preview_pending");
+            pending["previewParams"]=preview;
+            pending["data"]=result.at("data");
+            return pending;
+        }
+        QThread::msleep(1800);
+    }
+}
+
+
 } // namespace
 
 Json MotionProjectClient::request(Store& store, const Json& args) try {
     const auto requested = args.at("action").get<std::string>();
     const bool place = requested == "local.place";
-    const std::string action = place ? "motion.packaging.preview" : requested;
+    const bool autoPlan=requested=="local.autoPlan" || requested=="local.autoPlace";
+    const std::string action = autoPlan ? "motion.packaging.plan.create" : place ? "motion.packaging.preview" : requested;
     const auto revision = store.currentRevision();
     const auto ids = store.sequenceIds();
     if (ids.empty()) return failure("motion_missing_sequence");
@@ -209,9 +338,20 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             if (tool.at("toolId") == "motion.asset.freeze") freeze = true;
         if (!freeze) allowed.erase("motion.packaging.media.index");
     }
+    const bool automaticAvailable=allowed.contains("motion.project.open") && allowed.contains("motion.project.get")
+        && allowed.contains("motion.packaging.media.index") && allowed.contains("motion.packaging.plan.create")
+        && allowed.contains("motion.packaging.preview") && allowed.contains("motion.packaging.preflight");
     if (action == "capabilities") {
         Json result{{"ok",true},{"projectId",store.projectId()},{"sequenceId",seqId},{"expectedRevision",revision},
                     {"readOnly",readonly},{"externalProjectUid",externalProjectId(store)},{"hostConnected",!allowed.empty()},{"actions",allowed}};
+        if (automaticAvailable) {
+            std::set<std::string> ids;
+            for (const auto& track:seq.videoTracks)
+                if (!track.hidden) for (const auto& clip:track.clips)
+                    if (clip.enabled && !clip.assetVersionId.starts_with("motion-")) ids.insert(clip.assetVersionId);
+            result["timelineVideoAssetIds"]=ids;
+            result["automaticAvailable"]=true;
+        }
         if (allowed.empty()) result["code"] = catalog.value("code","motion_no_permitted_tools");
         return result;
     }
@@ -223,6 +363,10 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         return sync(store,seq,revision,true,allowed.contains(action));
     }
     if (!allowed.contains(action)) return failure("motion_tool_unavailable");
+    if (autoPlan) {
+        if (!automaticAvailable) return failure("motion_tool_unavailable");
+        return automatic(store,seq,args,params,requested=="local.autoPlace");
+    }
     if (action == "motion.project.open") {
         if (params.contains("identity") || params.contains("source")) return failure("motion_local_identity_only");
         params["identity"] = {{"hostKind","manduo"},{"libraryStableId","manduo"},
@@ -230,8 +374,17 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         params["source"] = {{"sourceKind","subtitle"},{"trackKey","captions"},
                             {"trackUid",seqId+":captions"},{"displayName","字幕"}};
     }
-    if (action == "motion.packaging.plan.create" && params.value("manualPlan",Json{}).is_null())
-        return failure("motion_manual_plan_required");
+    if (action=="motion.packaging.plan.create" || action=="motion.packaging.plan.reselect") {
+        if (params.contains("selection") || params.contains("target") || params.contains("manduoSelection"))
+            return failure("motion_local_target_only");
+        if (params.value("manualPlan",Json{}).is_null()) {
+            if (!params.contains("assetIds")) return failure("motion_select_assets");
+            auto captured=captureSelection(store,seq,revision);
+            captured["assetIds"]=selectedVideoIds(store,seq,params.at("assetIds"));
+            params.erase("assetIds");
+            params["selection"]=std::move(captured);
+        }
+    }
     if (action == "motion.packaging.media.index") {
         if (params.contains("manduoCatalog") || !params.contains("assetIds") || !params["assetIds"].is_array() || params["assetIds"].empty())
             return failure("motion_select_assets");
@@ -270,9 +423,12 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     std::string confirmed;
     if (action == "motion.packaging.preview" || action == "motion.packaging.preflight") {
         if (params.contains("selection") || params.contains("target")) return failure("motion_local_target_only");
-        int64_t end=0;
-        for (const auto& track:seq.videoTracks)
-            for (const auto& clip:track.clips) end=std::max(end,clip.timeline.end);
+        if (params.contains("localSnapshot")) {
+            if (params.at("localSnapshot")!=project::sha256Bytes(captureSelection(store,seq,revision).dump()))
+                return failure("motion_revision_changed");
+            params.erase("localSnapshot");
+        }
+        const auto end=videoEnd(seq);
         params["target"]={{"width",seq.width},{"height",seq.height},{"timelineOriginFrame",0},{"durationFrames",end},
                           {"fps",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
                           {"snapshotRef",project::sha256Bytes(externalProjectId(store)+":"+seqId+":"+std::to_string(revision))}};
@@ -334,6 +490,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         }
         const auto batch=batchFromJson({{"projectId",store.projectId()},{"sequenceId",seqId},{"expectedRevision",revision},
             {"requestId","motion-"+project::sha256Bytes(ops.dump()+std::to_string(revision))},{"operations",ops}});
+        if (store.currentRevision()!=revision) return failure("motion_revision_changed");
         if (!store.preview(batch).ok) return failure("motion_preview_rejected");
         const auto edit=store.commit(batch);
         if (!edit.ok) return failure("motion_commit_rejected");

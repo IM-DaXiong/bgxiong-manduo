@@ -27,7 +27,7 @@ bool MotionProjectClient::isAllowedHostAction(const std::string& action) {
         || action == "motion.project.cancel" || action == "motion.storage.reconcile"
         || action == "motion.storage.undo" || action == "motion.packaging.plan.update"
         || action == "motion.packaging.media.index" || action == "motion.packaging.plan.create"
-        || action == "motion.packaging.preview";
+        || action == "motion.packaging.plan.reselect" || action == "motion.packaging.preview";
 }
 
 bool MotionProjectClient::enqueueOfflineReceipt(const QueuedMotionReceipt& receipt) {

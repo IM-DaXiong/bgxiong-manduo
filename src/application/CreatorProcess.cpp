@@ -29,7 +29,10 @@ Json creatorProcess(QStringList cmd, const std::string& input,bool raw) {
     if (!process.waitForStarted(4000)) return failure("motion_host_unavailable");
     if (!input.empty()) process.write(input.data(), qint64(input.size()));
     process.closeWriteChannel();
-    if (!process.waitForFinished(30000)) {
+    const bool planning=cmd.value(0)=="call" && (cmd.value(1)=="motion.packaging.plan.create"
+        || cmd.value(1)=="motion.packaging.plan.reselect");
+    // The host allows 300 seconds for inference. Leave time to return its receipt.
+    if (!process.waitForFinished(planning ? 315000 : 30000)) {
         process.kill();
         process.waitForFinished(2000);
         return failure("motion_outcome_unknown");

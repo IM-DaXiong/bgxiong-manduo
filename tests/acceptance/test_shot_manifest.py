@@ -282,6 +282,40 @@ def main():
         assert 70 <= nb_frames <= 74, f"Expected ~72 frames, got {nb_frames}"
         print("PASS M10/V12 two-card replacement + audio preservation + independent ffprobe:", nb_frames, "frames, audio=", a_streams[0]["codec_name"])
 
+        # All three spans are solid colours. The decoder must also return the
+        # delayed tail; a partial card declaration cannot hide another freeze.
+        def check_stills(*spans):
+            return cli.call("manduo_quality_check", {
+                "view": "full", "renderedMediaPath": str(export_mp4),
+                "intentionalStills": [{"begin": a, "end": b, "reason": "card"} for a, b in spans],
+            })
+
+        expected = [(0, 24), (24, 48), (48, 72)]
+        baseline = check_stills()
+        assert not baseline["ok"]
+        assert [(i["range"]["begin"], i["range"]["end"]) for i in baseline["mediaIssues"]
+                if i["category"] == "freeze_frame"] == expected, baseline
+        for last in [[(49, 72)], [(48, 71)], [(48, 60), (61, 72)], [(71, 80)]]:
+            partial = check_stills(*expected[:2], *last)
+            assert not partial["ok"] and partial["mediaIssues"][-1]["disposition"] == "open", partial
+        for last in [[(48, 72)], [(60, 72), (48, 60)]]:
+            covered = check_stills(*expected[:2], *last)
+            assert covered["ok"] and len(covered["mediaIssues"]) == 3, covered
+            assert all(i["evidence"]["intentionalStill"] for i in covered["mediaIssues"]), covered
+
+        # The first card ends at frame 50, between samples 48 and 52.
+        unaligned = out_dir / "two-cards-25.mp4"
+        make_color_concat_mp4(unaligned, [("red", 2), ("blue", 2)], fps=25)
+        edge = cli.call("manduo_quality_check", {
+            "view": "full", "renderedMediaPath": str(unaligned),
+            "intentionalStills": [{"begin": 0, "end": 50, "reason": "opening"}],
+        })
+        assert not edge["ok"] and len(edge["mediaIssues"]) == 2, edge
+        head, tail = edge["mediaIssues"]
+        assert head["range"] == {"begin": 0, "end": 50} and head["disposition"] == "intentional", edge
+        assert tail["category"] == "freeze_frame" and tail["disposition"] == "open", edge
+        print("PASS M10 delayed tail and exact intentional still coverage")
+
         print("ALL M05-M10 + RV25-03 VFR CHECKS PASSED!")
     finally:
         cli.close()

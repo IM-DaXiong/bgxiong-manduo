@@ -199,6 +199,11 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                 int freezeRun = 0, blackRun = 0;
                 const int step = std::max(1, opts.sampleStepFrames);
 
+                auto stills = opts.intentionalStills;
+                std::sort(stills.begin(), stills.end(), [](const auto& a, const auto& b) {
+                    return a.begin < b.begin;
+                });
+
                 auto flushBlack = [&](int64_t endIdx) {
                     if (blackStart >= 0 && blackRun >= 2) {
                         HalfOpenRange r{blackStart, endIdx};
@@ -211,14 +216,6 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                             q.confidence = 0.95;
                             q.evidence = {{"sampledBlackFrames", blackRun}};
                             if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
-                            if (q.category == "freeze_frame") for (const auto& st : opts.intentionalStills) {
-                                if (st.end > st.begin && q.range.begin < st.end && st.begin < q.range.end) {
-                                    q.disposition = "intentional";
-                                    q.evidence["intentionalStill"] = true;
-                                    if (!st.reason.empty()) q.evidence["intentionalStillReason"] = st.reason;
-                                    break;
-                                }
-                            }
                             issues.push_back(std::move(q));
                         }
                     }
@@ -236,15 +233,21 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                             q.category = "freeze_frame";
                             q.confidence = 0.85;
                             q.evidence = {{"sampledFrozenFrames", freezeRun}};
-                            if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
-                            if (q.category == "freeze_frame") for (const auto& st : opts.intentionalStills) {
-                                if (st.end > st.begin && q.range.begin < st.end && st.begin < q.range.end) {
+                            // Only a continuous union of declared cards may cover the whole run.
+                            auto covered = r.begin;
+                            for (const auto& st : stills) {
+                                if (st.begin > covered) break;
+                                if (st.end <= covered) continue;
+                                covered = st.end;
+                                if (covered >= r.end) {
                                     q.disposition = "intentional";
                                     q.evidence["intentionalStill"] = true;
-                                    if (!st.reason.empty()) q.evidence["intentionalStillReason"] = st.reason;
+                                    if (st.begin <= r.begin && !st.reason.empty())
+                                        q.evidence["intentionalStillReason"] = st.reason;
                                     break;
                                 }
                             }
+                            if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
                             issues.push_back(std::move(q));
                         }
                     }
@@ -253,10 +256,18 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                     freezeAnchor.clear();
                 };
 
-                while (av_read_frame(fmt, pkt) >= 0) {
-                    if (pkt->stream_index == vIdx && avcodec_send_packet(vdec, pkt) >= 0) {
+                while (true) {
+                    const int read = av_read_frame(fmt, pkt);
+                    // Threaded decoders and B-frames can retain the end of the final shot.
+                    const bool drain = read == AVERROR_EOF;
+                    if (read < 0 && !drain) break;
+                    if ((drain || pkt->stream_index == vIdx) &&
+                        avcodec_send_packet(vdec, drain ? nullptr : pkt) >= 0) {
                         while (avcodec_receive_frame(vdec, frame) == 0) {
-                            if (frameIdx % step == 0 && frame->data[0] && frame->width > 0 && frame->height > 0) {
+                            // Once a freeze is established, stop it at the first
+                            // changed frame, even between the normal samples.
+                            const bool sampled = frameIdx % step == 0;
+                            if ((sampled || freezeRun >= 4) && frame->data[0] && frame->width > 0 && frame->height > 0) {
                                 // Downsample Y plane to 32x18 grid for fast luma & frame-diff analysis.
                                 constexpr int GW = 32, GH = 18;
                                 std::vector<uint8_t> cur(GW * GH, 0);
@@ -273,10 +284,10 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                                 }
                                 const double meanLuma = lumaSum / double(GW * GH);
                                 const bool isBlack = meanLuma <= opts.blackLumaThreshold;
-                                if (isBlack) {
+                                if (sampled && isBlack) {
                                     if (blackStart < 0) blackStart = frameIdx;
                                     blackRun++;
-                                } else {
+                                } else if (sampled) {
                                     flushBlack(frameIdx);
                                 }
                                 if (!prevLuma.empty() && !isBlack) {
@@ -298,19 +309,21 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                                             freezeStart = frameIdx - step;
                                             freezeAnchor = prevLuma;
                                         }
-                                        freezeRun++;
+                                        if (sampled) freezeRun++;
                                     } else {
                                         flushFreeze(frameIdx);
                                     }
                                 } else if (isBlack) {
                                     flushFreeze(frameIdx);
                                 }
-                                prevLuma.swap(cur);
+                                if (sampled) prevLuma.swap(cur);
+                                else if (freezeRun == 0) prevLuma.clear();
                             }
                             frameIdx++;
                         }
                     }
                     av_packet_unref(pkt);
+                    if (drain) break;
                 }
                 flushBlack(frameIdx);
                 flushFreeze(frameIdx);
@@ -380,14 +393,6 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                             q.confidence = 0.9;
                             q.evidence = {{"leftRmsDb", dbL}, {"rightRmsDb", dbR}, {"biasDb", bias}};
                             if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
-                            if (q.category == "freeze_frame") for (const auto& st : opts.intentionalStills) {
-                                if (st.end > st.begin && q.range.begin < st.end && st.begin < q.range.end) {
-                                    q.disposition = "intentional";
-                                    q.evidence["intentionalStill"] = true;
-                                    if (!st.reason.empty()) q.evidence["intentionalStillReason"] = st.reason;
-                                    break;
-                                }
-                            }
                             issues.push_back(std::move(q));
                         }
                     }

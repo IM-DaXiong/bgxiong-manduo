@@ -26,10 +26,11 @@ inline bool send(QLocalSocket& peer, const Json& message) {
     return !peer.bytesToWrite() || peer.waitForBytesWritten(1000);
 }
 
-inline Json call(const QString& id, const Json& request, int timeoutMs) {
+inline Json call(const QString& id, const Json& request, int timeoutMs, QLocalSocket* lease=nullptr) {
     const auto address = endpoint(id);
     if (address.isEmpty()) return {{"ok",false},{"code","invalid_workspace_id"}};
-    QLocalSocket socket;
+    QLocalSocket local;
+    auto& socket=lease ? *lease : local;
     socket.setReadBufferSize(maxLine);
     socket.connectToServer(address);
     if (!socket.waitForConnected(500) || !send(socket, request))

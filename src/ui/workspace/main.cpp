@@ -2284,6 +2284,8 @@ private:
     const Backend& backend_;
 };
 
+#include "TrailerStartup.inc"
+
 int main(int argc, char* argv[]) {
 #ifdef Q_OS_WIN
     if (qEnvironmentVariable("QT_QPA_PLATFORM")=="offscreen" && !qEnvironmentVariableIsSet("QT_QPA_FONTDIR")) {
@@ -2362,7 +2364,9 @@ int main(int argc, char* argv[]) {
     if (!testRoot.isEmpty() && (!QDir::isAbsolutePath(testRoot) || !QDir(testRoot).exists())) return 2;
     if (reopen || selfTestCanvasSync || arguments.contains("--self-test-project-library") || !testRoot.isEmpty())
         QStandardPaths::setTestModeEnabled(true);
-    Backend backend;
+    const bool prepareTrailer=arguments.contains("--prepare-trailer");
+    if (prepareTrailer && arguments.size()!=2) return 2;
+    Backend backend(nullptr,prepareTrailer);
     if (arguments.contains("--self-test-project-library")) return runProjectLibraryTest(backend,arguments.last());
     if (!testRoot.isEmpty()) backend.setSettingsFileForTest(QDir(testRoot).filePath("test.ini"));
     if (reopen) {
@@ -3374,6 +3378,7 @@ int main(int argc, char* argv[]) {
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
     if (auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().value(0))) {
+        if (prepareTrailer) beginTrailerPreparation(*window,backend);
         if (auto* body=window->findChild<QQuickItem*>("timelineBody"))
             window->installEventFilter(new TimelinePanFilter(body));
     }
@@ -3676,9 +3681,16 @@ int main(int argc, char* argv[]) {
         }
     }
     if (!canvasBridge.isEmpty()) backend.startCanvasBridge(canvasBridge);
-    else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
-        backend.openHostCanvas(hostCanvas);
-    });
+    else if (!hostCanvas.isEmpty() && !engine.rootObjects().isEmpty()) {
+        emit backend.importFlowStarted(QObject::tr("正在导入画布素材"));
+        if (auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().first())) {
+            const auto original=backend.projectPath();
+            afterFirstFrame(*win,[&backend,hostCanvas,original] {
+                if (backend.projectPath()!=original || backend.importing() || backend.canvasBusy()) return;
+                if (!backend.openHostCanvas(hostCanvas)) emit backend.importThumbsPrepared({});
+            });
+        }
+    }
     // Drive the real QML and Creator transport on an explicitly opened project.
     // Read only by default. An explicit opt-in drives the same Save and Preview
     // controls used in this dialog. No draft creation or delivery is performed.

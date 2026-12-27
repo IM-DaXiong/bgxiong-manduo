@@ -67,6 +67,9 @@ namespace {
 constexpr auto serverId = "bgxiong-manduo";
 constexpr auto statusTool = "manduo_connection_status";
 constexpr auto motionInstructions =
+#ifdef MANDUO_CAPTIONS
+    "用户委托在剪辑台剪片时，第一步立即调用 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。"
+#endif
     "剪片时可选用比格熊动态模板库展示重点、数据或步骤，也可以不加。"
     "模板由单独连接的比格熊 Creator 提供；先在其可用工具中查 motion.library.list，"
     "按模板字段改图卡，用 motion.scene.save 保存，预览、渲染并用 motion.bundle.export 导出。"
@@ -120,6 +123,10 @@ struct AsyncExportTask {
 };
 
 struct ServerState {
+#ifdef MANDUO_CAPTIONS
+    bool shortLived=false;
+    std::unique_ptr<QLocalSocket> preparation;
+#endif
     std::string workspaceId, importId, automaticRun;
     void closeAutomatic(bool committed=false) {
         if (!session || automaticRun.empty()) return;
@@ -596,6 +603,9 @@ Json handle(const Json& request, ServerState& state) {
         add(statusTool, "Read service identity, connection scope and optional BGXiong dynamic template workflow (via Creator).", emptyObjectSchema(), true);
 #ifdef MANDUO_CAPTIONS
         add("manduo_list_workspaces","List running Manduo editors for the local user. Select the intended workspaceId before directory import.",emptyObjectSchema(),true);
+        add("manduo_begin_editing","First call on accepting a visual edit, before reading media or planning. Omit workspaceId only for a single editor. Pass the returned workspaceId and importId to import_directory, or both with cancel:true to dismiss preparation. No project writes.",
+            {{"type","object"},{"properties",{{"workspaceId",{{"type","string"},{"minLength",1}}},
+             {"importId",{{"type","string"},{"minLength",1}}},{"cancel",{{"type","boolean"}}}}},{"additionalProperties",false}},false);
         add("manduo_import_status","Recover a directory import by its original workspaceId and importId without creating a new project.",
             {{"type","object"},{"properties",{{"workspaceId",{{"type","string"}}},{"importId",{{"type","string"}}}}},
              {"required",Json::array({"workspaceId","importId"})},{"additionalProperties",false}},true);
@@ -1412,6 +1422,35 @@ Json handle(const Json& request, ServerState& state) {
                 if (!arguments.empty()) return failure(id,-32602,"Expected empty arguments");
                 ensureGui();
                 result=okCall(manduo::workspace::list());
+            } else if (name == "manduo_begin_editing") {
+                const bool cancel=arguments.value("cancel",false);
+                if (arguments.size()!=arguments.count("workspaceId")+arguments.count("cancel")+arguments.count("importId") ||
+                    (arguments.contains("workspaceId") && (!arguments.at("workspaceId").is_string() || arguments.at("workspaceId")=="")) ||
+                    (cancel && (!arguments.contains("workspaceId") || !arguments.contains("importId") ||
+                                !arguments.at("importId").is_string() || arguments.at("importId")=="")) ||
+                    (!cancel && arguments.contains("importId")))
+                    return failure(id,-32602,"Pass workspaceId or, to cancel, workspaceId and importId");
+                ensureGui();
+                auto target=QString::fromStdString(arguments.value("workspaceId",""));
+                if (target.isEmpty()) {
+                    const auto ids=manduo::workspace::windows();
+                    if (ids.size()==1) target=ids.front();
+                }
+                if (target.isEmpty()) {
+                    auto choices=manduo::workspace::list();
+                    choices["ok"]=false;
+                    choices["code"]="workspace_selection_required";
+                    result=okCall(choices);
+                } else {
+                    auto peer=cancel || state.shortLived ? nullptr : std::make_unique<QLocalSocket>();
+                    auto reply=manduo::workspace::call(target,{{"action","prepareEditing"},{"cancel",cancel},
+                        {"importId",arguments.value("importId","")},{"detached",state.shortLived}},2000,peer.get());
+                    if (reply.value("ok",false) && !cancel) {
+                        state.preparation=std::move(peer);
+                        reply["nextAction"]="Use workspaceId and importId for directory import, or start a visual run on the existing project. Cancel preparation with both IDs if abandoning.";
+                    }
+                    result=okCall(reply);
+                }
             } else if (name == "manduo_import_status") {
                 if (arguments.size()!=2 || !arguments.contains("workspaceId") || !arguments.at("workspaceId").is_string() ||
                     !arguments.contains("importId") || !arguments.at("importId").is_string() || arguments.at("importId")=="")
@@ -3459,6 +3498,9 @@ Json ToolCatalog::list() {
     return rpc({{"jsonrpc","2.0"},{"id",1},{"method","tools/list"}}).at("result");
 }
 Json ToolCatalog::call(const std::string& name,const Json& args) {
+#ifdef MANDUO_CAPTIONS
+    state_->shortLived=true;
+#endif
     state_->initialized=true;
     if(name=="manduo_export_job" && args.value("async",false)) { auto sync=args; sync["async"]=false; return call(name,sync); }
     auto r=rpc({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},{"params",{{"name",name},{"arguments",args}}}});

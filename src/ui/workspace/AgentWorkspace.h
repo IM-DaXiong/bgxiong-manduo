@@ -25,6 +25,37 @@ class AgentWorkspace final : public QObject {
     QPointer<QLocalSocket> analysis_, assets_;
     bool directoryPending_ = false;
 
+    QString preparationId_;
+    QTimer expiry_;
+    void endPreparation() {
+        if (preparationId_.isEmpty()) return;
+        expiry_.stop();
+        preparationId_.clear();
+        emit editor_.agentPreparing(false);
+    }
+    void prepare(QLocalSocket* socket,const QJsonObject& request) {
+        if (request.value("cancel").toBool()) {
+            if (preparationId_.isEmpty() || request.value("importId").toString()!=preparationId_)
+                return reply(socket,{{"ok",false},{"code","unknown_preparation"}});
+            endPreparation();
+            return reply(socket,{{"ok",true}});
+        }
+        if (!preparationId_.isEmpty() || directoryPending_ || editor_.importing() || editor_.canvasBusy() ||
+            editor_.agentRunActive() || assets_ || analysis_ || editor_.playing())
+            return reply(socket,{{"ok",false},{"code","workspace_busy"}});
+        const auto key=QUuid::createUuid().toString(QUuid::WithoutBraces);
+        preparationId_=key;
+        expiry_.start(120000);
+        emit editor_.agentPreparing(true);
+        const QJsonObject result{{"ok",true},{"workspaceId",id_},{"importId",key}};
+        if (request.value("detached").toBool()) return reply(socket,result);
+        connect(socket,&QLocalSocket::disconnected,this,[this,key]{
+            if (key==preparationId_) endPreparation();
+        });
+        socket->write(QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n');
+        socket->flush();
+    }
+
     QJsonObject snapshot() const {
         const auto ids=editor_.session_ ? editor_.session_->store().sequenceIds() : std::vector<std::string>{};
         return {{"sequenceId",ids.empty()?QString():QString::fromStdString(ids.front())},
@@ -34,13 +65,17 @@ class AgentWorkspace final : public QObject {
                 {"path",editor_.projectPath()},{"revision",editor_.revision()},
                 {"displayedRevision",editor_.agentMonitor_.displayedRevision()},
                 {"busy",directoryPending_ || editor_.importing() || editor_.canvasBusy()},
-                {"analyzing",editor_.shotAnalysisBusy_}};
+                {"preparing",!preparationId_.isEmpty()},{"analyzing",editor_.shotAnalysisBusy_}};
     }
     static void reply(QLocalSocket* socket,const QJsonObject& data) {
         socket->write(QJsonDocument(data).toJson(QJsonDocument::Compact) + '\n');
         socket->disconnectFromServer();
     }
     void startDirectory(QLocalSocket* socket,const QString& path,QString key) {
+        if (!preparationId_.isEmpty()) {
+            if (key.isEmpty()) key=preparationId_;
+            if (key==preparationId_) endPreparation();
+        }
         if (key.isEmpty()) key=QUuid::createUuid().toString(QUuid::WithoutBraces);
         if (key.size()>128 || key.contains(QChar::Null)) return reply(socket,{{"ok",false},{"code","invalid_import_id"}});
         if (imports_.contains(key)) {
@@ -140,6 +175,7 @@ class AgentWorkspace final : public QObject {
              QDir(imports_.value(key).value("path").toString())!=QDir(editor_.projectPath()))) ||
             !editor_.agentMonitor_.confirm(run,seq))
             return reply(socket,{{"ok",false},{"code","workspace_binding_refused"}});
+        endPreparation();
         if (request.value("automatic").toBool()) {
             if (auto timer=timeouts_.value(run)) {
                 timer->start();
@@ -176,6 +212,7 @@ class AgentWorkspace final : public QObject {
             const auto op=request.value("action").toString();
             try {
                 if (op=="status") reply(socket,snapshot());
+                else if (op=="prepareEditing") prepare(socket,request);
                 else if (op=="confirmRun") confirm(socket,request);
                 else if (op=="directory") startDirectory(socket,request.value("directory").toString(),request.value("importId").toString());
                 else if (op=="importStatus") reply(socket,imports_.value(request.value("importId").toString(),
@@ -193,6 +230,10 @@ class AgentWorkspace final : public QObject {
     }
 public:
     explicit AgentWorkspace(Backend& editor):QObject(&editor),editor_(editor){
+        expiry_.setSingleShot(true);
+        connect(&expiry_,&QTimer::timeout,this,&AgentWorkspace::endPreparation);
+        connect(&editor_,&Backend::importFlowStarted,this,&AgentWorkspace::endPreparation);
+        connect(&editor_,&Backend::projectChanged,this,&AgentWorkspace::endPreparation);
         server_.setSocketOptions(QLocalServer::UserAccessOption);
         connect(&server_,&QLocalServer::newConnection,this,[this]{
             while (auto* socket=server_.nextPendingConnection()) accept(socket);

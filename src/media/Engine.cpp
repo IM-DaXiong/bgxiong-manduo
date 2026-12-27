@@ -4,6 +4,8 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 #include "domain/SpeedMap.h"
+#include "CutDetector.h"
+#include "SourceClock.h"
 #include <mutex>
 #include "common/PathUtf8.h"
 #ifdef _WIN32
@@ -403,11 +405,73 @@ mlt_producer pictureProducer(mlt_profile profile,const std::filesystem::path& pa
 #endif
 
 
+// The program and source have independent clocks. The MLT avformat producer
+// rounds presentation timestamps to its nominal fps and returns the first
+// position >= the request. Use distinct slots for adjacent source timestamps
+// and select the covering interval *before* asking MLT for its image.
+struct ProgramSource {
+    SourceClock clock;
+    std::string resource, hwAccel;
+    int slotRate{};
+    bool irregular{};
+
+    ProgramSource(const std::filesystem::path& path, const std::string& accel)
+        : clock(analysisClock(path)), resource(pathToUtf8(path.lexically_normal())), hwAccel(accel) {
+        if (!clock.hasExactPresentationTimes || clock.frameCount() < 2) return;
+        const auto& pts = clock.ptsTable;
+        int64_t shortest = pts[1] - pts[0];
+        for (size_t i = 2; i + 1 < pts.size(); ++i) {
+            if (pts[i] - pts[i - 1] != shortest) irregular = true;
+            shortest = std::min(shortest, pts[i] - pts[i - 1]);
+        }
+        if (shortest <= 0) return;
+        const double rate = std::ceil(2.0 / (shortest * clock.timeBase.toDouble()));
+        if (rate > std::numeric_limits<int>::max() ||
+            pts[pts.size()-2] * clock.timeBase.toDouble() * rate >= std::numeric_limits<mlt_position>::max() - 1)
+            return;
+        slotRate = static_cast<int>(rate);
+    }
+
+    mlt_position slot(int64_t pts) const {
+        // Match avformat's slot rounding only after exact frame selection.
+        return static_cast<mlt_position>(clock.timeBase.toDouble() * pts * slotRate + 0.5);
+    }
+
+    mlt_producer openVideo(mlt_profile profile) const {
+        // MLT's seek path clamps negative timestamps to zero and replaces a
+        // negative first DTS with zero. A sequential file reader keeps the
+        // actual first timestamp. Reopen on reverse seeks, never edit the file.
+        const auto input = clock.streamStartPts < 0 ? resource + "\\?seekable=0" : resource;
+        auto video = mlt_factory_producer(profile, "loader-nogl", input.c_str());
+        if (!video) return nullptr;
+        auto props = MLT_PRODUCER_PROPERTIES(video);
+        mlt_properties_set_int(props, "audio_index", -1);
+        if (!hwAccel.empty()) mlt_properties_set(props, "hwaccel", hwAccel.c_str());
+        const auto last = slot(clock.ptsTable[clock.ptsTable.size() - 2]);
+        mlt_properties_set_position(props, "length", last + 1);
+        mlt_producer_set_in_and_out(video, 0, last);
+        return video;
+    }
+};
+
+struct ProgramSampling {
+    std::shared_ptr<const ProgramSource> source;
+    Rational origin, tick;
+    int64_t start{};
+
+    mlt_position at(int64_t position) const {
+        const auto elapsed = Rational{(position - start) * tick.num, tick.den};
+        const auto frame = source->clock.frameAtSeconds(addRationals(origin, elapsed));
+        return source->slot(frame.inPts);
+    }
+};
+
 struct SpeedWarpState {
     mlt_producer videoInner{nullptr};
     mlt_producer audioInner{nullptr};
     mlt_profile videoProfile{nullptr};
     SpeedMap map;
+    std::optional<ProgramSampling> sampling;
     int64_t duration{1};
     bool hasVideo{true};
     bool hasAudio{false};
@@ -468,21 +532,41 @@ struct SpeedWarpState {
 
 int speedWarpGetImage(mlt_frame frame, uint8_t** image, mlt_image_format* format, int* width, int* height, int) {
     auto* st = static_cast<SpeedWarpState*>(mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), "md_warp_st", nullptr));
-    if (!st || !st->videoInner) return 1;
+    if (!st) return 1;
     const int64_t pos = mlt_properties_get_int64(MLT_FRAME_PROPERTIES(frame), "md_warp_pos");
-    const double u = st->map.sourceAtTimeline(static_cast<double>(pos));
-    const double uVideo = (st->fps > 0.0 && st->videoFps > 0.0) ? (u * (st->videoFps / st->fps)) : u;
-    int64_t rawFrame = std::max<int64_t>(0, static_cast<int64_t>(std::llround(uVideo)));
-    if (st->videoMaxFrame >= 0 && rawFrame > st->videoMaxFrame) rawFrame = st->videoMaxFrame;
-    const auto srcFrame = static_cast<mlt_position>(rawFrame);
+    mlt_position srcFrame;
+    if (st->sampling) {
+        srcFrame = st->sampling->at(pos);
+    } else {
+        const double u = st->map.sourceAtTimeline(static_cast<double>(pos));
+        const double uVideo = (st->fps > 0.0 && st->videoFps > 0.0) ? (u * (st->videoFps / st->fps)) : u;
+        int64_t rawFrame = std::max<int64_t>(0, static_cast<int64_t>(std::llround(uVideo)));
+        if (st->videoMaxFrame >= 0 && rawFrame > st->videoMaxFrame) rawFrame = st->videoMaxFrame;
+        srcFrame = static_cast<mlt_position>(rawFrame);
+    }
     const int reqW = (*width > 0) ? *width : st->width;
     const int reqH = (*height > 0) ? *height : st->height;
 
     std::lock_guard<std::mutex> lock(st->mu);
+    if (!st->videoInner) return 1;
     if (srcFrame != st->cachedVideoFrame || st->cachedRgba.empty() || st->cachedReqW != reqW || st->cachedReqH != reqH) {
+        if (st->sampling && st->sampling->source->clock.streamStartPts < 0 && srcFrame < st->cachedVideoFrame) {
+            auto reader = st->sampling->source->openVideo(st->videoProfile);
+            if (!reader) return 1;
+            mlt_producer_close(st->videoInner);
+            st->videoInner = reader;
+            st->cachedVideoFrame = -1;
+        }
         mlt_producer_seek(st->videoInner, srcFrame);
         mlt_frame innerFrame = nullptr;
         if (mlt_service_get_frame(MLT_PRODUCER_SERVICE(st->videoInner), &innerFrame, 0) == 0 && innerFrame) {
+            if (st->sampling) {
+                // Codec initialization in get_frame publishes nominal fps.
+                // The deferred get_image must use the same grid as the seek.
+                auto props = MLT_PRODUCER_PROPERTIES(st->videoInner);
+                mlt_properties_set_int(props, "meta.media.frame_rate_num", st->sampling->source->slotRate);
+                mlt_properties_set_int(props, "meta.media.frame_rate_den", 1);
+            }
             mlt_image_format fmt = mlt_image_rgba;
             int iw = reqW;
             int ih = reqH;
@@ -499,7 +583,8 @@ int speedWarpGetImage(mlt_frame frame, uint8_t** image, mlt_image_format* format
             mlt_frame_close(innerFrame);
         }
     }
-    if (st->cachedRgba.empty() || st->cachedW <= 0 || st->cachedH <= 0) return 1;
+    if (st->cachedRgba.empty() || st->cachedW <= 0 || st->cachedH <= 0 ||
+        (st->sampling && st->cachedVideoFrame != srcFrame)) return 1;
     const int bytes = static_cast<int>(st->cachedRgba.size());
     auto* pixels = static_cast<uint8_t*>(mlt_pool_alloc(bytes));
     if (!pixels) return 1;
@@ -729,7 +814,8 @@ int speedWarpGetAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int
 
 mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt_producer audioInner,
                                mlt_profile videoProfile, double videoFps, const SpeedMap& map,
-                               int64_t duration, bool hasVideo, bool hasAudio, double fps, bool preservePitch = true) {
+                               int64_t duration, bool hasVideo, bool hasAudio, double fps, bool preservePitch = true,
+                               std::optional<ProgramSampling> sampling = std::nullopt) {
     auto* producer = mlt_producer_new(profile);
     if (!producer) {
         if (videoInner && videoInner != audioInner) mlt_producer_close(videoInner);
@@ -742,6 +828,7 @@ mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt
     st->audioInner = audioInner;
     st->videoProfile = videoProfile;
     st->map = map;
+    st->sampling = std::move(sampling);
     st->duration = std::max<int64_t>(1, duration);
     st->hasVideo = hasVideo;
     st->hasAudio = hasAudio;
@@ -763,9 +850,18 @@ mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt
     producer->get_frame = [](mlt_producer self, mlt_frame_ptr out, int) -> int {
         mlt_producer parent = mlt_producer_cut_parent(self);
         auto* state = static_cast<SpeedWarpState*>(mlt_properties_get_data(MLT_PRODUCER_PROPERTIES(parent ? parent : self), "md_warp", nullptr));
-        auto* f = mlt_frame_init(MLT_PRODUCER_SERVICE(self));
-        if (!f || !state) return 1;
+        if (!state) return 1;
         const mlt_position pos = mlt_producer_position(self);
+        mlt_frame f = nullptr;
+        if (state->sampling && state->audioInner) {
+            // Keep normal-speed audio on the original project-profile loader.
+            mlt_producer_seek(state->audioInner, pos);
+            if (mlt_service_get_frame(MLT_PRODUCER_SERVICE(state->audioInner), &f, 0) || !f) return 1;
+            mlt_properties_set_int(MLT_FRAME_PROPERTIES(f), "test_image", 0);
+        } else {
+            f = mlt_frame_init(MLT_PRODUCER_SERVICE(self));
+            if (!f) return 1;
+        }
         auto* fprops = MLT_FRAME_PROPERTIES(f);
         mlt_properties_set_data(fprops, "md_warp_st", state, 0, nullptr, nullptr);
         mlt_properties_set_int64(fprops, "md_warp_pos", static_cast<int64_t>(pos));
@@ -778,9 +874,9 @@ mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt
         } else {
             mlt_properties_set_int(fprops, "test_image", 1);
         }
-        if (state->hasAudio) {
+        if (state->hasAudio && !state->sampling) {
             mlt_frame_push_audio(f, reinterpret_cast<void*>(speedWarpGetAudio));
-        } else {
+        } else if (!state->hasAudio) {
             mlt_properties_set_int(fprops, "test_audio", 1);
         }
         mlt_frame_set_position(f, pos);
@@ -1505,6 +1601,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
         mlt_playlist_close(list);
     };
 
+    std::unordered_map<std::string, std::shared_ptr<const ProgramSource>> programSources;
     auto appendClips = [&](const Track& track) -> mlt_playlist {
         mlt_playlist list = mlt_playlist_new(profile);
         mlt_service_set_profile(MLT_PLAYLIST_SERVICE(list), profile);
@@ -1561,6 +1658,42 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 log << " invalid-range:" << clip.clipId;
                 mlt_producer_close(prod);
                 continue;
+            }
+            if (!hasSpeed && !still && !useProxy && track.kind == TrackKind::Video) {
+                auto& source = programSources[resource];
+                if (!source) source = std::make_shared<ProgramSource>(it->second.path, hwAccel_);
+                const auto& tb = clip.sourceStart.timeBase;
+                const Rational origin{mulDivRound(clip.sourceStart.pts, tb.num, 1), tb.den};
+                const Rational tick{sequence.frameRate.den, sequence.frameRate.num};
+                if (source->slotRate && (source->clock.streamStartPts < 0 || source->irregular ||
+                                         source->clock.variable || source->clock.fps != sequence.frameRate ||
+                                         origin != Rational{start * tick.num, tick.den})) {
+                    auto native = mlt_profile_clone(profile);
+                    if (native) {
+                        native->frame_rate_num = source->slotRate;
+                        native->frame_rate_den = 1;
+                    }
+                    auto video = native ? source->openVideo(native) : nullptr;
+                    if (!video) {
+                        if (native) mlt_profile_close(native);
+                        mlt_producer_close(prod);
+                        ++failed;
+                        log << " sample-source-fail:" << clip.clipId;
+                        continue;
+                    }
+                    const bool audio = it->second.hasAudio && !clip.linkGroupId && !clip.pictureOnly;
+                    if (audio) mlt_properties_set_int(properties, "video_index", -1);
+                    else mlt_producer_close(prod);
+                    prod = speedWarpProducer(profile, video, audio ? prod : nullptr, native, source->slotRate,
+                        SpeedMap{}, end, true, audio, sequence.frameRate.toDouble(), true,
+                        ProgramSampling{source, origin, tick, start});
+                    if (!prod) {
+                        ++failed;
+                        log << " sample-producer-fail:" << clip.clipId;
+                        continue;
+                    }
+                    properties = MLT_PRODUCER_PROPERTIES(prod);
+                }
             }
             if (hasSpeed) {
                 const bool hasAud = !useProxy && it->second.hasAudio && !(track.kind == TrackKind::Video && (clip.linkGroupId || clip.pictureOnly));

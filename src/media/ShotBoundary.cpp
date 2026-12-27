@@ -92,6 +92,10 @@ SourceClock analysisClock(const std::filesystem::path& file) {
 
 namespace manduo::media::detail {
 
+// One byte per 4x4 cell in the existing 64x36 sample. Keep no decoded frames.
+constexpr int kMotionWidth = 16, kMotionHeight = 9;
+using MotionGrid = std::array<uint8_t, kMotionWidth * kMotionHeight>;
+
 struct FrameFeature {
     int64_t frameIndex{0};
     int64_t relPts{0};
@@ -102,6 +106,7 @@ struct FrameFeature {
     std::array<double, 48> gridRgb{};  // 4x4 grid * 3 channels normalized to [0, 1]
     double edgeEnergy{0.0};
     double meanLuma{0.0};
+    MotionGrid motion{};
 };
 
 static inline uint8_t clampU8(int v) {
@@ -140,6 +145,8 @@ static FrameFeature extractFeatureFromRgb(const uint8_t* rgb, int w, int h, int 
     }
 
     std::array<double, 16> gridCounts{};
+    std::array<uint16_t, kMotionWidth * kMotionHeight> cellLuma{};
+    static_assert(kTw == 4 * kMotionWidth && kTh == 4 * kMotionHeight);
     double lumaSum = 0.0;
     double edgeSum = 0.0;
     const int totalPx = kTw * kTh;
@@ -152,6 +159,7 @@ static FrameFeature extractFeatureFromRgb(const uint8_t* rgb, int w, int h, int 
             const int g = thumb[o + 1];
             const int b = thumb[o + 2];
             const int luma = (r * 3 + g * 6 + b) / 10;
+            cellLuma[(y / 4) * kMotionWidth + x / 4] += static_cast<uint16_t>(luma);
             lumaSum += luma;
             f.lumaHist[static_cast<size_t>(std::min(15, luma >> 4))] += 1.0;
             f.rHist[static_cast<size_t>(std::min(15, r >> 4))] += 1.0;
@@ -183,6 +191,8 @@ static FrameFeature extractFeatureFromRgb(const uint8_t* rgb, int w, int h, int 
         f.gridRgb[static_cast<size_t>(i * 3 + 2)] /= gc;
     }
     f.meanLuma = lumaSum * invTotal;
+    for (size_t i = 0; i < cellLuma.size(); ++i)
+        f.motion[i] = static_cast<uint8_t>(cellLuma[i] / 16);
     f.edgeEnergy = edgeSum / static_cast<double>((kTw - 1) * (kTh - 1));
     return f;
 }
@@ -358,7 +368,83 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
     return !formatUnsupported && !outFeatures.empty();
 }
 
+// Inverse map the central cells of the later grid into the earlier one.
+// Keep the same support at every scale so cropping cannot improve the score.
+struct MotionFit {
+    double zoom{}, dx{}, dy{}, error{};
+    std::array<double, 4> regions{};
+};
+
+static MotionFit measureMotion(const MotionGrid& a, const MotionGrid& b, double zoom, double dx, double dy) {
+    MotionFit fit{zoom, dx, dy};
+    constexpr int w = kMotionWidth, h = kMotionHeight;
+    for (int y = 1; y < h - 1; ++y) {
+        const double sy = std::clamp(y + (y - (h - 1) * 0.5) * zoom + dy, 0.0, double(h - 1));
+        const int iy = std::min(int(sy), h - 2);
+        for (int x = 2; x < w - 2; ++x) {
+            const double sx = std::clamp(x + (x - (w - 1) * 0.5) * zoom + dx, 0.0, double(w - 1));
+            const int ix = std::min(int(sx), w - 2);
+            const int p = iy * w + ix;
+            const double top = a[p] + (a[p + 1] - a[p]) * (sx - ix);
+            const double bottom = a[p + w] + (a[p + w + 1] - a[p + w]) * (sx - ix);
+            const double error = std::abs(top + (bottom - top) * (sy - iy) - b[y * w + x]);
+            fit.regions[(y >= h / 2) * 2 + (x >= w / 2)] += error;
+            fit.error += error;
+        }
+    }
+    fit.error /= (w - 4) * (h - 2);
+    return fit;
+}
+
+static double supportedZoom(const MotionGrid& a, const MotionGrid& b) {
+    const auto raw = measureMotion(a, b, 0, 0, 0);
+    if (raw.error < 4) return 0;
+    auto best = raw;
+    // Bounded coarse-to-fine fit. Translation absorbs off-centre camera motion.
+    for (double step : {0.1, 0.04, 0.01}) {
+        const auto center = best;
+        for (int z = -2; z <= 2; ++z) {
+            for (int x = -2; x <= 2; ++x) {
+                for (int y = -2; y <= 2; ++y) {
+                    const auto fit = measureMotion(a, b, center.zoom + z * step,
+                        center.dx + x * step * kMotionWidth / 4, center.dy + y * step * kMotionHeight / 4);
+                    if (fit.error < best.error) best = fit;
+                }
+            }
+        }
+    }
+    // Require a visible scale change and support beyond a single moving subject or overlay.
+    if (std::abs(best.zoom) < 0.04 || best.error > 16 || best.error > raw.error * 0.85) return 0;
+    int improved = 0;
+    for (size_t i = 0; i < best.regions.size(); ++i)
+        if (best.regions[i] < raw.regions[i]) ++improved;
+    return improved >= 3 ? best.zoom : 0;
+}
+
+static bool continuousZoom(const MotionGrid& a, const MotionGrid& middle, const MotionGrid& b) {
+    // Protect a crossfade even when the source images also move. Estimate the
+    // blend coefficient rather than assuming the midpoint is exactly 50/50.
+    double cross = 0, energy = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double delta = b[i] - a[i];
+        cross += delta * (middle[i] - a[i]);
+        energy += delta * delta;
+    }
+    if (energy == 0) return false;
+    const double mix = std::clamp(cross / energy, 0.0, 1.0);
+    double blendError = 0, change = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        blendError += std::abs(middle[i] - a[i] - mix * (b[i] - a[i]));
+        change += std::abs(b[i] - a[i]);
+    }
+    if (blendError <= change * 0.20) return false;
+    const double first = supportedZoom(a, middle);
+    return first != 0 && first * supportedZoom(middle, b) > 0;
+}
+
 void classifyBoundaries(const std::vector<FrameFeature>& features, double threshold, CutReport& report) {
+    // CutWriteback includes the algorithm in its immutable preview identity.
+    report.algorithm = "shot-boundary-v3";
     const size_t n = features.size();
     report.totalFrames = static_cast<int64_t>(n);
     if (n < 2) return;
@@ -465,7 +551,11 @@ void classifyBoundaries(const std::vector<FrameFeature>& features, double thresh
                 mark.type = (minLuma < 16.0) ? "fade_black" : "dissolve";
                 mark.transitionStartFrame = features[start].frameIndex;
                 mark.transitionEndFrame = features[end].frameIndex;
-                report.cuts.push_back(mark);
+                if (mark.type == "dissolve" && continuousZoom(features[start - 1].motion,
+                                                              features[mid].motion, features[end].motion))
+                    report.lowConfidenceCandidates.push_back(mark);
+                else
+                    report.cuts.push_back(mark);
             }
         }
     }

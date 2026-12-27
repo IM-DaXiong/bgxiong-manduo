@@ -4183,7 +4183,7 @@ int main(int argc, char* argv[]) {
                 return 0;
             }
             if (arguments.contains("--self-test-gain-line") || arguments.contains("--self-test-live-gain")
-                || arguments.contains("--self-test-gain-keys")) {
+                || arguments.contains("--self-test-gain-keys") || arguments.contains("--self-test-gain-segment")) {
                 auto* timeline=lookup(root,"timeline");
                 if (!timeline) return 501;
                 timeline->setProperty("pixelsPerFrame",2.);

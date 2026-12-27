@@ -1,5 +1,7 @@
-                if (arguments.contains("--self-test-gain-keys")) {
-                    const auto control=arguments.value(arguments.indexOf("--self-test-gain-keys")+1);
+                const bool segment=arguments.contains("--self-test-gain-segment");
+                if (segment || arguments.contains("--self-test-gain-keys")) {
+                    const auto control=arguments.value(arguments.indexOf(segment?"--self-test-gain-segment":"--self-test-gain-keys")+1);
+                    const auto prefix=QString(segment?"segment":"keys");
                     if (qEnvironmentVariable("SDL_AUDIODRIVER")!="disk" || !backend.importFiles({control}) ||
                         !backend.dropOnTimeline(backend.selectedAssetId(),0,"A2")) return 541;
                     const auto video=tracks("videoTracks");
@@ -64,7 +66,7 @@
                     backend.setPlayhead(0);
                     settle();
                     const auto revision=backend.revision();
-                    qputenv("SDL_DISKAUDIOFILE",QDir(layoutOut).filePath("keys.raw").toLocal8Bit());
+                    qputenv("SDL_DISKAUDIOFILE",QDir(layoutOut).filePath(prefix+".raw").toLocal8Bit());
                     backend.togglePlay();
                     if (!waitUntil(backend,[&]{return backend.deviceSamples()>=14400;},4000)) return failed(546);
                     bool restarted=false;
@@ -87,11 +89,13 @@
                     };
                     if (!record("unity",backend.deviceSamples(),0,110400)) return failed(547);
                     double lower=0;
-                    for (int step=0;step<3;++step) {
+                    const int moves=segment?1:2;
+                    for (int step=0;step<=moves;++step) {
                         const auto before=clip();
                         const auto rev=backend.revision();
                         const int index=step==2?2:1;
-                        const auto p=center(index), q=p+QPointF(0,8);
+                        const auto p=segment?(center(1)+center(2))/2:center(index);
+                        const auto q=p+QPointF(0,8);
                         if (p.isNull()) return failed(548);
                         pointer(QEvent::MouseMove,p);
                         pointer(QEvent::MouseButtonPress,p);
@@ -103,6 +107,7 @@
                         if (db>-2 || (step==2 && db!=lower) ||
                             !record(step==0?"pull":step==1?"lower":"lowerPair",at,db) ||
                             backend.revision()!=rev || clip()!=before) return failed(550);
+                        if (segment && step && !capture("segment-drag.png")) return failed(563);
                         const auto release=backend.deviceSamples();
                         if (step==0) for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
                             QKeyEvent event(type,Qt::Key_Escape,Qt::NoModifier);
@@ -115,23 +120,28 @@
                             continue;
                         }
                         lower=db;
-                        if (!record(step==1?"commit":"commitPair",release,db,step==2?441600:0) ||
+                        if (!record(step==1?"commit":"commitPair",release,db,step==moves?441600:0) ||
                             backend.revision()!=rev+1 || keys().size()!=4) return failed(552);
                         for (int i=0;i<4;++i) {
                             const auto k=keys()[i].toObject();
-                            if (k["frame"].toInt()!=frames[i] || k["gainDb"].toDouble(1)!=(i>0 && i<=index?db:0))
+                            const bool lowered=i>0 && i<=(segment?2:index);
+                            if (k["frame"].toInt()!=frames[i] || k["gainDb"].toDouble(1)!=(lowered?db:0))
                                 return failed(553);
                         }
                     }
                     QObject::disconnect(&backend,nullptr,&guard,nullptr);
                     backend.pause();
-                    QFile file(QDir(layoutOut).filePath("key-events.json"));
+                    QFile file(QDir(layoutOut).filePath(segment?"segment-events.json":"key-events.json"));
                     if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(events).toJson())<1) return 554;
                     file.close();
-                    if (backend.revision()!=revision+2 || tracks("videoTracks")!=video ||
+                    if (backend.revision()!=revision+moves || tracks("videoTracks")!=video ||
                         tracks("audioTracks").at(1).toObject()!=reference || clip()["audio"]!=original["audio"] ||
-                        !capture("keys.png")) return failed(555);
-                    const auto output=QDir(layoutOut).filePath("keys.mp4");
+                        !capture(prefix+".png")) return failed(555);
+                    if (segment) {
+                        const auto pair=clip();
+                        if (!backend.undo() || clip()!=unity || !backend.redo() || clip()!=pair) return failed(564);
+                    }
+                    const auto output=QDir(layoutOut).filePath(prefix+".mp4");
                     if (!backend.exportMediaFile(output) || !waitUntil(backend,[&]{return !backend.exporting();},60000) ||
                         QFileInfo(output).size()<=0) return failed(556);
                     const auto saved=backend.sequenceJson(), copy=tmp.filePath("keys-reopen");
@@ -141,6 +151,46 @@
                     backend.setPlayhead(96);
                     settle();
                     const auto four=clip();
+                    if (segment) {
+                        // Move a sloped segment up and stray past its right endpoint.
+                        if (!backend.timelineGainKeys(id,backend.revision(),"move",168,168,lower+4)["ok"].toBool())
+                            return failed(565);
+                        settle();
+                        const auto slope=clip();
+                        const auto a=(center(1)+center(2))/2, b=a-QPointF(0,6), c=b+QPointF(145,0);
+                        pointer(QEvent::MouseMove,a);
+                        pointer(QEvent::MouseButtonPress,a);
+                        pointer(QEvent::MouseMove,b);
+                        pointer(QEvent::MouseMove,c);
+                        pointer(QEvent::MouseButtonRelease,c);
+                        settle();
+                        auto samePair=[&](double left){
+                            auto expected=slope;
+                            auto transform=expected["transform"].toObject();
+                            auto points=transform["keys"].toArray();
+                            for (int i:{1,2}) {
+                                auto k=points[i].toObject();
+                                if (std::abs(keys()[i].toObject()["gainDb"].toDouble()-(left+(i-1)*4))>1e-7)
+                                    return false;
+                                k["gainDb"]=keys()[i].toObject()["gainDb"];
+                                points[i]=k;
+                            }
+                            transform["keys"]=points;
+                            expected["transform"]=transform;
+                            return clip()==expected;
+                        };
+                        const double left=keys()[1].toObject()["gainDb"].toDouble();
+                        if (left<=lower || !samePair(left) || !backend.undo() || clip()!=slope) return failed(566);
+                        for (double delta:{-150.,150.}) {
+                            if (!backend.timelineGainKeys(id,backend.revision(),"moveSegment",48,108,delta)["ok"].toBool()
+                                || !samePair(delta<0?-96:20) || !backend.undo() || clip()!=slope) return failed(567);
+                        }
+                        if (!backend.timelineGainKeys(id,backend.revision(),"moveSegment",48,180,1).isEmpty() ||
+                            !backend.undo() || clip()!=four) return failed(568);
+                        backend.selectClip(id);
+                        settle();
+                        std::cout<<"PASS segment undo, redo, slope, pointer drift and common bounds"<<std::endl;
+                    }
                     if (!keyItem(3) || !click(lookup(root,"timelineAddGainKey")) || keys().size()!=5 ||
                         keys()[2].toObject()["frame"].toInt()!=96 || keys()[2].toObject()["gainDb"].toDouble()!=lower ||
                         !backend.undo() || clip()!=four) return failed(558);
@@ -157,6 +207,7 @@
                     settle();
                     const auto locked=backend.revision();
                     if (!backend.timelineGainKeys(id,locked,"remove",48,0,0).isEmpty() ||
+                        !backend.timelineGainKeys(id,locked,"moveSegment",48,108,-6).isEmpty() ||
                         backend.revision()!=locked || clip()!=four) return failed(562);
                     std::cout<<"PASS playhead key, trimmed source alignment, stale and locked track protection"<<std::endl;
                     std::cout<<"PASS four gain keys, delete, retime, undo, live preview, cancel, export and reopen"<<std::endl;

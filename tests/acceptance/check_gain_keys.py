@@ -1,4 +1,4 @@
-"""Check keys.raw, key-events.json and keys.mp4 from a four-point gain edit."""
+"""Check the recorded gestures and exports of four-point gain edits (keys or segment)."""
 import array
 import json
 import math
@@ -49,13 +49,16 @@ def stereo(samples, start, end, check_from=0):
     return channels, reference
 
 
-def playback(samples, events):
-    if [e["name"] for e in events] != ["unity", "pull", "cancel", "lower", "commit", "lowerPair", "commitPair"]:
+def playback(samples, events, segment=False):
+    expected_names = ["unity", "pull", "cancel", "lower", "commit"]
+    if not segment:
+        expected_names += ["lowerPair", "commitPair"]
+    if [e["name"] for e in events] != expected_names:
         raise ValueError("Incomplete key gestures")
     db = [e["db"] for e in events]
     at = [e["sample"] for e in events]
     if (not all(math.isfinite(x) for x in db) or db[0] != 0 or db[2] != 0 or
-            db[1] >= 0 or db[3] >= 0 or db[3:] != [db[3]] * 4):
+            db[1] >= 0 or db[3] >= 0 or any(value != db[3] for value in db[4:])):
         raise ValueError(f"Unexpected key levels: {db}")
     if (at[0] < 0 or at[1] < 2 * RATE or at[-1] + 7 * WINDOW > 7 * RATE or
             any(b - a < 7 * WINDOW for a, b in zip(at, at[1:]))):
@@ -69,7 +72,7 @@ def playback(samples, events):
     channels, reference = stereo(samples, origin, end)
     for i, event in enumerate(events):
         name, sample, gain = event["name"], event["sample"], event["db"]
-        paired = name in ("lowerPair", "commitPair")
+        paired = segment or name in ("lowerPair", "commitPair")
         response = "-"
         if name in ("pull", "cancel", "lower", "lowerPair"):
             for ms in range(50, 180, 5):
@@ -110,5 +113,14 @@ def exported(path, db):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
-    events = json.loads((root / "key-events.json").read_text(encoding="utf-8"))
-    exported(root / "keys.mp4", playback(read_pcm(root / "keys.raw"), events))
+    found = False
+    for prefix, log in (("keys", "key-events.json"), ("segment", "segment-events.json")):
+        event_file, raw, video = root / log, root / f"{prefix}.raw", root / f"{prefix}.mp4"
+        if not any(path.exists() for path in (event_file, raw, video)):
+            continue
+        found = True
+        print(f"Checking {prefix} gesture")
+        events = json.loads(event_file.read_text(encoding="utf-8"))
+        exported(video, playback(read_pcm(raw), events, segment=prefix == "segment"))
+    if not found:
+        raise FileNotFoundError(f"No keys or segment recording in {root}")

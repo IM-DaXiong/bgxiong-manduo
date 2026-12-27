@@ -46,7 +46,8 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
                                       qint64 sourceFrame,double relativeFrame,double db) {
     if (!session_ || !std::isfinite(relativeFrame) || !std::isfinite(db)) return {};
     const auto id=clipId.toStdString();
-    const bool preview=action=="preview";
+    const bool preview=action=="preview" || action=="previewSegment";
+    const bool segment=action=="previewSegment" || action=="moveSegment";
     const bool read=action=="read";
     const bool cancel=action=="cancel";
     // The timeline holds the lease throughout the drag. No SQL on mouse moves.
@@ -86,7 +87,17 @@ QVariantMap Backend::timelineGainKeys(const QString& clipId,int expectedRevision
     } else {
         if (key==keys.end() || key->frame!=sourceFrame || sourceFrame<first || sourceFrame>last) return {};
         if (action=="remove") keys.erase(key);
-        else if (preview || action=="move") {
+        else if (segment) {
+            // The press time is fixed throughout the gesture. Only the two
+            // visible neighbours bracketing it may change in this revision.
+            const auto right=std::next(key);
+            if (right==keys.end() || right->frame>last ||
+                relativeFrame<=grid.local(key->frame) || relativeFrame>=grid.local(right->frame)) return {};
+            const auto delta=std::clamp(db,-96.-std::min(key->gainDb,right->gainDb),
+                                         24.-std::max(key->gainDb,right->gainDb));
+            key->gainDb=std::clamp(key->gainDb+delta,-96.,24.);
+            right->gainDb=std::clamp(right->gainDb+delta,-96.,24.);
+        } else if (preview || action=="move") {
             const auto left=key==keys.begin() ? first : std::max(first,std::prev(key)->frame+1);
             const auto right=std::next(key)==keys.end() ? last : std::min(last,std::next(key)->frame-1);
             key->frame=std::clamp(dest,left,right);

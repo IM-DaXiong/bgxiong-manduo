@@ -21,6 +21,35 @@ static QList<QQuickItem *> namedItems(QQuickItem *parent, const QString &name) {
     return result;
 }
 
+// Exclude the spinning core. Track bright points along their radial line
+// in both directions so that a still sky, twinkle or sideways pan fails.
+static bool flightMovesOutward(const QImage &before,const QImage &after) {
+    int slow=0,fast=0;
+    for (int x0:{28,494}) for (int y0:{24,246}) {
+        int outward=0,inward=0;
+        for (int y=y0;y<y0+90;++y) for (int x=x0;x<x0+118;++x) {
+            const auto peak=qGray(before.pixel(x,y));
+            if (peak<85) continue;
+            const QPointF offset(x+.5-320,y+.5-180);
+            const auto ray=offset/std::hypot(offset.x(),offset.y());
+            int best=qGray(after.pixel(x,y)), step=0;
+            for (int i=-20;i<=20;++i) {
+                const int light=qGray(after.pixel(QPoint(x,y)+(ray*i).toPoint()));
+                if (light>best) { best=light; step=i; }
+            }
+            if (best<peak*.7) continue;
+            if (step<0) ++inward;
+            if (step>0) ++outward;
+            if (step>=1 && step<=3) ++slow;
+            if (step>=8) ++fast;
+        }
+        qInfo()<<"corner"<<x0<<y0<<"outward/inward"<<outward<<inward;
+        if (outward<10 || outward<3*inward) return false;
+    }
+    qInfo()<<"50 ms outward samples, 1-3 px / 8+ px"<<slow<<fast;
+    return slow>=12 && fast>=12;
+}
+
 static bool renderOrbit(const QString& dir,int count) {
     MotionFlow field;
     field.setFillColor(QColor("#090a0c"));
@@ -85,7 +114,18 @@ static bool renderOrbit(const QString& dir,int count) {
             field.advance(1150);
         }
     }
-    // Exclude shader setup, image encoding and the one-off backdrop fill.
+    // Check different phases, including a dust-plane wrap during a long wait.
+    field.setSize(QSize(640,360));
+    constexpr int elapsedMs=3*4*1150; // Three aspect ratios, four steps each.
+    for (int gap:{0,24000-elapsedMs-75,12000-50}) {
+        field.advance(gap);
+        QImage before(640,360,QImage::Format_RGB32),after(before.size(),before.format());
+        paint(before);
+        field.advance(50);
+        paint(after);
+        if (!flightMovesOutward(before,after)) return false;
+    }
+    // Exclude image encoding and the one-off dust sampling.
     QImage frame(640,360,QImage::Format_RGB32);
     field.setSize(frame.size());
     paint(frame);
@@ -102,6 +142,15 @@ static bool renderOrbit(const QString& dir,int count) {
            <<"min core gap"<<minCoreGap<<"overlaps in 288 samples"<<overlaps
            <<"visible anchors"<<pinned<<"/96, 640x360 CPU ms median/p95"
            <<samples[49]/1.e6<<samples[94]/1.e6;
+    if (QCoreApplication::arguments().contains("--capture-flight")) {
+        field.setSize(QSize(960,540));
+        QImage preview(960,540,QImage::Format_RGB32);
+        for (int i=0;i<360;++i) {
+            paint(preview);
+            if (!preview.save(dir+QString("/flight-%1.png").arg(i,3,10,QChar('0')))) return false;
+            field.advance(1000./60.);
+        }
+    }
     return pinned>=80 && faintestCorner>=8 && minCoreGap>.11 && (count<5 || overlaps<8);
 }
 

@@ -6,6 +6,7 @@
 #include <QtQml/qqmlregistration.h>
 #include <QVariantMap>
 #include <QVector3D>
+#include <array>
 #include <vector>
 
 // All coordinates live in the source monitor. No project, media or model access.
@@ -35,14 +36,17 @@ private:
     QVector3D axisX_, axisY_, axisZ_;
     std::vector<Particle> particles_;
     struct Star {
-        qreal x, y, depth, phase;
+        QPointF position;
+        qreal startDepth, farDepth, light;
+        int tint;
     };
-    std::vector<Star> foreground_;
+    void paintFlight(QPainter &p);
+    std::vector<Star> stars_;
+    std::array<QImage,3> dust_;
+    qreal flightSeconds_ = 0;
     QList<QPointF> anchors_;
     QVariantMap settings_;
     QColor accent_;
-    QImage backdrop_;
-    QColor matte_;
     qreal angle_ = 0;
     qreal batchScale_ = 1;
 };

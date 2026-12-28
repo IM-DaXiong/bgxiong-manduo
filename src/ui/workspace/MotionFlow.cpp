@@ -72,8 +72,24 @@ void glow(QPainter &p, QPointF center, qreal radius, const QColor &color) {
     p.drawEllipse(center, radius, radius);
 }
 
-// Stable, continuous noise for a distant dust lane. It is sampled only
-// when the monitor changes size, never inside the star animation loop.
+// Reuse one soft light per tint across all stars. Only the position,
+// diameter and intensity vary. This avoids hundreds of gradient builds.
+QImage starLight(const QColor &tint) {
+    QImage image(48,48,QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setPen(Qt::NoPen);
+    glow(painter,{24,24},24,tint);
+    return image;
+}
+
+void shine(QPainter &p,const QImage &light,QPointF pos,qreal radius,qreal alpha) {
+    p.setOpacity(alpha);
+    p.drawImage(QRectF(pos.x()-radius,pos.y()-radius,2*radius,2*radius),light);
+    p.setOpacity(1.);
+}
+
+// Sample once per dust plane. Only the projection changes on each frame.
 float clouds(float x, float y) {
     const auto lattice = [](int a, int b) {
         quint32 n = quint32(a)*0x9e3779b1u + quint32(b)*0x85ebca77u;
@@ -88,69 +104,31 @@ float clouds(float x, float y) {
                      std::lerp(lattice(i,j+1),lattice(i+1,j+1),u),v);
 }
 
-QImage makeBackdrop(QSize size, QColor matte, QColor warm, QColor cool) {
-    // Diffuse light can be sampled on a smaller grid. Keep stars and the
-    // final dithering at device resolution, including on a high-DPI monitor.
-    const int w=std::clamp((size.width()+2)/3,1,480);
-    const int h=std::clamp((size.height()+2)/3,1,320);
+QImage makeDust(QSize size, int layer, QColor warm, QColor cool) {
+    const int w=size.width(), h=size.height();
     QImage haze(w,h,QImage::Format_RGB32);
     for (int y=0;y<h;++y) {
         auto *row=reinterpret_cast<QRgb*>(haze.scanLine(y));
         for (int x=0;x<w;++x) {
             const float u=(x+.5f)/w, v=(y+.5f)/h;
-            const float warp=clouds(4*u,3*v);
-            const float dust=clouds(11*u+warp,8*v-warp);
-            const float knots=clouds(29*u+3*dust,23*v+2*warp);
+            const float warp=clouds(4*u+13*layer,3*v);
+            const float dust=clouds(11*u+warp,8*v-warp+13*layer);
+            const float knots=clouds(29*u+3*dust+13*layer,23*v+2*warp);
             const float gas=.46f*warp+.34f*dust+.20f*knots;
             const float lane=v-.84f+.72f*u+.21f*(dust-.5f)+.09f*(knots-.5f);
             const float band=std::exp(-11.f*lane*lane);
             const float split=std::exp(-350.f*lane*lane);
             const float light=std::max(.0f,gas-.21f)*(.23f+.77f*band)*(1.f-.67f*split);
             const float violet=clouds(3*u+1,4*v);
-            const auto channel=[=](int base,int a,int b,float extra) {
-                return std::clamp(qRound(base+light*(.22f*(a-base)+.19f*(b-base)+extra)),0,255);
+            const auto channel=[=](int a,int b,float extra) {
+                return std::clamp(qRound(1.35f*light*(.22f*a+.19f*b+extra)),0,255);
             };
-            row[x]=qRgb(channel(matte.red(),warm.red(),cool.red(),27*violet),
-                        channel(matte.green(),warm.green(),cool.green(),-17*violet),
-                        channel(matte.blue(),warm.blue(),cool.blue(),17+11*violet));
+            row[x]=qRgb(channel(warm.red(),cool.red(),27*violet),
+                        channel(warm.green(),cool.green(),-17*violet),
+                        channel(warm.blue(),cool.blue(),17+11*violet));
         }
     }
-    auto image=haze.scaled(size,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
-    for (int y=0;y<size.height();++y) {
-        auto *row=reinterpret_cast<QRgb*>(image.scanLine(y));
-        for (int x=0;x<size.width();++x) {
-            const float seed=x*.06711056f+y*.00583715f;
-            const float noise=52.982f*(seed-std::floor(seed));
-            const int grain=qRound(3.f*(noise-std::floor(noise)-.5f));
-            row[x]=qRgb(qBound(0,qRed(row[x])+grain,255),qBound(0,qGreen(row[x])+grain,255),
-                        qBound(0,qBlue(row[x])+grain,255));
-        }
-    }
-    if (size.width()<10 || size.height()<10) return image;
-    QPainter p(&image);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setCompositionMode(QPainter::CompositionMode_Plus);
-    p.setPen(Qt::NoPen);
-    QRandomGenerator sky(727);
-    auto random=[&]{return sky.generateDouble();};
-    const auto unit=std::clamp(std::sqrt(double(size.width())*size.height()/360000.),.8,1.65);
-    const int count=std::clamp(int(size.width()*size.height()/(132*unit)),420,16000);
-    const QColor colors[]{QColor("#c8dcff"),QColor("#ffe6bc"),QColor("#b2c5ff"),QColor("#f6f8ff")};
-    for (int i=0;i<count;++i) {
-        const double u=random();
-        // Scatter a second population into knots beside the dark central lane.
-        const double v=i%3 ? random() : .84-.72*u+.33*(random()+random()+random()-1.5);
-        if (v<0 || v>1) continue;
-        const QPointF pos(4+u*(size.width()-8),4+v*(size.height()-8));
-        const auto brightness=std::pow(random(),5.);
-        const auto radius=(.38+.59*brightness)*unit;
-        const QColor color=colors[sky.bounded(4)];
-        if (brightness>.92) glow(p,pos,4.6*radius,withAlpha(color,.17));
-        p.setBrush(withAlpha(color,.24+.58*brightness));
-        p.drawEllipse(pos,radius,radius);
-    }
-    p.end();
-    return image;
+    return haze;
 }
 } // namespace
 
@@ -159,15 +137,27 @@ MotionFlow::MotionFlow(QQuickItem *parent) : QQuickPaintedItem(parent) {
     connect(this,&QQuickItem::widthChanged,this,&MotionFlow::cardSpanChanged);
     connect(this,&QQuickItem::heightChanged,this,&MotionFlow::cardSpanChanged);
     QRandomGenerator sky(1031);
-    for (int i=0;i<125;++i)
-        foreground_.push_back({sky.generateDouble(),sky.generateDouble(),sky.generateDouble(),
-                               sky.generateDouble()*tau});
+    const auto random=[&]{ return sky.generateDouble(); };
+    // One unit of forward travel per second. Sample each frustum at its
+    // far face and stagger arrivals so that no entire layer ever resets.
+    const auto addStars=[&](int count, qreal depth) {
+        for (int i=0;i<count;++i) {
+            const auto farDepth=depth*(.8+.4*random());
+            const auto x=random()-.5;
+            const auto y=i%3 ? random()-.5 : -.72*x+.25*(random()+random()+random()-1.5);
+            stars_.push_back({QPointF(x,y)*farDepth,random()*farDepth,farDepth,
+                              std::pow(random(),3.),sky.bounded(4)});
+        }
+    };
+    addStars(3200,19.);
+    addStars(1150,5.4);
+    addStars(410,1.85);
 }
 
 QVariantMap MotionFlow::configure(int count, const QColor &accent) {
     const auto previousColor=settings_.value("videoColor");
     settings_ = loadSettings();
-    if (accent != accent_ || settings_.value("videoColor") != previousColor) backdrop_ = {};
+    if (accent != accent_ || settings_.value("videoColor") != previousColor) dust_ = {};
     particles_.clear();
     anchors_.clear();
     accent_ = accent;
@@ -213,6 +203,7 @@ void MotionFlow::setAssetCount(int count) {
 }
 
 void MotionFlow::advance(qreal milliseconds) {
+    flightSeconds_ += milliseconds / 1000.;
     angle_ += milliseconds * settings_.value("rotationRadiansPerSecond").toDouble() / 1000;
     orientGalaxy();
     update();
@@ -285,53 +276,86 @@ QPointF MotionFlow::pickAnchor() {
     return best;
 }
 
-void MotionFlow::paint(QPainter *p) {
-    const qreal r = std::min(width() * .38, height() * .59);
-    if (r <= 0 || particles_.empty()) return;
-    const auto transform = p->deviceTransform();
-    const QSize pixels(qCeil(width()*transform.m11()),qCeil(height()*transform.m22()));
-    if (pixels.isEmpty()) return;
-    if (backdrop_.size()!=pixels || matte_!=fillColor()) {
-        matte_ = fillColor();
-        backdrop_ = makeBackdrop(pixels,matte_,accent_,QColor(settings_.value("videoColor").toString()));
+void MotionFlow::paintFlight(QPainter &p) {
+    const qreal w=width(), h=height();
+    const QColor cool(settings_.value("videoColor").toString());
+    // Three overlapping planes fade in and out at staggered depths.
+    // The squared sine weights always sum to 1.5.
+    const QSize grid(std::clamp(qCeil(w/2),1,480),std::clamp(qCeil(h/2),1,320));
+    // Blend at the resolution of the gas, then upscale once. Keep the
+    // fine points and the trails at the monitor's native resolution.
+    QImage sky(grid,QImage::Format_RGB32);
+    sky.fill(fillColor());
+    QPainter gas(&sky);
+    gas.setCompositionMode(QPainter::CompositionMode_Plus);
+    gas.setRenderHint(QPainter::SmoothPixmapTransform);
+    for (size_t i=0;i<dust_.size();++i) {
+        if (dust_[i].size()!=grid) dust_[i]=makeDust(grid,int(i),accent_,cool);
+        const auto phase=std::fmod(flightSeconds_/12.+qreal(i)/dust_.size(),1.);
+        const auto weight=std::sin(phase*tau/2.);
+        const auto depth=1.-.69*phase;
+        QRectF source(0,0,grid.width()*depth,grid.height()*depth);
+        source.moveCenter(QPointF(grid.width()/2.,grid.height()/2.));
+        gas.setOpacity(weight*weight/1.5);
+        gas.drawImage(QRectF(sky.rect()),dust_[i],source);
     }
-    p->drawImage(boundingRect(),backdrop_);
+    gas.end();
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.drawImage(QRectF(-w/2,-h/2,w,h),sky);
+    p.setCompositionMode(QPainter::CompositionMode_Plus);
+
+    const QColor colors[]{QColor("#ffe1b8"),QColor("#f6f8ff"),cool,QColor("#c8beff")};
+    const QImage lights[]{starLight(colors[0]),starLight(colors[1]),
+                          starLight(colors[2]),starLight(colors[3])};
+    const auto unit=std::clamp(std::min(w,h)/350.,.72,1.65);
+    for (const auto& star:stars_) {
+        const auto z=star.farDepth-std::fmod(star.startDepth+flightSeconds_,star.farDepth);
+        if (z<.28) continue;
+        const QPointF pos(star.position.x()*w/z,star.position.y()*h/z);
+        const auto margin=std::min(w*.5-std::abs(pos.x()),h*.5-std::abs(pos.y()));
+        if (margin<=2.*unit) continue;
+        const auto proximity=std::min(1.,1.6/z);
+        const auto radius=unit*(.42+.45*star.light+.48*proximity);
+        const auto fade=std::min({1.,(margin/unit-2.)/12.,(z-.28)/.4,
+                                  (1.-z/star.farDepth)*10.});
+        const auto alpha=fade*(.32+.35*star.light+.32*proximity);
+        const auto& tint=colors[star.tint];
+
+        // Project the same point 45 ms earlier, independent of frame rate.
+        if (z<4.) {
+            const auto distance=std::hypot(pos.x(),pos.y());
+            const auto length=std::min(16.*unit,distance*.045/(z+.045));
+            if (length>1.5*unit) {
+                const auto tail=pos*(1.-length/distance);
+                QLinearGradient trail(tail,pos);
+                trail.setColorAt(0,withAlpha(tint,0));
+                trail.setColorAt(1,withAlpha(tint,alpha*.87*std::min(1.,4.-z)));
+                p.setPen(QPen(QBrush(trail),radius*1.4,Qt::SolidLine,Qt::RoundCap));
+                p.drawLine(tail,pos);
+                p.setPen(Qt::NoPen);
+            }
+            if (star.light>.45) shine(p,lights[star.tint],pos,5.*radius,alpha*.27*proximity);
+        }
+        p.setBrush(withAlpha(tint,alpha));
+        p.drawEllipse(pos,radius,radius);
+    }
+}
+
+void MotionFlow::paint(QPainter *p) {
+    if (width()<=0 || height()<=0 || particles_.empty()) return;
     p->setRenderHint(QPainter::Antialiasing);
     p->translate(width() / 2, height() / 2);
     p->setPen(Qt::NoPen);
 
     // Starlight is additive. This keeps the near and far dust visible
     // together and avoids sorting thousands of fragments per frame.
-    p->setCompositionMode(QPainter::CompositionMode_Plus);
+    paintFlight(*p);
     const auto unit=std::min(1.65,std::min(width(),height())/350.);
     const QColor palette[]{QColor(255,183,103),QColor(245,246,255),
                            QColor(settings_.value("videoColor").toString()),
                            QColor(settings_.value("captionColor").toString())};
-    // The farther points drift less and remain faint. The closer stars
-    // cross the distant sky with a longer parallax arc and a sharper flare.
-    const auto starUnit=std::max(.72,unit);
-    for (const auto& star:foreground_) {
-        const double d=star.depth*star.depth;
-        const auto drift=(1.+9.*d)*starUnit;
-        const auto orbit=angle_*(.038+.12*d)+star.phase;
-        const QPointF pos((star.x-.5)*width()+drift*std::sin(orbit),
-                          (star.y-.5)*height()+drift*std::cos(orbit));
-        const auto clearance=std::min(width()*.5-std::abs(pos.x()),height()*.5-std::abs(pos.y()));
-        const auto radius=(.52+.70*d)*starUnit;
-        const auto fade=std::clamp((clearance-3.*radius)/10.,0.,1.);
-        if (!fade) continue;
-        const auto alpha=fade*(.43+.34*d+.14*std::sin(star.phase+angle_*(.6+d)));
-        const auto& tint=palette[star.phase<1 ? 0 : star.phase<4 ? 2 : 3];
-        if (d>.42) glow(*p,pos,6.5*radius,withAlpha(tint,alpha*.38));
-        if (d>.92) {
-            p->setPen(QPen(withAlpha(tint,alpha*.61),.65*starUnit));
-            p->drawLine(pos-QPointF(radius*3,0),pos+QPointF(radius*3,0));
-            p->drawLine(pos-QPointF(0,radius*3),pos+QPointF(0,radius*3));
-            p->setPen(Qt::NoPen);
-        }
-        p->setBrush(withAlpha(palette[1],alpha));
-        p->drawEllipse(pos,radius,radius);
-    }
+    const QImage lights[]{starLight(palette[0]),starLight(palette[1]),
+                          starLight(palette[2]),starLight(palette[3])};
     glow(*p,{},unit*96,withAlpha(accent_,.22));
     glow(*p,{},unit*42,withAlpha(palette[0],.42));
     glow(*p,{},unit*18,withAlpha(palette[1],.64));
@@ -342,7 +366,7 @@ void MotionFlow::paint(QPainter *p) {
         const auto alpha=std::clamp((.74+.34*v.depth)*pulse,.25,1.);
         const auto& tint=palette[star.tint];
         if (star.radius>1.28) {
-            glow(*p,v.point,radius*6.,withAlpha(tint,alpha*.38));
+            shine(*p,lights[star.tint],v.point,radius*6.,alpha*.38);
             if (star.radius>1.46) {
                 p->setPen(QPen(withAlpha(tint,alpha*.54),unit*.6));
                 const QPointF x(radius*2.9,0),y(0,radius*2.9);

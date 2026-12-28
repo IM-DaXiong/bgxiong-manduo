@@ -11,7 +11,22 @@ Rectangle {
     border.width: backend.agentRunActive && backend.agentWatching ? 2 : 0
     border.color: backend.displaySkin.accentFill
 
+    readonly property string selectedLink: {
+        if (!backend.selectedClipId) return ""
+        return JSON.parse(backend.selectedClipJson || "{}").linkGroupId || ""
+    }
     property bool english: false
+    MdMenu {
+        id: clipMenu
+        objectName: "clipDeleteMenu"
+        property string target
+        property int revision
+        property string project
+        readonly property bool valid: target === backend.selectedClipId && !!target &&
+            project === backend.projectPath && revision === backend.revision
+        Action { text: qsTr("删除"); enabled: clipMenu.valid; onTriggered: backend.deleteSelected() }
+        Action { text: qsTr("波纹删除"); enabled: clipMenu.valid; onTriggered: backend.rippleDeleteSelected() }
+    }
     signal editCaption(int index)
 
     // Project the immutable receipt onto the current viewport. Never add ghost
@@ -1719,6 +1734,7 @@ Rectangle {
                 return
             }
             pressPoint = mapToItem(body, mouse.x, mouse.y)
+            root.forceActiveFocus()
             pressClipId = gestureClip.clipId
             gainCandidate = nearGain && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
             waveCandidate = waveZone && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
@@ -2061,25 +2077,45 @@ Rectangle {
                                         clip: clipRect.audioClip
                                         // Image height follows the square-root display scale of the cached envelope.
                                         readonly property real amplitude: gainOverlay.item ? Math.pow(10, gainOverlay.item.db / 40) : 1
-                                        Image {
-                                            id: clipPreview
-                                            objectName: "clipPreview"
-                                            anchors.centerIn: parent
-                                            width: parent.width
-                                            height: parent.height * parent.amplitude
-                                            opacity: clipRect.audioClip && clipRect.clipData.audio.muted ? 0.4 : 1
-                                            fillMode: Image.Stretch
-                                            asynchronous: true
-                                            cache: true
-                                            property int refreshStrip: 0
-                                            source: {
-                                                const generation=refreshStrip
-                                                return backend.clipPreviewUrl(clipRect.clipData.clipId, clipRect.previewWidth, 42, true)
-                                            }
-                                            Connections {
-                                                target: backend
-                                                function onStripReady(id) {
-                                                    if (id===clipRect.clipData.clipId) ++clipPreview.refreshStrip
+                                        // Keep the waveform on its envelope cache. Video uses pixel-sized
+                                        // pages so zooming a long clip never stretches one small bitmap.
+                                        readonly property real density: Math.max(1, Screen.devicePixelRatio)
+                                        readonly property int fullPixels: Math.max(8, Math.round(clipRect.duration * root.stripScale * density))
+                                        readonly property int pagePixels: 1536
+                                        readonly property int firstPage: clipRect.audioClip ? 0 : Math.max(0,
+                                            Math.floor((root.viewportPage * root.pageSize - clipRect.x) * density / pagePixels)-1)
+                                        readonly property int endPage: Math.min(Math.ceil(fullPixels/pagePixels),
+                                            Math.ceil(((root.viewportPage+1)*root.pageSize + body.width - clipRect.x)*density/pagePixels)+1)
+                                        Repeater {
+                                            model: parent ? (clipRect.audioClip ? 1 : Math.max(0,parent.endPage-parent.firstPage)) : 0
+                                            delegate: Image {
+                                                id: clipPreview
+                                                required property int index
+                                                objectName: "clipPreview"
+                                                readonly property int offset: (parent.firstPage+index)*parent.pagePixels
+                                                readonly property int pixels: clipRect.audioClip ? clipRect.previewWidth :
+                                                    Math.max(1,Math.min(parent.pagePixels,parent.fullPixels-offset))
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                x: offset * parent.width / parent.fullPixels
+                                                width: clipRect.audioClip ? parent.width : pixels * parent.width / parent.fullPixels
+                                                height: parent.height * parent.amplitude
+                                                opacity: clipRect.audioClip && clipRect.clipData.audio.muted ? 0.4 : 1
+                                                fillMode: Image.Stretch
+                                                asynchronous: true
+                                                cache: true
+                                                property int refreshStrip: 0
+                                                source: {
+                                                    void refreshStrip
+                                                    void clipRect.clipData.sourceStart
+                                                    const h=clipRect.audioClip ? 42 : Math.max(16,Math.ceil(parent.height*parent.density/16)*16)
+                                                    return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,h,true,offset,
+                                                        clipRect.audioClip ? pixels : parent.fullPixels)
+                                                }
+                                                Connections {
+                                                    target: backend
+                                                    function onStripReady(id) {
+                                                        if (id===clipRect.clipData.clipId) ++clipPreview.refreshStrip
+                                                    }
                                                 }
                                             }
                                         }
@@ -2112,6 +2148,38 @@ Rectangle {
                                                                        : (clipRect.audioClip ? backend.displaySkin.clipAudioText : backend.displaySkin.clipVideoText)
                                             font.pixelSize: 9
                                             elide: Text.ElideRight
+                                        }
+                                    }
+                                    Rectangle {
+                                        objectName: "selectionOutline"
+                                        visible: clipRect.selected || (!!root.selectedLink && clipRect.clipData.linkGroupId===root.selectedLink)
+                                        anchors.fill: parent
+                                        z: 8
+                                        color: "transparent"
+                                        border.width: 3
+                                        border.color: backend.displaySkin.accentFill
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            anchors.margins: 3
+                                            color: "transparent"
+                                            border.color: backend.displaySkin.mediaText
+                                        }
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        acceptedButtons: Qt.RightButton
+                                        onClicked: mouse => {
+                                            const pos=mapToItem(root,mouse.x,mouse.y)
+                                            root.takeOver()
+                                            root.forceActiveFocus()
+                                            backend.activateMonitor("program")
+                                            const id=clipRect.clipData.clipId
+                                            if (backend.selectedClips.includes(id)) backend.focusSelectedClip(id)
+                                            else backend.chooseClip(id,false,false)
+                                            clipMenu.target=id
+                                            clipMenu.project=backend.projectPath
+                                            clipMenu.revision=backend.revision
+                                            clipMenu.popup(root,pos)
                                         }
                                     }
                                     ClipDragArea {

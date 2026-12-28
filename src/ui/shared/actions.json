@@ -121,7 +121,7 @@
       "id": "edit.delete",
       "label": "普通删除",
       "sequences": [
-        "Backspace"
+        "Backspace", "Delete"
       ],
       "command": "deleteSelected"
     },
@@ -129,7 +129,7 @@
       "id": "edit.rippleDelete",
       "label": "波纹删除",
       "sequences": [
-        "Shift+Backspace"
+        "Shift+Backspace", "Shift+Delete"
       ],
       "command": "rippleDeleteSelected"
     },

@@ -1480,6 +1480,32 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     if (action=="copy") {clipboard_=clips;refresh(QStringLiteral("已复制 %1 个片段").arg(clips.size()));return true;}
     std::vector<manduo::Command> ops;
     QStringList next;
+    if (action=="rippleDelete") {
+        // Process cuts from the end. Ripple the shared markers/captions
+        // once per span, and close the same gap on each companion track.
+        std::sort(clips.begin(),clips.end(),[](const auto& a,const auto& b) {
+            return a.timeline.begin>b.timeline.begin;
+        });
+        std::unordered_map<manduo::Id,int64_t> shifts;
+        for (size_t i=0;i<clips.size();++i) {
+            const auto& cut=clips[i];
+            const auto span=cut.timeline;
+            if (i && clips[i-1].timeline.begin<span.end && clips[i-1].timeline!=span) {
+                refresh(tr("请分别波纹删除范围不同的重叠片段"));
+                return false;
+            }
+            const bool primary=!i || clips[i-1].timeline!=span;
+            if (primary) ops.emplace_back(manduo::RippleDeleteClip{cut.clipId});
+            else ops.emplace_back(manduo::DeleteClip{cut.clipId});
+            const auto* lane=manduo::findTrack(seq,cut.trackId);
+            for (const auto& after:lane->clips) {
+                if (after.timeline.begin<span.end || chosen.contains(after.clipId)) continue;
+                auto& shift=shifts[after.clipId];
+                shift+=span.duration();
+                if (!primary) ops.emplace_back(manduo::MoveClip{after.clipId,cut.trackId,after.timeline.begin-shift});
+            }
+        }
+    }
     if (action=="cut" || action=="delete" || move)
         for (const auto& c:clips) ops.emplace_back(manduo::DeleteClip{c.clipId});
     if (action=="group" || action=="ungroup" || action=="relink") {
@@ -1940,21 +1966,15 @@ bool Backend::deleteSelected() {
 
 bool Backend::rippleDeleteSelected() {
     if (!session_) return false;
+    if (!selectedClips_.empty()) return selectionEdit("rippleDelete");
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
         refresh("No clip selected or under playhead");
         return false;
     }
-    const auto id = target->clipId;
-    std::vector<manduo::Command> ops;
-    ops.emplace_back(manduo::RippleDeleteClip{target->clipId});
-    const bool ok = commitOps(std::move(ops), "Ripple delete");
-    if (ok && selectedClipId_.toStdString() == id) {
-        selectedClipId_.clear();
-        emit selectionChanged();
-    }
-    return ok;
+    chooseClip(QString::fromStdString(target->clipId),false,false);
+    return selectionEdit("rippleDelete");
 }
 
 bool Backend::beginTimelineGesture() {
@@ -4826,7 +4846,16 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
     importIssues_.clear();
     registering_=true;
     const auto dropRevision=atFrame>=0 ? revision() : -1;
-    if (!fromDirectory) emit importFlowStarted(QStringLiteral("正在分析 %1 项素材").arg(paths.size()));
+    if (!fromDirectory) {
+        const auto message = tr("正在分析 %1 项素材").arg(paths.size());
+        // A single external drop normally lands immediately. If probing is
+        // slow, show the wait only while this exact import is still pending.
+        if (atFrame >= 0 && paths.size() == 1) {
+            QTimer::singleShot(350, this, [this, cancel, message] {
+                if (importCancel_ == cancel && !*cancel) emit importFlowStarted(message);
+            });
+        } else emit importFlowStarted(message);
+    }
     refresh(QStringLiteral("正在读取 %1 项素材").arg(paths.size()));
     struct Batch {
         int count = 0, next = 0;
@@ -7359,11 +7388,13 @@ bool Backend::previewClipGain(double gainDb)
 #endif
 }
 
-QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bool defer)
+QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bool defer, int offset, int fullWidth)
 {
     if (!session_ || clipId.isEmpty()) return {};
-    width = std::max(8, std::min(width, 800));
-    height = std::max(8, std::min(height, 240));
+    width = std::clamp(width,8,2048);
+    height = std::clamp(height,8,768);
+    fullWidth=std::max(width,fullWidth);
+    offset=std::clamp(offset,0,fullWidth-width);
     const auto& seq=viewSequence();
     const auto item=stripClips_.find(clipId.toStdString());
     if (item==stripClips_.end()) return {};
@@ -7376,7 +7407,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     const auto accent=audioClip ? readableColor(QColor(displaySkin_.value("dot").toString()),
                                                  QColor(displaySkin_.value("mediaMatte").toString()), 5.).name()
                                 : skinToken("accent");
-    const auto keySrc = (audioClip ? "wave4|" : "strip3|")+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
+    const auto keySrc = (audioClip ? "wave4|" : "strip4|"+QString::number(offset)+"|"+QString::number(fullWidth)+"|")+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
         + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
         + (clip->speed ? QString::fromStdString(nlohmann::json(*clip->speed).dump()) : QString{}) + "|"
@@ -7391,7 +7422,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
 #ifdef MANDUO_HAS_MEDIA
     if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath) || (defer && pendingStrips_.contains(outPath))) return {};
     // Snapshot values only. The session can close or change while decoding.
-    const auto make=[outPath,mediaPath,accent,width,height,audioClip,clip=*clip,rate=seq.frameRate,
+    const auto make=[outPath,mediaPath,accent,width,height,offset,fullWidth,audioClip,clip=*clip,rate=seq.frameRate,
                      hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
         try {
             auto save=[&](const QImage& strip) {
@@ -7403,7 +7434,8 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
             const auto src0=manduo::ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,rate);
             const auto src1=std::max(src0+1,manduo::ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));
             const int tileW = std::max(16, height * 16 / 9);
-            const int tiles = std::max(1, (width + tileW - 1) / tileW);
+            const int firstTile=offset/tileW;
+            const int lastTile=(offset+width-1)/tileW;
             QImage img(width,height,QImage::Format_RGB888);
             img.fill(QColor("#2a2e36"));
             QPainter p(&img);
@@ -7416,16 +7448,17 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                 const double u1 = manduo::ticksToProjectFrameDouble(clip.sourceEnd.pts, clip.sourceEnd.timeBase, rate);
                 sm.emplace(clip.speed, u0, u1);
             }
-            for (int i = 0; i < tiles; ++i) {
+            for (int i=firstTile; i<=lastTile; ++i) {
+                const double fraction=double(i*tileW)/fullWidth;
                 const int64_t fr = sm
-                    ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip.timeline.duration()) * i / std::max(1, tiles))))
-                    : (src0 + ((src1 - src0 - 1) * i) / std::max(1, tiles));
+                    ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip.timeline.duration()) * fraction)))
+                    : (src0 + static_cast<int64_t>((src1 - src0 - 1)*fraction));
                 int w = 0, h = 0;
                 std::vector<uint8_t> rgb;
                 if (!decoder.getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height,rate)) continue;
                 decoded=true;
                 QImage tile = QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).copy();
-                p.drawImage(QRect(i * tileW, 0, tileW, height), tile);
+                p.drawImage(QRect(i * tileW-offset, 0, tileW, height), tile);
             }
             p.end();
             return decoded && save(img);

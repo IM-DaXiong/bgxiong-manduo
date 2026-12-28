@@ -7,8 +7,8 @@ Window {
     objectName: "curvePopupWindow"
     visible: false
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint | Qt.WindowCloseButtonHint
-    width: Math.max(640, Number(backend.layoutValue("curveWindow.width", 780)))
-    height: Math.max(440, Number(backend.layoutValue("curveWindow.height", 520)))
+    width: Math.max(600, Math.min(Screen.desktopAvailableWidth || 960, Number(backend.layoutValue("curveWindow.width", 960))))
+    height: Math.max(420, Math.min(Screen.desktopAvailableHeight || 560, Number(backend.layoutValue("curveWindow.height", 560))))
     minimumWidth: 600
     minimumHeight: 420
     color: backend.displaySkin.bg
@@ -332,12 +332,8 @@ Window {
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
+                    Layout.minimumWidth: 0
                     Layout.fillWidth: true
-                }
-                Text {
-                    text: "可拖动标题栏移动，可拖边角改变大小"
-                    color: backend.displaySkin.textMuted
-                    font.pixelSize: 11
                 }
                 Rectangle {
                     id: closeBtn
@@ -672,7 +668,9 @@ Window {
         }
 
         // Selected keyframe editor row
-        RowLayout {
+        Flow {
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: 1
             visible: Boolean(draft && draft.clipId)
             Layout.fillWidth: true
             spacing: 8
@@ -764,11 +762,12 @@ Window {
                 text: "删除"; pixelSize: 11; implicitHeight: 26
                 onClicked: win.deleteSelectedKey()
             }
-            Item { Layout.fillWidth: true }
         }
 
         // Preset & Restore Preset & Slow-mo templates row
-        RowLayout {
+        Flow {
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: 1
             visible: Boolean(draft && draft.clipId)
             Layout.fillWidth: true
             spacing: 6
@@ -797,7 +796,6 @@ Window {
                 implicitHeight: 26
                 onClicked: win.restorePreset()
             }
-            Item { Layout.fillWidth: true }
             Repeater {
                 model: win.activeTab === "speed" ? [["middle", "中间慢放"], ["start", "开头慢放"], ["end", "结尾慢放"]] : []
                 MdButton {
@@ -810,7 +808,9 @@ Window {
         }
 
         // Bottom duration & mode row (NO 预览/取消/确定 buttons!)
-        RowLayout {
+        Flow {
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: 1
             visible: Boolean(draft && draft.clipId && win.activeTab === "speed")
             Layout.fillWidth: true
             spacing: 10
@@ -855,12 +855,7 @@ Window {
                 implicitHeight: 26
                 onClicked: win.insertHoldSegment(1.0)
             }
-            Item { Layout.fillWidth: true }
-            Text {
-                text: "修改立即生效 · 无确定按钮 · " + (draft.preservePitch !== false ? "音频保持音调" : "音频随速变调")
-                color: "#4ade80"
-                font.pixelSize: 11
-            }
+
         }
             }
     }

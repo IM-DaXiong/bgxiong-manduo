@@ -16,6 +16,15 @@ Item {
     Timer { id: planTimeout; interval: 120000; onTriggered: root.endPlanning() }
     property string analysis: ""
     property bool agentAnalysis: false
+    property bool agentImport: false
+    readonly property bool followingAgent: preparingEdit || phase === "cut" ||
+        (phase === "analysis" ? agentAnalysis : (phase === "prepare" || inPool) && agentImport)
+    required property string taskLabel
+    property string dismissedTask: ""
+    onTaskLabelChanged: dismissedTask = ""
+    readonly property bool backgroundWait: !!taskLabel && taskLabel !== dismissedTask &&
+        !phase && !manualEdit && !backend.playing
+    readonly property bool loading: effect.running || waitField.active
     property int completed: 0
     property int total: 0
     property bool skipped: false
@@ -32,16 +41,16 @@ Item {
     property var pending: new Map()
     property int revision: 0
     readonly property bool manualEdit: timeline.assetGesture || timeline.clipCaptured || !!timeline.pendingClipEdit
-    onManualEditChanged: if (manualEdit && presenting) skip()
+    onManualEditChanged: if (manualEdit && phase) skip()
     readonly property bool inPool: phase === "pool"
     onInPoolChanged: backend.agentPoolBusy(inPool)
     onCompletedChanged: if (inPool) backend.agentPoolCompleted(completed)
     readonly property int expected: inPool && registering && batch.length && batch[0].discovered
         ? Math.max(total, batch[0].discovered - failedItems) : total
     readonly property string count: expected > 0 ? completed + " / " + expected : ""
-    readonly property string summary: phase ? stage + "  " + count : ""
-    readonly property bool presenting: phase !== "" && !skipped
-    readonly property string operation: backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : phase === "cut" ? "时间线" :
+    readonly property string summary: phase ? stage + "  " + count : backgroundWait ? taskLabel : ""
+    readonly property bool presenting: (phase !== "" && !skipped) || backgroundWait
+    readonly property string operation: backgroundWait ? qsTr("处理中") : backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : phase === "cut" ? "时间线" :
         phase === "analysis" ? "素材分析" : preparingEdit ? qsTr("智能体") : "导入素材"
 
     function showPlanning() {
@@ -78,6 +87,10 @@ Item {
         ++revision
     }
     function skip() {
+        if (backgroundWait) {
+            dismissedTask = taskLabel
+            return
+        }
         endPlanning()
         const muted = registering || phase === "prepare" || phase === "analysis"
         const step = liveStep
@@ -118,7 +131,7 @@ Item {
         else if (analysis) {
             phase = "analysis"
             stage = analysis
-            if (agentAnalysis) effect.prepare(0)
+            effect.prepare(0)
         } else showPlanning()
     }
 
@@ -126,7 +139,7 @@ Item {
         return failedItems ? qsTr("正在送入媒体池 · 已跳过 %1 项无法读取的素材").arg(failedItems) : qsTr("正在送入媒体池")
     }
     function registeredItem(item) {
-        if (skipped || manualEdit || !backend.agentWatching || (!inPool && phase !== "prepare") || registered.has(item.id)) return
+        if (skipped || manualEdit || (agentImport && !backend.agentWatching) || (!inPool && phase !== "prepare") || registered.has(item.id)) return
         registering = true
         registered.set(item.id, item)
         if (!inPool) {
@@ -209,10 +222,10 @@ Item {
         function onAgentRunChanged() {
             if (root.planningRun && (!backend.agentRunActive || !backend.agentWatching ||
                                      backend.agentRunId !== root.planningRun)) root.endPlanning()
-            if (!backend.agentWatching && root.presenting) root.skip()
+            if (!backend.agentWatching && root.followingAgent && root.presenting) root.skip()
         }
         function onAgentFollowLiveChanged() {
-            if (!backend.agentFollowLive) root.skip()
+            if (!backend.agentFollowLive && root.followingAgent) root.skip()
         }
         property int generation: 0
         function onAgentPreparing(active) {
@@ -228,7 +241,8 @@ Item {
             }
         }
         function onImportFlowStarted(message,byAgent) {
-            if (root.manualEdit || backend.playing || (!(byAgent && backend.agentWatching) && !backend.preparingTrailer)) return
+            if (root.manualEdit || backend.playing || (byAgent && !backend.agentWatching)) return
+            root.agentImport = byAgent
             if (root.phase !== "prepare") {
                 if (root.phase !== "handoff") root.clear()
                 root.oldAssets = new Set(root.bin.hits.map(row=>row.assetVersionId))
@@ -265,7 +279,7 @@ Item {
             if (!items.length && root.phase === "prepare") root.advance()
         }
         function onAgentAnalysisProgress(message, done, size, byAgent) {
-            if (message && (!backend.agentWatching || root.manualEdit || backend.playing)) return
+            if (message && ((byAgent && !backend.agentWatching) || root.manualEdit || backend.playing)) return
             root.agentAnalysis = byAgent
             root.analysis = message
             if (root.phase && root.phase !== "analysis" && !root.preparingEdit) return
@@ -275,11 +289,24 @@ Item {
                 root.showPlanning()
                 return
             }
-            if (!root.phase && byAgent) effect.prepare(size)
+            if (!root.skipped && !effect.running) effect.prepare(size)
             root.phase = "analysis"
             root.stage = message
             root.total = size
             root.completed = done
+        }
+    }
+
+    // A long-running task or a gap between two registered files has
+    // no cards to animate. Keep its spinner independent of flight receipts.
+    Loader {
+        id: waitField
+        anchors.fill: parent
+        active: root.backgroundWait || (root.inPool && root.registering && !effect.running && !root.manualEdit)
+        sourceComponent: MdMotionFlow {
+            sourceItem: root.sourceScreen
+            targetFor: () => Qt.rect(0,0,0,0)
+            Component.onCompleted: prepare(0)
         }
     }
 
@@ -346,7 +373,7 @@ Item {
                 }
             }
             Text {
-                text: root.stage
+                text: root.backgroundWait ? root.taskLabel : root.stage
                 textFormat: Text.PlainText
                 color: backend.displaySkin.text
                 Layout.fillWidth: true
@@ -394,7 +421,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Text { text: root.count; color: backend.displaySkin.text; font.pixelSize: 14; Layout.fillWidth: true }
-                MdButton { objectName: "skipMotion"; visible: !backend.preparingTrailer && effect.running; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
+                MdButton { objectName: "skipMotion"; visible: !backend.preparingTrailer && root.loading; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
             }
         }
     }

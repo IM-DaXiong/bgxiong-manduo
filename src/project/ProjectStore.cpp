@@ -1530,12 +1530,8 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
         else if (action=="favorite") state["favorite"]=value=="1"?1:0;
         else if (action=="restore") state["removed"]=0;
         else if (action=="remove") {
-            auto used=prepare(db_.get(),"SELECT track_id,timeline_begin FROM clip WHERE asset_version_id=? ORDER BY timeline_begin");
-            bindText(used.get(),1,id);
-            std::string refs;
-            while (sqlite3_step(used.get())==SQLITE_ROW)
-                refs+=" "+columnText(used.get(),0)+"@"+std::to_string(sqlite3_column_int64(used.get(),1));
-            if (!refs.empty()) return fail("asset_in_use",state.at("alias").get<std::string>()+" 已被引用"+refs);
+            // Bin visibility is reversible. Keep the asset, its media and
+            // every sequence reference intact, including linked audio.
             state["removed"]=1;
         } else return fail("invalid_action","请检查操作与名称");
         if (state==old) continue;

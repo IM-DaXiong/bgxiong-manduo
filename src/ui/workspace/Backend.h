@@ -338,7 +338,7 @@ public:
     Q_INVOKABLE bool exportProjectFile(const QString& path);
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool previewClipGain(double gainDb);
-    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height, bool defer=false);
+    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height, bool defer=false, int offset=0, int fullWidth=0);
     Q_INVOKABLE bool setVisual(const QString& json,bool preview=false);
     Q_INVOKABLE QString visualDraft() const;
     Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }

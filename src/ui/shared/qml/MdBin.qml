@@ -174,6 +174,38 @@ Rectangle {
         }
     }
 
+    MdMenu {
+        id: assetMenu
+        objectName: "assetMenu"
+        property var targets: []
+        property string project
+        property bool restoring
+        Action {
+            text: assetMenu.restoring ? qsTr("恢复到素材箱") : qsTr("移出素材箱")
+            enabled: assetMenu.project === backend.projectPath && assetMenu.targets.length > 0
+            onTriggered: backend.editBin(assetMenu.targets, assetMenu.restoring ? "restore" : "remove", "")
+        }
+    }
+    component BinScroll: ScrollBar {
+        objectName: "binVerticalScroll"
+        policy: size < 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+        interactive: true
+        width: 14
+        padding: 2
+        z: 10
+        minimumSize: Math.min(1, 32 / Math.max(1,height))
+        onPressedChanged: if (pressed) {
+            followScroll.stop()
+            if (root.presentation.inPool) root.presentation.skip()
+        }
+        contentItem: Rectangle {
+            implicitWidth: 10
+            radius: 5
+            color: parent.pressed || parent.hovered ? backend.displaySkin.accentFill : backend.displaySkin.textMuted
+        }
+        background: Rectangle { color: backend.displaySkin.bgSunken }
+    }
+
     component AssetDragArea: MouseArea {
         id: area
         required property Item tile
@@ -189,11 +221,24 @@ Rectangle {
             target: area.Window.window
             function onActiveChanged() { if (area.pressed && !area.Window.window.active) area.abortDrag() }
         }
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
         preventStealing: true
         hoverEnabled: true
         cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
         onPressed: function(mouse) {
+            if (mouse.button === Qt.RightButton) {
+                info = null
+                const id = tile.assetId
+                const point = area.mapToItem(root, mouse.x, mouse.y)
+                if (root.presentation.inPool) root.presentation.skip()
+                if (!root.selected.includes(id)) root.selected = [id]
+                assetMenu.targets = root.selected.slice()
+                assetMenu.project = backend.projectPath
+                assetMenu.restoring = !!root.filters.removed
+                assetMenu.popup(root, point)
+                return
+            }
             pressPoint = area.mapToItem(ghost.parent, mouse.x, mouse.y)
             info={projectId:backend.projectId,revision:backend.revision,audio:tile.modelData.mediaKind==="audio",
                   linked:tile.modelData.mediaKind!=="audio" && tile.modelData.hasAudio!==false
@@ -214,7 +259,7 @@ Rectangle {
             root.assetDragMoved(area.mapToItem(null, mouse.x, mouse.y), ghost.label, info.duration,info)
         }
         onReleased: function(mouse) {
-            if (!info) return
+            if (mouse.button !== Qt.LeftButton || !info) return
             if (!ghost.shown) {
                 if (containsMouse) root.choose(tile.assetId,mouse.modifiers)
                 return
@@ -378,6 +423,7 @@ Rectangle {
         // List view
         ListView {
             id: listView
+            ScrollBar.vertical: BinScroll {}
             cacheBuffer:0
             objectName: "binList"
             visible: root.viewMode !== "card"
@@ -400,7 +446,7 @@ Rectangle {
                 readonly property string description: [modelData.versionLabel, probedDetails || modelData.mediaDetails, modelData.mood]
                     .filter(value => !!value).join(" · ")
                 MdToolTip { anchorItem: parent; text: (modelData.displayName || "") + "\n" + row.description; interested: nameHover.hovered && !ghost.visible; pressed: false }
-                width: ListView.view.width
+                width: Math.max(0, ListView.view.width - 16)
                 height: Math.max(52, details.implicitHeight + 32)
                 color: (root.selected.length ? root.selected.includes(row.assetId) : backend.selectedAssetId === row.assetId) ? backend.displaySkin.selectedRow : (index % 2 ? backend.displaySkin.bgTrack : backend.displaySkin.bgSunken)
                 Row {
@@ -508,7 +554,8 @@ Rectangle {
                 AssetDragArea {
                     anchors.fill: parent
                     tile: row
-                    onDoubleClicked: {
+                    onDoubleClicked: mouse => {
+                        if (mouse.button !== Qt.LeftButton) return
                         info = null
                         backend.selectAsset(row.assetId)
                         aliasEdit.text = row.modelData.alias || ""
@@ -523,6 +570,7 @@ Rectangle {
         // Card view
         GridView {
             id: cardView
+            ScrollBar.vertical: BinScroll {}
             cacheBuffer:0
             objectName: "binCards"
             visible: root.viewMode === "card"
@@ -531,12 +579,10 @@ Rectangle {
             clip: true
             readonly property int cardGap: 8
             readonly property int minimumCellWidth: 112
-            readonly property int columns: Math.max(1, Math.floor(width / minimumCellWidth))
+            readonly property int columns: Math.max(1, Math.floor((width-16) / minimumCellWidth))
             readonly property real cardWidth: Math.max(0, cellWidth - cardGap)
             readonly property int thumbnailHeight: Math.round(Math.max(0, cardWidth - 12) * 9 / 16)
-            // GridView includes a trailing gap in every cell. Place the last one outside the content inset.
-            Layout.rightMargin: -cardGap
-            cellWidth: Math.max(1, width / columns)
+            cellWidth: Math.max(1, (width-16) / columns)
             cellHeight: thumbnailHeight + 56
             model: root.hits
             delegate: Rectangle {

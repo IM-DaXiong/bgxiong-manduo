@@ -306,11 +306,14 @@ ApplicationWindow {
         Shortcut {
             required property var modelData
             context: Qt.ApplicationShortcut
-            enabled: (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
+            readonly property bool deletion: modelData.id==="edit.delete" || modelData.id==="edit.rippleDelete"
+            enabled: (!deletion || (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
+                     !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset)) &&
+                     (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
                      !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
-            autoRepeat: !ripple
+            autoRepeat: !ripple && !deletion
             sequences: modelData.sequences
             onActivated: backend.invokeAction(modelData.id)
         }
@@ -684,6 +687,15 @@ ApplicationWindow {
                 timeline: timelineSurface
                 sourceScreen: sourceView.screenItem
                 progressScreen: programView.screenItem
+                taskLabel: motion.busy || motion.autoApplying ? motion.status || qsTr("正在处理动态模板") :
+                           reviewDialog.busy ? qsTr("正在处理剪辑") :
+                           multicamDialog.busy ? qsTr("正在处理多机位") :
+                           exchangeDialog.busy ? qsTr("正在导出时间线") :
+                           projectLibrary.busy ? qsTr("正在清理工程") :
+                           episodeContextDrawer.visible && episodeContextDrawer.loading ? qsTr("正在读取剧集内容") :
+                           backend.recognizing ? qsTr("正在识别字幕") :
+                           backend.voiceState || (backend.exporting ? qsTr("正在导出") :
+                           backend.proxyState === "building" ? qsTr("正在生成代理") : "")
             }
             ShotReview {
                 id: shotReviewDrawer

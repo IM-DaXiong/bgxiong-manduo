@@ -64,7 +64,10 @@ Item {
             ctx.lineCap = "round"
             ctx.lineJoin = "round"
             ctx.beginPath()
-            if (k === "first" || k === "last") {
+            if (k === "transform") {
+                ctx.rect(5,5,14,14)
+                for (const x of [3,17]) for (const y of [3,17]) ctx.rect(x,y,4,4)
+            } else if (k === "first" || k === "last") {
                 if (k === "last") { ctx.translate(24,0); ctx.scale(-1,1) }
                 ctx.moveTo(4,5); ctx.lineTo(4,19)
                 ctx.moveTo(14,6); ctx.lineTo(8,12); ctx.lineTo(14,18)

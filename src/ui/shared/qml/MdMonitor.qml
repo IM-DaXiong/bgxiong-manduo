@@ -10,6 +10,23 @@ Item {
     property int playhead: 0
     property real frameRate: 24
     property bool program: false
+    property bool transformMode: false
+    readonly property var targetClip: program && transformMode ? JSON.parse(backend.selectedClipJson || "{}") : ({})
+    function focusVideo() {
+        if (!program || !transformMode || backend.playing) return
+        const c=targetClip
+        if (!c.timeline || !String(c.trackId).startsWith("V")) return
+        if (playhead<c.timeline.begin || playhead>=c.timeline.end) backend.setPlayhead(c.timeline.begin)
+    }
+    Connections {
+        target: backend
+        function onSelectionChanged() {
+            if (root.transformMode && backend.selectedClipId!==box.lastSelection) {
+                box.lastSelection=backend.selectedClipId
+                Qt.callLater(root.focusVideo)
+            }
+        }
+    }
     property bool english: false
     readonly property alias screenItem: viewer
     property int timelineEnd: -1
@@ -151,6 +168,126 @@ Item {
                         function onActiveChanged() { if (!previewDrag.Window.window.active) previewDrag.abortDrag() }
                     }
                 }
+                Item {
+                    id: box
+                    objectName: "programTransform"
+                    anchors.fill: parent
+                    clip: true
+                    property string lastSelection
+                    readonly property var selectedVideo: root.targetClip
+                    readonly property var size: { void backend.projectPath; return backend.sequenceSize() }
+                    readonly property real w: frame.paintedWidth
+                    readonly property real h: frame.paintedHeight
+                    visible: root.program && root.transformMode && !backend.playing && w>0 && h>0 &&
+                             !!selectedVideo.timeline && String(selectedVideo.trackId).startsWith("V") &&
+                             root.playhead>=selectedVideo.timeline.begin && root.playhead<selectedVideo.timeline.end
+                    property var gesture: null
+                    property var draft: null
+                    readonly property var value: {
+                        if (draft) return draft
+                        if (!visible) return ({})
+                        void root.playhead
+                        void backend.revision
+                        void selectedVideo.clipId
+                        return JSON.parse(backend.visualDraft())
+                    }
+                    function valid() {
+                        return visible && gesture && gesture.id===backend.selectedClipId &&
+                            gesture.rev===backend.revision && gesture.path===backend.projectPath && gesture.at===root.playhead
+                    }
+                    function finish(apply) {
+                        if (!gesture) return
+                        render.stop()
+                        const commit=apply && valid() && draft
+                        const next=draft
+                        const shown=gesture.shown
+                        gesture=null
+                        draft=null
+                        if (commit && backend.setVisual(JSON.stringify(next),false)) return
+                        if (shown) backend.discardVisualPreview()
+                    }
+                    onVisibleChanged: if (!visible) finish(false)
+                    Connections {
+                        target: box.Window.window
+                        function onActiveChanged() { if (!box.Window.window.active) box.finish(false) }
+                    }
+                    onSelectedVideoChanged: if (gesture && !valid()) finish(false)
+                    Shortcut { sequence:"Esc"; enabled: !!box.gesture; onActivated: box.finish(false) }
+                    Timer {
+                        id: render
+                        interval: 32
+                        onTriggered: {
+                            if (!box.valid()) { box.finish(false); return }
+                            box.gesture.shown=true
+                            if (!backend.setVisual(JSON.stringify(box.draft),true)) box.finish(false)
+                        }
+                    }
+                    Rectangle {
+                        id: outline
+                        objectName: "transformOutline"
+                        readonly property real factor: box.value.scale || 1
+                        width: box.w*factor
+                        height: box.h*factor
+                        x: (box.width-width)/2+(box.value.x||0)*box.w/Math.max(1,box.size.width)
+                        y: (box.height-height)/2+(box.value.y||0)*box.h/Math.max(1,box.size.height)
+                        rotation: box.value.rotationDeg || 0
+                        color: "transparent"
+                        border.width: 2
+                        border.color: backend.displaySkin.accentFill
+                        Repeater {
+                            model: box.visible ? 5 : 0
+                            delegate: MouseArea {
+                                required property int index
+                                objectName: "transformGrip"+index
+                                readonly property bool rightGrip: index===2 || index===4
+                                readonly property bool bottomGrip: index>=3
+                                width: index ? 18 : outline.width
+                                height: index ? 18 : outline.height
+                                x: rightGrip ? outline.width-width : 0
+                                y: bottomGrip ? outline.height-height : 0
+                                cursorShape: !index ? Qt.SizeAllCursor : rightGrip===bottomGrip ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor
+                                preventStealing: true
+                                Rectangle {
+                                    visible: parent.index!==0
+                                    anchors.centerIn: parent
+                                    width: 11; height: 11; radius: 2
+                                    color: backend.displaySkin.mediaText
+                                    border.color: backend.displaySkin.accentFill
+                                }
+                                onPressed: mouse => {
+                                    root.activated()
+                                    backend.pauseAgentFollow(true)
+                                    const p=mapToItem(box,mouse.x,mouse.y)
+                                    const center=outline.mapToItem(box,outline.width/2,outline.height/2)
+                                    box.gesture={id:backend.selectedClipId,rev:backend.revision,path:backend.projectPath,
+                                        at:root.playhead,frame:backend.visualFrame(),base:box.value,p,center,shown:false}
+                                }
+                                onPositionChanged: mouse => {
+                                    if (!pressed || !box.valid()) return
+                                    const g=box.gesture, p=mapToItem(box,mouse.x,mouse.y)
+                                    const t=Object.assign({},g.base)
+                                    if (index) {
+                                        const radius=q=>Math.hypot(q.x-g.center.x,q.y-g.center.y)
+                                        t.scale=Math.max(.01,Math.min(100,g.base.scale*radius(p)/Math.max(1,radius(g.p))))
+                                    } else {
+                                        t.x=g.base.x+(p.x-g.p.x)*box.size.width/box.w
+                                        t.y=g.base.y+(p.y-g.p.y)*box.size.height/box.h
+                                    }
+                                    if (t.keys?.length) {
+                                        const key=Object.assign({},t.keys.find(k=>k.frame===g.frame)||{},
+                                            {frame:g.frame,x:t.x,y:t.y,scale:t.scale,rotationDeg:t.rotationDeg,
+                                             opacity:t.opacity,gainDb:t.gainDb,easing:t.easing})
+                                        t.keys=t.keys.filter(k=>k.frame!==g.frame).concat([key]).sort((a,b)=>a.frame-b.frame)
+                                    }
+                                    box.draft=t
+                                    if (!render.running) render.start()
+                                }
+                                onReleased: box.finish(true)
+                                onCanceled: box.finish(false)
+                            }
+                        }
+                    }
+                }
                 MdButton {
                     visible: !root.program && backend.selectedMediaKind==="video" && !(sound.expanded && viewer.height < 220)
                     anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
@@ -170,6 +307,7 @@ Item {
                 }
                 Rectangle {
                     id: sound
+                    visible: !box.visible
                     objectName: "monitorSound"
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
@@ -265,7 +403,7 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 28
                 Layout.topMargin: 4
-                readonly property bool compact: width < 448
+                readonly property bool compact: width < (root.program ? 480 : 448)
                 Rectangle {
                     id: clockBox
                     width: deckInfo.compact ? 92 : 88
@@ -315,15 +453,35 @@ Item {
                     objectName: "monitorTransport"
                     anchors.centerIn: parent
                     height: 28
-                    spacing: Math.max(0,Math.min(5,Math.floor((deckInfo.width-(deckInfo.compact?0:164)-256)/8)))
+                    spacing: Math.max(0,Math.min(5,Math.floor((deckInfo.width-(deckInfo.compact?0:164)-(root.program?284:256))/9)))
+                    MdTransportButton {
+                        objectName: "toggleProgramTransform"
+                        visible: root.program
+                        kind: "transform"
+                        highlighted: root.transformMode
+                        tooltipText: qsTr("调整画面位置和大小")
+                        onClicked: {
+                            root.activated()
+                            backend.pause()
+                            root.transformMode=!root.transformMode
+                            if (root.transformMode) {
+                                const tracks=JSON.parse(backend.sequenceJson || "{}").videoTracks || []
+                                const videos=tracks.reduce((all,t)=>all.concat(t.clips || []),[])
+                                const target=videos.find(c=>c.clipId===backend.selectedClipId) ||
+                                    videos.find(c=>c.timeline.begin<=root.playhead && c.timeline.end>root.playhead)
+                                if (target) backend.chooseClip(target.clipId,false,false)
+                                root.focusVideo()
+                            }
+                        }
+                    }
                     MdTransportButton {
                         kind: "first"; tooltipText: "首帧"
-                        visible: deckInfo.width>=256
+                        visible: deckInfo.width>=(root.program?284:256)
                         onClicked: root.jump(0)
                     }
                     MdTransportButton {
                         kind: "in"; actionId: "source.markIn"
-                        visible: deckInfo.width>=200
+                        visible: deckInfo.width>=(root.program?228:200)
                         onClicked: { root.activated(); backend.invokeAction(actionId) }
                     }
                     MdTransportButton {
@@ -341,12 +499,12 @@ Item {
                     }
                     MdTransportButton {
                         kind: "out"; actionId: "source.markOut"
-                        visible: deckInfo.width>=200
+                        visible: deckInfo.width>=(root.program?228:200)
                         onClicked: { root.activated(); backend.invokeAction(actionId) }
                     }
                     MdTransportButton {
                         kind: "last"; tooltipText: "尾帧"
-                        visible: deckInfo.width>=256
+                        visible: deckInfo.width>=(root.program?284:256)
                         onClicked: root.jump(root.endFrame)
                     }
                     MdTransportButton {

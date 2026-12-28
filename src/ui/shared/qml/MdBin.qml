@@ -9,6 +9,17 @@ Rectangle {
     required property int actionBarHeight
     required property var presentation
     readonly property var activeList: viewMode === "card" ? cardView : listView
+    property string landedAssetId: ""
+    readonly property bool landedThumbnailReady: landedVisible && cellFor(landedAssetId)?.picture.status === Image.Ready
+    readonly property bool landedVisible: {
+        if (!landedAssetId || !activeList) return false
+        const view = activeList
+        const y = view.contentY
+        const cell = cellFor(landedAssetId)
+        if (!cell || !cell.visible || cell.opacity <= 0) return false
+        const top = cell.y + cell.picture.mapToItem(cell, 0, 0).y
+        return top < y + view.height && top + cell.picture.height > y
+    }
     NumberAnimation {
         id: followScroll
         target: root.activeList
@@ -16,32 +27,71 @@ Rectangle {
         duration: 100
         easing.type: Easing.OutCubic
     }
-    function followImport(item) {
-        const target = Math.floor(item.binIndex / 60)
-        const moved = target !== page
-        if (moved || !hits.some(h => h.assetVersionId === item.id)) refreshHits(target)
-        const position = hits.findIndex(h => h.assetVersionId === item.id)
+    function stopFollowing() {
+        followScroll.stop()
+        landedAssetId = ""
+    }
+    function takeOver() {
+        stopFollowing()
+        if (showBatch) presentation.skip()
+    }
+    function cellFor(id) {
+        const index = hits.findIndex(h => h.assetVersionId === id)
+        const cell = index < 0 ? null : activeList.itemAtIndex(index)
+        return cell && cell.assetId === id ? cell : null
+    }
+    function reveal(id, animate = false) {
+        const position = hits.findIndex(h => h.assetVersionId === id)
         if (position < 0) return
         const view = activeList
         followScroll.stop()
         view.forceLayout()
         const oldY = view.contentY
+        const last = animate && landedVisible ? cellFor(landedAssetId) : null
+        const previousBottom = last ? last.picture.mapToItem(view, 0, last.picture.height).y : 0
+        const keep = last ? Math.min(last.picture.height / 2, view.height / 2) : 0
         view.positionViewAtIndex(position, ListView.Contain)
+        const cell = view.itemAtIndex(position)
+        if (cell && cell.height > view.height) view.positionViewAtIndex(position, ListView.Beginning)
         const newY = view.contentY
-        if (!moved && Math.abs(newY-oldY) > 1 && Math.abs(newY-oldY) < view.height) {
+        // On a one-row viewport the next cell would push the only visible
+        // asset out before its replacement arrives. Swap at landing instead.
+        if (last && newY-oldY > previousBottom-keep) {
+            view.contentY = oldY
+        } else if (animate && Math.abs(newY-oldY) > 1 && Math.abs(newY-oldY) < view.height) {
             followScroll.from = oldY
             followScroll.to = newY
             followScroll.start()
         }
     }
+    function followImport(item, landed) {
+        const target = Math.floor(item.binIndex / 60)
+        if (target !== page || !hits.some(h => h.assetVersionId === item.id)) {
+            if (!landed && landedAssetId && target !== page) return
+            refreshHits(target)
+        }
+        reveal(item.id, !landed)
+        if (landed) landedAssetId = item.id
+    }
+    function restoreLanding() {
+        if (landedAssetId && !followScroll.running) reveal(landedAssetId)
+    }
+    onActiveListChanged: if (landedAssetId) {
+        followScroll.stop()
+        Qt.callLater(restoreLanding)
+    }
+    onHeightChanged: if (landedAssetId) Qt.callLater(restoreLanding)
+    onWidthChanged: if (landedAssetId) Qt.callLater(restoreLanding)
     function targetRect(item, layer) {
         const view = activeList
-        const index = hits.findIndex(h => h.assetVersionId === item.id)
-        const cell = index < 0 ? null : view.itemAtIndex(index)
-        if (!cell || cell.y + cell.height < view.contentY || cell.y > view.contentY + view.height)
-            return Qt.rect(0, 0, 0, 0)
+        const cell = cellFor(item.id)
+        if (!cell) return Qt.rect(0, 0, 0, 0)
         const target = cell.picture
-        return target.mapToItem(layer, 0, 0, target.width, target.height)
+        const pos = target.mapToItem(view, 0, 0)
+        const top = Math.max(0, pos.y)
+        const bottom = Math.min(view.height, pos.y + target.height)
+        if (bottom <= top) return Qt.rect(0, 0, 0, 0)
+        return view.mapToItem(layer, pos.x, top, target.width, bottom-top)
     }
     readonly property bool draggingAsset: ghost.shown
     objectName: "mediaBin"
@@ -49,6 +99,7 @@ Rectangle {
     border.color: (backend.agentRunActive && backend.agentFollowLive) ? backend.displaySkin.accentFill : backend.displaySkin.border
     border.width: (backend.agentRunActive && backend.agentFollowLive) ? 2 : 0
     property string scope: "current"
+    readonly property string visibleScope: showBatch ? "current" : scope
     property string viewMode: "list"
     property var hits: []
     property string mediaFilter: ""
@@ -62,9 +113,28 @@ Rectangle {
     property var selected: []
     property var filters: ({})
     readonly property bool showBatch: presentation.inPool
+    property var savedFilterView: null
     onShowBatchChanged: {
-        if (!showBatch && (scope !== "current" || mediaFilter || query.text || Object.keys(filters).length))
-            refreshHits()
+        if (showBatch) {
+            stopFollowing()
+            searchDelay.stop()
+            if (scope !== "current" || mediaFilter || query.text || Object.keys(filters).length)
+                savedFilterView = { page: page, y: activeList.contentY }
+        } else if (savedFilterView && landedAssetId && scope === "history" &&
+                   !mediaFilter && !query.text && !Object.keys(filters).length) {
+            // Keep the last arrival on screen when history has no current items.
+            scope = "current"
+            backend.setLayoutValue("binScope", scope)
+            savedFilterView = null
+            restoreLanding()
+        } else if (savedFilterView) {
+            stopFollowing()
+            refreshHits(savedFilterView.page)
+            activeList.forceLayout()
+            activeList.contentY = Math.max(activeList.originY, Math.min(savedFilterView.y,
+                activeList.originY + activeList.contentHeight - activeList.height))
+            savedFilterView = null
+        }
     }
     function refreshHits(target = 0) {
         const opts = showBatch ? {} : Object.assign({}, filters, {kind: mediaFilter})
@@ -74,8 +144,13 @@ Rectangle {
         hasNext = rows.length > 60
         hits = rows.slice(0,60)
         selected = selected.filter(id => hits.some(item => item.assetVersionId === id))
+        if (landedAssetId) {
+            followScroll.stop()
+            restoreLanding()
+        }
     }
     function choose(id, modifiers) {
+        stopFollowing()
         if (presentation.presenting) presentation.skip()
         let ids = selected.slice()
         if ((modifiers & Qt.ShiftModifier) && ids.length) {
@@ -187,6 +262,7 @@ Rectangle {
         }
     }
     component BinScroll: ScrollBar {
+        id: bar
         objectName: "binVerticalScroll"
         policy: size < 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
         interactive: true
@@ -194,16 +270,21 @@ Rectangle {
         padding: 2
         z: 10
         minimumSize: Math.min(1, 32 / Math.max(1,height))
-        onPressedChanged: if (pressed) {
-            followScroll.stop()
-            if (root.presentation.inPool) root.presentation.skip()
-        }
-        contentItem: Rectangle {
+        hoverEnabled: true
+        onPressedChanged: if (pressed) root.takeOver()
+        contentItem: Item {
             implicitWidth: 10
-            radius: 5
-            color: parent.pressed || parent.hovered ? backend.displaySkin.accentFill : backend.displaySkin.textMuted
+            Rectangle {
+                objectName: "binScrollThumb"
+                anchors.centerIn: parent
+                width: bar.pressed || bar.hovered ? 6 : 4
+                height: parent.height
+                radius: width/2
+                color: bar.pressed ? backend.displaySkin.accentFill : backend.displaySkin.textMuted
+                opacity: bar.pressed || bar.hovered ? .95 : .55
+            }
         }
-        background: Rectangle { color: backend.displaySkin.bgSunken }
+        background: null
     }
 
     component AssetDragArea: MouseArea {
@@ -231,7 +312,7 @@ Rectangle {
                 info = null
                 const id = tile.assetId
                 const point = area.mapToItem(root, mouse.x, mouse.y)
-                if (root.presentation.inPool) root.presentation.skip()
+                root.takeOver()
                 if (!root.selected.includes(id)) root.selected = [id]
                 assetMenu.targets = root.selected.slice()
                 assetMenu.project = backend.projectPath
@@ -316,17 +397,17 @@ Rectangle {
                 text: "当前素材"
                 contentItem: Text {
                     text: tabCurrent.text
-                    color: root.scope === "current" ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
+                    color: root.visibleScope === "current" ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
                     font.pixelSize: 14
                 }
                 background: Item {
                     Rectangle {
                         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                         height: 2
-                        color: root.scope === "current" ? backend.displaySkin.accentInk : "transparent"
+                        color: root.visibleScope === "current" ? backend.displaySkin.accentInk : "transparent"
                     }
                 }
-                onClicked: { root.scope = "current"; backend.setLayoutValue("binScope", "current"); root.refreshHits() }
+                onClicked: { root.takeOver(); root.scope = "current"; backend.setLayoutValue("binScope", "current"); root.refreshHits() }
             }
             MdButton {
                 id: tabHistory
@@ -335,17 +416,17 @@ Rectangle {
                 text: "历史版本"
                 contentItem: Text {
                     text: tabHistory.text
-                    color: root.scope === "history" ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
+                    color: root.visibleScope === "history" ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
                     font.pixelSize: 14
                 }
                 background: Item {
                     Rectangle {
                         anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                         height: 2
-                        color: root.scope === "history" ? backend.displaySkin.accentInk : "transparent"
+                        color: root.visibleScope === "history" ? backend.displaySkin.accentInk : "transparent"
                     }
                 }
-                onClicked: { root.scope = "history"; backend.setLayoutValue("binScope", "history"); root.refreshHits() }
+                onClicked: { root.takeOver(); root.scope = "history"; backend.setLayoutValue("binScope", "history"); root.refreshHits() }
             }
             Item { Layout.fillWidth: true }
         }
@@ -361,8 +442,8 @@ Rectangle {
                     readonly property string kind: ["", "video", "audio", "image"][index]
                     Layout.fillWidth: true
                     text: modelData
-                    flat: root.mediaFilter !== kind
-                    onClicked: { root.mediaFilter = kind; root.refreshHits() }
+                    flat: (root.showBatch ? "" : root.mediaFilter) !== kind
+                    onClicked: { root.takeOver(); root.mediaFilter = kind; root.refreshHits() }
                 }
             }
         }
@@ -375,7 +456,7 @@ Rectangle {
             placeholderTextColor: backend.displaySkin.textMuted
             color: backend.displaySkin.text
             font.pixelSize: 13
-            onTextChanged: searchDelay.restart()
+            onTextChanged: { root.takeOver(); searchDelay.restart() }
             background: Rectangle {
                 color: backend.displaySkin.bgSunken
                 radius: 5
@@ -388,10 +469,10 @@ Rectangle {
             Layout.topMargin: 8
             Layout.bottomMargin: 4
             MdButton { text: "剧本"; implicitWidth: 44; flat: true; onClicked: root.openEpisodeContext() }
-            MdButton { text: "管理"; implicitWidth: 44; flat: true; onClicked: manage.open() }
-            MdButton { text: "‹"; visible: root.page>0; implicitWidth: 22; onClicked: root.refreshHits(root.page-1) }
+            MdButton { text: "管理"; implicitWidth: 44; flat: true; onClicked: { root.takeOver(); manage.open() } }
+            MdButton { text: "‹"; visible: root.page>0; implicitWidth: 22; onClicked: { root.takeOver(); root.refreshHits(root.page-1) } }
             Text { visible: root.page>0 || root.hasNext; text: (root.page+1).toString(); color: backend.displaySkin.textMuted }
-            MdButton { text: "›"; visible: root.hasNext; implicitWidth: 22; onClicked: root.refreshHits(root.page+1) }
+            MdButton { text: "›"; visible: root.hasNext; implicitWidth: 22; onClicked: { root.takeOver(); root.refreshHits(root.page+1) } }
             Item { Layout.fillWidth: true }
             Text { text: (root.presentation && root.presentation.inPool ? root.presentation.completed : root.hits.length) + " 项"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
             MdButton {
@@ -424,6 +505,8 @@ Rectangle {
         ListView {
             id: listView
             ScrollBar.vertical: BinScroll {}
+            WheelHandler { target: null; blocking: false; onWheel: root.takeOver() }
+            onDragStarted: root.takeOver()
             cacheBuffer:0
             objectName: "binList"
             visible: root.viewMode !== "card"
@@ -465,7 +548,10 @@ Rectangle {
                             anchors.fill: parent
                             id: thumb
                             readonly property string key: row.assetId
-                            source: modelData.thumbUrl || ""
+                            // A recycled cell may have missed thumbReady while it
+                            // was outside the viewport. Reuse the flight's image.
+                            property string loaded: ""
+                            source: loaded || modelData.thumbUrl || ""
                             readonly property string wanted: listView.visible && row.y+row.height>listView.contentY &&
                                 row.y<listView.contentY+listView.height ? key : ""
                             property string requested:""
@@ -481,7 +567,10 @@ Rectangle {
                                     backend.requestBinInfo(requested,true)
                                 }
                             }
-                            Component.onCompleted:updateDemand()
+                            Component.onCompleted: {
+                                loaded = root.presentation?.registered?.get(key)?.thumbUrl || ""
+                                updateDemand()
+                            }
                             onKeyChanged: row.probedDetails = ""
                             Timer { id: listDemand; interval: 0; onTriggered: thumb.updateDemand() }
                             onWantedChanged: listDemand.restart()
@@ -492,7 +581,7 @@ Rectangle {
                             Connections {
                                 target: backend
                                 function onBinInfoReady(id,info) { if (id===thumb.wanted) row.probedDetails=info }
-                                function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }
+                                function onThumbReady(id,url) { if (id===thumb.key) thumb.loaded=url }
                             }
                             fillMode: Image.PreserveAspectCrop
                             asynchronous: true
@@ -571,6 +660,8 @@ Rectangle {
         GridView {
             id: cardView
             ScrollBar.vertical: BinScroll {}
+            WheelHandler { target: null; blocking: false; onWheel: root.takeOver() }
+            onDragStarted: root.takeOver()
             cacheBuffer:0
             objectName: "binCards"
             visible: root.viewMode === "card"
@@ -614,7 +705,10 @@ Rectangle {
                             anchors.fill: parent
                             id: thumb
                             readonly property string key: card.assetId
-                            source: modelData.thumbUrl || ""
+                            // A recycled cell may have missed thumbReady while it
+                            // was outside the viewport. Reuse the flight's image.
+                            property string loaded: ""
+                            source: loaded || modelData.thumbUrl || ""
                             readonly property string wanted: cardView.visible && card.y+card.height>cardView.contentY &&
                                 card.y<cardView.contentY+cardView.height ? key : ""
                             property string requested:""
@@ -624,13 +718,16 @@ Rectangle {
                                 requested=wanted
                                 if (requested) backend.requestThumb(requested,true)
                             }
-                            Component.onCompleted:updateDemand()
+                            Component.onCompleted: {
+                                loaded = root.presentation?.registered?.get(key)?.thumbUrl || ""
+                                updateDemand()
+                            }
                             Timer { id: cardDemand; interval: 0; onTriggered: thumb.updateDemand() }
                             onWantedChanged: cardDemand.restart()
                             Component.onDestruction:if (backend && requested) backend.requestThumb(requested,false)
                             Connections {
                                 target: backend
-                                function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }
+                                function onThumbReady(id,url) { if (id===thumb.key) thumb.loaded=url }
                             }
                             fillMode: Image.PreserveAspectCrop
                             asynchronous: true

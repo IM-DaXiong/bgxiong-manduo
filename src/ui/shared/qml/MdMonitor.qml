@@ -85,16 +85,51 @@ Item {
                 Layout.fillHeight: true
                 id: viewer
                 Layout.minimumHeight: 80
-                color: backend.displaySkin.mediaMatte
+                color: root.program && (root.transformMode || zoom!==1) ?
+                       backend.displaySkin.bgRaised : backend.displaySkin.mediaMatte
                 radius: 3
-                Image {
-                    id: frame
+                objectName: root.program ? "programViewport" : "sourceViewport"
+                // Viewing the program never changes the selected clip or its keyframes.
+                property real zoom: 1
+                property real panX: 0
+                property real panY: 0
+                readonly property real inset: root.program && root.transformMode ? Math.min(15,height*.08) : 0
+                readonly property real ratio: frame.sourceSize.height>0 ? frame.sourceSize.width/frame.sourceSize.height : 0
+                function resetView() { zoom=1; panX=0; panY=0 }
+                function keepInReach(x,y) {
+                    const limitX=Math.max(0,(width+frame.width)/2-32)
+                    const limitY=Math.max(0,(height+frame.height)/2-32)
+                    panX=Math.max(-limitX,Math.min(limitX,x))
+                    panY=Math.max(-limitY,Math.min(limitY,y))
+                }
+                function zoomAt(px,py,delta) {
+                    if (box.gesture || !delta) return
+                    const next=Math.min(16,Math.max(.05,zoom*Math.pow(1.15,delta)))
+                    const scale=next/zoom
+                    zoom=next
+                    keepInReach(panX*scale+(px-width/2)*(1-scale),
+                                panY*scale+(py-height/2)*(1-scale))
+                }
+                property string project: backend.projectPath
+                onProjectChanged: resetView()
+                onWidthChanged: keepInReach(panX,panY)
+                onHeightChanged: keepInReach(panX,panY)
+                Item {
                     anchors.fill: parent
-                    fillMode: Image.PreserveAspectFit
-                    asynchronous: false
-                    cache: false
-                    visible: status === Image.Ready
-                    source: root.program ? backend.programFrameUrl : backend.sourceFrameUrl
+                    clip: true
+                    Image {
+                        id: frame
+                        objectName: root.program ? "programCanvas" : "sourceCanvas"
+                        x: (parent.width-width)/2+viewer.panX
+                        y: (parent.height-height)/2+viewer.panY
+                        width: Math.max(0,Math.min(parent.width-2*viewer.inset,
+                                   (parent.height-2*viewer.inset)*viewer.ratio))*viewer.zoom
+                        height: viewer.ratio>0 ? width/viewer.ratio : 0
+                        asynchronous: false
+                        cache: false
+                        visible: status === Image.Ready
+                        source: root.program ? backend.programFrameUrl : backend.sourceFrameUrl
+                    }
                 }
                 Text {
                     anchors.centerIn: parent
@@ -176,8 +211,8 @@ Item {
                     property string lastSelection
                     readonly property var selectedVideo: root.targetClip
                     readonly property var size: { void backend.projectPath; return backend.sequenceSize() }
-                    readonly property real w: frame.paintedWidth
-                    readonly property real h: frame.paintedHeight
+                    readonly property real w: frame.width
+                    readonly property real h: frame.height
                     visible: root.program && root.transformMode && !backend.playing && w>0 && h>0 &&
                              !!selectedVideo.timeline && String(selectedVideo.trackId).startsWith("V") &&
                              root.playhead>=selectedVideo.timeline.begin && root.playhead<selectedVideo.timeline.end
@@ -195,45 +230,136 @@ Item {
                         return visible && gesture && gesture.id===backend.selectedClipId &&
                             gesture.rev===backend.revision && gesture.path===backend.projectPath && gesture.at===root.playhead
                     }
+                    property bool reuseGeometry: false
                     function finish(apply) {
                         if (!gesture) return
-                        render.stop()
-                        const commit=apply && valid() && draft
-                        const next=draft
-                        const shown=gesture.shown
+                        const g=gesture
+                        const next=apply && valid() ? draft : null
                         gesture=null
+                        if (next) {
+                            if (next.keys?.length) {
+                                const key=Object.assign({},next.keys.find(k=>k.frame===g.frame)||{},
+                                    {frame:g.frame,x:next.x,y:next.y,scale:next.scale,rotationDeg:next.rotationDeg,
+                                     opacity:next.opacity,gainDb:next.gainDb,easing:next.easing})
+                                next.keys=next.keys.filter(k=>k.frame!==g.frame).concat([key]).sort((a,b)=>a.frame-b.frame)
+                            }
+                            // The gesture commits geometry alone. Keep the same
+                            // decoded layers over the synchronous revision change.
+                            reuseGeometry=prepared && !next.keys?.length
+                            backend.setVisual(JSON.stringify(next),false,true)
+                            reuseGeometry=false
+                        }
                         draft=null
-                        if (commit && backend.setVisual(JSON.stringify(next),false)) return
-                        if (shown) backend.discardVisualPreview()
                     }
-                    onVisibleChanged: if (!visible) finish(false)
+                    // One paused frame, split into a background, the selected
+                    // clip and a foreground. Only scene geometry moves on drag.
+                    readonly property string layerKey: visible ?
+                        JSON.stringify([backend.projectPath,backend.revision,backend.selectedClipId,root.playhead]) : ""
+                    property int ticket: 0
+                    property string readyKey: ""
+                    property bool hasAbove: false
+                    readonly property bool prepared: !!layerKey && (readyKey===layerKey || reuseGeometry)
+                    onLayerKeyChanged: {
+                        if (gesture && !valid()) finish(false)
+                        if (reuseGeometry && layerKey) readyKey=layerKey
+                        else resetLayers()
+                    }
+                    function resetLayers() {
+                        if (!root.program) return
+                        readyKey=""
+                        ticket=backend.prepareTransformPreview(false)
+                        if (layerKey) prepare.restart()
+                        else prepare.stop()
+                    }
+                    Timer {
+                        id: prepare
+                        interval: 45
+                        onTriggered: if (box.layerKey) {
+                            const pixels=Math.ceil(Math.max(frame.width,frame.height)*viewer.Screen.devicePixelRatio)
+                            box.ticket=backend.prepareTransformPreview(true,pixels)
+                        }
+                    }
+                    Connections {
+                        target: backend
+                        function onTransformPreviewInvalidated() {
+                            if (box.layerKey && !box.reuseGeometry) box.resetLayers()
+                        }
+                        function onTransformPreviewReady(token,hasAbove) {
+                            if (box.ticket!==token || !box.layerKey) return
+                            box.hasAbove=hasAbove
+                            box.readyKey=box.layerKey
+                        }
+                    }
                     Connections {
                         target: box.Window.window
                         function onActiveChanged() { if (!box.Window.window.active) box.finish(false) }
                     }
-                    onSelectedVideoChanged: if (gesture && !valid()) finish(false)
                     Shortcut { sequence:"Esc"; enabled: !!box.gesture; onActivated: box.finish(false) }
-                    Timer {
-                        id: render
-                        interval: 32
-                        onTriggered: {
-                            if (!box.valid()) { box.finish(false); return }
-                            box.gesture.shown=true
-                            if (!backend.setVisual(JSON.stringify(box.draft),true)) box.finish(false)
+                    component LayerImage: Image {
+                        required property string layerName
+                        x: frame.x; y: frame.y
+                        width: box.w; height: box.h
+                        cache: false
+                        source: box.prepared && (layerName!=="above" || box.hasAbove) ?
+                            "image://monitor/transform/"+layerName+"/"+box.ticket : ""
+                    }
+                    LayerImage { layerName: "below" }
+                    // Match the renderer's crop, anchor, fill, flip and rotation.
+                    readonly property real leftCrop: value.cropLeft || 0
+                    readonly property real topCrop: value.cropTop || 0
+                    readonly property real cropW: 1-leftCrop-(value.cropRight || 0)
+                    readonly property real cropH: 1-topCrop-(value.cropBottom || 0)
+                    readonly property real factor: (value.scale || 1)*(value.fill ? Math.max(1/cropW,1/cropH) : 1)
+                    readonly property real ax: (value.anchorX ?? .5)*w
+                    readonly property real ay: (value.anchorY ?? .5)*h
+                    readonly property real pivotX: frame.x+ax+(value.x||0)*w/Math.max(1,size.width)
+                    readonly property real pivotY: frame.y+ay+(value.y||0)*h/Math.max(1,size.height)
+                    readonly property real cropX: pivotX+(value.mirror ? ax-(leftCrop+cropW)*w : leftCrop*w-ax)*factor
+                    readonly property real cropY: pivotY+(value.flip ? ay-(topCrop+cropH)*h : topCrop*h-ay)*factor
+                    LayerImage {
+                        layerName: "subject"
+                        objectName: "movingPicture"
+                        x: box.pivotX-box.ax
+                        y: box.pivotY-box.ay
+                        transform: [
+                            Scale {
+                                origin.x: box.ax; origin.y: box.ay
+                                xScale: box.factor*(box.value.mirror ? -1 : 1)
+                                yScale: box.factor*(box.value.flip ? -1 : 1)
+                            },
+                            Rotation { origin.x: box.ax; origin.y: box.ay; angle: box.value.rotationDeg || 0 }
+                        ]
+                    }
+                    LayerImage { layerName: "above" }
+                    // Dim only the overscan. The thin pale line is the exact export boundary.
+                    Repeater {
+                        model: box.prepared ? 4 : 0
+                        delegate: Rectangle {
+                            required property int index
+                            color: Qt.alpha(backend.displaySkin.bgRaised,.58)
+                            x: index===1 ? frame.x+frame.width : index<2 ? 0 : frame.x
+                            y: index===3 ? frame.y+frame.height : 0
+                            width: Math.max(0,index===0 ? frame.x : index===1 ? box.width-x : frame.width)
+                            height: Math.max(0,index===2 ? frame.y : index===3 ? box.height-y : box.height)
                         }
                     }
                     Rectangle {
                         id: outline
                         objectName: "transformOutline"
-                        readonly property real factor: box.value.scale || 1
-                        width: box.w*factor
-                        height: box.h*factor
-                        x: (box.width-width)/2+(box.value.x||0)*box.w/Math.max(1,box.size.width)
-                        y: (box.height-height)/2+(box.value.y||0)*box.h/Math.max(1,box.size.height)
-                        rotation: box.value.rotationDeg || 0
+                        visible: box.prepared
+                        width: box.w*box.factor*box.cropW
+                        height: box.h*box.factor*box.cropH
+                        x: box.cropX
+                        y: box.cropY
+                        transform: Rotation {
+                            origin.x: box.pivotX-outline.x
+                            origin.y: box.pivotY-outline.y
+                            angle: box.value.rotationDeg || 0
+                        }
                         color: "transparent"
                         border.width: 2
                         border.color: backend.displaySkin.accentFill
+                        Rectangle { anchors.fill: parent; anchors.margins: 2; color: "transparent"; border.color: backend.displaySkin.mediaMatte }
                         Repeater {
                             model: box.visible ? 5 : 0
                             delegate: MouseArea {
@@ -258,12 +384,12 @@ Item {
                                     root.activated()
                                     backend.pauseAgentFollow(true)
                                     const p=mapToItem(box,mouse.x,mouse.y)
-                                    const center=outline.mapToItem(box,outline.width/2,outline.height/2)
+                                    const center=Qt.point(box.pivotX,box.pivotY)
                                     box.gesture={id:backend.selectedClipId,rev:backend.revision,path:backend.projectPath,
-                                        at:root.playhead,frame:backend.visualFrame(),base:box.value,p,center,shown:false}
+                                        at:root.playhead,frame:backend.visualFrame(),base:box.value,p,center}
                                 }
                                 onPositionChanged: mouse => {
-                                    if (!pressed || !box.valid()) return
+                                    if (!pressed || !box.gesture) return
                                     const g=box.gesture, p=mapToItem(box,mouse.x,mouse.y)
                                     const t=Object.assign({},g.base)
                                     if (index) {
@@ -273,20 +399,58 @@ Item {
                                         t.x=g.base.x+(p.x-g.p.x)*box.size.width/box.w
                                         t.y=g.base.y+(p.y-g.p.y)*box.size.height/box.h
                                     }
-                                    if (t.keys?.length) {
-                                        const key=Object.assign({},t.keys.find(k=>k.frame===g.frame)||{},
-                                            {frame:g.frame,x:t.x,y:t.y,scale:t.scale,rotationDeg:t.rotationDeg,
-                                             opacity:t.opacity,gainDb:t.gainDb,easing:t.easing})
-                                        t.keys=t.keys.filter(k=>k.frame!==g.frame).concat([key]).sort((a,b)=>a.frame-b.frame)
-                                    }
                                     box.draft=t
-                                    if (!render.running) render.start()
                                 }
                                 onReleased: box.finish(true)
                                 onCanceled: box.finish(false)
                             }
                         }
                     }
+                }
+                Item {
+                    anchors.fill: parent
+                    clip: true
+                    visible: root.program && frame.visible && (root.transformMode || viewer.zoom!==1)
+                    Rectangle {
+                        objectName: "programCanvasBorder"
+                        x: frame.x-2; y: frame.y-2
+                        width: frame.width+4; height: frame.height+4
+                        color: "transparent"
+                        border.color: backend.displaySkin.mediaText
+                        Rectangle {
+                            anchors.fill: parent; anchors.margins: 1
+                            color: "transparent"; border.color: backend.displaySkin.mediaMatte
+                        }
+                    }
+                }
+                MouseArea {
+                    objectName: "programNavigation"
+                    anchors.fill: parent
+                    visible: root.program && frame.visible
+                    acceptedButtons: Qt.MiddleButton
+                    preventStealing: true
+                    property point from
+                    onPressed: mouse => { from=Qt.point(mouse.x-viewer.panX,mouse.y-viewer.panY) }
+                    onPositionChanged: mouse => {
+                        if (pressed && !box.gesture) viewer.keepInReach(mouse.x-from.x,mouse.y-from.y)
+                    }
+                    onDoubleClicked: viewer.resetView()
+                    onWheel: wheel => {
+                        viewer.zoomAt(wheel.x,wheel.y,wheel.angleDelta.y ? wheel.angleDelta.y/120 : wheel.pixelDelta.y/60)
+                        wheel.accepted=true
+                    }
+                }
+                MdButton {
+                    objectName: "resetProgramView"
+                    visible: root.program && frame.visible && (Math.abs(viewer.zoom-1)>.0001 ||
+                             Math.abs(viewer.panX)>.01 || Math.abs(viewer.panY)>.01)
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: 4
+                    pixelSize: 11
+                    text: Math.round(viewer.zoom*100)+"%"
+                    tooltipText: root.english ? "Fit to viewer" : "适应窗口"
+                    onClicked: viewer.resetView()
                 }
                 MdButton {
                     visible: !root.program && backend.selectedMediaKind==="video" && !(sound.expanded && viewer.height < 220)

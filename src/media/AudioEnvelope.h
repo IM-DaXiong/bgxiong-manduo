@@ -29,6 +29,9 @@ struct Envelope {
     }
 };
 // Local-file decoder. Call on the thumbnail worker, never the playback clock.
+// The editor can request [offset, offset+width) of fullWidth display columns.
+// A zero fullWidth requests the whole envelope, as in source analysis.
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,
-                                    int width,SourceTime start={},SourceTime end={},int requestedStream=-1);
+                                    int width,SourceTime start={},SourceTime end={},int requestedStream=-1,
+                                    int offset=0,int fullWidth=0);
 }

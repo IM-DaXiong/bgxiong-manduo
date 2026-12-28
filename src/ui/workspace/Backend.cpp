@@ -1,6 +1,7 @@
 #include "application/EditRevert.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "application/Multicam.h"
+#include "media/TransformLayers.h"
 #include "application/TimelineExchange.h"
 #endif
 #include "Backend.h"
@@ -509,6 +510,8 @@ void Backend::rebuildEngine(bool deferProgram) {
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
     scrubGraph_.reset();
+    // A proxy can change without an edit, selection or playhead change.
+    if (transformWanted_) emit transformPreviewInvalidated();
     programGainEdits_.clear();
     programGainCurves_.clear();
     marqueeListening_.clear();
@@ -2747,7 +2750,64 @@ QString Backend::visualDraft() const {
     return QString::fromStdString(t.dump());
 }
 
-bool Backend::setVisual(const QString& json,bool preview) {
+QImage Backend::transformLayer(const QString& name) const {
+    if (name=="subject") return transformSubject_;
+    if (name=="below") return transformBelow_;
+    if (name=="above") return transformAbove_;
+    return {};
+}
+
+int Backend::prepareTransformPreview(bool active,int viewportPixels) {
+    transformPixels_=viewportPixels;
+    ++transformToken_;
+    transformWanted_=active;
+    transformSubject_={};
+    transformBelow_={};
+    transformAbove_={};
+    if (active && !transformRunning_) startTransformPreview();
+    return transformToken_;
+}
+
+void Backend::startTransformPreview() {
+#ifdef MANDUO_HAS_MEDIA
+    if (!transformWanted_ || !scrubGraph_ || selectedClipId_.isEmpty() || playing_) return;
+    const auto graph=scrubGraph_;
+    const int frame=playhead_, token=transformToken_, rev=revision();
+    const auto id=selectedClipId_;
+    using Layers=manduo::media::TransformLayers;
+    auto* task=new QFutureWatcher<Layers>(this);
+    transformRunning_=true;
+    connect(task,&QFutureWatcher<Layers>::finished,this,[=,this] {
+        task->deleteLater();
+        transformRunning_=false;
+        if (transformToken_!=token) {
+            startTransformPreview(); // Coalesce scrubbing into the latest paused frame.
+            return;
+        }
+        if (graph!=scrubGraph_ || playing_ || id!=selectedClipId_ || frame!=playhead_ || rev!=revision()) return;
+        auto layers=task->future().takeResult();
+        if (layers.subject.isNull()) {
+            qWarning()<<"[transform] no preview layer at frame"<<frame;
+            return;
+        }
+        transformBelow_=std::move(layers.below);
+        transformSubject_=std::move(layers.subject);
+        transformAbove_=std::move(layers.above);
+        emit transformPreviewReady(token,!transformAbove_.isNull());
+    });
+    task->setFuture(QtConcurrent::run([graph,frame,id,pixels=transformPixels_] {
+        try {
+            Layers layers;
+            if (layers.prepare(graph->sequence,graph->paths,frame,id.toStdString(),pixels)) return layers;
+        } catch (const std::exception& e) {
+            qWarning()<<"[transform] layer preparation failed"<<e.what();
+        }
+        return Layers{};
+    }));
+#endif
+}
+
+bool Backend::setVisual(const QString& json,bool preview,bool monitorGesture) {
     if (!session_) return false;
     try {
         auto& store=session_->store();
@@ -2776,7 +2836,9 @@ bool Backend::setVisual(const QString& json,bool preview) {
             return false;
 #endif
         }
-        return commitOps({manduo::SetTransform{c->clipId,t}},"Visual");
+        if (monitorGesture && (playing_ || c->clipId!=selectedClipId_.toStdString() ||
+            seq.revision!=revision())) return false;
+        return commitOps({manduo::SetTransform{c->clipId,t}},"Visual",monitorGesture ? &seq : nullptr);
     } catch (...) {refresh("请检查画面参数");return false;}
 }
 
@@ -5079,10 +5141,12 @@ static QThreadPool* stripPool() {
 }
 
 static QImage waveform(const QString& path, const QString& hash, QSize size, const QString& accent,
-                       manduo::SourceTime from={},manduo::SourceTime to={},bool timeline=false) {
+                       manduo::SourceTime from={},manduo::SourceTime to={},bool timeline=false,
+                       int offset=0,int fullWidth=0) {
     const auto info=QFileInfo(path);
     const auto identity=path+"|"+hash+"|"+QString::number(info.size())+"|"+QString::number(info.lastModified().toMSecsSinceEpoch());
-    const auto values=manduo::media::audioEnvelope(manduo::pathFromUtf8(path.toStdString()),identity.toStdString(),size.width(),from,to);
+    const auto values=manduo::media::audioEnvelope(manduo::pathFromUtf8(path.toStdString()),identity.toStdString(),
+                                                  size.width(),from,to,-1,offset,fullWidth);
     if (values.empty()) return {};
     QImage image(size,timeline ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32);
     image.fill(timeline ? QColor(Qt::transparent) : QColor("#161c23"));
@@ -7391,7 +7455,9 @@ bool Backend::previewClipGain(double gainDb)
 QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bool defer, int offset, int fullWidth)
 {
     if (!session_ || clipId.isEmpty()) return {};
-    width = std::clamp(width,8,2048);
+    // A zoomed strip can end with a single pixel. Padding its last page
+    // would shift the source interval back into the preceding page.
+    width = std::clamp(width,1,2048);
     height = std::clamp(height,8,768);
     fullWidth=std::max(width,fullWidth);
     offset=std::clamp(offset,0,fullWidth-width);
@@ -7407,7 +7473,8 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     const auto accent=audioClip ? readableColor(QColor(displaySkin_.value("dot").toString()),
                                                  QColor(displaySkin_.value("mediaMatte").toString()), 5.).name()
                                 : skinToken("accent");
-    const auto keySrc = (audioClip ? "wave4|" : "strip4|"+QString::number(offset)+"|"+QString::number(fullWidth)+"|")+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
+    const auto keySrc = (audioClip ? "wave5|" : "strip4|")+QString::number(offset)+"|"+QString::number(fullWidth)+"|"
+        + accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
         + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
         + (clip->speed ? QString::fromStdString(nlohmann::json(*clip->speed).dump()) : QString{}) + "|"
@@ -7429,7 +7496,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                 QSaveFile file(outPath);
                 return !strip.isNull() && file.open(QIODevice::WriteOnly) && strip.save(&file,"PNG") && file.commit();
             };
-            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd,true));
+            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd,true,offset,fullWidth));
             const auto fsPath=manduo::pathFromUtf8(mediaPath.toStdString());
             const auto src0=manduo::ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,rate);
             const auto src1=std::max(src0+1,manduo::ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));

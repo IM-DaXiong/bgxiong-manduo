@@ -92,6 +92,7 @@ Item {
             return
         }
         endPlanning()
+        if (inPool) bin.stopFollowing()
         const muted = registering || phase === "prepare" || phase === "analysis"
         const step = liveStep
         clear()
@@ -116,7 +117,9 @@ Item {
             for (let i = first+1; i < batch.length; ++i) {
                 if (Math.floor(batch[i].binIndex / 60) !== page) { pageEnd=i; break }
             }
-            bin.refreshHits(page)
+            // Keep the previous page visible until the next page's first
+            // item arrives. The streaming importer can also extend a page.
+            if (!first) bin.refreshHits(page)
         }
         effect.play(batch.slice(first,pageEnd),batch.length)
     }
@@ -210,6 +213,7 @@ Item {
     // schedule a flight, including after a manual undo or a project switch.
     property string projectPath: backend.projectPath
     onProjectPathChanged: {
+        if (bin) bin.stopFollowing()
         analysis = ""
         if (phase !== "prepare") clear()
     }
@@ -280,6 +284,9 @@ Item {
         }
         function onAgentAnalysisProgress(message, done, size, byAgent) {
             if (message && ((byAgent && !backend.agentWatching) || root.manualEdit || backend.playing)) return
+            // A skipped import must not mute the next independent analysis.
+            // Keep skip in effect for subsequent updates of the same analysis.
+            if (message && !root.analysis && !root.phase) root.skipped = false
             root.agentAnalysis = byAgent
             root.analysis = message
             if (root.phase && root.phase !== "analysis" && !root.preparingEdit) return
@@ -320,17 +327,20 @@ Item {
             return root.inPool ? root.bin.targetRect(item, effect) : root.timeline.flowRect(item, effect, false)
         }
         onLaunching: index => {
+            if (root.inPool) return
             const item = root.batch[root.pageStart + index]
-            if (root.inPool) root.bin.followImport(item)
-            else {
-                root.stage = "正在放入" + ({video:"视频",audio:"音频",caption:"字幕"})[item.kind]
-                root.timeline.flowRect(item, effect, true)
-            }
+            root.stage = "正在放入" + ({video:"视频",audio:"音频",caption:"字幕"})[item.kind]
+            root.timeline.flowRect(item, effect, true)
+        }
+        onApproaching: index => {
+            if (root.inPool) root.bin.followImport(root.batch[root.pageStart + index], false)
         }
         onLanded: index => {
-            root.pending.delete(root.phase + "/" + root.batch[root.pageStart + index].id)
-            ++root.completed
+            const item = root.batch[root.pageStart + index]
+            root.pending.delete(root.phase + "/" + item.id)
             ++root.revision
+            if (root.inPool) root.bin.followImport(item, true)
+            ++root.completed
             const step = root.liveStep
             if (step && root.phase === "cut")
                 backend.agentSubstep(step.runId, step.eventSeq, root.completed, root.total,

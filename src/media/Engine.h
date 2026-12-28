@@ -154,6 +154,7 @@ public:
     AuditionReport auditionToSpeakers(int64_t startFrame, int milliseconds);
 
 private:
+    friend struct TransformLayers;
     void* listener_{nullptr};
     std::unordered_map<std::string,std::unique_ptr<MonitorGain>> clipGains_;
     void* profile_{nullptr};

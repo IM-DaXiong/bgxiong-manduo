@@ -2,6 +2,7 @@
 #include <QGuiApplication>
 #include <QPainter>
 #include <algorithm>
+#include <cmath>
 #include <QQuickItem>
 #include <QLineF>
 #include <QQmlApplicationEngine>
@@ -23,13 +24,20 @@ static QList<QQuickItem *> namedItems(QQuickItem *parent, const QString &name) {
 static bool renderOrbit(const QString& dir,int count) {
     MotionFlow field;
     field.setFillColor(QColor("#090a0c"));
-    const auto config=field.configure(count,QColor("#ff9858"));
+    const auto config=field.configure(count,QColor("#2563eb"));
     if (config.isEmpty()) return false;
     const auto paint=[&](QImage& frame) {
         QPainter painter(&frame);
         field.paint(&painter);
     };
-    int pinned=0;
+    int pinned=0, faintestCorner=640*360, overlaps=0;
+    qreal minCoreGap=1;
+    field.setSize(QSize(485,256));
+    const auto batchSpan=field.cardSpan();
+    field.setAssetCount(1);
+    if (!qFuzzyCompare(field.cardSpan(),std::min(485*config.value("cardWidthRatio").toDouble(),256*.42))
+        || (count>=5 && batchSpan>=field.cardSpan())) return false;
+    field.setAssetCount(count);
     for (auto size:{QSize(640,360),QSize(176,230),QSize(380,116)}) {
         field.setSize(size);
         QImage frame(size,QImage::Format_RGB32);
@@ -39,22 +47,38 @@ static bool renderOrbit(const QString& dir,int count) {
             const auto file=QString("/orbit-%1-%2-%3.png").arg(count).arg(size.width()).arg(i);
             if (frame==previous || !frame.save(dir+file)) return false;
             previous=frame;
+            // Distant star fields should be visible outside the central spiral.
+            if (size.width()==640) {
+                for (int x0 : {0,512}) for (int y0 : {0,288}) {
+                    int stars=0;
+                    for (int y=y0;y<y0+72;++y)
+                        for (int x=x0;x<x0+128;++x)
+                            stars+=qGray(frame.pixel(x,y))>=64;
+                    faintestCorner=std::min(faintestCorner,stars);
+                }
+            }
             // A clipped luminous head would leave a bright pixel on the edge.
             for (int x=0; x<size.width(); ++x)
                 if (qRed(frame.pixel(x,0))>64 || qRed(frame.pixel(x,size.height()-1))>64) return false;
             for (int y=0; y<size.height(); ++y)
                 if (qRed(frame.pixel(0,y))>64 || qRed(frame.pixel(size.width()-1,y))>64) return false;
-            const auto span=std::min(size.width()*config.value("cardWidthRatio").toDouble(),size.height()*.42)
-                            *(1+config.value("overshoot").toDouble());
+            const auto span=field.cardSpan()*(1+config.value("overshoot").toDouble());
+            QList<QPointF> recent;
             for (int j=0; j<24; ++j) {
                 const auto anchor=field.pickAnchor();
                 const auto x=anchor.x()*size.width(),y=anchor.y()*size.height();
-                if (std::min(x,size.width()-x)<span*.5 || std::min(y,size.height()-y)<span*9/32) return false;
+                if (std::min(x,size.width()-x)<span*.5 || std::min(y,size.height()-y)<span*.5) return false;
+                const auto radial=std::hypot(x-size.width()*.5,y-size.height()*.5);
+                minCoreGap=std::min(minCoreGap,(radial-span*.39)/std::min(size.width(),size.height()));
+                for (const auto &p:recent)
+                    if (QLineF(p,QPointF(x,y)).length()<field.cardSpan()*.78) ++overlaps;
+                recent.prepend(QPointF(x,y));
+                if (recent.size()>4) recent.removeLast();
                 if (size.width()==640) {
                     int peak=0;
                     for (int u=int(x)-1; u<=int(x)+1; ++u)
                         for (int v=int(y)-1; v<=int(y)+1; ++v)
-                            peak=std::max(peak,qRed(frame.pixel(u,v)));
+                            peak=std::max(peak,qGray(frame.pixel(u,v)));
                     if (peak>48) ++pinned;
                 }
             }
@@ -74,9 +98,11 @@ static bool renderOrbit(const QString& dir,int count) {
         samples.append(clock.nsecsElapsed());
     }
     std::sort(samples.begin(),samples.end());
-    qInfo()<<"orbit count"<<count<<"visible anchors"<<pinned<<"/96, 640x360 CPU ms median/p95"
+    qInfo()<<"orbit count"<<count<<"min bright pixels per corner"<<faintestCorner
+           <<"min core gap"<<minCoreGap<<"overlaps in 288 samples"<<overlaps
+           <<"visible anchors"<<pinned<<"/96, 640x360 CPU ms median/p95"
            <<samples[49]/1.e6<<samples[94]/1.e6;
-    return pinned>=80;
+    return pinned>=80 && faintestCorner>=8 && minCoreGap>.11 && (count<5 || overlaps<8);
 }
 
 int main(int argc, char **argv) {
@@ -84,11 +110,17 @@ int main(int argc, char **argv) {
     QQmlApplicationEngine engine;
     const auto dir = QCoreApplication::applicationDirPath();
     engine.rootContext()->setContextProperty("backend", QVariantMap{
-        {"displaySkin", QVariantMap{{"accentFill", "#ff9858"}, {"mediaMatte", "#090a0c"}, {"bgRaised", "#202124"}}}});
+        {"displaySkin", QVariantMap{{"accentFill", "#2563eb"}, {"mediaMatte", "#090a0c"}, {"bgRaised", "#202124"}}}});
     QImage image(240, 135, QImage::Format_RGB32);
     image.fill(QColor("#486699"));
+    QImage logo(dir + "/manduo-96.png");
+    if (logo.isNull()) return 2;
+    {
+        QPainter painter(&image);
+        painter.drawImage(72,19,logo);
+    }
     if (!image.save(dir + "/thumb.png")) return 2;
-    engine.rootContext()->setContextProperty("fixture", QUrl::fromLocalFile(dir + "/thumb.png").toString());
+    engine.rootContext()->setContextProperty("fixture", QUrl::fromLocalFile(dir + "/thumb.png").toString()+"?t=123");
     const int total = argc > 1 ? app.arguments().at(1).toInt() : 12;
     if (!renderOrbit(dir,total)) return 6;
     engine.rootContext()->setContextProperty("batchTotal", total);
@@ -101,12 +133,22 @@ int main(int argc, char **argv) {
             property int shown: 0
             property int ends: 0
             property real sampledRate: 0
-            Rectangle { id: viewer; x: 310; y: 30; width: 540; height: 340; color: "#090a0c" }
+            Rectangle {
+                id: viewer; x: 310; y: 30; color: "#090a0c"
+                width: batchTotal > 20 ? 485 : 540
+                height: batchTotal > 20 ? 256 : 340
+            }
             MdMotionFlow {
                 anchors.fill: parent; id: flow
                 sourceItem: viewer
                 targetFor: i => i === 4 ? Qt.rect(0,0,0,0) : Qt.rect(30 + 130 * (i % 2), 40 + Math.floor(i/2) * 80, 120, 64)
-                onLaunching: i => { if (i === started) ++started }
+                onLaunching: i => {
+                    if (i === started) ++started
+                    if (i === 0) {
+                        flow.updateThumb("asset-0", fixture)
+                        flow.updateThumb("asset-0", fixture)
+                    }
+                }
                 onLanded: i => { if (i === shown) ++shown }
                 onFinished: ++ends
             }
@@ -117,8 +159,6 @@ int main(int argc, char **argv) {
                     rows.push({id:"asset-" + i, kind: ["video","image","audio","caption"][i%4],
                                thumbUrl:i === 0 ? "" : fixture, label: "Scene " + i})
                 flow.play(rows, batchTotal)
-                flow.updateThumb("asset-0", fixture)
-                flow.updateThumb("asset-0", fixture)
                 flow.updateThumb("unknown", fixture)
                 sampledRate = flow.launchRate
             }
@@ -137,7 +177,7 @@ int main(int argc, char **argv) {
     elapsed.start();
     qint64 popStart=-1, lineStart=-1, lineEnd=-1, shrinkEnd=-1;
     QSet<QPoint> starts;
-    bool intact = true, sawPop = false, sawShrink = false;
+    bool intact = true, sawPop = false, sawShrink = false, sawPlaceholder=false, sawDisc=false;
     QTimer observe;
     QObject::connect(&observe, &QTimer::timeout, window, [&] {
         int links = 0;
@@ -160,7 +200,25 @@ int main(int argc, char **argv) {
                 if (burst->property("tail").toReal()>0 && lineEnd<0) lineEnd=elapsed.elapsed();
             }
             if (!burst->isVisible()) continue;
-            const auto scale = namedItems(burst, "motionCard").first()->scale();
+            const auto *card=namedItems(burst,"motionCard").first();
+            intact &= card->width()>0 && qFuzzyCompare(card->width(),card->height());
+            if (burst->property("indexInQueue").toInt()==0) {
+                auto *planet=card->findChild<MotionPlanet *>("motionPlanet");
+                if (!planet) { intact=false; continue; }
+                if (!planet->ready()) sawPlaceholder=true;
+                else if (!sawDisc) {
+                    QImage disc(planet->size().toSize(),QImage::Format_ARGB32_Premultiplied);
+                    disc.fill(Qt::transparent);
+                    QPainter painter(&disc);
+                    planet->paint(&painter);
+                    painter.end();
+                    const int side=disc.width();
+                    sawDisc=disc.save(dir+"/planet.png") && qAlpha(disc.pixel(side/2,side/2))==255;
+                    for (int x : {side/8,side*7/8}) for (int y : {side/8,side*7/8})
+                        intact &= qAlpha(disc.pixel(x,y))==0;
+                }
+            }
+            const auto scale = card->scale();
             sawPop |= scale > 1.04;
             sawShrink |= burst->property("tail").toReal() > 0 && scale < .99;
         }
@@ -177,10 +235,11 @@ int main(int argc, char **argv) {
                         window->property("started").toInt() == 12 && window->property("shown").toInt() == 12 &&
                         window->property("ends").toInt() == 1 && maxBeams >= 3 && maxBeams <= 4 && intact &&
                         lineStart-popStart >= 340 && lineEnd-lineStart >= 730 && shrinkEnd-lineEnd >= 180 &&
-                        starts.size() == 11 && sawPop && sawShrink;
+                        starts.size() == 11 && sawPop && sawShrink && sawPlaceholder && sawDisc;
         qInfo() << "started" << window->property("started") << "landed" << window->property("shown")
                 << "ends" << window->property("ends") << "links" << maxBeams << "origins" << starts.size()
-                << "pinned" << intact << "pop" << sawPop << "shrink" << sawShrink << "rate" << rate
+                << "pinned" << intact << "placeholder" << sawPlaceholder << "disc" << sawDisc
+                << "pop" << sawPop << "shrink" << sawShrink << "rate" << rate
                 << "pop/beam/shrink ms" << lineStart-popStart << lineEnd-lineStart << shrinkEnd-lineEnd;
         QMetaObject::invokeMethod(window, "cancel");
         QTimer::singleShot(600, window, [window,ok] {

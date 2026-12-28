@@ -66,6 +66,7 @@ extern "C" {
 
 #ifdef MANDUO_STILL_IMAGE
 #include <QImageReader>
+#include "TransformLayers.h"
 #include "ProxyFrame.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
@@ -239,18 +240,13 @@ bool attachVisual(mlt_producer producer,const VisualLayer& layer) {
     return result==0;
 }
 
-int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
-    auto* filter=static_cast<mlt_filter>(mlt_frame_pop_service(frame));
-    auto* list=static_cast<const std::vector<Cue>*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"cues",nullptr));
-    const auto pos=mlt_properties_get_int64(MLT_FRAME_PROPERTIES(frame),"md.caption_position");
-    *format=mlt_image_rgba;
-    if (mlt_frame_get_image(frame,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
-    QImage image(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
+static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) {
+    const auto width=image.width(),height=image.height();
     QPainter painter(&image);
     if (!painter.isActive()) return 1;
     painter.setRenderHint(QPainter::TextAntialiasing);
-    const double unit=std::min(*h/1080.,*w/608.);
-    for (const auto& c:*list) {
+    const double unit=std::min(height/1080.,width/608.);
+    for (const auto& c:cues) {
         if (!c.visible || pos<c.begin || pos>=c.end) continue;
         QFont font;
         if (!c.font.empty()) {
@@ -282,13 +278,13 @@ int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w
         painter.setFont(font);
         const auto text=QString::fromStdString(c.text);
         const int flags=Qt::AlignHCenter | Qt::AlignTop | Qt::TextWrapAnywhere;
-        QRectF bounds=painter.boundingRect(QRectF(0,0,*w*.88,*h),flags,text);
-        bounds.moveCenter(QPointF(*w*.5,*h*c.y/100.));
-        if (bounds.bottom()>*h*.96) bounds.moveBottom(*h*.96);
-        if (bounds.top()<*h*.04) bounds.moveTop(*h*.04);
+        QRectF bounds=painter.boundingRect(QRectF(0,0,width*.88,height),flags,text);
+        bounds.moveCenter(QPointF(width*.5,height*c.y/100.));
+        if (bounds.bottom()>height*.96) bounds.moveBottom(height*.96);
+        if (bounds.top()<height*.04) bounds.moveTop(height*.04);
         if (c.background) painter.fillRect(bounds.adjusted(-10*unit,-4*unit,10*unit,4*unit),QColor(0,0,0,162));
-        bounds.setLeft(0.06*(*w));
-        bounds.setRight(0.94*(*w));
+        bounds.setLeft(0.06*width);
+        bounds.setRight(0.94*width);
         painter.setPen(Qt::black);
         if (c.outline>0) {
             double r=std::clamp(c.outline,0,20)*unit;
@@ -299,6 +295,16 @@ int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w
         painter.drawText(bounds,flags,text);
     }
     return 0;
+}
+
+int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
+    auto* filter=static_cast<mlt_filter>(mlt_frame_pop_service(frame));
+    auto* list=static_cast<const std::vector<Cue>*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"cues",nullptr));
+    const auto pos=mlt_properties_get_int64(MLT_FRAME_PROPERTIES(frame),"md.caption_position");
+    *format=mlt_image_rgba;
+    if (mlt_frame_get_image(frame,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
+    QImage image(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
+    return drawCaptions(image,*list,pos);
 }
 
 bool attachCaptions(mlt_producer producer,const std::vector<Cue>& cues) {
@@ -2348,6 +2354,99 @@ static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& heigh
     height=th;
     return true;
 }
+
+#ifdef MANDUO_STILL_IMAGE
+bool TransformLayers::prepare(Sequence picture,const MediaInputs& paths,int frame,const Id& selected,int viewportPixels) {
+    // Use the same per-track producers and filters as the program monitor,
+    // including proxies, speed maps and grading. Only the selected geometry
+    // moves to the scene graph; decode each visible layer just once.
+    picture.audioTracks.clear();
+    const auto captions=std::move(picture.captions);
+    picture.captions.clear();
+    QColor background;
+    int count=0, focus=-1;
+    for (auto& track:picture.videoTracks) {
+        std::erase_if(track.clips,[&](const auto& clip) {
+            return track.hidden || !clip.enabled || frame<clip.timeline.begin || frame>=clip.timeline.end;
+        });
+        if (track.clips.empty()) continue;
+        ++count;
+        auto& clip=track.clips.front();
+        if (clip.clipId!=selected) continue;
+        focus=count;
+        auto& t=clip.transform;
+        if (!t.background.empty()) background=QColor(QString::fromStdString(t.background));
+        t.background.clear();
+        t.scale=1;
+        t.x=t.y=t.rotationDeg=0;
+        t.mirror=t.flip=t.fill=false;
+        for (auto& key:t.keys) {
+            key.scale=1;
+            key.x=key.y=key.rotationDeg=0;
+        }
+    }
+    if (focus<1) return false;
+    Engine decoder;
+    decoder.setMediaInputs(paths);
+    if (!decoder.buildGraph(picture)) return false;
+    const auto profile=static_cast<mlt_profile>(decoder.profile_);
+    // Decode with the original profile and limit the three persistent
+    // textures. Allow 2x headroom for resizing without another decode.
+    const int limit=2*std::clamp(viewportPixels,960,2048);
+    const QSize native(profile->width,profile->height);
+    const auto size=std::max(native.width(),native.height())>limit ?
+        native.scaled(limit,limit,Qt::KeepAspectRatio) : native;
+    below=QImage(size,QImage::Format_ARGB32_Premultiplied);
+    if (below.isNull()) return false;
+    below.fill(Qt::black);
+    auto ensureAbove=[&] {
+        if (above.isNull()) {
+            above=QImage(size,QImage::Format_ARGB32_Premultiplied);
+            above.fill(Qt::transparent);
+        }
+        return !above.isNull();
+    };
+    for (int i=1;i<=count;++i) {
+        auto track=mlt_tractor_get_track(static_cast<mlt_tractor>(decoder.tractor_),i);
+        if (!track) return false;
+        mlt_producer_seek(track,frame);
+        mlt_frame raw=nullptr;
+        mlt_service_get_frame(MLT_PRODUCER_SERVICE(track),&raw,0);
+        if (!raw) return false;
+        std::unique_ptr<std::remove_pointer_t<mlt_frame>,decltype(&mlt_frame_close)> owner(raw,mlt_frame_close);
+        if (!mlt_frame_has_convert_image(raw)) {
+            if (auto filter=mlt_factory_filter(profile,"imageconvert",nullptr)) {
+                mlt_filter_process(filter,raw);
+                mlt_filter_close(filter);
+            }
+        }
+        int w=native.width(),h=native.height();
+        uint8_t* data=nullptr;
+        auto format=mlt_image_rgba;
+        if (mlt_frame_get_image(raw,&data,&format,&w,&h,0) || !data || format!=mlt_image_rgba || w<=0 || h<=0)
+            return false;
+        int bytes=0;
+        const auto stored=mlt_properties_get_data(MLT_FRAME_PROPERTIES(raw),"image",&bytes);
+        if (stored==data && bytes>0 && qint64(w)*h*4>bytes) return false;
+        const QImage layer(data,w,h,w*4,QImage::Format_RGBA8888);
+        if (i==focus) {
+            if (background.isValid()) QPainter(&below).fillRect(below.rect(),background);
+            const auto sampled=std::max(w,h)>limit ?
+                layer.scaled(limit,limit,Qt::KeepAspectRatio,Qt::SmoothTransformation) : layer;
+            subject=sampled.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        } else {
+            if (i>focus && !ensureAbove()) return false;
+            QPainter painter(i<focus?&below:&above);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(below.rect(),layer);
+        }
+    }
+    if (std::any_of(captions.begin(),captions.end(),[frame](const auto& c) {
+            return c.visible && frame>=c.begin && frame<c.end;
+        }) && (!ensureAbove() || drawCaptions(above,captions,frame))) return false;
+    return !subject.isNull();
+}
+#endif
 
 bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                          int maxDimension) {

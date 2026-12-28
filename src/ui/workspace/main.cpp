@@ -2279,7 +2279,8 @@ public:
         : QQuickImageProvider(QQuickImageProvider::Image), backend_(backend) {}
 
     QImage requestImage(const QString& id, QSize* size, const QSize&) override {
-        const auto frame = id.startsWith("cut/") ? backend_.trimImage(id.startsWith("cut/right/")) :
+        const auto frame = id.startsWith("transform/") ? backend_.transformLayer(id.section('/',1,1)) :
+            id.startsWith("cut/") ? backend_.trimImage(id.startsWith("cut/right/")) :
             id.startsWith(QLatin1String("program/")) ? backend_.programFrame() : backend_.sourceFrame();
         if (size) *size = frame.size();
         return frame;
@@ -3475,12 +3476,32 @@ int main(int argc, char* argv[]) {
             QVariantList urls;
             for (const auto& name:dir.entryList(QDir::Files))
                 urls.append(QUrl::fromLocalFile(dir.filePath(name)));
+            auto* bin=win->findChild<QQuickItem*>("mediaBin");
+            if (!bin) return 548;
+            bin->setProperty("viewMode",arguments.contains("--cards")?"card":"list");
+            if (arguments.contains("--follow-to-end")) {
+                win->resize(1280,720);
+                bin->setProperty("scope","history");
+            }
             if (urls.size()<100 || !backend.queueImport(urls) || !flow->property("loading").toBool()) return 505;
             if (!waitUntil(backend,[&]{ return !backend.importing(); },60000) ||
                 flow->property("phase")!="pool" || flow->property("total").toInt()!=urls.size() ||
                 !flow->property("loading").toBool()) return 506;
             if (!waitUntil(backend,[&]{return flow->property("completed").toInt()>0;},10000)) return 507;
-            QMetaObject::invokeMethod(flow,"skip");
+            if (arguments.contains("--follow-to-end")) {
+                for (const int target:{7,59,60,61,74,int(urls.size())}) {
+                    if (!waitUntil(backend,[&]{return flow->property("completed").toInt()>=target &&
+                            bin->property("landedThumbnailReady").toBool();},40000)) return 549;
+                    const auto count=flow->property("completed").toInt();
+                    const auto page=bin->property("page").toInt();
+                    std::cerr<<"[landing] "<<count<<" page="<<page<<std::endl;
+                    if (page!=(count-1)/60 || count!=target) return 550;
+                    if (count==7 || count==61) win->grabWindow().save(QDir(testRoot).filePath(QString("visible-%1.png").arg(count)));
+                }
+                if (!waitUntil(backend,[&]{return !flow->property("loading").toBool();},8000) ||
+                    !bin->property("landedVisible").toBool() ||
+                    !win->grabWindow().save(QDir(testRoot).filePath("last.png"))) return 551;
+            } else QMetaObject::invokeMethod(flow,"skip");
             if (flow->property("loading").toBool() || backend.importSummary()["registered"].toInt()!=urls.size()) return 508;
             return 0;
         }
@@ -4278,19 +4299,52 @@ int main(int argc, char* argv[]) {
                 backend.selectClip(cid);
                 backend.setPlayhead(30);
                 settle();
+                auto* view=lookup(root,"programViewport");
+                auto wheel=[&](int steps) {
+                    const QPointF pos=view->mapToScene({view->width()*.65,view->height()*.4});
+                    QWheelEvent event(pos,win->mapToGlobal(pos),{},QPoint(0,steps*120),
+                        Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+                    QCoreApplication::sendEvent(win,&event);
+                    settle();
+                };
+                if (!view) return 541;
+                const auto beforeView=backend.revision();
+                wheel(3);
+                if (view->property("zoom").toDouble()<1.5 || view->property("panX").toDouble()>=0 ||
+                    !click(lookup(view,"resetProgramView")) || backend.revision()!=beforeView ||
+                    view->property("zoom").toDouble()!=1.) return 542;
                 if (!click(lookup(root,"toggleProgramTransform"))) return 520;
+                wheel(-3);
+                if (view->property("zoom").toDouble()>.67 || !lookup(view,"programCanvasBorder")) return 543;
                 for (int i=0;i<2;++i) {
                     const auto id=clips("videoTracks",i).first().toObject()["clipId"].toString();
                     backend.chooseClip(id,false,false);
                     settle();
+                    if (!waitUntil(backend,[&]{return lookup(root,"transformGrip4")!=nullptr;},4000)) return 521;
                     auto* grip=lookup(root,"transformGrip4");
                     auto* rect=lookup(root,"transformOutline");
                     if (!grip || !rect) return 521;
                     auto from=grip->mapToScene({9,9});
                     auto center=rect->mapToScene(rect->boundingRect().center());
+                    auto* transform=lookup(view,"programTransform");
+                    if (!transform || !waitUntil(backend,[&]{return transform->property("prepared").toBool();},4000) ||
+                        !lookup(view,"movingPicture") || lookup(view,"movingPicture")->property("status").toInt()!=1) return 544;
+                    const int before=backend.revision();
+                    const auto ticket=transform->property("ticket");
                     pointer(QEvent::MouseButtonPress,from);
-                    pointer(QEvent::MouseMove,(from+center)/2);
+                    QVector<double> latency;
+                    for (int k=1;k<=60;++k) {
+                        QElapsedTimer tick;
+                        tick.start();
+                        pointer(QEvent::MouseMove,from+(center-from)*k/120.);
+                        latency.append(tick.nsecsElapsed()/1.e6);
+                    }
+                    std::sort(latency.begin(),latency.end());
+                    std::cerr<<"[gesture] ms p50="<<latency[29]<<" p95="<<latency[56]<<" max="<<latency.last()<<std::endl;
+                    if (backend.revision()!=before || !transform->property("prepared").toBool()) return 545;
                     pointer(QEvent::MouseButtonRelease,(from+center)/2);
+                    if (backend.revision()!=before+1 || transform->property("ticket")!=ticket ||
+                        !transform->property("prepared").toBool()) return 546;
                     settle();
                     auto* bodyGrip=lookup(root,"transformGrip0");
                     if (!bodyGrip) return 522;
@@ -4300,10 +4354,48 @@ int main(int argc, char* argv[]) {
                     std::cerr<<"track "<<i<<" scale "<<tr["scale"].toDouble()<<" x "<<tr["x"].toDouble()<<std::endl;
                     if (std::abs(tr["scale"].toDouble()-.5)>.04 || tr["x"].toDouble()*(i?1:-1)<1) return 523;
                 }
-                if (!capture("split-screen.png") || !backend.undo() || !backend.redo()) return 524;
+                const auto panStart=view->mapToScene(view->boundingRect().center());
+                const auto lastPan=view->property("panX").toDouble();
+                for (auto type:{QEvent::MouseButtonPress,QEvent::MouseMove,QEvent::MouseButtonRelease}) {
+                    const auto p=panStart+(type==QEvent::MouseButtonPress?QPointF{}:QPointF(-18,6));
+                    QMouseEvent e(type,p,p,win->mapToGlobal(p),type==QEvent::MouseMove?Qt::NoButton:Qt::MiddleButton,
+                        type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::MiddleButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(win,&e);
+                }
+                if (std::abs(view->property("panX").toDouble()-lastPan+18)>1 || !capture("split-screen.png")) return 524;
+                const auto saved=backend.revision();
+                auto* body=lookup(view,"transformGrip0");
+                if (!body) return 547;
+                const auto pos=body->mapToScene(body->boundingRect().center());
+                const auto over=pos+QPointF(body->width()*.45,0);
+                pointer(QEvent::MouseButtonPress,pos);
+                pointer(QEvent::MouseMove,over);
+                if (!capture("overscan.png")) return 547;
+                key(Qt::Key_Escape);
+                pointer(QEvent::MouseButtonRelease,over);
+                if (backend.revision()!=saved || !click(lookup(view,"resetProgramView")) ||
+                    backend.revision()!=saved || !backend.undo() || !backend.redo()) return 524;
                 if (!click(lookup(root,"toggleProgramTransform"))) return 525;
                 const auto url=backend.clipPreviewUrl(cid,1536,128,false,1536,4096);
                 if (QImage(QUrl(url).toLocalFile()).size()!=QSize(1536,128)) return 526;
+                auto* timeline=lookup(root,"timeline");
+                if (!timeline) return 552;
+                timeline->setProperty("pixelsPerFrame",8.);
+                settle();
+                const auto audioId=clips("audioTracks").first().toObject()["clipId"].toString();
+                auto* sound=lookup(root,"timelineClip."+audioId);
+                if (!sound || !waitUntil(backend,[&]{
+                    QVector<QQuickItem*> pages;
+                    collectNamed(sound,"clipPreview",pages);
+                    int width=0;
+                    for (auto* item:pages) {
+                        const auto size=item->property("sourceSize").toSize();
+                        if (item->property("status").toInt()!=1 || size.width()!=item->property("pixels").toInt() ||
+                            size.height()<item->height()*win->devicePixelRatio() || item->property("smooth").toBool()) return false;
+                        width+=size.width();
+                    }
+                    return pages.size()>=2 && width==qRound((8.*end-2)*win->devicePixelRatio());
+                },10000) || !capture("wave.png")) return 553;
                 return 0;
             }
             if (arguments.contains("--self-test-review-exchange")) {

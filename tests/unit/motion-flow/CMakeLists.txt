@@ -14,3 +14,4 @@ qt_add_qml_module(motion-flow-test URI Manduo
 target_include_directories(motion-flow-test PRIVATE "${repo}/src/ui/workspace")
 target_link_libraries(motion-flow-test PRIVATE Qt6::Quick)
 configure_file("${repo}/assets/motion-flow.json" motion-flow.json COPYONLY)
+configure_file("${repo}/assets/brand/manduo-96.png" manduo-96.png COPYONLY)

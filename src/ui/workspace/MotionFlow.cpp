@@ -2,6 +2,11 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFutureWatcher>
+#include <QImageReader>
+#include <QPainterPath>
+#include <QPromise>
+#include <QThreadPool>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
@@ -67,51 +72,102 @@ void glow(QPainter &p, QPointF center, qreal radius, const QColor &color) {
     p.drawEllipse(center, radius, radius);
 }
 
-// Blend both dim halos before quantising. A stable sub-level threshold breaks
-// up contours without changing the grain from frame to frame.
-QImage makeBackdrop(QSize size, QColor matte, QColor warm, QColor cool) {
-    QImage image(size, QImage::Format_RGB32);
-    const float radius = std::min(size.width() * .38f, size.height() * .59f);
-    const auto halo = [](float x, float y, float radius) {
-        const float t = std::max(0.f, 1.f - std::sqrt(x*x + y*y) / radius);
-        return .13f * t*t * (3.f - 2.f*t);
+// Stable, continuous noise for a distant dust lane. It is sampled only
+// when the monitor changes size, never inside the star animation loop.
+float clouds(float x, float y) {
+    const auto lattice = [](int a, int b) {
+        quint32 n = quint32(a)*0x9e3779b1u + quint32(b)*0x85ebca77u;
+        n = (n ^ (n >> 16))*0x7feb352du;
+        n = (n ^ (n >> 15))*0x846ca68bu;
+        return float(n >> 8)/16777216.f;
     };
-    for (int y=0; y<size.height(); ++y) {
-        auto *row = reinterpret_cast<QRgb*>(image.scanLine(y));
-        const float dy = (y + .5f - size.height() * .5f) / radius;
-        for (int x=0; x<size.width(); ++x) {
-            const float dx = (x + .5f - size.width() * .5f) / radius;
-            const float a = halo(dx,dy,1.48f);
-            const float b = halo(dx+.5f,dy+.16f,.73f);
-            const float seed = x*.06711056f + y*.00583715f;
-            const float noise = 52.982f * (seed-std::floor(seed));
-            const float threshold = noise-std::floor(noise);
-            const auto blend = [=](int base, int first, int second) {
-                const float mixed = base + a*(first-base);
-                return std::clamp(int(mixed + b*(second-mixed) + threshold),0,255);
+    const int i=int(std::floor(x)), j=int(std::floor(y));
+    const auto smooth=[](float t){return t*t*(3.f-2.f*t);};
+    const auto u=smooth(x-i), v=smooth(y-j);
+    return std::lerp(std::lerp(lattice(i,j),lattice(i+1,j),u),
+                     std::lerp(lattice(i,j+1),lattice(i+1,j+1),u),v);
+}
+
+QImage makeBackdrop(QSize size, QColor matte, QColor warm, QColor cool) {
+    // Diffuse light can be sampled on a smaller grid. Keep stars and the
+    // final dithering at device resolution, including on a high-DPI monitor.
+    const int w=std::clamp((size.width()+2)/3,1,480);
+    const int h=std::clamp((size.height()+2)/3,1,320);
+    QImage haze(w,h,QImage::Format_RGB32);
+    for (int y=0;y<h;++y) {
+        auto *row=reinterpret_cast<QRgb*>(haze.scanLine(y));
+        for (int x=0;x<w;++x) {
+            const float u=(x+.5f)/w, v=(y+.5f)/h;
+            const float warp=clouds(4*u,3*v);
+            const float dust=clouds(11*u+warp,8*v-warp);
+            const float knots=clouds(29*u+3*dust,23*v+2*warp);
+            const float gas=.46f*warp+.34f*dust+.20f*knots;
+            const float lane=v-.84f+.72f*u+.21f*(dust-.5f)+.09f*(knots-.5f);
+            const float band=std::exp(-11.f*lane*lane);
+            const float split=std::exp(-350.f*lane*lane);
+            const float light=std::max(.0f,gas-.21f)*(.23f+.77f*band)*(1.f-.67f*split);
+            const float violet=clouds(3*u+1,4*v);
+            const auto channel=[=](int base,int a,int b,float extra) {
+                return std::clamp(qRound(base+light*(.22f*(a-base)+.19f*(b-base)+extra)),0,255);
             };
-            row[x] = qRgb(blend(matte.red(),warm.red(),cool.red()),
-                          blend(matte.green(),warm.green(),cool.green()),
-                          blend(matte.blue(),warm.blue(),cool.blue()));
+            row[x]=qRgb(channel(matte.red(),warm.red(),cool.red(),27*violet),
+                        channel(matte.green(),warm.green(),cool.green(),-17*violet),
+                        channel(matte.blue(),warm.blue(),cool.blue(),17+11*violet));
         }
     }
-    QRandomGenerator sky(727);
-    for (int i=0;i<size.width()*size.height()/560;++i) {
-        const int x=sky.bounded(size.width()), y=sky.bounded(size.height());
-        const int light=sky.bounded(15,52);
-        image.setPixel(x,y,qRgb(light,light+6,light+18));
+    auto image=haze.scaled(size,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+    for (int y=0;y<size.height();++y) {
+        auto *row=reinterpret_cast<QRgb*>(image.scanLine(y));
+        for (int x=0;x<size.width();++x) {
+            const float seed=x*.06711056f+y*.00583715f;
+            const float noise=52.982f*(seed-std::floor(seed));
+            const int grain=qRound(3.f*(noise-std::floor(noise)-.5f));
+            row[x]=qRgb(qBound(0,qRed(row[x])+grain,255),qBound(0,qGreen(row[x])+grain,255),
+                        qBound(0,qBlue(row[x])+grain,255));
+        }
     }
+    if (size.width()<10 || size.height()<10) return image;
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setCompositionMode(QPainter::CompositionMode_Plus);
+    p.setPen(Qt::NoPen);
+    QRandomGenerator sky(727);
+    auto random=[&]{return sky.generateDouble();};
+    const auto unit=std::clamp(std::sqrt(double(size.width())*size.height()/360000.),.8,1.65);
+    const int count=std::clamp(int(size.width()*size.height()/(132*unit)),420,16000);
+    const QColor colors[]{QColor("#c8dcff"),QColor("#ffe6bc"),QColor("#b2c5ff"),QColor("#f6f8ff")};
+    for (int i=0;i<count;++i) {
+        const double u=random();
+        // Scatter a second population into knots beside the dark central lane.
+        const double v=i%3 ? random() : .84-.72*u+.33*(random()+random()+random()-1.5);
+        if (v<0 || v>1) continue;
+        const QPointF pos(4+u*(size.width()-8),4+v*(size.height()-8));
+        const auto brightness=std::pow(random(),5.);
+        const auto radius=(.38+.59*brightness)*unit;
+        const QColor color=colors[sky.bounded(4)];
+        if (brightness>.92) glow(p,pos,4.6*radius,withAlpha(color,.17));
+        p.setBrush(withAlpha(color,.24+.58*brightness));
+        p.drawEllipse(pos,radius,radius);
+    }
+    p.end();
     return image;
 }
 } // namespace
 
 MotionFlow::MotionFlow(QQuickItem *parent) : QQuickPaintedItem(parent) {
     setOpaquePainting(true);
+    connect(this,&QQuickItem::widthChanged,this,&MotionFlow::cardSpanChanged);
+    connect(this,&QQuickItem::heightChanged,this,&MotionFlow::cardSpanChanged);
+    QRandomGenerator sky(1031);
+    for (int i=0;i<125;++i)
+        foreground_.push_back({sky.generateDouble(),sky.generateDouble(),sky.generateDouble(),
+                               sky.generateDouble()*tau});
 }
 
 QVariantMap MotionFlow::configure(int count, const QColor &accent) {
+    const auto previousColor=settings_.value("videoColor");
     settings_ = loadSettings();
-    backdrop_ = {};
+    if (accent != accent_ || settings_.value("videoColor") != previousColor) backdrop_ = {};
     particles_.clear();
     anchors_.clear();
     accent_ = accent;
@@ -123,6 +179,10 @@ QVariantMap MotionFlow::configure(int count, const QColor &accent) {
 
 void MotionFlow::setAssetCount(int count) {
     if (settings_.isEmpty()) return;
+    // Hold the same diameter from birth to landing. At most six other
+    // bursts can overlap in the eight-slot pool, even on long imports.
+    batchScale_ = 1. - .055 * std::clamp(count - 1, 0, 4);
+    emit cardSpanChanged();
     const auto amount = std::clamp(count * settings_.value("particlesPerAsset").toDouble(),
                                   settings_.value("minParticles").toDouble(),
                                   settings_.value("maxParticles").toDouble());
@@ -175,28 +235,44 @@ MotionFlow::Projection MotionFlow::project(const Particle &particle) const {
     return {QPointF(xyz.x(),xyz.y())*(radius*scale),xyz.z(),scale};
 }
 
+qreal MotionFlow::cardSpan() const {
+    return batchScale_ * std::min(width() * settings_.value("cardWidthRatio").toDouble(), height() * .42);
+}
+
 QPointF MotionFlow::pickAnchor() {
     const qreal w = width(), h = height();
     if (particles_.empty() || w<=0 || h<=0) return {};
     // Positions stay pinned throughout a burst, even as the field rotates.
-    // Maximise clearance from the most recent cards, without quantised slots.
-    const qreal span = std::min(w * settings_.value("cardWidthRatio").toDouble(), h * .42);
-    const qreal padding = span * (1 + settings_.value("overshoot").toDouble()) * .54;
+    // Leave room for the sunlit centre and the full overshoot of the disc.
+    const qreal span = cardSpan();
+    const qreal padding = span * (1 + settings_.value("overshoot").toDouble()) * .52;
+    const qreal exclusion = std::min(w,h) * .12 + padding * .78;
     QPointF best;
     qreal score = -1;
-    for (int i = 0; i < 64; ++i) {
-        const auto index = QRandomGenerator::global()->bounded(static_cast<int>(particles_.size()));
-        const auto sample=project(particles_[index]);
-        if (i<40 && sample.depth<-.1) continue;
+    const int n=static_cast<int>(particles_.size());
+    const int start=QRandomGenerator::global()->bounded(n);
+    for (int i = 0; i < n; ++i) {
+        // Prefer bright, visible stars. Search farther only in crowded frames.
+        if (i >= 240 && score >= span * .92) break;
+        const auto &star=particles_[(start+i)%n];
+        if (i<120 && star.radius<.83) continue;
+        const auto sample=project(star);
+        if (i<120 && sample.depth<-.1) continue;
         const QPointF p = QPointF(w / 2, h / 2) + sample.point;
-        if (p.x() < padding || p.x() > w - padding || p.y() < padding * .58 || p.y() > h - padding * .58)
+        if (p.x() < padding || p.x() > w - padding || p.y() < padding || p.y() > h - padding)
             continue;
         const QPointF normalized(p.x() / w, p.y() / h);
+        const qreal radial=std::hypot(sample.point.x(),sample.point.y());
         qreal distance = 2 * span;
-        for (const auto &recent : anchors_) {
-            const auto gap = normalized - recent;
-            distance = std::min(distance, std::hypot(gap.x() * w, gap.y() * h * 1.56));
+        for (int j=0;j<anchors_.size();++j) {
+            const auto gap = normalized - anchors_[j];
+            // The last two are already shrinking when the new disc opens.
+            const auto credit = j<4 ? 0. : (j==4 ? .09 : .32)*span;
+            distance = std::min(distance, std::hypot(gap.x() * w, gap.y() * h)+credit);
         }
+        // Keep a fallback for unusually sparse custom particle settings.
+        if (radial<exclusion) distance=radial/exclusion*.1*span;
+        else distance+=.035*span*star.radius;
         if (distance > score) {
             score = distance;
             best = normalized;
@@ -205,7 +281,7 @@ QPointF MotionFlow::pickAnchor() {
     }
     if (score < 0) return {};
     anchors_.prepend(best);
-    if (anchors_.size() > 5) anchors_.removeLast();
+    if (anchors_.size() > 6) anchors_.removeLast();
     return best;
 }
 
@@ -231,6 +307,31 @@ void MotionFlow::paint(QPainter *p) {
     const QColor palette[]{QColor(255,183,103),QColor(245,246,255),
                            QColor(settings_.value("videoColor").toString()),
                            QColor(settings_.value("captionColor").toString())};
+    // The farther points drift less and remain faint. The closer stars
+    // cross the distant sky with a longer parallax arc and a sharper flare.
+    const auto starUnit=std::max(.72,unit);
+    for (const auto& star:foreground_) {
+        const double d=star.depth*star.depth;
+        const auto drift=(1.+9.*d)*starUnit;
+        const auto orbit=angle_*(.038+.12*d)+star.phase;
+        const QPointF pos((star.x-.5)*width()+drift*std::sin(orbit),
+                          (star.y-.5)*height()+drift*std::cos(orbit));
+        const auto clearance=std::min(width()*.5-std::abs(pos.x()),height()*.5-std::abs(pos.y()));
+        const auto radius=(.52+.70*d)*starUnit;
+        const auto fade=std::clamp((clearance-3.*radius)/10.,0.,1.);
+        if (!fade) continue;
+        const auto alpha=fade*(.43+.34*d+.14*std::sin(star.phase+angle_*(.6+d)));
+        const auto& tint=palette[star.phase<1 ? 0 : star.phase<4 ? 2 : 3];
+        if (d>.42) glow(*p,pos,6.5*radius,withAlpha(tint,alpha*.38));
+        if (d>.92) {
+            p->setPen(QPen(withAlpha(tint,alpha*.61),.65*starUnit));
+            p->drawLine(pos-QPointF(radius*3,0),pos+QPointF(radius*3,0));
+            p->drawLine(pos-QPointF(0,radius*3),pos+QPointF(0,radius*3));
+            p->setPen(Qt::NoPen);
+        }
+        p->setBrush(withAlpha(palette[1],alpha));
+        p->drawEllipse(pos,radius,radius);
+    }
     glow(*p,{},unit*96,withAlpha(accent_,.22));
     glow(*p,{},unit*42,withAlpha(palette[0],.42));
     glow(*p,{},unit*18,withAlpha(palette[1],.64));
@@ -253,4 +354,92 @@ void MotionFlow::paint(QPainter *p) {
         p->setBrush(withAlpha(star.radius>1.28 ? palette[1] : tint,alpha));
         p->drawEllipse(v.point,radius,radius);
     }
+}
+
+
+void MotionPlanet::setSource(const QUrl &source) {
+    if (source_ == source) return;
+    const auto generation=++generation_;
+    source_=source;
+    if (ready()) {
+        thumbnail_={};
+        emit readyChanged();
+    }
+    emit sourceChanged();
+    update();
+    if (!source.isLocalFile()) return;
+
+    // A recycled slot can change files or be hidden before decoding finishes.
+    // Keep the worker independent of the item's lifetime and drop stale images.
+    QPromise<QImage> promise;
+    auto* watcher=new QFutureWatcher<QImage>(this);
+    connect(watcher,&QFutureWatcher<QImage>::finished,this,[this,watcher,generation] {
+        watcher->deleteLater();
+        if (generation!=generation_ || watcher->isCanceled()) return;
+        thumbnail_=watcher->result();
+        if (ready()) {
+            emit readyChanged();
+            update();
+        }
+    });
+    watcher->setFuture(promise.future());
+    QThreadPool::globalInstance()->start([path=source.toLocalFile(),promise=std::move(promise)]() mutable {
+        promise.start();
+        QImageReader reader(path);
+        const auto size=reader.size();
+        if (size.width()>512 || size.height()>512)
+            reader.setScaledSize(size.scaled(512,512,Qt::KeepAspectRatio));
+        promise.addResult(reader.read());
+        promise.finish();
+    });
+}
+
+void MotionPlanet::setTint(const QColor &tint) {
+    if (tint_==tint) return;
+    tint_=tint;
+    emit tintChanged();
+    update();
+}
+
+void MotionPlanet::paint(QPainter *p) {
+    const auto center=boundingRect().center();
+    const auto r=std::min(width(),height())*.39;
+    if (r<1) return;
+    p->setRenderHint(QPainter::Antialiasing);
+    p->setRenderHint(QPainter::SmoothPixmapTransform);
+    p->setPen(Qt::NoPen);
+
+    // The disc occupies the central 78% of this item; the rest is transparent
+    // space for the atmospheric bloom. Nothing is baked into the source file.
+    QRadialGradient halo(center,r*1.28);
+    halo.setColorAt(.76,withAlpha(tint_,.60));
+    halo.setColorAt(.84,withAlpha(tint_,.22));
+    halo.setColorAt(1,withAlpha(tint_,0));
+    p->setBrush(halo);
+    p->drawEllipse(center,r*1.28,r*1.28);
+
+    QPainterPath disc;
+    disc.addEllipse(center,r,r);
+    p->save();
+    p->setClipPath(disc);
+    p->fillPath(disc,QColor("#121b35"));
+    if (ready()) {
+        const auto side=std::min(thumbnail_.width(),thumbnail_.height());
+        const QRectF crop((thumbnail_.width()-side)*.5,(thumbnail_.height()-side)*.5,side,side);
+        p->drawImage(disc.boundingRect(),thumbnail_,crop);
+    }
+    QRadialGradient light(center,r,center-QPointF(.43*r,.50*r));
+    light.setColorAt(0,withAlpha(Qt::white,ready() ? .12 : .16));
+    light.setColorAt(.59,withAlpha(tint_,ready() ? .015 : .25));
+    light.setColorAt(.94,QColor(4,9,26,126));
+    light.setColorAt(1,withAlpha(tint_,.49));
+    p->fillPath(disc,light);
+    p->restore();
+    QLinearGradient rim(center-QPointF(0,r),center+QPointF(.6*r,r));
+    rim.setColorAt(0,withAlpha(Qt::white,.98));
+    rim.setColorAt(.4,withAlpha(tint_,.84));
+    rim.setColorAt(1,withAlpha(tint_,.24));
+    p->setPen(QPen(rim,std::clamp(r*.035,1.,2.)));
+    p->setBrush(Qt::NoBrush);
+    p->drawPath(disc);
 }

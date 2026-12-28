@@ -322,11 +322,15 @@ std::vector<float> alignmentEnvelope(const std::filesystem::path& path, int wind
 }
 
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,
-                                    int width,SourceTime start,SourceTime end,int requestedStream) try {
+                                    int width,SourceTime start,SourceTime end,int requestedStream,
+                                    int offset,int fullWidth) try {
     if (width<=0 || width>16384) return {};
+    if (!fullWidth) fullWidth=width;
+    if (fullWidth<width || offset<0 || offset>fullWidth-width) return {};
     // A source analysis selects one physical stream and a finite video interval.
     // Keep the editor's full-waveform cache separate and avoid decoding the rest of the file.
     if (requestedStream >= 0 && end.pts > 0) {
+        if (fullWidth!=width) return {};
         if (start.pts < 0 || end.timeBase.den <= 0 || start.timeBase.den <= 0 ||
             end.timeBase.num <= 0 || start.timeBase.num <= 0) return {};
         std::vector<Envelope> bins(width);
@@ -368,7 +372,13 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
     const int64_t a=sampleAt(start),b=end.pts>0?sampleAt(end):data.frames;
     if (a>=b) return {};
     std::vector<Envelope> result(width);
-    auto boundary=[&](int x){return a+(b-a)*x/width;};
+    // Compute the original full-strip boundaries without rounding a page's
+    // start/end separately. Only allocate this page, even at maximum zoom.
+    const auto whole=(b-a)/fullWidth, rest=(b-a)%fullWidth;
+    auto boundary=[&](int x){
+        const int64_t column=offset+x;
+        return a+whole*column+rest*column/fullWidth;
+    };
     if (!data.streaming) {
         for(int x=0;x<width;++x) {
             if (!data.range(result[x],boundary(x),std::max(boundary(x)+1,boundary(x+1)))) {
@@ -381,11 +391,12 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
     }
     // Disk full or scratch limit reached. Keep editing available with an
     // exact, constant-memory pass, including repeated pixels at high zoom.
+    const auto first=boundary(0), last=std::max(boundary(width-1)+1,boundary(width));
     int64_t pos=0;
     int x=0;
     if (!decode(path,[&](float v,int rate,int n,int channel){
         if(rate!=data.rate || n!=data.channels) return false;
-        if(pos>=a && pos<b) {
+        if(pos>=first && pos<last) {
             while(x+1<width && boundary(x+1)<=pos) ++x;
             result[x].add(v);
         }

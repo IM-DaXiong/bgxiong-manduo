@@ -339,7 +339,9 @@ public:
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool previewClipGain(double gainDb);
     Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height, bool defer=false, int offset=0, int fullWidth=0);
-    Q_INVOKABLE bool setVisual(const QString& json,bool preview=false);
+    Q_INVOKABLE bool setVisual(const QString& json,bool preview=false,bool monitorGesture=false);
+    Q_INVOKABLE int prepareTransformPreview(bool active,int viewportPixels=0);
+    QImage transformLayer(const QString& name) const;
     Q_INVOKABLE QString visualDraft() const;
     Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }
     Q_INVOKABLE int visualFrame() const;
@@ -425,6 +427,8 @@ signals:
     void stripReady(const QString& id);
     void binInfoReady(const QString& id, const QString& info);
     void thumbReady(const QString& id,const QString& url);
+    void transformPreviewInvalidated();
+    void transformPreviewReady(int token,bool hasAbove);
     void projectChanged();
     void playingChanged();
     void recoveryChanged();
@@ -668,6 +672,10 @@ private:
     QImage trimImages_[2];
     QString trimStatus_;
     int trimRequest_=0;
+    int transformToken_{}, transformPixels_{};
+    bool transformWanted_{}, transformRunning_{};
+    void startTransformPreview();
+    QImage transformBelow_, transformSubject_, transformAbove_;
     QImage programFrame_;
     QImage sourceFrame_;
     QString programUrl_;

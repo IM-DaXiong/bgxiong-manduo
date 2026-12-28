@@ -2061,10 +2061,6 @@ Rectangle {
                                     color: selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
                                     border.color: backend.displaySkin.clipBorder
                                     border.width: selected ? 1 : 0
-                                    readonly property int previewWidth: {
-                                        const width = duration * root.stripScale
-                                        return width <= 96 ? 96 : width <= 192 ? 192 : width <= 384 ? 384 : 768
-                                    }
                                     Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: 1
@@ -2077,39 +2073,40 @@ Rectangle {
                                         clip: clipRect.audioClip
                                         // Image height follows the square-root display scale of the cached envelope.
                                         readonly property real amplitude: gainOverlay.item ? Math.pow(10, gainOverlay.item.db / 40) : 1
-                                        // Keep the waveform on its envelope cache. Video uses pixel-sized
-                                        // pages so zooming a long clip never stretches one small bitmap.
+                                        // Page both previews at display density. A waveform column maps to
+                                        // one physical pixel inside the two one-pixel clip margins.
                                         readonly property real density: Math.max(1, Screen.devicePixelRatio)
-                                        readonly property int fullPixels: Math.max(8, Math.round(clipRect.duration * root.stripScale * density))
+                                        readonly property int fullPixels: Math.max(8, Math.round(
+                                            (clipRect.duration * root.stripScale - (clipRect.audioClip ? 2 : 0)) * density))
                                         readonly property int pagePixels: 1536
-                                        readonly property int firstPage: clipRect.audioClip ? 0 : Math.max(0,
+                                        readonly property int firstPage: Math.max(0,
                                             Math.floor((root.viewportPage * root.pageSize - clipRect.x) * density / pagePixels)-1)
                                         readonly property int endPage: Math.min(Math.ceil(fullPixels/pagePixels),
                                             Math.ceil(((root.viewportPage+1)*root.pageSize + body.width - clipRect.x)*density/pagePixels)+1)
                                         Repeater {
-                                            model: parent ? (clipRect.audioClip ? 1 : Math.max(0,parent.endPage-parent.firstPage)) : 0
+                                            model: parent ? Math.max(0,parent.endPage-parent.firstPage) : 0
                                             delegate: Image {
                                                 id: clipPreview
                                                 required property int index
                                                 objectName: "clipPreview"
                                                 readonly property int offset: (parent.firstPage+index)*parent.pagePixels
-                                                readonly property int pixels: clipRect.audioClip ? clipRect.previewWidth :
-                                                    Math.max(1,Math.min(parent.pagePixels,parent.fullPixels-offset))
+                                                readonly property int pixels: Math.min(parent.pagePixels,parent.fullPixels-offset)
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 x: offset * parent.width / parent.fullPixels
-                                                width: clipRect.audioClip ? parent.width : pixels * parent.width / parent.fullPixels
+                                                width: Math.max(0,pixels) * parent.width / parent.fullPixels
                                                 height: parent.height * parent.amplitude
                                                 opacity: clipRect.audioClip && clipRect.clipData.audio.muted ? 0.4 : 1
                                                 fillMode: Image.Stretch
+                                                smooth: !clipRect.audioClip
                                                 asynchronous: true
                                                 cache: true
                                                 property int refreshStrip: 0
                                                 source: {
                                                     void refreshStrip
                                                     void clipRect.clipData.sourceStart
-                                                    const h=clipRect.audioClip ? 42 : Math.max(16,Math.ceil(parent.height*parent.density/16)*16)
-                                                    return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,h,true,offset,
-                                                        clipRect.audioClip ? pixels : parent.fullPixels)
+                                                    if (pixels<=0) return ""
+                                                    const h=Math.max(16,Math.ceil(parent.height*parent.density/16)*16)
+                                                    return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,h,true,offset,parent.fullPixels)
                                                 }
                                                 Connections {
                                                     target: backend

@@ -9,6 +9,7 @@ Item {
     required property var targetFor
     readonly property bool running: visible
     signal launching(int index)
+    signal approaching(int index)
     signal landed(int index)
     signal finished()
 
@@ -91,17 +92,25 @@ Item {
             const index = card.indexInQueue
             const wasPopping = card.beamTime < 0
             const wasLanded = card.atTarget
+            // Pan just before a landing, not when a burst starts. Other
+            // beams can already be in flight for still-hidden rows.
+            const lead = Math.max(0, card.travel - Math.min(125 / settings.beamMs, .22))
+            const wasDistant = card.beamTime < lead
             card.age += dt
             if (wasPopping && card.beamTime >= 0) {
                 launching(index)
                 if (runId !== token) return
             }
-            if (card.age >= settings.popMs && card.age < settings.popMs + settings.beamMs)
-                card.target = targetFor(index)
+            if (wasDistant && card.beamTime >= lead) {
+                approaching(index)
+                if (runId !== token) return
+            }
             if (!wasLanded && card.atTarget) {
                 landed(index)
                 if (runId !== token) return
             }
+            if (card.age >= settings.popMs && card.age < settings.popMs + settings.beamMs)
+                card.target = targetFor(index)
             if (card.age >= cycleMs) {
                 card.reset()
                 if (index + cards.count < queue.length) card.load(index + cards.count)
@@ -176,38 +185,33 @@ Item {
                 return x * x * (3 - 2 * x)
             }
 
-            Rectangle {
+            Item {
                 id: card
                 objectName: "motionCard"
                 x: burst.originX - width / 2
                 y: burst.originY - height / 2
-                width: burst.record ? Math.min(field.width * flow.settings.cardWidthRatio, field.height * .42) : 0
-                height: width * .5625
-                color: backend.displaySkin.bgRaised
-                radius: 4
+                width: burst.record ? field.cardSpan : 0
+                height: width
                 scale: {
                     if (!burst.visible) return 0
                     if (burst.birth < .66) return (1 + flow.settings.overshoot) * burst.ease(burst.birth / .66)
                     if (burst.birth < 1) return 1 + flow.settings.overshoot * (1 - burst.ease((burst.birth - .66) / .34))
                     return 1 - burst.ease(Math.min(1, burst.tail))
                 }
-                Image {
+                MotionPlanet {
                     id: thumb
+                    objectName: "motionPlanet"
                     anchors.fill: parent
-                    anchors.margins: 2
                     source: burst.record && burst.kind !== "caption" ? burst.record.thumbUrl || "" : ""
-                    visible: status === Image.Ready
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    sourceSize.width: 240
-                    clip: true
+                    tint: burst.ink
                 }
                 Text {
-                    anchors.fill: parent
-                    anchors.margins: 4
-                    visible: !thumb.visible
+                    width: parent.width * .63
+                    height: parent.height * .42
+                    anchors.centerIn: parent
+                    visible: !thumb.ready
                     color: burst.ink
-                    font.pixelSize: Math.min(14, Math.max(10, card.height / 4))
+                    font.pixelSize: Math.min(14, Math.max(9, card.height / 7))
                     font.weight: Font.DemiBold
                     text: burst.record ? burst.record.label || "" : ""
                     textFormat: Text.PlainText
@@ -216,14 +220,15 @@ Item {
                     wrapMode: Text.WrapAnywhere
                     maximumLineCount: 2
                     elide: Text.ElideRight
+                    clip: true
                 }
-                Rectangle {
-                    anchors.fill: parent
-                    color: "transparent"
-                    radius: 4
-                    border.width: 1.5
-                    border.color: burst.ink
-                }
+            }
+            Spark {
+                x: burst.originX
+                y: burst.originY
+                ink: burst.ink
+                opacity: 1 - burst.ease(Math.max(0, Math.min(1, burst.birth / .42)))
+                visible: opacity > 0
             }
 
             // Draw only the prefix of the curve reached by the light. The card

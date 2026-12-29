@@ -17,6 +17,7 @@ struct InsertClip {
     std::optional<Id> linkGroupId;
     bool pictureOnly{};
     bool linkSourceAudio{}; // Resolved by the caller from probed media, never inferred by the domain.
+    std::optional<SpeedCurve> speed;
     // CollisionPolicy: default reject (ordinary drag must not silently overwrite).
 };
 
@@ -28,6 +29,7 @@ struct OverwriteClip {
     SourceTime sourceStart;
     SourceTime sourceEnd;
     std::optional<Id> linkGroupId;
+    bool pictureOnly{}, linkSourceAudio{};
 };
 
 struct ReplaceClip {
@@ -116,7 +118,7 @@ struct SpliceRange {
     bool gapsOnly{};
 };
 
-struct SetMarker { int64_t frame; std::string name; };
+struct SetMarker { int64_t frame; std::string name; Id id; std::string binding{"timeline"}; Id clipId; };
 struct SetCaptions { std::vector<Cue> cues; };
 
 struct SetClipMembership {

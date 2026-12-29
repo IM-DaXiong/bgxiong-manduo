@@ -4,8 +4,8 @@
 #include <stdexcept>
 
 namespace manduo {
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Marker,frame,name)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Marker,frame,name,id,binding,clipId)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline,id,binding,clipId)
 
 
 inline nlohmann::json toJson(const Rational& r) { return {{"num", r.num}, {"den", r.den}}; }

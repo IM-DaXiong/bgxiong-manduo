@@ -184,6 +184,15 @@ MdDialog {
                     }
                 }
                 RowLayout {
+                    MdButton {
+                        text: dlg.cue?.binding==="fixed" ? "固定" : dlg.cue?.binding==="clip" ? "随片段" : "随时间线"
+                        onClicked: {
+                            const mode=dlg.cue.binding==="fixed" ? "timeline" :
+                                (dlg.cue.binding==="clip" || !backend.selectedClipId) ? "fixed" : "clip"
+                            dlg.update("binding",mode)
+                            dlg.update("clipId",mode==="clip" ? backend.selectedClipId : "")
+                        }
+                    }
                     LabelText { text:"字体" }
                     Field { Layout.fillWidth:true; text: dlg.cue?.font ?? ""; onTextEdited: dlg.update("font",text) }
                     LabelText { text:"字号" }

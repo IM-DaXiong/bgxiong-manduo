@@ -194,7 +194,12 @@ Rectangle {
         anchors.centerIn: parent
         heading: "时间线标记"
         property int frame: 0
+        property string mode: "timeline"
+        property string ownerId: ""
         function showAt(pos) {
+            const m=(root.seq.markers||[]).find(m=>m.frame===pos)
+            mode=m?.binding || "timeline"
+            ownerId=m?.clipId || ""
             backend.pause()
             frame=pos
             markerName.text=(root.seq.markers||[]).find(m=>m.frame===pos)?.name || ("标记 "+pos)
@@ -209,10 +214,18 @@ Rectangle {
                 color:backend.displaySkin.text
                 maximumLength:120
                 background:Rectangle { color:backend.displaySkin.bgSunken;radius:3 }
-                onAccepted: if (markerName.text.trim() && backend.setMarker(marker.frame,markerName.text)) marker.close()
+                onAccepted: if (markerName.text.trim() && backend.setMarker(marker.frame,markerName.text,marker.mode,marker.ownerId)) marker.close()
+            }
+            MdButton {
+                text: marker.mode==="fixed" ? "固定" : marker.mode==="clip" ? "随片段" : "随时间线"
+                onClicked: {
+                    marker.mode=marker.mode==="timeline" ? (backend.selectedClipId ? "clip" : "fixed") :
+                                marker.mode==="clip" ? "fixed" : "timeline"
+                    marker.ownerId=marker.mode==="clip" ? backend.selectedClipId : ""
+                }
             }
             MdButton { text:"移除";onClicked:if (backend.setMarker(marker.frame,"")) marker.close() }
-            MdButton { text:"确定";enabled:!!markerName.text.trim();onClicked:if (backend.setMarker(marker.frame,markerName.text)) marker.close() }
+            MdButton { text:"确定";enabled:!!markerName.text.trim();onClicked:if (backend.setMarker(marker.frame,markerName.text,marker.mode,marker.ownerId)) marker.close() }
         }
     }
     MdDialog {

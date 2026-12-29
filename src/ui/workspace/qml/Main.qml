@@ -419,7 +419,7 @@ ApplicationWindow {
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }
-                        Action { text: "重连离线素材"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.relinkPrompt() }
+                        Action { text: backend.relinking ? "取消重连" : "重连丢失或变更的素材"; enabled: backend.relinking || (!backend.canvasBusy && backend.projectPath.length > 0); onTriggered: backend.relinking ? backend.cancelRelink() : backend.relinkPrompt() }
                         Action { text: "创建恢复点"; enabled: backend.projectPath.length>0; onTriggered: backend.saveRecoveryPoint() }
                         MdMenu {
                             title: "从恢复点另存"

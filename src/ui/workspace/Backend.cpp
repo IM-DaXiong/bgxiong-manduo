@@ -1,3 +1,4 @@
+#include "domain/Placement.h"
 #include "application/EditRevert.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "application/Multicam.h"
@@ -1273,8 +1274,8 @@ void Backend::step(int frames) {
     pullFrames();
 }
 
-bool Backend::setMarker(int frame,const QString& name) {
-    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString()}},"Marker");
+bool Backend::setMarker(int frame,const QString& name,const QString& binding,const QString& clipId) {
+    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString(),{},binding.toStdString(),clipId.toStdString()}},"Marker");
 }
 
 void Backend::setPlayhead(int frame) {
@@ -1484,30 +1485,12 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     std::vector<manduo::Command> ops;
     QStringList next;
     if (action=="rippleDelete") {
-        // Process cuts from the end. Ripple the shared markers/captions
-        // once per span, and close the same gap on each companion track.
+        // Keep the original coordinates of every cut. The domain folds coincident
+        // A/V spans and overlaps before mapping annotations.
         std::sort(clips.begin(),clips.end(),[](const auto& a,const auto& b) {
             return a.timeline.begin>b.timeline.begin;
         });
-        std::unordered_map<manduo::Id,int64_t> shifts;
-        for (size_t i=0;i<clips.size();++i) {
-            const auto& cut=clips[i];
-            const auto span=cut.timeline;
-            if (i && clips[i-1].timeline.begin<span.end && clips[i-1].timeline!=span) {
-                refresh(tr("请分别波纹删除范围不同的重叠片段"));
-                return false;
-            }
-            const bool primary=!i || clips[i-1].timeline!=span;
-            if (primary) ops.emplace_back(manduo::RippleDeleteClip{cut.clipId});
-            else ops.emplace_back(manduo::DeleteClip{cut.clipId});
-            const auto* lane=manduo::findTrack(seq,cut.trackId);
-            for (const auto& after:lane->clips) {
-                if (after.timeline.begin<span.end || chosen.contains(after.clipId)) continue;
-                auto& shift=shifts[after.clipId];
-                shift+=span.duration();
-                if (!primary) ops.emplace_back(manduo::MoveClip{after.clipId,cut.trackId,after.timeline.begin-shift});
-            }
-        }
+        for (const auto& cut:clips) ops.emplace_back(manduo::RippleDeleteClip{cut.clipId});
     }
     if (action=="cut" || action=="delete" || move)
         for (const auto& c:clips) ops.emplace_back(manduo::DeleteClip{c.clipId});
@@ -1550,7 +1533,7 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
             }
             c.timeline.begin+=shift;
             c.timeline.end+=shift;
-            ops.emplace_back(manduo::InsertClip{c.trackId,c.clipId,c.assetVersionId,c.timeline,c.sourceStart,c.sourceEnd,c.linkGroupId});
+            ops.emplace_back(manduo::InsertClip{c.trackId,c.clipId,c.assetVersionId,c.timeline,c.sourceStart,c.sourceEnd,c.linkGroupId,c.pictureOnly,false,c.speed});
             if (c.transform!=manduo::Transform{}) ops.emplace_back(manduo::SetTransform{c.clipId,c.transform});
             if (c.audio!=manduo::AudioParams{}) ops.emplace_back(manduo::SetAudioParams{c.clipId,c.audio});
             ops.emplace_back(manduo::SetClipMembership{c.clipId,c.groupId,c.linkGroupId,c.pictureOnly,c.enabled});
@@ -2338,57 +2321,6 @@ bool Backend::precisionEdit(const QString& mode,int delta,bool preview) {
     return commitOps(std::move(shrink),mode,&seq);
 }
 
-// Clip intervals are sorted and disjoint. Dragging near the end of a long
-// cut must not scan its entire history on each pointer move.
-static auto firstDropClip(const manduo::Track& track, manduo::HalfOpenRange range) {
-    return std::upper_bound(track.clips.begin(),track.clips.end(),range.begin,
-        [](auto frame,const auto& clip){ return frame<clip.timeline.end; });
-}
-
-// Only pointer placement can clear space. Split at the far edge first so
-// both tracks keep matching right-hand links, speed curves and source clocks.
-static void clearDropRange(std::vector<manduo::Command>& ops, const manduo::Track& track,
-                           manduo::HalfOpenRange range, const manduo::Clip* moving=nullptr) {
-    for (auto it=firstDropClip(track,range);it!=track.clips.end() && it->timeline.begin<range.end;++it) {
-        const auto& old=*it;
-        if (moving && (old.clipId==moving->clipId ||
-            (moving->linkGroupId && old.linkGroupId==moving->linkGroupId))) continue;
-        auto freshId=[] { return "cut-"+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(); };
-        if (old.timeline.end > range.end)
-            ops.emplace_back(manduo::SplitClip{old.clipId,range.end,freshId()});
-        auto removed=old.clipId;
-        if (old.timeline.begin < range.begin) {
-            removed=freshId();
-            ops.emplace_back(manduo::SplitClip{old.clipId,range.begin,removed});
-        }
-        ops.emplace_back(manduo::DeleteClip{removed});
-    }
-}
-
-// On an implicit audio destination, protect unrelated dialogue and music.
-// Match the old picture's sound before considering an empty track.
-static const manduo::Track* dropPartner(const manduo::Sequence& seq, const manduo::Track& video,
-                                       manduo::HalfOpenRange range) {
-    std::set<manduo::Id> links;
-    for (auto it=firstDropClip(video,range);it!=video.clips.end() && it->timeline.begin<range.end;++it)
-        if (it->linkGroupId) links.insert(*it->linkGroupId);
-    const bool targeted=std::any_of(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& a){return a.target;});
-    const manduo::Track *free=nullptr, *paired=nullptr;
-    for (const auto& a:seq.audioTracks) {
-        bool matching=false, other=false;
-        for (auto it=firstDropClip(a,range);it!=a.clips.end() && it->timeline.begin<range.end;++it) {
-            if (it->linkGroupId && links.contains(*it->linkGroupId)) matching=true;
-            else other=true;
-        }
-        const bool usable=!a.locked && !a.muted && !a.hidden && (!targeted || a.target);
-        if (matching) {
-            if (paired || !usable || (other && !a.target)) return nullptr;
-            paired=&a;
-        } else if (!free && usable && (!other || a.target)) free=&a;
-    }
-    return paired ? paired : free;
-}
-
 QString Backend::pairedDropTrack(const QString& videoTrack,int begin,int length) const {
     // sequenceJson populated this snapshot. No database or decoder in pointer moves.
     if (!session_ || begin<0 || length<=0 || begin>INT_MAX-length) return {};
@@ -2417,7 +2349,7 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
         if (gestureCheck_) {
             const auto* dest=manduo::findTrack(seq,destTrack);
             if (!dest || dest->locked || destBegin>INT_MAX-c.timeline.duration()) return false;
-            clearDropRange(ops,*dest,{destBegin,destBegin+c.timeline.duration()},&c);
+            clearDropRange(ops,*dest,{destBegin,destBegin+c.timeline.duration()},newClipId("move"),&c);
         }
         ops.emplace_back(manduo::MoveClip{c.clipId, destTrack, destBegin});
     }
@@ -2595,15 +2527,9 @@ bool Backend::placeDrop(const manduo::Sequence& seq,const QString& track,const Q
         refresh(tr("原声音轨不可用，请检查音轨锁定和目标轨道"));
         return false;
     }
-    const auto link=linked ? std::optional<std::string>(newClipId("link")) : std::nullopt;
     std::vector<manduo::Command> ops;
-    auto place=[&](const manduo::Track& lane) {
-        clearDropRange(ops,lane,range);
-        const auto id=newClipId(lane.kind==manduo::TrackKind::Audio ? "drop-a" : "drop-v");
-        ops.emplace_back(manduo::InsertClip{lane.trackId,id,asset,range,start,end,link});
-    };
-    place(*dest);
-    if (partner) place(*partner);
+    ops.emplace_back(manduo::OverwriteClip{dest->trackId,newClipId(audio?"drop-a":"drop-v"),
+        asset,range,start,end,std::nullopt,false,linked});
     const bool preview=gestureCheck_ && gestureCheck_->preview;
     if (!preview) pause();
     if (!commitOps(std::move(ops),tr("拖入素材"),&seq)) return false;
@@ -2678,8 +2604,9 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
         return false;
     }
     if (overwrite) {
-        return commitOps({manduo::OverwriteClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt}},
-                         "Overwrite");
+        return commitOps({manduo::OverwriteClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt,
+                          false,asset && asset->kind==manduo::project::MediaKind::Video && asset->hasAudio}},
+                         "Overwrite",&seq);
     }
     return commitOps({manduo::InsertClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt}},
                      "Insert");
@@ -6611,9 +6538,10 @@ void Backend::recoverCopy(const QString& id, QString destination) {
 
 void Backend::relinkPrompt() {
     if (!session_ || canvasBusy()) return;
-    const auto root=nativePickFolder(L"查找与离线素材内容一致的文件");
+    const auto root=nativePickFolder(L"查找与丢失或变更的素材内容一致的文件");
     if (root.isEmpty()) return;
     auto target=session_;
+    auto token=relinkCancel_=std::make_shared<std::atomic_bool>(false);
     canvasJob_=true;
     emit canvasWorkflowChanged();
     refresh(QStringLiteral("正在校验候选文件"));
@@ -6621,21 +6549,26 @@ void Backend::relinkPrompt() {
     connect(job,&QFutureWatcher<QPair<int,QString>>::finished,this,[this,job,target] {
         const auto result=job->result();
         job->deleteLater();
+        const bool cancelled=relinkCancel_->load();
+        relinkCancel_.reset();
         canvasJob_=false;
         emit canvasWorkflowChanged();
         if (session_!=target) return;
         if (!result.second.isEmpty()) { refresh(mapProjectError(result.second)); return; }
+        if (!result.first && cancelled) {refresh(tr("已取消重连"));return;}
         if (result.first) {
+            clearProxySelection();
+            sourceFpsCache_.clear();
             ++canvasMediaEdits_;
             indexedSource_.clear();
             rebuildEngine();
             pullFrames();
         }
-        refresh(result.first ? QStringLiteral("已重连 %1 项离线素材").arg(result.first)
-                             : QStringLiteral("未找到匹配的离线素材，请选择包含原文件的目录"));
+        refresh(result.first ? QStringLiteral("已重连 %1 项丢失或变更的素材").arg(result.first)
+                             : QStringLiteral("未找到匹配的丢失或变更的素材，请选择包含原文件的目录"));
     });
-    job->setFuture(QtConcurrent::run([target,root]() -> QPair<int,QString> {
-        try { return {target->store().relinkByHash(manduo::pathFromUtf8(root.toStdString())),{}}; }
+    job->setFuture(QtConcurrent::run([target,root,token]() -> QPair<int,QString> {
+        try { return {target->store().relinkByHash(manduo::pathFromUtf8(root.toStdString()),[token]{return token->load();}),{}}; }
         catch(const std::exception& e) { return {0,QString::fromUtf8(e.what())}; }
     }));
 }

@@ -1,6 +1,9 @@
 #include "domain/CommandApply.h"
+#include "domain/RateMap.h"
 #include "domain/SpeedMap.h"
 #include <cmath>
+#include <fstream>
+#include "common/PathUtf8.h"
 #include "domain/PlayheadRipple.h"
 #include "project/ProjectStore.h"
 #include "application/RoughCutPlanner.h"
@@ -47,6 +50,58 @@ int main() {
         CHECK(ticksToProjectFrame(2500, {1, 24000}, {24, 1}) == 3);
         CHECK(ticksToProjectFrame(3750, {1, 90000}, {24, 1}) == 1);
         auto seq = demoSequence();
+        {
+            auto pair=insert("pic","V1",0,100);
+            pair.linkSourceAudio=true;
+            auto base=applyBatch(seq,{pair}).sequence;
+            OverwriteClip silent{"V1","still","image",{20,50},{0,{1,24}},{30,{1,24}}};
+            auto replaced=applyBatch(base,{silent});
+            CHECK(replaced.ok && replaced.sequence.audioTracks[0].clips==base.audioTracks[0].clips);
+            auto mix=insert("music","A1",0,100);
+            auto occupied=applyBatch(seq,{mix}).sequence;
+            silent.assetVersionId="video";
+            silent.linkSourceAudio=true;
+            CHECK(!applyBatch(occupied,{silent}).ok);
+            occupied.audioTracks.push_back({"A2",TrackKind::Audio,1});
+            replaced=applyBatch(occupied,{silent});
+            CHECK(replaced.ok && replaced.sequence.audioTracks[0].clips==occupied.audioTracks[0].clips);
+            CHECK(replaced.sequence.audioTracks[1].clips.size()==1);
+        }
+        {
+            auto base=applyBatch(seq,{insert("v","V1",10,20),insert("a","A1",10,20),
+                insert("v2","V1",30,40),insert("late","V1",50,80)}).sequence;
+            base.captions={{0,15,"left"},{15,25,"right"},{9,42,"span"},{10,20,"gone"},{50,55,"follow"}};
+            base.captions.back().binding="clip";
+            base.captions.back().clipId="late";
+            base.markers={{10,"gone"},{20,"edge"},{19,"stay","fixed-id","fixed"},{50,"tail"}};
+            auto result=applyBatch(base,{RippleDeleteClip{"v2"},RippleDeleteClip{"a"},RippleDeleteClip{"v"}});
+            CHECK(result.ok);
+            auto& out=result.sequence;
+            CHECK(out.markers.size()==3 && out.markers[0].frame==10 && out.markers[1].frame==19 && out.markers[2].frame==30);
+            CHECK(out.captions.size()==4 && out.captions[0].end==10 && out.captions[1].begin==10 &&
+                  out.captions[1].end==15 && out.captions[2].end==22 && out.captions[3].begin==30);
+            base.markers[2].frame=10;
+            CHECK(!applyBatch(base,{RippleDeleteClip{"v"}}).ok);
+            CHECK(applyBatch(seq,{SetMarker{10,"fixed","a","clip","missing"}}).ok==false);
+        }
+        {
+            auto source=applyBatch(seq,{insert("a","V1",0,96)}).sequence;
+            auto& clip=source.videoTracks[0].clips[0];
+            auto& k=clip.transform.keys.emplace_back();
+            k.frame=12;
+            k.inHandle.du=-2;
+            auto& gain=k.propCurves["volume"];
+            gain.gainRangeBegin=1; gain.gainRangeEnd=24; gain.outHandle.du=3;
+            clip.speed=SpeedCurve{{SpeedKey{0,1},SpeedKey{24,0,"hold","hold",{},{},12}},"keep",true,96};
+            convertRate(source,{48,1});
+            CHECK(k.frame==24 && k.inHandle.du==-4 && gain.gainRangeBegin==2 && gain.gainRangeEnd==48 && gain.outHandle.du==6);
+            CHECK(clip.speed->fixedDuration==192 && clip.speed->keys[1].source==48 && clip.speed->keys[1].holdFrames==24);
+            CHECK(clip.sourceEnd.pts==96*1001);
+            clip.transform.keys.push_back(MotionKey{25});
+            bool rejected=false;
+            try {convertRate(source,{12,1});} catch (const RateError& e) {rejected=std::string(e.code)=="short_keys";}
+            CHECK(rejected);
+        }
         {
             auto v=insert("v","V1",0,96), a=insert("a","A1",0,96);
             v.linkGroupId=a.linkGroupId="sync";
@@ -234,6 +289,24 @@ int main() {
             asset.sha256 = std::string(64, 'a');
             asset.byteSize = 1;
             store.upsertAsset(asset);
+            {
+                auto file=dir/"take.mov", folder=dir/"candidates", backup=folder/"original.mov";
+                std::filesystem::create_directory(folder);
+                std::ofstream(file)<<"original";
+                auto test=asset;
+                test.assetVersionId="take";
+                test.mediaObjectId="take-media";
+                test.sha256.reset();
+                test.originalPath=pathToUtf8(file);
+                test.byteSize=8;
+                store.upsertAsset(test);
+                std::filesystem::copy_file(file,backup);
+                std::ofstream(file)<<"replaced";
+                CHECK(store.relinkByHash(folder,[]{return true;})==0);
+                CHECK(store.getAsset("take")->originalPath==test.originalPath);
+                CHECK(store.relinkByHash(folder)==1);
+                CHECK(store.getAsset("take")->originalPath==pathToUtf8(backup));
+            }
             EditBatch eb;
             eb.projectId = "demo";
             eb.sequenceId = "seq-1";
@@ -750,7 +823,9 @@ int main() {
                 CHECK(rRipDel.ok);
                 auto sAfterDel = st.loadSequence(seqId);
                 CHECK(sAfterDel.markers[0].frame == 20);
-                CHECK(sAfterDel.captions[1].begin == 10 && sAfterDel.captions[1].end == 50);
+                CHECK(sAfterDel.captions.size()==1 && sAfterDel.captions.front().text=="late" &&
+                      sAfterDel.captions.front().begin==10 && sAfterDel.captions.front().end==50 &&
+                      sAfterDel.captions.front().id==sRedone.captions[1].id);
 
                 // Undo RippleDeleteClip restores markers & captions
                 auto rUndoDel = st.undo(rRipDel.undoToken, "d4-undo-del");

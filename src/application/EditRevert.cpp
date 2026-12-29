@@ -28,7 +28,7 @@ J flatten(const Sequence& seq) {
         out["track/"+id]=std::move(track);
     }
     out["captions"]=doc.at("captions");
-    for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m.name;
+    for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m;
     return out;
 }
 
@@ -73,15 +73,15 @@ Sequence unflatten(const Sequence& original,const J& flat) {
     doc["captions"]=flat.at("captions");
     doc["markers"]=J::array();
     std::map<std::string,J> tracks;
-    std::map<int64_t,std::string> markers;
+    std::map<int64_t,J> markers;
     for(const auto& [key,v]:flat.items()) {
         if(key.starts_with("track/")) {
             tracks[key.substr(6)]=v;
             tracks[key.substr(6)]["clips"]=J::array();
         }
-        if(key.starts_with("marker/")) markers.emplace(std::stoll(key.substr(7)),v.get<std::string>());
+        if(key.starts_with("marker/")) markers.emplace(std::stoll(key.substr(7)),v);
     }
-    for(auto& [frame,name]:markers) doc["markers"].push_back(Marker{frame,name});
+    for(auto& [frame,name]:markers) doc["markers"].push_back(name.is_string()?J(Marker{frame,name.get<std::string>()}):name);
     for(const auto& [key,v]:flat.items()) if(key.starts_with("clip/")) {
         auto it=tracks.find(v.at("trackId").get<Id>());
         if(it==tracks.end()) throw std::runtime_error("track_missing");
@@ -236,20 +236,9 @@ ApplyOutcome compensate(sqlite3* db,const Sequence& current,const EditBatch& bat
 ApplyOutcome applyForStore(sqlite3* db,const Sequence& seq,const EditBatch& batch,J* detail) {
     if(batch.revertTarget) return compensate(db,seq,batch,detail);
     if(!detail) return applyBatch(seq,batch.operations);
-    ApplyOutcome all;
-    all.sequence=seq;
-    for(int i=0;i<int(batch.operations.size());++i) {
-        const auto& command=batch.operations[i];
-        auto step=applyCommand(all.sequence,command,i);
-        if(!step.ok) return step;
-        J delta=operationDelta(all.sequence,step.sequence);
-        detail->push_back({{"op",commandToJson(command).at("op")},{"delta",std::move(delta)}});
-        all.sequence=std::move(step.sequence);
-        all.changes.insert(all.changes.end(),step.changes.begin(),step.changes.end());
-        all.newClipIds.insert(all.newClipIds.end(),step.newClipIds.begin(),step.newClipIds.end());
-    }
-    all.ok=true;
-    return all;
+    return applyBatch(seq,batch.operations,[&](const Command& command,const Sequence& before,const Sequence& after) {
+        detail->push_back({{"op",commandToJson(command).at("op")},{"delta",operationDelta(before,after)}});
+    });
 }
 
 void recordEditDetail(sqlite3* db,const EditBatch& batch,int64_t rev,const J& detail) {

@@ -1,3 +1,4 @@
+#include "domain/RateMap.h"
 #include "application/RoughCutPlanner.h"
 #include "application/EditRevert.h"
 #include "application/ToolCatalog.h"
@@ -304,38 +305,39 @@ Json withNext(Json error) {
     return error;
 }
 
-// Only agent inserts request automatic source audio. UI gestures, explicit pairs
+// Agent inserts and overwrites request automatic source audio. UI gestures, explicit pairs
 // and internal compositing commands retain their own track routing.
 manduo::EditBatch agentEditBatch(manduo::project::ProjectStore& store, const Json& input) {
     using namespace manduo;
     auto batch = batchFromJson(input);
     if (std::none_of(batch.operations.begin(), batch.operations.end(),
-            [](const Command& op){ return std::holds_alternative<InsertClip>(op); })) return batch;
+            [](const Command& op){ return std::holds_alternative<InsertClip>(op) || std::holds_alternative<OverwriteClip>(op); })) return batch;
     const auto seq = store.loadSequence(batch.sequenceId);
     std::unordered_set<Id> audioTracks;
     for (const auto& track : seq.audioTracks) audioTracks.insert(track.trackId);
-    std::unordered_multimap<Id, const InsertClip*> explicitAudio;
+    std::unordered_multimap<Id, HalfOpenRange> explicitAudio;
     std::unordered_set<Id> manual;
     for (const auto& op : batch.operations) {
         if (const auto* add = std::get_if<AddTrack>(&op); add && add->kind == TrackKind::Audio)
             audioTracks.insert(add->trackId);
         if (const auto* insert = std::get_if<InsertClip>(&op); insert && audioTracks.contains(insert->trackId))
-            explicitAudio.emplace(insert->assetVersionId, insert);
+            explicitAudio.emplace(insert->assetVersionId, insert->timeline);
+        if (const auto* over=std::get_if<OverwriteClip>(&op); over && audioTracks.contains(over->trackId))
+            explicitAudio.emplace(over->assetVersionId,over->timeline);
         if (const auto* membership = std::get_if<SetClipMembership>(&op);
             membership && (membership->pictureOnly || membership->linkGroupId || !membership->enabled))
             manual.insert(membership->clipId);
     }
     std::unordered_map<Id, bool> hasAudio;
-    for (auto& op : batch.operations) {
-        auto* cmd = std::get_if<InsertClip>(&op);
+    auto resolve=[&](auto* cmd) {
         if (!cmd || cmd->pictureOnly || cmd->linkGroupId || manual.contains(cmd->clipId)
-                 || audioTracks.contains(cmd->trackId)) continue;
+                 || audioTracks.contains(cmd->trackId)) return;
         // Explicit source audio, including an independent J/L cut, owns the
         // mix. Suppress embedded audio as well, otherwise it would play twice.
         const auto [first, last] = explicitAudio.equal_range(cmd->assetVersionId);
-        if (std::any_of(first, last, [&](const auto& item){ return item.second->timeline.overlaps(cmd->timeline); })) {
+        if (std::any_of(first, last, [&](const auto& item){ return item.second.overlaps(cmd->timeline); })) {
             cmd->pictureOnly = true;
-            continue;
+            return;
         }
         auto [it, fresh] = hasAudio.try_emplace(cmd->assetVersionId, false);
         if (fresh) {
@@ -343,6 +345,10 @@ manduo::EditBatch agentEditBatch(manduo::project::ProjectStore& store, const Jso
             it->second = asset && asset->kind == project::MediaKind::Video && asset->hasAudio;
         }
         cmd->linkSourceAudio = it->second;
+    };
+    for (auto& op:batch.operations) {
+        resolve(std::get_if<InsertClip>(&op));
+        resolve(std::get_if<OverwriteClip>(&op));
     }
     return batch;
 }
@@ -683,34 +689,19 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
     const auto fps=options.value("fps",0);
     if (width<16 || width>8192 || height<16 || height>8192 || width%2 || height%2 || (fps && (fps<1 || fps>120)))
         return fail("output_format","Use even frame sizes and valid output rate");
-    const auto old=sequence.frameRate;
-    const auto mapFrame=[&](int64_t n)->int64_t{return fps?manduo::mulDivRound(n,int64_t(fps)*old.den,old.num):n;};
-    if (width!=sequence.width || height!=sequence.height || fps) {
-        for (auto* tracks:{&sequence.videoTracks,&sequence.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
-            if (!c.enabled) continue;
-            c.timeline={mapFrame(c.timeline.begin),mapFrame(c.timeline.end)};
-            if (c.timeline.empty()) return fail("short_clip","A clip is shorter than one output frame");
-            c.audio.fadeInFrames=mapFrame(c.audio.fadeInFrames);
-            c.audio.fadeOutFrames=mapFrame(c.audio.fadeOutFrames);
-            auto& image=c.transform;
-            image.fadeIn=int(mapFrame(image.fadeIn));
-            image.fadeOut=int(mapFrame(image.fadeOut));
-            auto convert=[&](auto& p){p.x*=double(width)/sequence.width;p.y*=double(height)/sequence.height;};
-            convert(image);
-            int64_t previous=-1;
-            for (auto& k:image.keys) {
-                k.frame=mapFrame(k.frame);
-                if (k.frame<=previous) return fail("short_keys","Keyframes collide at the selected output rate");
-                previous=k.frame;convert(k);
+    if (fps) {
+        try { convertRate(sequence,{fps,1},&begin,&end); }
+        catch (const manduo::RateError& e) { return fail(e.code,e.what()); }
+    }
+    if (width!=sequence.width || height!=sequence.height) {
+        auto scale=[&](auto& p){p.x*=double(width)/sequence.width;p.y*=double(height)/sequence.height;};
+        for (auto* tracks:{&sequence.videoTracks,&sequence.audioTracks})
+            for (auto& t:*tracks) for (auto& c:t.clips) {
+                scale(c.transform);
+                for (auto& k:c.transform.keys) scale(k);
             }
-        }
-        for (auto& c:sequence.captions) {
-            c.begin=mapFrame(c.begin);c.end=mapFrame(c.end);
-            if (c.end<=c.begin) return fail("short_caption","Caption is shorter than one output frame");
-        }
-        begin=mapFrame(begin);end=mapFrame(end);
-        sequence.width=width;sequence.height=height;
-        if (fps) sequence.frameRate={fps,1};
+        sequence.width=width;
+        sequence.height=height;
     }
     manduo::media::EncodeSettings settings;
     settings.rate=options.value("rate",48000);
@@ -1497,7 +1488,7 @@ Json handle(const Json& request, ServerState& state) {
         add("manduo_revert_edit","Preview or commit compensation for a request, step or whole run without rolling back later edits.",manduo::application::revertEditSchema(),false);
         add("manduo_package","Package the project with verified original media into a new directory.",pathSchema,false);
         add("manduo_collect","Collect originals into this project.",emptyObjectSchema(),false);
-        add("manduo_relink","Relink offline original media by content hash under path.",pathSchema,false);
+        add("manduo_relink","Relink missing or changed original media by content hash under path.",pathSchema,false);
 #ifdef MANDUO_HAS_MEDIA
         add("manduo_timeline_exchange","Check or write an original-media timeline package.",manduo::application::timelineExchangeSchema(),false);
         add("manduo_multicam","Align sources, inspect, preview, commit, suggest or switch a camera.",manduo::application::multicamSchema(),false);

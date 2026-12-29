@@ -1,0 +1,83 @@
+#pragma once
+#include "Model.h"
+#include <stdexcept>
+#include <unordered_set>
+
+namespace manduo {
+struct RateError : std::runtime_error {
+    const char* code;
+    RateError(const char* reason,const char* message):std::runtime_error(message),code(reason) {}
+};
+
+// Operates on a snapshot. Source PTS, speeds and normalized handle heights are invariant.
+inline void convertRate(Sequence& seq,Rational rate,int64_t* begin=nullptr,int64_t* end=nullptr) {
+    if (rate==seq.frameRate) return;
+    const auto old=seq.frameRate;
+    seq.frameRate=rate.reduced();
+    const auto num=mulDivChecked(rate.num,old.den,1,false);
+    const auto den=mulDivChecked(rate.den,old.num,1,false);
+    auto convert=[&](int64_t f) {
+        auto result=mulDivRound(f,num,den);
+        if (result<0 || result>INT32_MAX) throw RateError("invalid_range","换算后超过工程帧数限制");
+        return result;
+    };
+    for (auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
+        c.timeline={convert(c.timeline.begin),convert(c.timeline.end)};
+        if (c.timeline.duration()<=0) throw RateError("short_clip","有片段会缩为零帧，请先调整剪点");
+        const auto len=c.timeline.duration();
+        auto fade=[&](int64_t n){return std::min(len,convert(n));};
+        c.audio.fadeInFrames=fade(c.audio.fadeInFrames);
+        c.audio.fadeOutFrames=fade(c.audio.fadeOutFrames);
+        c.transform.fadeIn=int(fade(c.transform.fadeIn));
+        c.transform.fadeOut=int(fade(c.transform.fadeOut));
+        const double ratio=double(num)/den;
+        auto scaleHandles=[&](auto& k) {
+            k.outHandle.du*=ratio;
+            k.inHandle.du*=ratio;
+        };
+        int64_t prior=-1;
+        for (auto& key:c.transform.keys) {
+            key.frame=convert(key.frame);
+            if (key.frame<=prior) throw RateError("short_keys","有关键帧会重合，请先调整间隔");
+            prior=key.frame;
+            scaleHandles(key);
+            for (auto& [name, prop]:key.propCurves) {
+                scaleHandles(prop);
+                if (prop.gainRangeBegin>=0) prop.gainRangeBegin=convert(prop.gainRangeBegin);
+                if (prop.gainRangeEnd>=0) prop.gainRangeEnd=convert(prop.gainRangeEnd);
+                if (prop.gainRangeBegin>=0 && prop.gainRangeEnd>=0 && prop.gainRangeBegin>=prop.gainRangeEnd)
+                    throw RateError("short_keys","音量范围会重合，请先调整间隔");
+            }
+        }
+        if (c.speed) {
+            double prevSrc = -1e18;
+            for (auto& sk : c.speed->keys) {
+                sk.source *= ratio;
+                sk.holdFrames *= ratio;
+                scaleHandles(sk);
+                if (sk.source <= prevSrc + 1e-6) throw RateError("short_keys","有速度关键帧会重合，请先调整间隔");
+                prevSrc = sk.source;
+            }
+            if (c.speed->fixedDuration > 0) {
+                c.speed->fixedDuration=convert(c.speed->fixedDuration);
+                if (!c.speed->fixedDuration) throw RateError("short_clip","固定时长不足一帧");
+            }
+        }
+    }
+    for (auto& cue:seq.captions) {
+        cue.begin=convert(cue.begin);
+        cue.end=convert(cue.end);
+        if (cue.end<=cue.begin) throw RateError("short_caption","字幕长度不足一帧，请先调整时间");
+    }
+    std::unordered_set<int64_t> marks;
+    for (auto& marker:seq.markers) {
+        marker.frame=convert(marker.frame);
+        if (!marks.insert(marker.frame).second) throw RateError("short_marker","标记会重合，请先调整标记");
+    }
+    if (begin && end) {
+        *begin=convert(*begin);
+        *end=convert(*end);
+        if (*end<=*begin) throw RateError("invalid_range","导出范围不足一帧");
+    }
+}
+} // namespace manduo

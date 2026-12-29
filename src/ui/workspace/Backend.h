@@ -119,7 +119,7 @@ public:
     explicit Backend(QObject* parent = nullptr,bool prepareTrailer=false);
     bool preparingTrailer() const { return preparingTrailer_; }
     void finishTrailerPreparation();
-    ~Backend() override { cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
+    ~Backend() override { cancelRelink(); cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
     QString voiceState() const {return voiceLabel_;}
     Q_INVOKABLE QStringList voiceDevices() const;
     Q_INVOKABLE bool beginVoice(const QString& name,int count,int delay,bool retake);
@@ -195,6 +195,9 @@ public:
     Q_INVOKABLE QStringList recoveryPoints() const;
     Q_INVOKABLE void saveRecoveryPoint(bool automatic=false);
     Q_INVOKABLE void recoverCopy(const QString& id, QString destination={});
+    Q_PROPERTY(bool relinking READ relinking NOTIFY canvasWorkflowChanged)
+    bool relinking() const { return bool(relinkCancel_); }
+    Q_INVOKABLE void cancelRelink() { if (relinkCancel_) relinkCancel_->store(true); }
     Q_INVOKABLE void relinkPrompt();
     Q_INVOKABLE QVariantMap previewRate(int num,int den) const;
     Q_INVOKABLE bool copyRate(int num,int den,int revision);
@@ -206,7 +209,7 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void step(int frames);
     Q_INVOKABLE void setPlayhead(int frame);
-    Q_INVOKABLE bool setMarker(int frame,const QString& name);
+    Q_INVOKABLE bool setMarker(int frame,const QString& name,const QString& binding="timeline",const QString& clipId={});
     Q_INVOKABLE void setSourcePlayhead(int frame);
     Q_INVOKABLE void scrubMonitor(bool program, int frame, bool dragging = false);
     Q_INVOKABLE void activateMonitor(const QString& which);
@@ -615,6 +618,7 @@ private:
     int savedCanvasRevision_{-1};
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
+    std::shared_ptr<std::atomic_bool> relinkCancel_;
     bool canvasJob_{false}, recoveryBusy_{false};
     qint64 lastRecoveryRevision_=-1, lastRecoveryEdits_=-1;
     QString appliedContentFingerprint_;

@@ -265,7 +265,8 @@ int ProjectStore::collectMedia() {
     return collected;
 }
 
-int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
+int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot,std::function<bool()> cancelled) {
+    auto stop=[&]{return cancelled && cancelled();};
     if (!std::filesystem::is_directory(searchRoot)) return 0;
     struct Offline { std::string id, hash, original, relative; int64_t size; };
     std::vector<Offline> records;
@@ -276,21 +277,38 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
             records.push_back({columnText(rows.get(),0),columnText(rows.get(),1),columnText(rows.get(),2),
                                columnText(rows.get(),3),sqlite3_column_int64(rows.get(),4)});
     }
-    auto offline=[&](const Offline& r) {
-        return (r.original.empty() || !std::filesystem::is_regular_file(pathFromUtf8(r.original))) &&
-            (r.relative.empty() || !std::filesystem::is_regular_file(root_/pathFromUtf8(r.relative)));
+    namespace fs=std::filesystem;
+    auto matches=[](const Offline& r,const fs::path& f) {
+        std::error_code ec;
+        if (!fs::is_regular_file(f,ec) || (r.size>0 && fs::file_size(f,ec)!=r.size) || ec) return false;
+        try {return sha256File(f)==r.hash;} catch (const std::exception&) {return false;}
     };
-    std::erase_if(records,[&](const auto& record){return !offline(record);});
+    auto offline=[&](const Offline& r) {
+        std::error_code ec;
+        const auto relative=pathFromUtf8(r.relative);
+        if (!r.relative.empty() && fs::is_regular_file(root_/relative,ec))
+            return !matches(r,root_/relative);
+        return r.original.empty() || !matches(r,pathFromUtf8(r.original));
+    };
+    std::erase_if(records,[&](const auto& record){return stop() || !offline(record);});
+    if (stop()) return 0;
     if (records.empty()) return 0;
     std::unordered_set<int64_t> sizes;
     std::unordered_set<std::string> hashes;
     for (const auto& r:records) { sizes.insert(r.size); hashes.insert(r.hash); }
     std::unordered_map<std::string,std::filesystem::path> candidates;
-    for (const auto& entry:std::filesystem::recursive_directory_iterator(searchRoot,
+    for (const auto& r:records) {
+        if (stop()) return 0;
+        if (!r.original.empty() && matches(r,pathFromUtf8(r.original)))
+            candidates[r.hash]=fs::absolute(pathFromUtf8(r.original));
+    }
+    for (const auto& entry:std::filesystem::recursive_directory_iterator(fs::absolute(searchRoot),
             std::filesystem::directory_options::skip_permission_denied)) {
+        if (stop()) return 0;
         if (entry.is_symlink() || !entry.is_regular_file()) continue;
         if (!sizes.contains(0) && !sizes.contains(int64_t(entry.file_size()))) continue;
-        auto hash=sha256File(entry.path());
+        std::string hash;
+        try {hash=sha256File(entry.path());} catch (const std::exception&) {continue;}
         if (!hashes.contains(hash)) continue;
         auto& path=candidates[hash];
         if (path.empty() || entry.path()<path) path=std::filesystem::absolute(entry.path());
@@ -299,14 +317,16 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
     std::vector<Offline> confirmed;
     for (const auto& r:records) {
         auto it=candidates.find(r.hash);
-        if (it==candidates.end() || !offline(r) || sha256File(it->second)!=r.hash) continue;
+        if (stop()) return 0;
+        if (it==candidates.end() || !offline(r) || !matches(r,it->second)) continue;
         confirmed.push_back(r);
     }
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
     int count=0;
     for (const auto& r:confirmed) {
-        auto upd=prepare(db_.get(),"UPDATE media_object SET original_path=?,available=1 WHERE media_object_id=? AND sha256=? "
+        if (stop()) return 0;
+        auto upd=prepare(db_.get(),"UPDATE media_object SET original_path=?,relative_path=NULL,collected=0,available=1 WHERE media_object_id=? AND sha256=? "
             "AND coalesce(original_path,'')=? AND coalesce(relative_path,'')=?");
         bindText(upd.get(),1,pathToUtf8(candidates.at(r.hash)));
         bindText(upd.get(),2,r.id);

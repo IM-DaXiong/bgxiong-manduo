@@ -4179,6 +4179,102 @@ int main(int argc, char* argv[]) {
                 settle();return true;
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+            if (arguments.contains("--self-test-cut4-move")) {
+                if (!backend.openProject(QDir(layoutOut).filePath("hold"))) return 624;
+                backend.selectRange({"V1","A1"},0,125,false);
+                auto read=[&] {return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();};
+                const auto base=read();
+                if (!backend.moveSelected(15,"V2")) return 625;
+                auto after=read();
+                for (QString lane:{"videoTracks","audioTracks"}) {
+                    auto first=base[lane].toArray()[0].toObject()["clips"].toArray().first().toObject();
+                    auto dest=after[lane].toArray()[lane=="videoTracks"?1:0].toObject()["clips"].toArray();
+                    if (dest.size()!=1) return 626;
+                    auto moved=dest.first().toObject();
+                    for (QString k:{"clipId","assetVersionId","sourceStart","sourceEnd","linkGroupId","speed","transform","audio"})
+                        if (moved[k]!=first[k]) return 627;
+                    if (moved["timeline"].toObject()["begin"].toInt()!=15) return 628;
+                }
+                if (!backend.undo() || !backend.setTrackLocked("A1",true)) return 629;
+                backend.selectRange({"V1","A1"},0,125,false);
+                const auto locked=read();
+                if (backend.moveSelected(15,"V2") || read()!=locked || !backend.undo()) return 630;
+                return 0;
+            }
+            if (arguments.contains("--self-test-cut4")) {
+                const QDir qa(layoutOut);
+                auto open=[&](QString name) {
+                    if (!backend.openProject(qa.filePath(name))) return false;
+                    backend.activateMonitor("program");
+                    win->requestActivate();
+                    root->forceActiveFocus();
+                    settle();
+                    return true;
+                };
+                auto key=[&](int k,Qt::KeyboardModifiers mods=Qt::ControlModifier) {
+                    for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                        QKeyEvent event(type,k,mods);
+                        QCoreApplication::sendEvent(win,&event);
+                    }
+                    settle();
+                };
+                auto select=[&] {
+                    return click(lookup(root,"timelineClip.a")) && backend.selectedClipId()=="a";
+                };
+                auto clips=[&] {
+                    return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"]
+                        .toArray().first().toObject()["clips"].toArray();
+                };
+                auto render=[&](QString file,int fps=25) {
+                    const auto path=qa.filePath(file+".mp4");
+                    return backend.exportMediaFile(path,false,{{"fps",fps}}) &&
+                        waitUntil(backend,[&]{return !backend.exporting();},60000) && QFileInfo(path).size()>0;
+                };
+                if (!open("speed") || !select() || !capture("selected.png")) return 610;
+                if (!render("gui25") || !render("gui50",50)) return 611;
+                const auto expected=clips().first().toObject();
+                auto same=[&](int first) {
+                    auto a=clips();
+                    if (a.isEmpty()) return false;
+                    auto last=a.last().toObject();
+                    return last["timeline"].toObject()["begin"].toInt()==first &&
+                           last["timeline"].toObject()["end"].toInt()==first+75 &&
+                           last["speed"]==expected["speed"] && last["sourceEnd"]==expected["sourceEnd"];
+                };
+                key(Qt::Key_D);
+                if (clips().size()!=2 || !same(75) || !render("gui-copy") || !backend.undo()) return 612;
+                settle();
+                backend.selectClip("a");
+                key(Qt::Key_C);
+                backend.setPlayhead(75);
+                key(Qt::Key_V);
+                if (clips().size()!=2 || !same(75) || !backend.undo()) return 613;
+                backend.selectClip("a");
+                key(Qt::Key_X);
+                if (!clips().isEmpty()) return 614;
+                backend.setPlayhead(0);
+                key(Qt::Key_V);
+                if (!same(0) || !backend.undo() || !backend.undo()) return 615;
+                {
+                    using Store=manduo::project::ProjectStore;
+                    auto source=Store::open(std::filesystem::path(qa.filePath("speed").toStdWString()));
+                    source.saveRateCopy(std::filesystem::path(qa.filePath("rate-copy").toStdWString()),
+                                        {50,1},source.currentRevision());
+                }
+                if (!open("rate-copy") || !render("gui-rate-copy",50)) return 616;
+                if (!open("gui-ripple") || !select()) return 617;
+                key(Qt::Key_Delete,Qt::ShiftModifier);
+                if (clips().size()!=1 || !backend.undo() || !backend.redo()) return 618;
+                if (!open("gui-audio")) return 619;
+                backend.selectAsset("new");
+                if (!waitUntil(backend,[&]{return backend.markOut()>=100;},6000)) return 620;
+                backend.setPlayhead(0);
+                root->forceActiveFocus();
+                key(Qt::Key_D,Qt::NoModifier);
+                if (clips().first().toObject()["assetVersionId"]!="new" || !render("gui-overwrite")) return 621;
+                if (!backend.undo() || !backend.dropOnTimeline("new",0,"V1") || !render("gui-drop")) return 622;
+                return capture("done.png") ? 0 : 623;
+            }
             if (arguments.contains("--self-test-edit28") || arguments.contains("--self-test-bin28")) {
                 auto clips=[&](QString key,int lane=0) {
                     const auto tracks=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()[key].toArray();

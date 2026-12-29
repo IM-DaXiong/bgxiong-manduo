@@ -266,7 +266,7 @@ public:
     void restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination);
     int package(const std::filesystem::path& destination);
     int collectMedia();
-    int relinkByHash(const std::filesystem::path& searchRoot);
+    int relinkByHash(const std::filesystem::path& searchRoot, std::function<bool()> cancelled={});
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,
                      const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr, CanvasImportResult* result = nullptr);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,

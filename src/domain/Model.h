@@ -143,13 +143,22 @@ struct Track {
     friend bool operator==(const Track&, const Track&) = default;
 };
 
-struct Marker { int64_t frame{}; std::string name; };
+struct Marker {
+    int64_t frame{};
+    std::string name;
+    Id id;
+    std::string binding{"timeline"};
+    Id clipId;
+};
 
 struct Cue {
     int64_t begin{},end{};
     std::string text,language{"zh"},font;
     bool title{},background{true},visible{true};
     int size{52},y{88},spacing{},outline{2};
+    Id id;
+    std::string binding{"timeline"};
+    Id clipId;
     friend bool operator==(const Cue&,const Cue&)=default;
 };
 

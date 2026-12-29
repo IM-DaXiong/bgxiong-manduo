@@ -74,7 +74,7 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
-    if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>()};
+    if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>(),j.value("id",""),j.value("binding","timeline"),j.value("clipId","")};
     if (op=="setCaptions") return SetCaptions{j.at("cues").get<std::vector<Cue>>()};
     if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
     if (op=="setClipMembership")
@@ -90,7 +90,9 @@ Command commandFromJson(const nlohmann::json& j) {
                           rg(j, "timeline"),
                           st(j, "sourceStart"),
                           st(j, "sourceEnd"),
-                          optId(j, "linkGroupId"), j.value("pictureOnly", false)};
+                          optId(j, "linkGroupId"), j.value("pictureOnly", false),false,
+                          j.contains("speed") && !j.at("speed").is_null()
+                            ? std::optional<SpeedCurve>(j.at("speed").get<SpeedCurve>()) : std::nullopt};
     }
     if (op == "overwriteClip") {
         return OverwriteClip{j.at("trackId").get<std::string>(),
@@ -99,7 +101,7 @@ Command commandFromJson(const nlohmann::json& j) {
                              rg(j, "timeline"),
                              st(j, "sourceStart"),
                              st(j, "sourceEnd"),
-                             optId(j, "linkGroupId")};
+                             optId(j, "linkGroupId"),j.value("pictureOnly",false)};
     }
     if (op == "replaceClip") {
         return ReplaceClip{j.at("clipId").get<std::string>(), j.at("assetVersionId").get<std::string>(), st(j, "sourceStart"),
@@ -157,7 +159,7 @@ nlohmann::json commandToJson(const Command& command) {
     return std::visit(
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, SetMarker>) return {{"op","setMarker"},{"frame",cmd.frame},{"name",cmd.name}};
+            if constexpr (std::is_same_v<T, SetMarker>) return {{"op","setMarker"},{"frame",cmd.frame},{"name",cmd.name},{"id",cmd.id},{"binding",cmd.binding},{"clipId",cmd.clipId}};
             else if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
             else if constexpr (std::is_same_v<T, EditTrack>) {
                 return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};
@@ -180,6 +182,7 @@ nlohmann::json commandToJson(const Command& command) {
                                     {"sourceEnd", toJson(cmd.sourceEnd)}};
                 if (cmd.linkGroupId) j["linkGroupId"] = *cmd.linkGroupId;
                 if (cmd.pictureOnly) j["pictureOnly"] = true;
+                if (cmd.speed) j["speed"]=*cmd.speed;
                 return j;
             } else if constexpr (std::is_same_v<T, OverwriteClip>) {
                 nlohmann::json j = {{"op", "overwriteClip"},
@@ -190,6 +193,7 @@ nlohmann::json commandToJson(const Command& command) {
                                     {"sourceStart", toJson(cmd.sourceStart)},
                                     {"sourceEnd", toJson(cmd.sourceEnd)}};
                 if (cmd.linkGroupId) j["linkGroupId"] = *cmd.linkGroupId;
+                if (cmd.pictureOnly) j["pictureOnly"]=true;
                 return j;
             } else if constexpr (std::is_same_v<T, ReplaceClip>) {
                 return {{"op", "replaceClip"},

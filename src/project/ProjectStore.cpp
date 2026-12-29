@@ -1,3 +1,4 @@
+#include "domain/RateMap.h"
 #include "application/EditRevert.h"
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -596,6 +597,10 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     bindText(captions.get(),1,sequenceId);
     if (sqlite3_step(captions.get())==SQLITE_ROW)
         seq.captions=nlohmann::json::parse(columnText(captions.get(),0)).get<std::vector<Cue>>();
+    // Legacy JSON had no identity. Derive once on read, persist on next edit.
+    for (auto& m:seq.markers) if (m.id.empty()) m.id="legacy-mark-"+std::to_string(m.frame);
+    for (size_t i=0;i<seq.captions.size();++i)
+        if (seq.captions[i].id.empty()) seq.captions[i].id="legacy-cue-"+std::to_string(i);
 
     auto tracks = prepare(db,
                           "SELECT track_id,kind,track_index,locked,muted,gain_db,name,hidden,solo,target,pan FROM track LEFT JOIN track_state USING(track_id) LEFT JOIN track_balance USING(track_id) WHERE sequence_id=? "
@@ -842,52 +847,7 @@ Sequence ProjectStore::previewRate(Rational rate) const {
     rate=rate.reduced();
     if (rate==before.frameRate) throw std::runtime_error("请选择不同的目标帧率");
     auto seq=before;
-    seq.frameRate=rate;
-    const auto num=mulDivChecked(rate.num,before.frameRate.den,1,false);
-    const auto den=mulDivChecked(rate.den,before.frameRate.num,1,false);
-    auto convert=[&](int64_t f) {
-        auto result=mulDivRound(f,num,den);
-        if (result<0 || result>INT32_MAX) throw std::runtime_error("换算后超过工程帧数限制");
-        return result;
-    };
-    for (auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
-        c.timeline={convert(c.timeline.begin),convert(c.timeline.end)};
-        if (c.timeline.duration()<=0) throw std::runtime_error("有片段会缩为零帧，请先调整剪点");
-        const auto len=c.timeline.duration();
-        auto fade=[&](int64_t n){return std::min(len,convert(n));};
-        c.audio.fadeInFrames=fade(c.audio.fadeInFrames);
-        c.audio.fadeOutFrames=fade(c.audio.fadeOutFrames);
-        c.transform.fadeIn=int(fade(c.transform.fadeIn));
-        c.transform.fadeOut=int(fade(c.transform.fadeOut));
-        int64_t prior=-1;
-        for (auto& key:c.transform.keys) {
-            key.frame=convert(key.frame);
-            if (key.frame<=prior) throw std::runtime_error("有关键帧会重合，请先调整间隔");
-            prior=key.frame;
-        }
-        if (c.speed && !c.speed->keys.empty()) {
-            const double ratio = double(num) / double(den);
-            double prevSrc = -1e18;
-            for (auto& sk : c.speed->keys) {
-                sk.source *= ratio;
-                sk.outHandle.du *= ratio;
-                sk.inHandle.du *= ratio;
-                if (sk.source <= prevSrc + 1e-6) throw std::runtime_error("有速度关键帧会重合，请先调整间隔");
-                prevSrc = sk.source;
-            }
-            if (c.speed->fixedDuration > 0) c.speed->fixedDuration = convert(c.speed->fixedDuration);
-        }
-    }
-    for (auto& cue:seq.captions) {
-        cue.begin=convert(cue.begin);
-        cue.end=convert(cue.end);
-        if (cue.end<=cue.begin) throw std::runtime_error("字幕长度不足一帧，请先调整时间");
-    }
-    std::unordered_set<int64_t> marks;
-    for (auto& marker:seq.markers) {
-        marker.frame=convert(marker.frame);
-        if (!marks.insert(marker.frame).second) throw std::runtime_error("标记会重合，请先调整标记");
-    }
+    convertRate(seq,rate);
     if (validateEdits(before,seq)) throw std::runtime_error("源区间与目标帧率无法无损对齐，请调整剪点或另选帧率");
     return seq;
 }

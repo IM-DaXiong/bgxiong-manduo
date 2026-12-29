@@ -38,13 +38,20 @@ int main(int argc,char** argv) {
             if(answers.contains(specific))key=specific;
         }
     }
+    if(method=="music.model.describe" || method=="music.preflight") {
+        const auto model=J::json_pointer("/selection/modelId");
+        if(input.contains(model) && input.at(model).is_string()) {
+            const auto specific=method+":"+input.at(model).get<std::string>();
+            if(answers.contains(specific))key=specific;
+        }
+    }
     if((method=="music.model.describe" || method=="music.models.list" ||
         method=="speech.models.list" || method=="speech.model.describe") && input.contains("cursor"))
         key+=":"+input.at("cursor").get<std::string>();
     if(method=="music.preflight") {
         const auto model=J::json_pointer("/input/quality/plannerModel");
         if(input.contains(model) && input.at(model).is_string()) {
-            const auto specific=method+":"+input.at(model).get<std::string>();
+            const auto specific=key+":"+input.at(model).get<std::string>();
             if(answers.contains(specific))key=specific;
         }
     }

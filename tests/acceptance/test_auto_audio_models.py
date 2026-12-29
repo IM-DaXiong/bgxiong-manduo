@@ -222,6 +222,25 @@ def check(build, root):
     expected(trace, LIST, DETAIL, PREFLIGHT, QUOTE)
     assert failed["code"] == "speech_quote_mismatch"
 
+    # Creator detected a digest change at submission and explicitly ruled out a write.
+    answers = speech_answers()
+    error = dict(code="TTS_INPUT_CHANGED", logCode="TTS_INPUT_CHANGED", userSpeech="fixture",
+                 detail=dict(writeOutcome="nothingWritten", nextToolId=None, retryable=False))
+    answers[SUBMIT + ":" + SDK] = dict(structuredContent=dict(
+        ok=False, toolId=SUBMIT, error=error, summary="fixture", timelineChanged=False))
+    failed, trace = request(answers, "changed", ok=False)
+    expected(trace, LIST, DETAIL, PREFLIGHT, QUOTE, SUBMIT)
+    assert failed["error"] == error and failed["submitted"] is False
+    replay, trace = request({}, "changed", ok=False)
+    assert not trace and replay["code"] == "audio_submission_refused" and replay["replayed"]
+    status, trace = request({}, "changed", "status", {})
+    assert not trace and status["data"] == dict(status="failed", submitted=False, requestKey="changed")
+    answers = speech_answers()
+    answers[SUBMIT + ":" + SDK]["data"]["aiTaskId"] = "recovered"
+    sent, trace = request(answers, "rechecked")
+    expected(trace, LIST, DETAIL, PREFLIGHT, QUOTE, SUBMIT)
+    assert sent["data"]["taskId"] == "recovered"
+
     # Explicit identities and ordinary (unbound) requests keep the host's existing behavior.
     for field, value in (("selectionRef", OTHER), ("speechModelId", "voxcpm")):
         params = dict(narration(), billingClass="localFree")
@@ -257,6 +276,39 @@ def check(build, root):
             assert result["data"]["taskId"] == "job"
     replay, trace = request({}, "music", params=music, kind="music")
     assert not trace and replay["replayed"]
+
+    # Both models are present, but only Base supports this particular adaptation.
+    base = dict(SELECTION, modelId="acestep-v15-base", operationId="local.music.acestep/music.generate.base",
+                inputSchemaDigest="d" * 64)
+    quality = dict(seed=245, adaptationId="coffee-style")
+    adapted = dict(music, input=dict(music["input"], quality=quality))
+    answers = responses([DEFAULT, SMALL])
+    answers[MODELS] = catalog(SELECTION, base)
+    answers[DESCRIBE + ":" + SELECTION["modelId"]] = answers.pop(DESCRIBE)
+    base_description = responses([DEFAULT, SMALL])[DESCRIBE]
+    base_description["data"]["selection"] = base
+    base_description["data"]["blockers"][0]["modelId"] = base["modelId"]
+    answers[DESCRIBE + ":" + base["modelId"]] = base_description
+    blocker = dict(code="MUSIC_ADAPTATION_UNAVAILABLE", field="input.quality.adaptationId", nextAction=DESCRIBE)
+    answers[PROBE + ":" + SELECTION["modelId"]] = reply(SMALL, blocker)
+    answers[PROBE + ":" + base["modelId"]] = reply(SMALL)
+    answers[PROBE + ":" + base["modelId"]]["data"]["selection"] = base
+    answers[PREPARE]["data"]["changeSetId"] = "adapted-change"
+    answers[APPLY]["data"]["receipt"]["resultByActionId"]["music"]["jobId"] = "adapted-job"
+    for action in ("preflight", "generate"):
+        result, trace = request(answers, "adapted", action, adapted, kind="music")
+        tail = (PREPARE, APPLY) if action == "generate" else ()
+        expected(trace, MODELS, DESCRIBE, PROBE, DESCRIBE, PROBE, *tail)
+        checked = dict(adapted["input"], quality=dict(quality, planning=True, plannerModel=SMALL))
+        for index, selection in ((1, SELECTION), (3, base)):
+            assert trace[index][1]["selection"] == trace[index + 1][1]["selection"] == selection
+            assert trace[index + 1][1]["input"] == checked
+        assert result["data"]["selection"] == base and result["data"]["plannerModel"] == SMALL
+        if action == "generate":
+            prepared, = trace[-2][1]["actions"]
+            assert prepared["selection"] == base and prepared["input"] == checked
+            assert result["data"]["taskId"] == "adapted-job"
+
     for field, value in (("authorized", False), ("ready", False), ("packageInstalled", False),
                          ("resourcesVerified", False), ("billingClass", "remoteMetered")):
         invalid = catalog(SELECTION)

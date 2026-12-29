@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <set>
 #include <stdexcept>
+#include <vector>
 #include "common/PathUtf8.h"
 
 namespace manduo::application::audio {
@@ -34,7 +35,7 @@ bool nextPage(J& args,const J& data,std::set<std::string>& seen) {
     return true;
 }
 
-J resolveOperation(J& selection,const std::atomic<bool>& cancel) try {
+J resolveOperation(J& selection,std::vector<J>& local,const std::atomic<bool>& cancel) try {
     if(nativeGenerator(selection))return nullptr;
     const bool choose=selection.is_null();
     J args={{"limit",100},{"localOnly",true}},candidate;
@@ -48,11 +49,11 @@ J resolveOperation(J& selection,const std::atomic<bool>& cancel) try {
         for(const auto& row:data.at("items")) {
             const auto& s=row.at("selection");
             if(choose) {
-                if(candidate.is_null() && nativeGenerator(s) && s.at("pluginId")=="local.music.acestep" &&
+                if(nativeGenerator(s) && s.at("pluginId")=="local.music.acestep" &&
                    s.at("capabilityKey")=="music.generate" && row.value("billingClass",J())=="localFree" &&
                    row.value("ready",J())==true && row.value("authorized",J())==true &&
                    row.value("resourcesVerified",J())==true && row.value("packageInstalled",J())==true)
-                    candidate=s;
+                    local.push_back(s);
                 continue;
             }
             if(s==selection)matched=true;
@@ -67,8 +68,8 @@ J resolveOperation(J& selection,const std::atomic<bool>& cancel) try {
             break;
         }
     } while(true);
-    if(choose && candidate.is_null())return fail("music_local_model_unavailable");
-    if((!choose && !matched) || candidate.is_null())return fail("music_operation_unavailable");
+    if(choose)return local.empty()?fail("music_local_model_unavailable"):J(nullptr);
+    if(!matched || candidate.is_null())return fail("music_operation_unavailable");
     selection=std::move(candidate);
     return nullptr;
 } catch(const std::exception&) {return fail("music_host_invalid_reply");}
@@ -137,6 +138,36 @@ J planMusic(Scope& scope,J& p,const std::atomic<bool>& cancel) try {
     return reply;
 } catch(const std::exception&) {return fail("music_host_invalid_reply");}
 
+// An installed adaptation can belong to just one of the installed models.
+// Only an explicit adaptation mismatch permits trying another operation.
+// Probe from the original input each time, before preparing any write.
+J chooseMusic(Scope& scope,J& p,const std::vector<J>& local,bool automatic,const std::atomic<bool>& cancel) try {
+    J checked;
+    for(const auto& selection:local) {
+        if(cancel || !scope.live())return fail("managed_write_refused");
+        auto trial=p;
+        trial["selection"]=selection;
+        checked=automatic?planMusic(scope,trial,cancel):call("music.preflight",trial,false,true);
+        if(!checked.value("ok",false))return checked;
+        const auto& data=checked.at("data");
+        const auto& blockers=data.at("blockers");
+        if(data.at("selection")!=selection || data.at("authorized")!=true ||
+           data.at("billingClass")!="localFree" || !data.at("ready").is_boolean() ||
+           !blockers.is_array())return fail("music_host_invalid_reply");
+        if(data.at("ready")==true) {
+            if(!blockers.empty() || data.at("resourcesVerified")!=true || data.at("requestChecked")!=true)
+                return fail("music_host_invalid_reply");
+            p=std::move(trial);
+            return checked;
+        }
+        if(blockers.empty() || !std::all_of(blockers.begin(),blockers.end(),[](const J& b) {
+            return b.value("code","")=="MUSIC_ADAPTATION_UNAVAILABLE" &&
+                b.value("field","")=="input.quality.adaptationId";
+        }))break;
+    }
+    return checked;
+} catch(const std::exception&) {return fail("music_host_invalid_reply");}
+
 J accept(Scope& scope,J result,const std::string& change) {
     const auto path=J::json_pointer("/data/receipt/resultByActionId/music/jobId");
     if(!result.contains(path) || !result.at(path).is_string()) {
@@ -166,15 +197,16 @@ J submitMusic(Scope& scope,J p,const std::string& key,bool preflight,const std::
     }
     const bool choose=scope.managed() && !p.contains("selection");
     const bool managed=choose || managedGeneration(scope,p.at("selection"));
+    std::vector<J> local;
     if(managed) {
-        auto error=resolveOperation(p["selection"],cancel);
+        auto error=resolveOperation(p["selection"],local,cancel);
         if(!error.is_null())return preflight?error:scope.refuse(error);
     }
     const bool automatic=managed && automaticPlanner(p);
-    if(automatic) {
+    if(automatic || choose) {
         // The raw intent was already checked by Scope::begin on generate.
         // No write has reached the host until audio.change.prepare below.
-        auto checked=planMusic(scope,p,cancel);
+        auto checked=choose?chooseMusic(scope,p,local,automatic,cancel):planMusic(scope,p,cancel);
         if(preflight)return checked;
         if(!checked.value("ok",false))return scope.refuse(checked);
         const auto& details=checked.at("data");

@@ -42,7 +42,14 @@ void Takes::check() const {
 }
 
 void Takes::save(const QString& file,const J& data) const {
-    writeFile(QDir(output_).filePath(file),QByteArray::fromStdString(data.dump())+'\n',QIODevice::Append);
+    auto record=data;
+    // Temporary Creator reference handles stay in memory and never travel with a project.
+    if(record.contains("arguments") && record.at("arguments").contains("params")) {
+        auto& params=record["arguments"]["params"];
+        if(params.contains("input") && params.at("input").contains("reference"))
+            params["input"]["reference"].erase("ref");
+    }
+    writeFile(QDir(output_).filePath(file),QByteArray::fromStdString(record.dump())+'\n',QIODevice::Append);
 }
 
 J Takes::call(const std::string& kind,const J& args) {
@@ -77,7 +84,8 @@ QString Takes::wave(const J& reply,const J& data,const QString& prefix) {
     return path;
 }
 
-J Takes::generate(QString kind,QString cue,J requests) {
+J Takes::generate(QString kind,QString cue,J requests,int round) {
+    require(round==0 || (kind=="speech" && round==1),"超出语音返修次数");
     check();
     const auto tool=kind.toStdString();
     const auto key=cue.toStdString();
@@ -87,7 +95,7 @@ J Takes::generate(QString kind,QString cue,J requests) {
     auto& tasks=batch.at("tasks");
     for(const auto& params:requests) {
         check();
-        const auto index=std::to_string(tasks.size());
+        const auto index=std::to_string(round*2+tasks.size());
         const auto& input=params.at("input");
         const auto quality=input.value("quality",J::object());
         require(!params.contains("selection") && !input.contains("selectionRef") &&
@@ -151,10 +159,15 @@ J Takes::generate(QString kind,QString cue,J requests) {
     }
 }
 
-J Takes::review(J batch) {
+J Takes::review(J batch,J prior) {
     const auto kind=batch.at("kind").get<std::string>();
     const auto& cue=batch.at("cueId");
     J reviewed={{"kind",kind},{"cueId",cue},{"items",J::array()}};
+    if(!prior.is_null()) {
+        require(kind=="speech" && prior.at("cueId")==cue && prior.at("kind")==kind &&
+                prior.at("items").size()==2,"返修必须沿用原句及试听证据");
+        reviewed["items"]=prior.at("items");
+    }
     auto& items=reviewed.at("items");
     for(const auto& task:batch.at("tasks")) {
         const auto& source=task.at("result").at(0);
@@ -190,7 +203,9 @@ J Takes::review(J batch) {
         items.push_back(std::move(item));
     }
     const auto candidates=call(kind,{{"action","candidates"},{"runId",run_},{"sequenceId","seq-1"},{"cueId",cue}});
-    require(items.size()==2 && candidates.at("items").size()==items.size(),"音频候选已变化");
+    require(items.size()==(prior.is_null()?2u:4u) && candidates.at("items").size()==items.size(),"音频候选已变化");
+    for(size_t i=0;i<items.size();++i)
+        require(candidates.at("items").at(i).at("source")==items.at(i).at("ref"),"候选原件已变化");
     reviewed["choiceRevision"]=candidates.at("choiceRevision");
     save("reviews.jsonl",reviewed);
     return reviewed;

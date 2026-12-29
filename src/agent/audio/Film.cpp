@@ -4,9 +4,12 @@
 #include <QDataStream>
 #include <QElapsedTimer>
 #include <QCryptographicHash>
+#include <QFile>
 #include <QtEndian>
 #include <cmath>
 #include <algorithm>
+#include <map>
+#include <vector>
 #include <stdexcept>
 
 namespace manduo::agent {
@@ -21,6 +24,7 @@ J ListeningClip::evidence() const {
     return {{"seconds",seconds},{"rmsDb",rms},{"peakDb",peak},{"wavSha256",hashBytes(wav).toStdString()}};
 }
 QByteArray Film::exec(const QString& name,QStringList args) {
+    if(cancel_())throw std::runtime_error("已停止");
     QProcess p;
     p.setWorkingDirectory(bin_);
     p.start(bin_+"/"+name,QStringList{"-v","error"}+args);
@@ -36,6 +40,77 @@ QByteArray Film::exec(const QString& name,QStringList args) {
     if(p.exitStatus()!=QProcess::NormalExit || p.exitCode() || bytes.isEmpty())
         throw std::runtime_error("无法解码完整媒体，请检查文件是否损坏");
     return bytes;
+}
+
+namespace {
+// Use a low-resolution, uniformly sampled pass only to locate short actions.
+// Keep local motion visible even with a still background. Broad cuts/flashes
+// can dominate full-frame differences, so discount uniform global changes.
+constexpr int side = 96, area = side*side;
+double activity(const uchar* before,const uchar* now) {
+    constexpr int block = 16;
+    int total=0,local=0;
+    for(int y=0;y<side;y+=block)for(int x=0;x<side;x+=block) {
+        int delta=0;
+        for(int j=y;j<y+block;++j)for(int i=x;i<x+block;++i) {
+            const int k=j*side+i;
+            delta+=std::abs(int(before[k])-int(now[k]));
+        }
+        total+=delta;
+        local=std::max(local,delta);
+    }
+    return double(local)/(block*block)-.75*total/area;
+}
+}
+
+QList<PlotFrame> Film::plotFrames(const QString& path) {
+    const int step=std::max(1,at(.125));
+    const int count=1+(frames-1)/step;
+    const auto filter=QString("select=not(mod(n\\,%1)),scale=%2:%2:flags=area,format=gray").arg(step).arg(side);
+    const auto raw=exec("ffmpeg",{"-nostdin","-i",path,"-map","0:v:0","-an","-vf",filter,
+        "-fps_mode","passthrough","-frames:v",QString::number(count),"-f","rawvideo","pipe:1"});
+    if(raw.size()!=qsizetype(count)*area)throw std::runtime_error("时序抽样与源片帧数不一致");
+
+    // Always include both endpoints and the intervening timeline. Add up to
+    // three distinct bursts, showing a lead-in, the change and its aftermath.
+    std::map<int,QString> picks;
+    for(int i=0;i<=6;++i)picks.emplace(int(std::lround((frames-1)*i/6.)),"timeline");
+    std::vector<std::pair<double,int>> peaks;
+    const auto pixels=reinterpret_cast<const uchar*>(raw.constData());
+    for(int i=1;i<count;++i) {
+        const auto score=activity(pixels+(i-1)*area,pixels+i*area);
+        if(score>3.)peaks.emplace_back(score,i*step);
+    }
+    std::stable_sort(peaks.begin(),peaks.end(),[](auto a,auto b){return a.first>b.first;});
+    std::vector<int> centers;
+    const int distance=std::max(step*5,frames/10);
+    for(const auto& [score,center]:peaks) {
+        if(std::any_of(centers.begin(),centers.end(),[&](int t){return std::abs(t-center)<distance;}))continue;
+        centers.push_back(center);
+        picks[center-step]="before";
+        picks[center]="motion";
+        picks[std::min(frames-1,center+step*2)]="after";
+        if(centers.size()==3)break;
+    }
+    if(picks.size()<2)throw std::runtime_error("缺少可比较的时序画面");
+    QStringList selected;
+    for(const auto& item:picks)selected.append(QString("eq(n\\,%1)").arg(item.first));
+    const auto decode="select="+selected.join('+')+",scale=448:448:force_original_aspect_ratio=decrease:force_divisible_by=2";
+    // Select by decode index, without seeking or fps duplication. Only the
+    // analysis frames are scaled. The project still imports the original.
+    const auto bytes=exec("ffmpeg",{"-nostdin","-i",path,"-map","0:v:0","-an","-vf",decode,
+        "-fps_mode","passthrough","-frames:v",QString::number(selected.size()),"-q:v","2",
+        "-f","image2pipe","-c:v","mjpeg","pipe:1"});
+    qsizetype offset=0;
+    QList<PlotFrame> result;
+    for(const auto& [frame,reason]:picks) {
+        auto end=bytes.indexOf("\xff\xd9",offset);
+        if(end<0 || bytes.mid(offset,2)!="\xff\xd8")throw std::runtime_error("时序画面解码不完整");
+        result.append(PlotFrame{frame,bytes.mid(offset,end+2-offset),reason});
+        offset=end+2;
+    }
+    if(offset!=bytes.size())throw std::runtime_error("时序画面与取证位置不一致");
+    return result;
 }
 Film::Film(const QString& data,const QString& source,std::function<bool()> cancel): cancel_(std::move(cancel)) {
     QFile active(data+"/runtimes/active.json");
@@ -75,7 +150,7 @@ ListeningClip Film::listen(const QStringList& files) {
     QByteArray pcm;
     for(const auto& file:files) {
         if(cancel_())throw std::runtime_error("已停止");
-        pcm+=exec("ffmpeg",{"-nostdin","-i",file,"-vn","-ar","16000","-ac","1","-f","s16le","pipe:1"});
+        pcm+=exec("ffmpeg",{"-nostdin","-i",file,"-map","0:a:0","-vn","-ar","16000","-ac","1","-f","s16le","pipe:1"});
         if(pcm.size()>32000*90)throw std::runtime_error("音频超出短片听评长度");
     }
     if(pcm.isEmpty() || pcm.size()%2)throw std::runtime_error("听评没有完整的 PCM");

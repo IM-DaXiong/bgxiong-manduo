@@ -10,8 +10,8 @@ class Takes {
 public:
     Takes(application::ToolCatalog& catalog,QString runId,QString output,
           std::function<bool()> cancelled,std::function<void(QString)> progress);
-    J generate(QString kind,QString cue,J requests);
-    J review(J batch);
+    J generate(QString kind,QString cue,J requests,int round=0);
+    J review(J batch,J prior=nullptr);
     QStringList mix(J item,J placement,int revision);
     J apply(J reviewed,int chosen,J reasons,J placement,int revision);
 

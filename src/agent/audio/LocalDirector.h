@@ -2,20 +2,22 @@
 #include <QByteArray>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 
 namespace manduo::agent {
 
-// One private, offline multimodal process per job. Call on the job's thread.
+// Each role owns a private, offline process. Call on the job's thread.
 class LocalDirector {
 public:
-    explicit LocalDirector(const QString& dataRoot, std::function<bool()> cancelled);
+    enum class Role { Sound, Vision };
+    explicit LocalDirector(const QString& dataRoot, std::function<bool()> cancelled, Role role=Role::Sound);
     ~LocalDirector();
     nlohmann::json complete(const QString& prompt, const nlohmann::json& schema,
                             const QList<QByteArray>& images, const QList<QByteArray>& wav,
-                            int maxTokens);
+                            int maxTokens, const QStringList& imageLabels={});
     QString modelName() const;
 
 private:

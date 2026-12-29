@@ -55,6 +55,16 @@ def check(build, root):
     def denial(code, **more):
         return dict(structuredContent=dict(ok=False, error=dict(code=code, userSpeech="fixture"), **more))
 
+    def host_result(outcome, code="TTS_INSTALLATION_REPAIR", **extra):
+        # Mirror the CLI's error envelope. The fixture exits nonzero so that
+        # CreatorProcess adds its outer failure code, as in a real submission.
+        detail = dict(nextToolId=None, retryable=False, writeOutcome=outcome,
+                      remedy="Inspect the original error code and reread the target before any new write.")
+        detail.update(extra)
+        error = dict(code=code, logCode=code, userSpeech="fixture", detail=detail)
+        return dict(structuredContent=dict(ok=False, toolId="generation.submit", error=error,
+                                          summary="fixture", timelineChanged=False))
+
     invoke("create", project, "film", "Demo")
     run = start()
     for invalid in ({"forbidden": 1}, {"input": 1}, {"sources": {}}):
@@ -69,6 +79,8 @@ def check(build, root):
         ("speech", "grant", "generation.submit", denial("COST_GRANT_EXPIRED")),
         ("speech", "model", "generation.submit", denial("TTS_INSTALLATION_MISSING")),
         ("speech", "option", "generation.submit", denial("TTS_OPTION_UNSUPPORTED")),
+        ("speech", "repair", "generation.submit", host_result("nothingWritten")),
+        ("speech", "reference", "generation.submit", host_result("nothingWritten", "TTS_REFERENCE_INVALID")),
     ]:
         response(method, reply)
         request = generate(kind, attempt)
@@ -76,6 +88,8 @@ def check(build, root):
         assert result["submitted"] is False and stored(attempt) == ("failed", attempt, None, None), result
         if "structuredContent" in reply:
             assert result["error"] == reply["structuredContent"]["error"]
+            if attempt == "repair":
+                assert result["code"] == "speech_host_call_failed" and result["toolId"] == "generation.submit"
         saved = calls.read_bytes()
         assert batch(request, ok=False)["code"] == "audio_submission_refused"
         assert batch(generate(kind, attempt + "-reuse", attempt), ok=False)["code"] == "request_key_conflict"
@@ -106,18 +120,43 @@ def check(build, root):
         ("music", "timeout", "audio.change.prepare", dict(ok=False, code="motion_outcome_unknown")),
         ("speech", "offline", "generation.submit", dict(ok=False, code="motion_host_unavailable")),
         ("speech", "unknown", "generation.submit", denial("GENERATION_SUBMIT_FAILED")),
+        ("speech", "guard", "generation.submit", host_result("unknown")),
+        ("speech", "committed", "generation.submit", host_result("committedThenFailed")),
+        ("speech", "task", "generation.submit", host_result("nothingWritten", taskId="accepted")),
+        ("speech", "receipt", "generation.submit", host_result("nothingWritten", receipt=dict(jobId="job"))),
+        ("speech", "contradiction", "generation.submit", host_result("nothingWritten", writesPerformed=True)),
+        ("speech", "other-code", "generation.submit", host_result("nothingWritten", "GENERATION_SUBMIT_FAILED")),
         ("speech", "conflict", "generation.submit", denial("INVALID_ACTION_FIELDS", data=dict(taskId="sent"))),
         ("speech", "bad-receipt", "generation.submit", denial("COST_GRANT_EXPIRED", jobId="queued")),
         ("speech", "missing-id", "generation.submit", dict(ok=True, data={})),
     ]:
         response(method, reply)
         request = generate(kind, attempt)
-        batch(request, ok=False)
+        result = batch(request, ok=False)
+        assert result.get("submitted") is not False
+        if attempt == "guard":
+            assert result["code"] == "speech_host_call_failed"
+            assert result["error"] == reply["structuredContent"]["error"]
         assert stored(attempt) == ("intent", attempt, None, None)
         saved = calls.read_bytes()
         assert batch(request, ok=False)["code"] == "audio_submission_unknown"
         assert batch(step(kind, "status", attempt), ok=False)["code"] == "audio_submission_unknown"
         assert calls.read_bytes() == saved
+
+    # A pending request must stay pending even while another cue in the
+    # original run corrects a known refusal by adopting an existing narration.
+    response("generation.submit", host_result("nothingWritten"))
+    def other_cue(command):
+        command["arguments"]["cueId"] = "other"
+        return command
+    assert batch(other_cue(generate("speech", "other-repair")), ok=False)["submitted"] is False
+    saved = calls.read_bytes()
+    adopted = other_cue(step("speech", "adopt", "reuse", requestKey="reuse", params=dict(taskId=c["taskId"])))
+    assert batch(adopted)["data"]["taskId"] == c["taskId"]
+    assert batch(other_cue(step("speech", "candidates", "reuse")))["items"][0]["source"] == c
+    assert [json.loads(row)[0] for row in calls.read_bytes()[len(saved):].splitlines()] == ["task.get"]
+    assert stored("guard") == ("intent", "guard", None, None)
+    print("PASS original unknown retained, confirmed refusal on another cue corrected by existing audio")
 
     response("change.apply", denial("INVALID_ACTION_FIELDS"))
     request = generate("music", "applying")

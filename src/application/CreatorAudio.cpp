@@ -85,15 +85,32 @@ bool refusedBeforeDispatch(const J& r) {
        r.contains("taskId") || r.contains("aiTaskId") || r.contains("jobId") || r.contains("planRef") ||
        r.contains("changeSetId") || r.contains("receipt")) return false;
     const auto outer=r.value("code","");
-    if(outer=="music_host_unbound" || outer=="speech_host_unbound") return true;
+    if(outer=="music_host_unbound" || outer=="speech_host_unbound") return !r.contains("error");
     if(!outer.empty() && outer!="music_host_call_failed" && outer!="speech_host_call_failed") return false;
     if(!r.contains("error") || !r.at("error").is_object()) return false;
     const auto& error=r.at("error");
-    if(error.contains("detail") && !error.at("detail").empty()) return false;
+    if(error.contains("detail") && !error.at("detail").is_null()) {
+        const auto& detail=error.at("detail");
+        if(!detail.is_object()) return false;
+        // Older hosts omitted detail. Current hosts attach remediation metadata
+        // even to pre-dispatch rejections. Never infer an outcome from retryable.
+        if(!detail.empty()) {
+            if(!detail.contains("writeOutcome") || detail.at("writeOutcome")!="nothingWritten") return false;
+            // Only non-transactional hints may accompany the refusal. A task,
+            // receipt, conflicting effect or unfamiliar nested evidence needs reconciliation.
+            for(const auto& [field,value]:detail.items()) {
+                if(field=="writeOutcome" || (field=="retryable" && value.is_boolean()) ||
+                   (field=="nextToolId" && (value.is_null() || value.is_string())) ||
+                   (field=="remedy" && value.is_string()) ||
+                   (field=="writesPerformed" && value==false)) continue;
+                return false;
+            }
+        }
+    }
     static const std::set<std::string> refused={
         "INVALID_ACTION_FIELDS","INVALID_RESOURCE_REF","COST_GRANT_REQUIRED","COST_GRANT_NOT_HOST_ISSUED",
         "COST_GRANT_BINDING_MISMATCH","COST_GRANT_EXPIRED","TTS_FIELD_UNSUPPORTED",
-        "TTS_REFERENCE_REQUIRED","TTS_REFERENCE_TRANSCRIPT_REQUIRED","TTS_INSTALLATION_MISSING",
+        "TTS_REFERENCE_REQUIRED","TTS_REFERENCE_INVALID","TTS_REFERENCE_TRANSCRIPT_REQUIRED","TTS_INSTALLATION_MISSING",
         "TTS_INSTALLATION_REPAIR","TTS_OPTION_UNSUPPORTED","TTS_SPEECH_SELECTION_REJECTED"};
     return refused.contains(error.value("code",""));
 }

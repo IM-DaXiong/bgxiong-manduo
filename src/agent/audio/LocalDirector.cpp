@@ -296,7 +296,7 @@ Json LocalDirector::complete(const QString& prompt, const Json& schema, const QL
         {"model",state_->alias.toStdString()},
         {"messages",Json::array({{{"role","user"},{"content",content}}})},
         {"response_format",{{"type","json_schema"},{"json_schema",{{"name","director"},{"strict",true},{"schema",schema}}}}},
-        {"temperature",0.25},{"repeat_penalty",1.1},{"max_tokens",maxTokens},{"stream",false}
+        {"temperature",visual?0.0:0.25},{"repeat_penalty",visual?1.02:1.1},{"max_tokens",maxTokens},{"stream",false}
     };
     // Only an incomplete local inference can be repeated. Never replay
     // generation, selection or writes, nor reinterpret a completed verdict.

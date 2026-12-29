@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 
 using namespace manduo::agent;
@@ -49,6 +50,47 @@ void encode(const QString& ffmpeg,const QString& source,int width,int height,int
           !encoder.exitCode(),"cannot encode fixture");
 }
 
+std::set<int> coverage(const Film& film,const QList<EvidenceWindow>& windows) {
+    check(!windows.empty(),"no story windows");
+    std::set<int> ids;
+    int cursor=0,previous=-1;
+    for(const auto& window:windows) {
+        const auto& proof=window.evidence;
+        const int begin=proof.at("coreBegin"),end=proof.at("coreEnd");
+        check(begin==cursor && begin<=window.center && window.center<end && end<=film.frames,
+              "noncontiguous core or center outside core");
+        check(window.frames.size()<=11 && window.frames.size()==window.fullFrames.size() &&
+              window.frames.at(proof.at("centerIndex").get<int>())==window.center &&
+              proof.at("center")==window.center,"story window or center index");
+        check(proof.at("strength")>=0 && proof.at("strength")<=255,"strength outside RGB range");
+        check(!begin || window.frames.first()<=previous,"no overlap");
+        int last=-1;
+        for(int i=0;i<window.frames.size();++i) {
+            const auto number=window.frames[i];
+            check(number>last && number<film.frames && proof.at("frames").at(i)==number &&
+                  proof.at("cutBefore").at(i).is_boolean(),"story ordering");
+            const auto& jpeg=window.fullFrames[i];
+            const auto image=QImage::fromData(jpeg);
+            check(proof.at("frameSha256").at(i)==digest(jpeg) && !image.isNull() &&
+                  std::max(image.width(),image.height())<=448,"story JPEG");
+            const auto& rate=film.metadata.at("frameRate");
+            check(proof.at("timesMs").at(i)==std::llround(1000.*number*rate.at("den").get<int>()/
+                  rate.at("num").get<int>()),"incorrect story timestamp");
+            last=number;
+            ids.insert(number);
+        }
+        previous=last;
+        cursor=end;
+    }
+    check(cursor==film.frames && *ids.begin()==0 && *ids.rbegin()==film.frames-1,"story endpoints");
+    previous=0;
+    for(int id:ids) {
+        check(id-previous<=film.at(.65),"story gap");
+        previous=id;
+    }
+    return ids;
+}
+
 void exercise(const QString& data,const QString& ffmpeg,int width,int height,int num,int den) {
     QTemporaryDir temp;
     check(temp.isValid(),"missing temporary directory");
@@ -68,16 +110,12 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
     bool cancelled=false;
     Film film(data,source,[&](){return cancelled;});
     check(film.frames==count && !film.hasSound,"fixture metadata");
-    const auto overview=film.plotFrames(source);
-    check(overview.size()>=10 && overview.size()<=36 && overview.front().frame==0 &&
-          overview.back().frame==count-1,"overview endpoints");
-    int previous=-1;
+    const auto overview=coverage(film,film.storyWindows(source));
+    check(overview.size()>=10,"too few full frames");
     bool sawFirst=false,sawSecond=false;
-    for(const auto& sample:overview) {
-        check(sample.frame>previous && sample.frame-previous<=film.at(1.1),"overview gap");
-        previous=sample.frame;
-        if(std::abs(sample.frame-first)<=3)sawFirst=true;
-        if(std::abs(sample.frame-second)<=3)sawSecond=true;
+    for(int frame:overview) {
+        if(std::abs(frame-first)<=3)sawFirst=true;
+        if(std::abs(frame-second)<=3)sawSecond=true;
     }
     check(sawFirst && sawSecond,"repeated short motion not sampled");
     const QList<int> ids{second,first,cut,0,count-1,first+film.at(.4)};
@@ -90,8 +128,7 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
               "window sizes or requested order");
         const auto centerIndex=proof.at("centerIndex").get<int>();
         check(window.frames.at(centerIndex)==window.center && proof.at("center")==window.center,"center mismatch");
-        check(proof.at("sheetSha256")==digest(window.jpeg) && !QImage::fromData(window.jpeg).isNull(),
-              "window JPEG");
+        check(window.details.size()==window.frames.size(),"missing detail images");
         int last=-1;
         for(int j=0;j<window.frames.size();++j) {
             const int number=window.frames[j];
@@ -100,6 +137,9 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
             last=number;
             const auto& jpeg=window.fullFrames[j];
             check(proof.at("frameSha256").at(j)==digest(jpeg),"frame SHA");
+            const auto detail=QImage::fromData(window.details.at(j));
+            check(proof.at("detailSha256").at(j)==digest(window.details.at(j)) &&
+                  !detail.isNull() && detail.width()==detail.height(),"detail JPEG or hash");
             check(proof.at("frames").at(j)==number &&
                   proof.at("timesMs").at(j)==std::llround(1000.*number*den/num),"source timing");
             const auto image=QImage::fromData(jpeg);
@@ -120,12 +160,79 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
     check(windows[2].evidence.at("cutBefore").at(2)==true,"hard cut not identified");
     check(!windows[2].evidence.contains("translation"),"hard cut reported as translation");
     check(windows[1].fullFrames[3]==windows[5].fullFrames[2],"overlapping frame mismatch");
+    for(double radius:{.65,1.8}) {
+        const auto zoom=film.evidenceWindows(source,{cut},radius).front();
+        check(zoom.frames.size()==5 && zoom.frames.front()==cut-film.at(radius) &&
+              zoom.frames.back()==cut+film.at(radius) && zoom.frames[2]==cut,"follow-up radius");
+    }
+    rejects([&]{film.evidenceWindows(source,{cut},0.);});
     rejects([&]{film.evidenceWindows(source,{-1});});
     rejects([&]{film.evidenceWindows(source,{count});});
     cancelled=true;
+    rejects([&]{film.storyWindows(source);});
     rejects([&]{film.evidenceWindows(source,{first});});
     std::cout<<"PASS "<<width<<"x"<<height<<" "<<num<<"/"<<den
              <<" "<<overview.size()<<" overview frames, "<<windows.size()<<" windows\n";
+}
+
+void shortChanges(const QString& data,const QString& ffmpeg) {
+    QTemporaryDir temp;
+    check(temp.isValid(),"missing temporary directory");
+    const auto source=temp.filePath("brief.mp4");
+    constexpr int first=22,second=52,held=106;
+    // Two identical two-frame events inside a single window. Both must
+    // outrank an even brighter one-frame artifact at the same location.
+    encode(ffmpeg,source,768,432,25,1,150,[&](int frame,QImage& pixels) {
+        pixels.fill(Qt::black);
+        QPainter painter(&pixels);
+        if(frame==9 || (frame>=first && frame<=first+1) || (frame>=second && frame<=second+1))
+            painter.fillRect(96,108,144,108,frame==9?Qt::white:Qt::green);
+        painter.fillRect(480,216,144,108,frame>=held?Qt::yellow:Qt::blue);
+    });
+    Film film(data,source,[]{return false;});
+    const auto windows=film.storyWindows(source);
+    const auto ids=coverage(film,windows);
+    check(windows.size()==2 && ids.count(first) && ids.count(second),"repeated brief states collapsed");
+    const auto& brief=windows.front();
+    check((brief.center==first || brief.center==second) && brief.frames.contains(brief.center+1) &&
+          brief.evidence.at("strength")>0,"flash outranked two-frame change or missing supporting frame");
+    check(windows.back().center>=held && windows.back().center<=held+1 &&
+          windows.back().evidence.at("strength")>0,"persistent color change missed");
+    const auto details=film.evidenceWindows(source,{brief.center});
+    check(QImage::fromData(brief.fullFrames.front()).width()>=384 &&
+          QImage::fromData(details.front().fullFrames.front()).size()==QSize(640,360),"frame scales");
+    std::cout<<"PASS 6s repeated two-frame state, flash and persistent change\n";
+}
+
+void longCoverage(const QString& data,const QString& ffmpeg) {
+    QTemporaryDir temp;
+    check(temp.isValid(),"missing temporary directory");
+    const auto source=temp.filePath("long.mp4");
+    constexpr int count=60*25;
+    encode(ffmpeg,source,192,144,25,1,count,[](int frame,QImage& pixels) {
+        pixels.fill(Qt::black);
+        if(frame>=300 && frame<400) {
+            // Frequent global cuts.
+            pixels.fill(frame%8<4?Qt::white:Qt::black);
+        } else if(frame>=600 && frame<700) {
+            // A panning high-contrast background with no local state change.
+            QPainter painter(&pixels);
+            for(int x=(frame*4)%32-32;x<192;x+=32)painter.fillRect(x,0,16,144,Qt::white);
+        } else if(frame==155 || (frame>=954 && frame<958) || (frame>=1454 && frame<1458)) {
+            QPainter painter(&pixels);
+            painter.fillRect(24,36,48,36,Qt::green);
+        }
+    });
+    Film film(data,source,[]{return false;});
+    const auto windows=film.storyWindows(source);
+    coverage(film,windows);
+    check(windows.size()==15,"60s window count");
+    const auto strength=[&](int i){return windows.at(i).evidence.at("strength").get<double>();};
+    check(strength(0)==0. && strength(1)==0. && strength(3)==0.,"still, flash or cuts dominated");
+    check(strength(9)>strength(6) && strength(14)>strength(6),"global pan outranked local motion");
+    check(windows[9].center>=954 && windows[9].center<958 &&
+          windows[14].center>=1454 && windows[14].center<1458,"late repeated event skipped");
+    std::cout<<"PASS 60s coverage, cuts, pan and late repeated states\n";
 }
 
 void translations(const QString& data,const QString& ffmpeg) {
@@ -151,7 +258,7 @@ void translations(const QString& data,const QString& ffmpeg) {
         painter.fillRect(124+t*m.dx/60,80+t*m.dy/60,72,80,Qt::blue);
     });
     Film film(data,source,[]{return false;});
-    film.plotFrames(source);
+    coverage(film,film.storyWindows(source));
     QList<int> centers;
     for(int i=0;i<motions.size();++i)centers.append(i*span+span/2);
     const auto windows=film.evidenceWindows(source,centers);
@@ -195,6 +302,8 @@ int main(int argc,char** argv) try {
     exercise(data,ffmpeg,320,180,25,1);
     exercise(data,ffmpeg,180,320,30000,1001);
     translations(data,ffmpeg);
+    shortChanges(data,ffmpeg);
+    longCoverage(data,ffmpeg);
     return 0;
 } catch(const std::exception& error) {
     std::cerr<<error.what()<<std::endl;

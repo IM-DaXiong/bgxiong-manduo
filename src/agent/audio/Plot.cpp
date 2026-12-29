@@ -1,14 +1,12 @@
 #include "Plot.h"
 #include "Grounding.h"
+#include "Coverage.h"
 #include "LocalDirector.h"
 #include <QCryptographicHash>
-#include <QImage>
-#include <QBuffer>
-#include <QPainter>
 #include <algorithm>
 #include <cmath>
-#include <vector>
 #include <stdexcept>
+#include <vector>
 
 namespace manduo::agent {
 namespace {
@@ -21,64 +19,54 @@ J fields(const J& properties) {
 }
 J choices(const J& items){return {{"enum",items}};}
 J words(int limit){return {{"type","string"},{"minLength",1},{"maxLength",limit}};}
-
+J indices(const EvidenceWindow& w) {
+    J cols=J::array();
+    for(int i=1;i<=w.frames.size();++i)cols.push_back(i);
+    return choices(cols);
+}
 string sha(const QByteArray& bytes) {
     return QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex().toStdString();
 }
-
-// Draw source indices without depending on an installed font or a GUI event loop.
-void number(QPainter& p,int x,int y,int index) {
-    static constexpr int masks[]={63,6,91,79,102,109,125,7,127,111};
-    const QRect bars[]={{2,0,8,2},{10,2,2,8},{10,12,2,8},{2,20,8,2},{0,12,2,8},{0,2,2,8},{2,10,8,2}};
-    for(int digit:{index/10,index%10}) {
-        for(int b=0;b<7;++b)if(masks[digit]&(1<<b))
-            p.fillRect(bars[b].translated(x,y),Qt::white);
-        x+=16;
-    }
-}
-
-QByteArray sheet(const QList<QByteArray>& frames,int columns,int bound) {
-    const auto first=QImage::fromData(frames.front(),"JPEG");
-    if(first.isNull())throw std::runtime_error("无法解码时序图像");
-    const auto size=first.size().scaled(bound,bound,Qt::KeepAspectRatio);
-    const int w=size.width()+4,h=size.height()+30;
-    QImage page(w*columns,h*((int(frames.size())+columns-1)/columns),QImage::Format_RGB32);
-    page.fill(Qt::black);
-    QPainter painter(&page);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    for(int i=0;i<frames.size();++i) {
-        const auto frame=QImage::fromData(frames[i],"JPEG");
-        if(frame.size()!=first.size())throw std::runtime_error("时序画面尺寸不一致");
-        const int x=i%columns*w,y=i/columns*h;
-        number(painter,x+3,y+3,i+1);
-        painter.drawImage(QRect(QPoint(x+2,y+27),size),frame);
-    }
-    painter.end();
-    QBuffer bytes;
-    if(!bytes.open(QIODevice::WriteOnly) || !page.save(&bytes,"JPEG",95))
-        throw std::runtime_error("无法生成时序对照图");
-    return bytes.data();
-}
-
 struct Audit {
     const J& rules;
     const std::function<bool()>& cancel;
     const std::function<void(string,const J&)>& log;
 
-    J ask(LocalDirector& model,string phase,int round,const J& context,const J& schema,
-          const QByteArray& image,const J& evidence,int tokens) const {
+    // Each frame is sent as its own image. A detail is a second view of
+    // the same timestamp. It must not change the numbering of later frames.
+    J ask(LocalDirector& model,string phase,int round,J context,const J& schema,
+          const EvidenceWindow* w,const J& evidence,int tokens,bool details=false) const {
         if(cancel())throw std::runtime_error("已停止");
+        QList<QByteArray> images;
+        QStringList labels;
+        J input={{"phase",phase},{"round",round},{"model",model.modelName().toStdString()},
+                 {"images",J::array()}};
+        if(w) {
+            const auto& proof=w->evidence;
+            input["window"]=proof;
+            for(const auto key:{"timesMs","cutBefore","translation","frames"})
+                if(proof.contains(key))context[key]=proof.at(key);
+            context["center"]=proof.at("centerIndex").get<int>()+1;
+            auto add=[&](int i,const QByteArray& bytes,bool crop) {
+                const auto hash=sha(bytes);
+                if(!crop && proof.at("frameSha256").at(i)!=hash)throw std::runtime_error("原片取证帧不一致");
+                const int ms=proof.at("timesMs").at(i);
+                const string view=crop?"detail":"full";
+                input["images"].push_back({{"frame",w->frames[i]},{"ms",ms},{"sha256",hash},{"view",view}});
+                images.append(bytes);
+                labels.append(QString("\nF%1 %2ms #%3 %4\n").arg(i+1).arg(ms).arg(w->frames[i])
+                              .arg(crop?"detail":"full"));
+            };
+            for(int i=0;i<w->frames.size();++i)add(i,w->fullFrames.at(i),false);
+            if(details && w->details.size()==w->frames.size()) {
+                for(int i:{0,int(w->frames.size()/2),int(w->frames.size()-1)})add(i,w->details.at(i),true);
+                context["detail"]=true;
+            }
+        }
         auto rule=[&](const string& key){return QString::fromStdString(rules.at(key).get<string>());};
         const auto prompt=rule("common")+"\n"+rule(phase)+"\n"+QString::fromStdString(context.dump())+
             "\nJSON Schema\n"+QString::fromStdString(schema.dump());
-        QList<QByteArray> images;
-        QStringList labels;
-        if(!image.isEmpty()){
-            images.append(image);
-            labels.append("01 ...");
-        }
-        J input={{"phase",phase},{"round",round},{"model",model.modelName().toStdString()},
-                 {"imageSha256",image.isEmpty()?J(nullptr):J(sha(image))},{"prompt",prompt.toStdString()}};
+        input["prompt"]=prompt.toStdString();
         if(!evidence.is_null())input.update(evidence);
         log("plotInput",input);
         const auto decision=model.complete(prompt,schema,images,{},tokens,labels);
@@ -87,117 +75,37 @@ struct Audit {
         return decision;
     }
 };
-
-J observation(int count,bool writer) {
-    J columns=J::array();
-    for(int i=1;i<=count;++i)columns.push_back(i);
-    const auto col=choices(columns);
-    J description={{"actor",words(18)},{"action",words(24)},{"object",words(18)},
-        {"relation",choices({"contact","none","uncertain"})},
-        {"first",col},{"peak",col},{"last",col},{"visibility",choices({"clear","uncertain","blocked"})},
-        {"direction",choices({"left","right","up","down","still","other"})},{"change",words(56)}};
-    if(writer) {
-        description["line"]=words(18);
-        description["simple"]=words(18);
-    }
-    return fields(description);
+J kind(){return choices({"result","reveal","interaction","motion","pose","unclear"});}
+J observation(const EvidenceWindow& w) {
+    return fields({{"before",words(36)},{"after",words(36)},{"change",words(48)},{"kind",kind()},
+        {"peak",indices(w)},{"subject",words(16)},{"fact",words(19)},{"core",words(16)}});
 }
-
-J verdict() {
-    const auto match=choices({"confirmed","contradicted","uncertain"});
-    return fields({{"actor",match},{"action",match},{"time",match},
-        {"object",choices({"confirmed","absent","contradicted","uncertain"})},
-        {"line",choices({"supported","unsupported","uncertain"})},
-        {"simple",choices({"actionOnly","unsupported","uncertain"})},{"reason",words(60)}});
+J verdict(const EvidenceWindow& w) {
+    const auto col=indices(w);
+    const auto test=choices({"confirmed","contradicted","uncertain"});
+    const auto optional=choices({"confirmed","absent","contradicted","uncertain"});
+    return fields({{"reason",words(66)},{"select",choices({"wide.fact","wide.core","close.fact","close.core","none"})},
+        {"claim",choices({"visible","absence","inferred"})},{"subject",test},{"action",test},{"object",optional},{"qualifier",optional},{"time",test},
+        {"kind",kind()},{"first",col},{"peak",col},{"last",col},
+        {"coverage",choices({"covered","missed","disproved","uncertain"})}});
 }
-
-struct Event {
-    EvidenceWindow window;
-    J local,witness,accepted;
+bool major(const J& seen) {
+    return seen.at("kind")=="result" || seen.at("kind")=="reveal";
+}
+int position(const EvidenceWindow& w,const J& seen) {
+    return w.frames.at(seen.at("peak").get<int>()-1);
+}
+struct WindowPass {
+    J wide,close,review,verified;
+    int round=0;
+    EvidenceWindow focus;
 };
-
-QList<int> nominate(Film& film,const QString& source,Audit& audit,LocalDirector& model) {
-    const auto samples=film.plotFrames(source);
-    J frames=J::array(),indices=J::array(),seconds=J::array();
-    QList<QByteArray> images;
-    for(const auto& sample:samples) {
-        const int id=int(images.size())+1;
-        const double sec=std::round(1000.*sample.frame*film.duration()/film.frames)/1000.;
-        indices.push_back(id);
-        seconds.push_back(sec);
-        frames.push_back({{"id",id},{"frame",sample.frame},{"sec",sec},{"sampling",sample.sampling.toStdString()},
-                          {"jpegSha256",sha(sample.jpeg)}});
-        images.append(sample.jpeg);
-    }
-    const int columns=std::clamp(int(std::round(std::sqrt(double(images.size())*
-        film.metadata.at("height").get<double>()/film.metadata.at("width").get<double>()))),2,8);
-    const auto overview=sheet(images,columns,images.size()>24?208:244);
-    const int n=std::min(5,int(samples.size()));
-    const auto entry=fields({{"index",choices(indices)},{"visible",words(32)}});
-    const auto schema=fields({{"moments",{{"type","array"},{"minItems",n},{"maxItems",n},{"items",entry}}}});
-    const auto scan=audit.ask(model,"observe",0,{{"columns",columns},{"timeSec",seconds}},schema,overview,
-        {{"frames",frames}},590);
-    QList<int> centers;
-    for(const auto& moment:scan.at("moments")) {
-        const int frame=samples.at(moment.at("index").get<int>()-1).frame;
-        if(std::none_of(centers.begin(),centers.end(),[&](int prior){return std::abs(frame-prior)<film.at(1.35);}))
-            centers.append(frame);
-    }
-    // Clustered nominations must not make the rest of the clip invisible.
-    for(int i:{int(samples.size())-1,int(samples.size())/2,0}) {
-        if(centers.size()>=n)break;
-        const int frame=samples.at(i).frame;
-        if(std::none_of(centers.begin(),centers.end(),[&](int prior){return std::abs(frame-prior)<film.at(1.35);}))
-            centers.append(frame);
-    }
-    if(centers.empty())throw std::runtime_error("未找到可核实的原片时刻");
-    return centers;
-}
-
-J timestamps(const EvidenceWindow& window) {
-    J context={{"center",window.evidence.at("centerIndex").get<int>()+1},{"timesMs",window.evidence.at("timesMs")},{"cutBefore",window.evidence.at("cutBefore")}};
-    if(window.evidence.contains("translation"))context["translation"]=window.evidence.at("translation");
-    return context;
-}
-
-J alternatives(const std::vector<Event>& events,const Film& film,int requested) {
-    std::vector<int> valid;
-    for(int i=0;i<int(events.size());++i)
-        if(events[i].accepted.at("accepted")==true)valid.push_back(i);
-    std::stable_sort(valid.begin(),valid.end(),[&](int a,int b){
-        return events[a].accepted.at("frame")<events[b].accepted.at("frame");
-    });
-    // At most five windows with two independently reviewed readings each.
-    // Keep the highest-ranked verified change; never move it to fill a gap.
-    J options=J::array(),lines=J::array();
-    int longest=0;
-    if(valid.empty())return options;
-    const int focus=*std::min_element(valid.begin(),valid.end());
-    auto collect=[&](auto& visit,int from,bool hasFocus)->void {
-        if(hasFocus && int(lines.size())>=longest) {
-            if(int(lines.size())>longest) {
-                options.clear();
-                longest=int(lines.size());
-            }
-            options.push_back({{"id",int(options.size())+1},{"lines",lines}});
-        }
-        if(int(lines.size())>=requested)return;
-        for(int i=from;i<int(valid.size());++i) {
-            const auto& event=events[valid[i]].accepted;
-            const int frame=event.at("frame");
-            if(!lines.empty() && frame-lines.back().at("frame").get<int>()<film.at(3.5))continue;
-            for(const auto& text:event.at("lines")) {
-                if(std::any_of(lines.begin(),lines.end(),[&](const J& line){return line.at("text")==text;}))continue;
-                lines.push_back({{"eventId",valid[i]+1},{"frame",frame},{"firstFrame",event.at("firstFrame")},
-                    {"endFrame",event.at("endFrame")},{"sec",std::round(frame*film.duration()*1000./film.frames)/1000.},
-                    {"text",text}});
-                visit(visit,i+1,hasFocus || valid[i]==focus);
-                lines.erase(lines.end()-1);
-            }
-        }
-    };
-    collect(collect,0,false);
-    return options;
+bool needsRepair(const WindowPass& pass) {
+    if(!pass.verified.at("accepted").get<bool>())return true;
+    if(pass.verified.contains("measurement"))return false;
+    return pass.review.at("coverage")=="missed" || pass.review.at("coverage")=="uncertain" ||
+        ((major(pass.wide) || major(pass.close)) && !major(pass.verified) &&
+         pass.review.at("coverage")!="disproved");
 }
 }
 
@@ -205,45 +113,128 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
              const J& planSchema,const J& plotRules,std::function<bool()> cancel,
              std::function<void(QString)> progress,std::function<void(string,const J&)> log) {
     Audit audit{plotRules,cancel,log};
-    std::vector<Event> events;
-    {
-        progress("正在寻找关键变化和重复出现的时刻");
-        LocalDirector reader(data,cancel,LocalDirector::Role::Vision);
-        const auto centers=nominate(film,source,audit,reader);
-        for(const auto& w:film.evidenceWindows(source,centers)) {
-            const int id=int(events.size())+1;
-            progress(QString("正在分段核实动作和接触对象 %1/%2").arg(id).arg(centers.size()));
-            const auto seen=audit.ask(reader,"inspect",id,timestamps(w),observation(int(w.frames.size()),true),
-                                      w.jpeg,{{"window",w.evidence}},440);
-            events.push_back({w,seen,{},{}});
-        }
+    progress("正在分段查找前后变化");
+    const auto story=film.storyWindows(source);
+    J scans=J::array();
+    int cursor=0;
+    for(const auto& w:story) {
+        if(w.evidence.at("coreBegin")!=cursor || w.evidence.at("coreEnd")<=cursor)
+            throw std::runtime_error("原片分析存在空段");
+        cursor=w.evidence.at("coreEnd").get<int>();
+        scans.push_back(w.evidence);
     }
-    {
-        LocalDirector witness(data,cancel,LocalDirector::Role::Witness);
-        int id=0;
-        for(auto& event:events) {
-            const auto& w=event.window;
-            progress(QString("正在独立复看原画面 %1/%2").arg(++id).arg(events.size()));
-            event.witness=audit.ask(witness,"witness",id,timestamps(w),observation(int(w.frames.size()),false),
-                sheet(w.fullFrames,int(w.frames.size()),344),{{"window",w.evidence}},360);
-        }
-    }
+    if(cursor!=film.frames)throw std::runtime_error("没有看完原片");
+    log("coverageScan",{{"windows",scans}});
+    // Stateless requests. Do not pass a draft, earlier scene descriptions,
+    // the filename or user brief into either independent visual reading.
     LocalDirector judge(data,cancel,LocalDirector::Role::Vision);
-    int id=0;
-    for(auto& event:events) {
-        const auto& w=event.window;
-        progress(QString("正在比对动作、对象与发生时刻 %1/%2").arg(++id).arg(events.size()));
-        J context=timestamps(w);
-        context.update({{"local",event.local},{"witness",event.witness}});
-        const auto review=audit.ask(judge,"check",id,context,verdict(),w.jpeg,{{"window",w.evidence}},330);
-        event.accepted=groundEvent(w,event.local,event.witness,review);
-        log("eventGate",{{"eventId",id},{"window",w.evidence},{"result",event.accepted}});
+    const int count=int(story.size());
+    std::vector<WindowPass> passes(count);
+    QList<int> centers;
+    for(int i=0;i<count;++i) {
+        progress(QString("正在对照前后画面 %1/%2").arg(i+1).arg(count));
+        const auto& w=story[i];
+        auto& pass=passes[i];
+        pass.wide=audit.ask(judge,"scan",i+1,J::object(),observation(w),&w,{},370);
+        const int peak=position(w,pass.wide);
+        // The observer can select an important reveal outside the motion peak.
+        // A generic pose cannot suppress a physical change elsewhere in a band.
+        centers.append(major(pass.wide)?peak:w.center);
     }
-    const int count=planSchema.at("properties").at("lines").at("maxItems");
-    const auto options=alternatives(events,film,count);
-    log("plotGate",{{"round",0},{"passed",false},{"issues",J::array({"初稿未逐句核实原帧和发生时间，需据实重编"})}});
-    if(options.empty())throw std::runtime_error("画面没有可重复核实的动作或状态，已停止编造风险较高的配音");
-    log("plotSchedule",{{"options",options}});
+    const auto windows=film.evidenceWindows(source,centers);
+    J events=J::array(),unresolved=J::array();
+    auto inspect=[&](int i,const EvidenceWindow& w,bool repair) {
+        auto& pass=passes[i];
+        pass.round=2*i+1+int(repair);
+        pass.focus=w;
+        pass.close=audit.ask(judge,"inspect",pass.round,J::object(),observation(w),&w,{},370,repair);
+        pass.review=audit.ask(judge,"check",pass.round,{{"wide",pass.wide},{"close",pass.close}},
+                              verdict(w),&w,{},385,repair);
+        pass.verified=groundEvent(w,pass.wide,pass.close,pass.review,plotRules);
+    };
+    for(int i=0;i<count;++i) {
+        progress(QString("正在复核变化、对象与时刻 %1/%2").arg(i+1).arg(count));
+        inspect(i,windows.at(i),false);
+    }
+    // Re-open ambiguous observations at another scale. An unresolved high
+    // consequence change cannot silently become a low-stakes opening line.
+    for(int i=0;i<count;++i) {
+        auto& pass=passes[i];
+        const auto& w=story[i];
+        const bool important=major(pass.wide) || major(pass.close);
+        const bool missing=pass.review.at("coverage")=="missed";
+        const bool poseOnly=pass.verified.value("kind","")=="pose" && w.evidence.at("strength")>0.;
+        if(needsRepair(pass) || poseOnly) {
+            const int peak=position(w,pass.wide);
+            const int center=centers.at(i)==peak?w.center:peak;
+            const double radius=std::abs(center-centers.at(i))<film.at(.4)?1.75:.85;
+            log("visualRepair",{{"eventId",i+1},{"poseOnly",poseOnly},{"previous",pass.verified},{"center",center},
+                {"radiusSeconds",radius},{"reason",pass.review.at("reason")}});
+            progress(QString("正在补看第 %1 段及变化细节").arg(i+1));
+            const auto next=film.evidenceWindows(source,{center},radius);
+            inspect(i,next.front(),true);
+            const bool missed=(important || missing || major(pass.close)) &&
+                (!pass.verified.at("accepted").get<bool>() || !major(pass.verified));
+            if(missed && pass.review.at("coverage")!="disproved" && !pass.verified.contains("measurement"))
+                unresolved.push_back(i+1);
+        }
+        J record={{"eventId",i+1},{"strength",w.evidence.at("strength")},{"round",pass.round},
+            {"result",pass.verified},{"window",pass.focus.evidence}};
+        log("eventGate",record);
+        events.push_back(record);
+    }
+    const int limit=planSchema.at("properties").at("lines").at("maxItems");
+    const auto scheduleNow=[&](){return scheduleEvents(events,limit,film.at(3.5),film.frames/film.duration());};
+    auto schedule=scheduleNow();
+    // The union of alternatives may hide an omission: two separate peaks
+    // can have identical wording, so no individual option contains both.
+    if(schedule.at("coveredCount")<schedule.at("requiredCount")) {
+        const auto priority=schedule.at("priority");
+        for(const auto& number:priority) {
+            const int id=number.get<int>();
+            auto& event=events.at(id-1).at("result");
+            const auto& pass=passes.at(id-1);
+            const auto& w=pass.focus;
+            auto schema=verdict(w);
+            const auto& excluded=event.at("lines").front();
+            J candidates=J::array({"none"});
+            for(const auto key:{"fact","core"}) {
+                if(pass.wide.at(key)!=excluded)candidates.push_back(string("wide.")+key);
+                if(pass.close.at(key)!=excluded)candidates.push_back(string("close.")+key);
+            }
+            if(candidates.size()==1)continue;
+            schema["properties"]["select"]=choices(candidates);
+            progress(QString("正在复核第 %1 段的另一种说法").arg(id));
+            const auto vote=audit.ask(judge,"alternate",id,{{"wide",pass.wide},{"close",pass.close},
+                {"excluded",excluded}},schema,&w,{},385);
+            const auto other=groundEvent(w,pass.wide,pass.close,vote,plotRules);
+            log("alternateGate",{{"eventId",id},{"result",other}});
+            if(other.at("accepted")==true && other.at("kind")==event.at("kind") &&
+               other.at("firstFrame")==event.at("firstFrame") && other.at("endFrame")==event.at("endFrame") &&
+               other.at("frame")==event.at("frame")) {
+                event["lines"].push_back(other.at("lines").front());
+                schedule=scheduleNow();
+                if(schedule.at("coveredCount")==schedule.at("requiredCount"))break;
+            }
+        }
+    }
+    log("plotSchedule",schedule);
+    const auto& options=schedule.at("options");
+    J unsupported=J::array();
+    for(const auto& line:initialPlan.at("lines")) {
+        bool matched=false;
+        for(const auto& event:events) {
+            const auto& verified=event.at("result");
+            if(verified.at("accepted")!=true)continue;
+            const auto& lines=verified.at("lines");
+            if(std::find(lines.begin(),lines.end(),line.at("text"))!=lines.end())matched=true;
+        }
+        if(!matched)unsupported.push_back(line.at("text"));
+    }
+    log("plotGate",{{"round",0},{"passed",false},{"issues",J::array({"初稿缺少原帧绑定，按各段核实结果重新编排"})},
+        {"unverified",unsupported},{"priority",schedule.at("priority")},{"unresolved",unresolved}});
+    if(options.empty() || !unresolved.empty() || schedule.at("coveredCount")<schedule.at("requiredCount"))
+        throw std::runtime_error("补看后仍有关键画面无法确认，未提交配音配乐");
     J ids=J::array(),proposals=J::array();
     for(const auto& option:options) {
         ids.push_back(option.at("id"));

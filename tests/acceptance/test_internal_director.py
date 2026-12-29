@@ -1,11 +1,13 @@
 """Local, non-generating checks. Optional delivered directory verifies a separate real GUI run."""
 import hashlib
+from itertools import combinations, product
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 
 def digest(path):
@@ -36,6 +38,264 @@ def negative(cli):
     print("PASS input ownership, no overwrite, missing runtime refused")
 
 
+def context(sent):
+    body, separator, schema = sent["prompt"].rpartition("\nJSON Schema\n")
+    assert separator and json.loads(schema)["type"] == "object"
+    return json.loads(body.splitlines()[-1])
+
+
+def verify_window(window, media):
+    frames, times, cuts = (window[k] for k in ("frames", "timesMs", "cutBefore"))
+    assert len(frames) >= 2 and frames == sorted(set(frames))
+    assert 0 <= frames[0] and frames[-1] < media["frames"]
+    assert 0 <= window["centerIndex"] < len(frames)
+    assert window["center"] == frames[window["centerIndex"]]
+    assert len(cuts) == len(frames) and all(type(c) is bool for c in cuts) and not cuts[0]
+    num, den = (media["frameRate"][k] for k in ("num", "den"))
+    assert times == [(2000*f*den + num)//(2*num) for f in frames]
+    for key in ("frameSha256", "detailSha256"):
+        if key == "detailSha256" and key not in window:
+            continue
+        assert len(window[key]) == len(frames)
+        assert all(len(h) == 64 and len(bytes.fromhex(h)) == 32 for h in window[key])
+
+
+def verify_images(sent, window, request, rules, review=None, excluded=None):
+    assert sent["window"] == window and sent["model"]
+    assert request["source"] not in sent["prompt"] and request["brief"] not in sent["prompt"]
+    # An exact preamble and a closed context prevent filename, draft or prior answer leakage.
+    prefix = sent["prompt"].rpartition("\nJSON Schema\n")[0].rsplit("\n", 1)[0]
+    assert prefix == rules["common"] + "\n" + rules[sent["phase"]]
+    payload = context(sent)
+    fields = {key: window[key] for key in ("frames", "timesMs", "cutBefore")}
+    fields["center"] = window["centerIndex"] + 1
+    if "translation" in window:
+        fields["translation"] = window["translation"]
+    if review is not None:
+        fields.update(wide=review[0], close=review[1])
+    if excluded is not None:
+        fields["excluded"] = excluded
+    frames = window["frames"]
+    expected = [dict(frame=f, ms=t, sha256=h, view="full")
+                for f, t, h in zip(frames, window["timesMs"], window["frameSha256"])]
+    if sent["phase"] in ("inspect", "check") and sent["round"] % 2 == 0 and "detailSha256" in window:
+        for i in (0, len(frames)//2, len(frames)-1):
+            expected.append(dict(frame=frames[i], ms=window["timesMs"][i],
+                                 sha256=window["detailSha256"][i], view="detail"))
+        fields["detail"] = True
+    assert sent["images"] == expected, (sent["phase"], sent["round"])
+    assert payload == fields, (sent["phase"], sent["round"])
+
+
+def is_priority(observation):
+    return observation.get("kind") in ("reveal", "result")
+
+
+def verify_fact(result, window, wide, close, verdict, rules):
+    text, = result["lines"]
+    phrase = "".join(text.split())
+    assert phrase and not any(word in phrase for word in rules["exclude"])
+    frames = window["frames"]
+    if result.get("measurement") == "translation":
+        motion = window["translation"]
+        rigid = (wide["kind"]=="motion" and motion["alignedError"]<min(2, .10*motion["fixedError"])
+                 and verdict["coverage"]!="missed")
+        assert rigid or not any(is_priority(v) for v in (wide, close, verdict))
+        assert not any(window["cutBefore"]) and result["kind"] == "motion"
+        assert 0 <= motion["alignedError"] < motion["fixedError"] * .35
+        dx, dy = motion["dxPct"], motion["dyPct"]
+        assert max(abs(dx), abs(dy)) >= 2*min(abs(dx), abs(dy))
+        axis = ("left" if dx < 0 else "right") if abs(dx) > abs(dy) else ("up" if dy < 0 else "down")
+        assert result["axis"] == motion["axis"] == axis
+        points = motion["patchXYPercent"]
+        assert len(points) == 3 and all(len(p) == 2 and all(0 <= n <= 100 for n in p) for p in points)
+        # Positions are rounded individually to whole percentages.
+        for c, delta in enumerate((dx, dy)):
+            assert abs(points[-1][c] - points[0][c] - delta) <= 1
+        direction = 0 if abs(dx) > abs(dy) else 1
+        assert all((b[direction]-a[direction])*(dx, dy)[direction] > 0 for a, b in zip(points, points[1:]))
+        suffix = rules["direction"][axis]
+        if text != rules["feature"] + suffix:
+            assert verdict["subject"] == "confirmed" and wide["subject"] == close["subject"]
+            assert close["subject"].strip() and len(close["subject"].encode()) <= 24
+            assert text == close["subject"] + suffix
+        assert result["frame"] == window["center"]
+        assert result["firstFrame"] == frames[0] and result["endFrame"] == frames[-1]+1
+        return
+    assert "measurement" not in result and verdict["claim"]=="visible"
+    assert all(verdict[key] == "confirmed" for key in ("subject", "action", "time"))
+    assert all(verdict[key] in ("confirmed", "absent") for key in ("object", "qualifier"))
+    assert verdict["coverage"] in ("covered", "disproved")
+    assert result["kind"] == verdict["kind"] in ("result", "reveal", "interaction", "motion", "pose")
+    assert close["kind"] != "unclear"
+    assert result["select"] == verdict["select"]
+    source, field = verdict["select"].split(".")
+    assert field in ("core", "fact") and text == {"wide": wide, "close": close}[source][field]
+    first, peak, last = (verdict[key]-1 for key in ("first", "peak", "last"))
+    assert 0 <= first <= peak <= last < len(frames) and first <= close["peak"]-1 <= last
+    assert not any(window["cutBefore"][first+1:last+1])
+    assert result["frame"] == frames[peak] and result["firstFrame"] == frames[first]
+    assert result["endFrame"] == frames[last]+1
+
+
+def verify_story(log, events, request, pairs):
+    policy_file = Path(__file__).resolve().parents[2] / "src/agent/audio/director.zh-CN.json"
+    rules = json.loads(policy_file.read_bytes())["plot"]
+    media = request["media"]
+    scan, = events("coverageScan")
+    windows = scan["windows"]
+    decisions = events("eventGate")
+    repairs = {item["eventId"]: item for item in events("visualRepair")}
+    positions = {id(row["data"]): i for i, row in enumerate(log)}
+    schedule, = events("plotSchedule")
+    ids = list(range(1, len(windows)+1))
+    assert ids and [d["eventId"] for d in decisions] == ids
+    assert len(repairs) == len(events("visualRepair")) and repairs.keys() <= set(ids)
+    assert list(pairs)[:len(ids)] == [("scan", k) for k in ids]
+    expected = {2*k-1 for k in ids} | {2*k for k in repairs}
+    for phase, rounds in (("scan", set(ids)), ("inspect", expected), ("check", expected)):
+        assert {r for p, r in pairs if p == phase} == rounds
+    cursor, valid = 0, {}
+    for story, gate in zip(windows, decisions):
+        k = gate["eventId"]
+        verify_window(story, media)
+        assert story["frames"][0] <= cursor == story["coreBegin"] <= story["center"]
+        assert story["center"] < story["coreEnd"] <= story["frames"][-1]+1
+        cursor = story["coreEnd"]
+        assert 0 <= story["strength"] == gate["strength"] <= 255
+        sent, wide = pairs["scan", k]
+        verify_images(sent, story, request, rules)
+        assert 1 <= wide["peak"] <= len(story["frames"])
+        peak = story["frames"][wide["peak"]-1]
+        first = 2*k-1
+        assert gate["round"] == first + int(k in repairs)
+        previous = positions[id(sent)]
+        assert positions[id(scan)] < previous
+        prior_frames = story["frames"]
+        important = is_priority(wide)
+        for attempt in range(first, gate["round"]+1):
+            local, close = pairs["inspect", attempt]
+            review, verdict = pairs["check", attempt]
+            assert previous < positions[id(local)] < positions[id(review)]
+            window = local["window"]
+            verify_window(window, media)
+            assert set(window["frames"]) - set(prior_frames), (k, attempt, "no new frames")
+            verify_images(local, window, request, rules)
+            verify_images(review, window, request, rules, (wide, close))
+            assert 1 <= close["peak"] <= len(window["frames"])
+            important |= is_priority(close)
+            if attempt == first:
+                assert window["center"] == (peak if is_priority(wide) else story["center"])
+            if attempt != gate["round"]:
+                repair = repairs[k]
+                previous = positions[id(repair)]
+                assert positions[id(review)] < previous and repair["reason"] == verdict["reason"]
+                assert repair["radiusSeconds"] > 0 and repair["center"] in (peak, story["center"])
+                assert pairs["inspect", attempt+1][0]["window"]["center"] == repair["center"]
+                assert repair["poseOnly"] == (repair["previous"].get("kind")=="pose" and story["strength"]>0)
+                assert repair["poseOnly"] or not repair["previous"]["accepted"] or verdict["coverage"] in ("missed", "uncertain") or (
+                    important and not is_priority(repair["previous"]) and verdict["coverage"] != "disproved")
+                if repair["previous"]["accepted"]:
+                    verify_fact(repair["previous"], window, wide, close, verdict, rules)
+                else:
+                    assert repair["previous"]["issues"]
+                important |= verdict["coverage"] == "missed"
+                prior_frames = window["frames"]
+        assert gate["window"] == window
+        assert positions[id(review)] < positions[id(gate)] < positions[id(schedule)]
+        result = gate["result"]
+        if important and not is_priority(result) and result.get("measurement")!="translation":
+            assert verdict["coverage"] == "disproved"
+        if not result["accepted"]:
+            assert k in repairs and result["issues"]
+            continue
+        verify_fact(result, window, wide, close, verdict, rules)
+        valid[k] = result
+    assert cursor == media["frames"] and valid
+    alternates = events("alternateGate")
+    assert [a["eventId"] for a in alternates] == [k for phase, k in pairs if phase == "alternate"]
+    for alternate in alternates:
+        k, result = alternate["eventId"], alternate["result"]
+        assert k in valid and is_priority(valid[k])
+        original = decisions[k-1]
+        window = original["window"]
+        wide = pairs["scan", k][1]
+        close = pairs["inspect", original["round"]][1]
+        sent, verdict = pairs["alternate", k]
+        assert positions[id(decisions[-1])] < positions[id(sent)] < positions[id(alternate)] < positions[id(schedule)]
+        excluded, = original["result"]["lines"]
+        verify_images(sent, window, request, rules, (wide, close), excluded)
+        schema = json.loads(sent["prompt"].rpartition("\nJSON Schema\n")[2])
+        candidates = schema["properties"]["select"]["enum"]
+        allowed = {f"{name}.{key}" for name, obs in (("wide", wide), ("close", close))
+                   for key in ("fact", "core") if obs[key] != excluded}
+        assert allowed and set(candidates) == allowed | {"none"} and verdict["select"] in candidates
+        if not result["accepted"]:
+            assert result["issues"]
+            continue
+        verify_fact(result, window, wide, close, verdict, rules)
+        if all(result[key] == valid[k][key] for key in ("kind", "frame", "firstFrame", "endFrame")):
+            # Keep the logged single-line eventGate intact for the original-capacity check.
+            valid[k] = dict(valid[k], lines=[excluded, result["lines"][0]])
+    return valid, schedule
+
+
+def wording(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(c for c in text if not c.isspace() and not unicodedata.category(c).startswith("P"))
+
+
+def verify_schedule(schedule, valid, media, alternates):
+    order = sorted(valid, key=lambda k: (valid[k]["frame"], k))
+    priority = [k for k in order if is_priority(valid[k])]
+    assert schedule["priority"] == priority
+    seconds = media["frames"] * media["frameRate"]["den"] / media["frameRate"]["num"]
+    fps = media["frames"] / seconds
+    limit = 1 if seconds < 14 else 2 if seconds < 30 else 3
+    choices = {}
+    for k, event in valid.items():
+        choices[k] = {}
+        for text in event["lines"]:
+            key = wording(text)
+            if key:
+                choices[k].setdefault(key, text)
+        assert choices[k]
+    # Check coverage independently of the director's order and tie-breaks.
+    feasible = {}
+    required = original_capacity = 0
+    for size in range(1, limit+1):
+        for ids in combinations(order, size):
+            if any(valid[a]["endFrame"] > valid[b]["firstFrame"] or
+                   valid[b]["frame"]-valid[a]["frame"] < int(3.5*fps+.5) for a, b in zip(ids, ids[1:])):
+                continue
+            kinds = [valid[k]["kind"] for k in ids]
+            count = sum(k in priority for k in ids)
+            required = max(required, count)
+            if len({wording(valid[k]["lines"][0]) for k in ids}) == size:
+                original_capacity = max(original_capacity, count)
+            for keys in product(*(choices[k] for k in ids)):
+                if len(set(keys)) == size:
+                    plan = tuple((k, choices[k][key]) for k, key in zip(ids, keys))
+                    feasible[plan] = (count, kinds.count("interaction"), kinds.count("motion"), kinds.count("pose"))
+    assert schedule["options"] and feasible
+    best = max(feasible.values())
+    assert bool(alternates) == (original_capacity < required)
+    assert schedule["coveredCount"] == best[0] == required == schedule["requiredCount"]
+    assert len(schedule["options"]) == min(10, sum(rank == best for rank in feasible.values()))
+    used, seen = set(), set()
+    for index, option in enumerate(schedule["options"], 1):
+        assert option["id"] == index
+        plan = tuple((line["eventId"], line["text"]) for line in option["lines"])
+        assert plan not in seen and plan in feasible and feasible[plan] == best, (plan, best)
+        seen.add(plan)
+        used.update(k for k, _ in plan)
+        for line in option["lines"]:
+            fact = valid[line["eventId"]]
+            assert all(line[key] == fact[key] for key in ("frame", "firstFrame", "endFrame"))
+            assert line["text"] in fact["lines"] and abs(line["sec"] - fact["frame"]/fps) <= .000501
+    assert schedule["uncovered"] == [k for k in priority if k not in used]
+
+
 def verify(root):
     log = rows(root / "events.jsonl")
     assert log[-1]["event"] == "delivery"
@@ -57,74 +317,42 @@ def verify(root):
     visual = events("plotInput")
     checked = events("plotDecision")
     assert [(v["phase"], v["round"]) for v in visual] == [(v["phase"], v["round"]) for v in checked]
-    blind = visual[0]
-    assert blind["phase"] == "observe" and request["source"] not in blind["prompt"]
-    assert request["brief"] not in blind["prompt"] and len(blind["frames"]) >= 2
-    frames = [f["frame"] for f in blind["frames"]]
-    assert frames == sorted(set(frames)) and frames[0] == 0 and frames[-1] == request["media"]["frames"]-1
-    nominated = checked[0]["result"]["moments"]
-    assert nominated and all(x["index"] in {f["id"] for f in blind["frames"]} for x in nominated)
-    pairs = {(v["phase"],v["round"]):(v,c["result"]) for v,c in zip(visual,checked)}
-    assert len(pairs)==len(visual)
-    decisions = events("eventGate")
-    assert decisions and len(decisions)==sum(i["phase"]=="inspect" for i in visual)
-    valid = {}
-    for event in decisions:
-        k, w, result = event["eventId"],event["window"],event["result"]
-        local, a = pairs["inspect",k]
-        witness, b = pairs["witness",k]
-        review, verdict = pairs["check",k]
-        assert local["window"]==witness["window"]==review["window"]==w
-        assert w["center"]==w["frames"][w["centerIndex"]] and w["center"] in frames
-        assert w["frames"]==sorted(set(w["frames"])) and w["timesMs"]==sorted(w["timesMs"])
-        assert len(w["frames"])==len(w["timesMs"])==len(w["frameSha256"])==len(w["cutBefore"])
-        assert all(len(s)==64 for s in w["frameSha256"])
-        assert local["imageSha256"]==review["imageSha256"]==w["sheetSha256"]
-        assert len(witness["imageSha256"])==64 and witness["imageSha256"]!=local["imageSha256"]
-        for v in (local,witness,review):
-            assert request["source"] not in v["prompt"] and request["brief"] not in v["prompt"]
-            payload = json.loads(v["prompt"].split("\nJSON Schema\n")[0].splitlines()[-1])
-            assert payload["timesMs"]==w["timesMs"] and payload["cutBefore"]==w["cutBefore"]
-            if v is review:
-                assert payload["local"]==a and payload["witness"]==b
-            else:
-                assert set(payload) <= {"timesMs","cutBefore","center","translation"}
-        if not result["accepted"]:
-            assert result["issues"]
-            continue
-        for obs in (a,b):
-            assert obs["visibility"]=="clear" and obs["first"]<=obs["peak"]<=obs["last"]
-            assert not any(w["cutBefore"][obs["first"]:obs["last"]])
-            if "translation" in w:
-                assert obs["direction"]==w["translation"]["axis"]
-        assert abs(a["peak"]-b["peak"])<=1 and b["first"]<=a["peak"]<=b["last"]
-        assert result["frame"]==w["frames"][a["peak"]-1]
-        assert result["firstFrame"]==w["frames"][max(a["first"],b["first"])-1]
-        assert result["endFrame"]==w["frames"][min(a["last"],b["last"])-1]+1
-        assert all(verdict[key]=="confirmed" for key in ("actor","action","time"))
-        for text in result["lines"]:
-            short = text==a["simple"] and verdict["simple"]=="actionOnly"
-            full = text==a["line"] and verdict["line"]=="supported" and (
-                a["relation"]==b["relation"]=="contact" and verdict["object"]=="confirmed" or
-                a["relation"]==b["relation"]=="none" and verdict["object"]=="absent")
-            assert short or full
-        valid[k]=result
+    pairs = {(v["phase"], v["round"]): (v, c["result"]) for v, c in zip(visual, checked)}
+    assert len(pairs) == len(visual)
+    trace = [r["event"] for r in log if r["event"] in ("plotInput", "plotDecision")]
+    assert trace == ["plotInput", "plotDecision"] * len(pairs)
+    assert all(p in ("scan", "inspect", "check", "alternate", "rewrite", "fit") for p, _ in pairs)
+    valid, schedule = verify_story(log, events, request, pairs)
+    verify_schedule(schedule, valid, request["media"], events("alternateGate"))
     gates = events("plotGate")
     assert 2 <= len(gates) <= 4 and gates[-1]["passed"] and not gates[-1]["issues"]
     assert all(not g["passed"] and g["issues"] for g in gates[:-1])
     rewrites = [v["result"] for v in checked if v["phase"]=="rewrite"]
     assert len(rewrites)==len(gates)-1 and checked[-1]["result"]["music"]=="fits"
-    schedule, = events("plotSchedule")
+    assert [g["round"] for g in gates] == list(range(len(gates)))
+    assert list(pairs)[-3*len(rewrites):] == [
+        pair for n in range(1, len(rewrites)+1)
+        for pair in (("rewrite", n), ("fit", 2*n-1), ("fit", 2*n))]
+    assert not gates[0]["unresolved"] and gates[0]["priority"] == schedule["priority"]
+    assert gates[0]["unverified"] == [x["text"] for x in decision[0]["result"]["lines"]
+                                      if not any(x["text"] in event["lines"] for event in valid.values())]
+    proposals = [dict(id=o["id"], lines=[[line["sec"], line["text"]] for line in o["lines"]])
+                 for o in schedule["options"]]
+    for n, choice in enumerate(rewrites, 1):
+        proposed = context(pairs["rewrite", n][0])
+        assert proposed["options"] == proposals
+        if n > 1:
+            assert proposed["previous"] == rewrites[n-2] and proposed["issues"] == gates[n-1]["issues"]
+        assert 1 <= choice["optionId"] <= len(proposals) and choice["optionId"] == gates[n]["optionId"]
     chosen = rewrites[-1]
     for i,key in enumerate(("scoreA","scoreB")):
         sent, result = pairs["fit",2*len(rewrites)-1+i]
-        payload = json.loads(sent["prompt"].split("\nJSON Schema\n")[0].splitlines()[-1])
+        payload = context(sent)
         assert sent["candidate"]==key and sent["proposal"]==len(rewrites)
         assert result["music"]=="fits" and payload["instrumental"]==chosen[key]
         assert payload["lines"]==approved["lines"] and set(payload)=={"durationSec","lines","instrumental"}
     assert chosen["optionId"]==gates[-1]["optionId"]
     lines = schedule["options"][chosen["optionId"]-1]["lines"]
-    assert min(valid) in [line["eventId"] for line in lines]
     final_plan = decision[0]["result"].copy()
     final_plan.update(scene="，".join(x["text"] for x in lines),idea=chosen["idea"],lines=lines,
                       scoreA=chosen["scoreA"],scoreB=chosen["scoreB"])

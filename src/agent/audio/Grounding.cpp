@@ -9,60 +9,87 @@
 namespace manduo::agent {
 namespace {
 using std::string;
-bool filled(const J& text) {
-    return text.is_string() && !QString::fromStdString(text.get<string>()).trimmed().isEmpty();
+bool eligible(const J& text,const J& rules) {
+    if(!text.is_string())return false;
+    const auto phrase=QString::fromStdString(text.get<string>()).simplified().remove(' ');
+    if(phrase.isEmpty())return false;
+    for(const auto& excluded:rules.at("exclude"))
+        if(phrase.contains(QString::fromStdString(excluded.get<string>())))return false;
+    return true;
+}
+
+// Registration provides a direction only in image coordinates. It cannot
+// establish what caused the motion. Retain the subject only when it has
+// been identified consistently, never synthesize a contact or a result.
+J measured(const EvidenceWindow& w,const J& wide,const J& close,const J& review,const J& rules) {
+    if(!w.evidence.contains("translation"))return nullptr;
+    const auto& t=w.evidence.at("translation");
+    const auto& marks=t.at("patchXYPercent");
+    const string axis=t.at("axis");
+    if(marks.size()!=3 || t.at("alignedError")>=t.at("fixedError").get<double>()*.35 ||
+       !rules.at("direction").contains(axis))return nullptr;
+    for(const auto& cut:w.evidence.at("cutBefore"))if(cut!=false)return nullptr;
+    const int k=(axis=="left" || axis=="right")?0:1;
+    const int sign=(axis=="left" || axis=="up")?-1:1;
+    for(int i=1;i<3;++i)
+        if(sign*(marks[i][k].get<int>()-marks[i-1][k].get<int>())<=0)return nullptr;
+    const auto& subject=close.at("subject");
+    const bool identified=subject==wide.at("subject") && eligible(subject,rules) &&
+        review.at("subject")=="confirmed" && subject.get<string>().size()<=24;
+    const string actor=identified?subject.get<string>():rules.at("feature").get<string>();
+    const string text=actor+rules.at("direction").at(axis).get<string>();
+    if(!eligible(text,rules))return nullptr;
+    return {{"accepted",true},{"kind","motion"},{"measurement","translation"},{"axis",axis},
+            {"frame",w.center},{"firstFrame",w.frames.front()},{"endFrame",w.frames.back()+1},
+            {"lines",J::array({text})}};
 }
 }
-J groundEvent(const EvidenceWindow& w,const J& local,const J& witness,const J& review) {
-    J issues=J::array();
-    auto require=[&](bool ok,const string& why){if(!ok)issues.push_back(why);};
+
+J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& review,const J& rules) {
     const auto& cuts=w.evidence.at("cutBefore");
     const int size=int(w.frames.size());
     if(size<3 || cuts.size()!=size_t(size) || !std::is_sorted(w.frames.begin(),w.frames.end()) ||
-       std::adjacent_find(w.frames.begin(),w.frames.end())!=w.frames.end())
+       std::adjacent_find(w.frames.begin(),w.frames.end())!=w.frames.end() || !w.frames.contains(w.center))
         throw std::runtime_error("时序证据编号错误");
-    int first=0,last=size-1;
-    for(const auto* seen:{&local,&witness}) {
-        int peak=seen->at("peak").get<int>()-1;
-        int start=seen->at("first").get<int>()-1;
-        int stop=seen->at("last").get<int>()-1;
-        if(start<0 || start>peak || peak>stop || stop>=size) {
-            issues.push_back("时序不成立");
-            continue;
-        }
-        for(int i=start+1;i<=stop;++i)require(cuts.at(i)==false,"动作证据跨剪切");
-        first=std::max(first,start);
-        last=std::min(last,stop);
-        if(w.evidence.contains("translation"))
-            require(seen->value("direction","")==w.evidence.at("translation").at("axis").get<string>(),"方向与跨帧配准不符");
-        require(seen->at("visibility")=="clear","画面遮挡或证据不足");
-        require(filled(seen->at("actor")) && filled(seen->at("action")),"缺少主体或动作");
+    auto critical=[](const J& x){return x.at("kind")=="result" || x.at("kind")=="reveal";};
+    // First discriminate a near-rigid translation from a semantic change.
+    // Classifying two similar crops as a "result" must never outweigh a
+    // measured trajectory across the independent wider observation.
+    const auto& t=w.evidence.value("translation",J::object());
+    const bool rigid=wide.at("kind")=="motion" && t.contains("alignedError") &&
+        t.at("alignedError")<2. && t.at("alignedError")<.10*t.at("fixedError").get<double>() &&
+        review.at("coverage")!="missed";
+    if(rigid || (!critical(wide) && !critical(close) && !critical(review))) {
+        auto verified=measured(w,wide,close,review,rules);
+        if(!verified.is_null())return verified;
     }
-    int a=local.at("peak").get<int>()-1,b=witness.at("peak").get<int>()-1;
-    require(first<=last && std::abs(a-b)<=1 && a>=first && a<=last,"两次观察的动作时段不符");
-    for(const auto key:{"actor","action","time"})
-        require(review.at(key)=="confirmed",string(key)+" 未经独立确认");
-    const auto& patient=local.at("object");
-    const bool objectKnown=review.at("object")=="confirmed" && local.at("relation")==witness.at("relation") &&
-        local.at("relation")=="contact" && filled(patient) && filled(witness.at("object"));
-    const bool noTarget=local.at("relation")=="none" && witness.at("relation")=="none" &&
-                        review.at("object")=="absent";
-    // A short alternative is evaluated separately. It must contain no claim
-    // about the patient, even if the full narration received a positive vote.
-    J lines=J::array();
-    const auto& simple=local.at("simple");
-    if((objectKnown || noTarget) && review.at("line")=="supported" && filled(local.at("line")))
-        lines.push_back(local.at("line"));
-    if(review.at("simple")=="actionOnly" && filled(simple) &&
-       (noTarget || !filled(patient) || simple.get<string>().find(patient.get<string>())==string::npos) &&
-       (lines.empty() || lines.front()!=simple))
-        lines.push_back(simple);
-    require(!lines.empty(),"无逐项核实的可用旁白");
+    J issues=J::array();
+    auto require=[&](bool ok,const string& why){if(!ok)issues.push_back(why);};
+    const int first=review.at("first").get<int>()-1,peak=review.at("peak").get<int>()-1,
+              last=review.at("last").get<int>()-1;
+    if(first<0 || first>peak || peak>last || last>=size)issues.push_back("时序不成立");
+    else {
+        for(int i=first+1;i<=last;++i)require(cuts.at(i)==false,"跨镜头动作");
+        const int point=close.at("peak").get<int>()-1;
+        require(point>=first && point<=last,"两次定位未指向同一动作");
+    }
+    for(const auto key:{"subject","action","time"})
+        require(review.at(key)=="confirmed",string(key)+" 缺少可靠依据");
+    for(const auto key:{"object","qualifier"})
+        require(review.at(key)=="confirmed" || review.at(key)=="absent",string(key)+" 未排除无据断言");
+    require(review.at("coverage")=="covered" || review.at("coverage")=="disproved","仍有未解释的重要变化");
+    require(review.at("kind")!="unclear" && close.at("kind")!="unclear","主体动作不清");
+    const string choice=review.at("select");
+    J text;
+    for(const auto key:{"fact","core"}) {
+        if(choice==string("wide.")+key)text=wide.at(key);
+        if(choice==string("close.")+key)text=close.at(key);
+    }
+    require(eligible(text,rules),"没有可直接使用的有据短句");
+    require(review.at("claim")=="visible","不可将变化小解释为没有发生动作");
     if(!issues.empty())return {{"accepted",false},{"issues",issues}};
-    return {{"accepted",true},{"frame",w.frames[a]},{"firstFrame",w.frames[first]},
-            {"endFrame",w.frames[last]+1},{"actor",local.at("actor")},{"action",local.at("action")},
-            {"object",objectKnown?patient:J(nullptr)},{"relation",objectKnown?local.at("relation"):J("none")},
-            {"reduced",!objectKnown && !noTarget},{"lines",lines}};
+    return {{"accepted",true},{"kind",review.at("kind")},{"select",choice},{"frame",w.frames[peak]},
+            {"firstFrame",w.frames[first]},{"endFrame",w.frames[last]+1},{"lines",J::array({text})}};
 }
 bool coversEvent(const J& line,int begin,int end,int frames) {
     const int first=line.at("firstFrame"),point=line.at("frame"),stop=line.at("endFrame");

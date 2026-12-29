@@ -23,106 +23,91 @@ void rejected(const J& result,const char* message) {
     check(result.at("accepted")==false && !result.at("issues").empty() && !result.contains("lines"),message);
 }
 
+J policy() {
+    QFile rules(QCoreApplication::applicationDirPath()+"/director.zh-CN.json");
+    check(rules.open(QIODevice::ReadOnly),"missing rules");
+    return J::parse(rules.readAll().toStdString()).at("plot");
+}
 void eventGuards() {
-    EvidenceWindow window;
-    window.center=40;
-    window.frames={10,30,40,50,70};
-    window.evidence={{"cutBefore",{false,false,false,false,false}}};
-    // The readers number columns from one. Only the intersection of their
-    // visible intervals can become a half-open interval on the source.
-    const J local={{"actor","机械臂"},{"action","抬起"},{"object","纸箱"},{"relation","contact"},
-                   {"visibility","clear"},{"first",1},{"peak",3},{"last",4},
-                   {"line","机械臂抬起纸箱"},{"simple","机械臂抬起"}};
-    auto witness=local;
-    witness["first"]=2;
-    witness["last"]=5;
-    const J review={{"actor","confirmed"},{"action","confirmed"},{"object","confirmed"},{"time","confirmed"},
-                    {"line","supported"},{"simple","actionOnly"}};
-    const auto event=groundEvent(window,local,witness,review);
+    EvidenceWindow w;
+    w.center=40;
+    w.frames={20,30,40,50,60};
+    w.evidence={{"cutBefore",{false,false,false,false,false}}};
+    const auto rules=policy();
+    const J wide={{"kind","interaction"},{"subject","机械臂"},{"peak",3},
+        {"fact","机械臂抬起纸箱"},{"core","机械臂向上抬起"}};
+    J close=wide;
+    J vote={{"claim","visible"},{"subject","confirmed"},{"action","confirmed"},{"time","confirmed"},{"object","confirmed"},
+            {"qualifier","absent"},{"kind","interaction"},{"coverage","covered"},{"first",2},{"last",4},
+            {"peak",3},{"select","wide.fact"}};
+    auto evaluate=[&](){return groundEvent(w,wide,close,vote,rules);};
+    const auto event=evaluate();
     check(event.at("accepted")==true && event.at("firstFrame")==30 && event.at("frame")==40 &&
-          event.at("endFrame")==51 && event.at("object")=="纸箱" && event.at("reduced")==false &&
-          event.at("lines")==J::array({local.at("line"),local.at("simple")}),"confirmed event mapping");
-
-    auto cut=window;
-    cut.evidence["cutBefore"][2]=true;
-    rejected(groundEvent(cut,local,witness,review),"action crossed a cut");
-    cut=window;
-    cut.evidence["cutBefore"][4]=true;
-    rejected(groundEvent(cut,local,witness,review),"witness alone crossed a cut");
-    auto other=witness;
-    other["visibility"]="uncertain";
-    rejected(groundEvent(window,local,other,review),"obscured witness");
-    other=witness;
-    other["peak"]=5;
-    rejected(groundEvent(window,local,other,review),"peaks refer to different occurrences");
-    other["first"]=5;
-    rejected(groundEvent(window,local,other,review),"disjoint times");
-    other["peak"]=6;
-    rejected(groundEvent(window,local,other,review),"out of range column");
-    for(const char* key:{"actor","action","time"}) {
-        auto uncertain=review;
-        uncertain[key]="uncertain";
-        rejected(groundEvent(window,local,witness,uncertain),"missing independent confirmation");
+          event.at("endFrame")==51 && event.at("lines")==J::array({"机械臂抬起纸箱"}),"event bounds");
+    w.evidence["cutBefore"][2]=true;
+    rejected(evaluate(),"crossed a cut");
+    w.evidence["cutBefore"][2]=false;
+    close["peak"]=5;
+    rejected(evaluate(),"disjoint or repeated occurrence");
+    close["peak"]=3;
+    auto saved=vote;
+    for(const char* k:{"subject","action","object","qualifier","time"}) {
+        vote[k]="uncertain";
+        rejected(evaluate(),"unconfirmed assertion");
+        vote=saved;
     }
-    auto conflict=review;
-    conflict["action"]="contradicted";
-    other=witness;
-    other["action"]="放下";
-    rejected(groundEvent(window,local,other,conflict),"contradictory action");
+    vote["claim"]="absence";
+    rejected(evaluate(),"absence reported as positive evidence");
+    vote=saved;
+    vote["first"]=4;
+    rejected(evaluate(),"inverted interval");
+    vote=saved;
+    vote["last"]=6;
+    rejected(evaluate(),"invalid time");
+    vote=saved;
+    vote["coverage"]="missed";
+    rejected(evaluate(),"consequence omitted");
+    vote=saved;
+    close["fact"]="机械臂抬起木板";
+    vote["object"]="contradicted";
+    rejected(evaluate(),"patient conflict");
+    vote["object"]="absent";
+    vote["select"]="close.core";
+    check(evaluate().at("lines")==J::array({"机械臂向上抬起"}),"reduced sentence contains disputed object");
+    close["core"]="机械臂静止不动";
+    rejected(evaluate(),"unproven absence of motion");
+    vote["select"]="none";
+    rejected(evaluate(),"abstention must not emit text");
+    vote=saved;
+    vote["action"]="contradicted";
+    close["fact"]="机械臂放下纸箱";
+    rejected(evaluate(),"opposite action");
 
-    // A disputed patient cannot survive even a favorable vote on the full line.
-    other=witness;
-    other["object"]="木板";
-    conflict=review;
-    conflict["object"]="contradicted";
-    const auto shortOnly=groundEvent(window,local,other,conflict);
-    check(shortOnly.at("accepted")==true && shortOnly.at("object").is_null() &&
-          shortOnly.at("relation")=="none" && shortOnly.at("reduced")==true &&
-          shortOnly.at("lines")==J::array({local.at("simple")}),"patient was not removed");
-    auto leaked=local;
-    leaked["simple"]="抬起纸箱";
-    rejected(groundEvent(window,leaked,other,conflict),"short line still named disputed patient");
-    conflict["simple"]="uncertain";
-    rejected(groundEvent(window,local,other,conflict),"unverified short line");
-    other=witness;
-    other["relation"]="uncertain";
-    auto fullOnly=review;
-    fullOnly["simple"]="uncertain";
-    rejected(groundEvent(window,local,other,fullOnly),"unconfirmed contact");
-    fullOnly["line"]="uncertain";
-    rejected(groundEvent(window,local,witness,fullOnly),"neither line verified");
-
-    auto solo=local;
-    solo["object"]="无";
-    solo["relation"]="none";
-    solo["line"]=solo.at("simple");
-    auto absent=review;
-    absent["object"]="absent";
-    const auto unassisted=groundEvent(window,solo,solo,absent);
-    check(unassisted.at("accepted")==true && unassisted.at("object").is_null() &&
-          unassisted.at("lines")==J::array({solo.at("line")}),"intransitive action or duplicate lines");
-
-    // Two identical visual votes can still disagree with measured motion.
-    auto moving=window;
-    moving.evidence["translation"]={{"axis","left"},{"dxPct",-18.75},{"dyPct",0.}};
-    auto describe=[&](const char* direction,const char* action) {
-        auto seen=solo;
-        seen["direction"]=direction;
-        seen["action"]=action;
-        seen["line"]=seen["simple"]=std::string("机械臂")+action;
-        return seen;
-    };
-    const auto left=describe("left","向左移动");
-    const auto right=describe("right","向右移动");
-    const auto still=describe("still","静止不动");
-    rejected(groundEvent(moving,still,still,absent),"two still votes overrode measured translation");
-    rejected(groundEvent(moving,right,right,absent),"two opposite votes overrode measured translation");
-    rejected(groundEvent(moving,left,still,absent),"witness ignored measured translation");
-    rejected(groundEvent(moving,right,left,absent),"writer ignored measured translation");
-    check(groundEvent(moving,left,left,absent).at("accepted")==true,"consistent leftward motion rejected");
+    // Two mistaken or ambiguous textual opinions cannot reverse a measured
+    // displacement. The alternative must contain only the measured direction.
+    w.evidence["translation"]={{"axis","left"},{"dxPct",-18.75},{"dyPct",0.},
+        {"patchXYPercent",{{60,30},{51,30},{41,30}}},{"alignedError",.1},{"fixedError",4.}};
+    vote["subject"]="uncertain";
+    vote["select"]="none";
+    for(auto text:{"机械臂静止不动","机械臂向右移动"}) {
+        close["core"]=close["fact"]=text;
+        auto result=groundEvent(w,close,close,vote,rules);
+        check(result.at("accepted")==true && result.at("axis")=="left" &&
+              result.at("lines").front()==rules.at("feature").get<std::string>()+
+                rules.at("direction").at("left").get<std::string>(),"unsupported subject or direction survived");
+    }
+    auto moving=wide,stalled=close,wrong=vote;
+    moving["kind"]="motion";
+    stalled["kind"]=wrong["kind"]="result";
+    wrong["claim"]="absence";
+    check(groundEvent(w,moving,stalled,wrong,rules).at("axis")=="left","classification hid rigid motion");
+    w.evidence["cutBefore"][3]=true;
+    rejected(evaluate(),"translation across shots");
+    w.evidence["cutBefore"][3]=false;
+    w.evidence["translation"]["alignedError"]=3.;
+    rejected(evaluate(),"unreliable translation");
 }
 
-// One second of 16 kHz mono PCM. Only the requested 20 ms block has energy.
 ListeningClip voice(int block) {
     QByteArray wav;
     QDataStream out(&wav,QIODevice::WriteOnly);
@@ -185,15 +170,27 @@ int main(int argc,char** argv) try {
     int rejectedDrafts=0,approved=0,observations=0;
     std::map<int,J> verified;
     auto log=[&](std::string name,const J& d) {
-        if(name=="plotInput" && d.at("phase")=="observe") {
-            ++observations;
-            const auto prompt=d.at("prompt").get<std::string>();
-            if(prompt.find("山谷")!=std::string::npos || d.at("frames").size()<10)throw std::runtime_error("blind");
-            int last=-1;
-            for(const auto& frame:d.at("frames")) {
-                if(frame.at("frame")<=last || frame.at("jpegSha256").get<std::string>().size()!=64)throw std::runtime_error("order");
-                last=frame.at("frame").get<int>();
+        if(name=="coverageScan") {
+            check(!observations,"scan after model");
+            int last=0;
+            for(const auto& w:d.at("windows")) {
+                check(w.at("coreBegin")==last && w.at("coreEnd")>last,"coverage gap");
+                last=w.at("coreEnd").get<int>();
             }
+            check(last==film.frames,"unseen tail");
+        }
+        if(name=="plotInput" && (d.at("phase")=="scan" || d.at("phase")=="inspect")) {
+            const auto prompt=d.at("prompt").get<std::string>();
+            check(prompt.find("山谷")==std::string::npos && d.at("images").size()>=5,"blind");
+            int last=-1,index=0;
+            for(const auto& image:d.at("images")) {
+                if(image.at("view")!="full")continue;
+                check(image.at("frame")>last && image.at("sha256")==d.at("window").at("frameSha256").at(index),
+                      "order or digest");
+                ++index;
+                last=image.at("frame").get<int>();
+            }
+            if(d.at("phase")=="scan")observations+=index;
         }
         if(name=="eventGate" && d.at("result").at("accepted")==true)
             verified.emplace(d.at("eventId").get<int>(),d.at("result"));
@@ -204,7 +201,7 @@ int main(int argc,char** argv) try {
         std::cout<<name<<" "<<d.dump()<<std::endl;
     };
     const auto result=reviewPlot(args[1],film,args[2],draft,schema,policy,cancel,[](QString){},log);
-    if(!observations || !rejectedDrafts || approved!=1 || result.at("lines")==draft.at("lines"))return 4;
+    if(observations<10 || !rejectedDrafts || approved!=1 || result.at("lines")==draft.at("lines"))return 4;
     check(result.at("lines").size()==1,"unexpected narration count");
     const auto& selected=result.at("lines").front();
     const auto& event=verified.at(selected.at("eventId").get<int>());

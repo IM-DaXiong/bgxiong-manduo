@@ -9,10 +9,8 @@
 #include <cmath>
 #include <algorithm>
 #include <QImage>
-#include <QPainter>
 #include <QBuffer>
 #include <array>
-#include <iterator>
 #include <optional>
 #include <set>
 #include <vector>
@@ -167,10 +165,10 @@ J translation(const QList<QImage>& images,const QList<bool>& cuts) {
             {"fixedError",std::round(raw*100/samples)/100.},{"alignedError",std::round(aligned*100/samples)/100.}};
 }
 
-QList<int> nearbyFrames(const Film& film,int center) {
+QList<int> nearbyFrames(const Film& film,int center,double radiusSeconds) {
     if(center<0 || center>=film.frames)throw std::runtime_error("候选时刻超出视频范围");
-    const int radius=std::max(1,film.at(1.2));
-    const int inside=std::max(1,film.at(.4));
+    const int radius=std::max(1,film.at(radiusSeconds));
+    const int inside=std::max(1,film.at(radiusSeconds/3.));
     const int begin=std::max(0,center-radius),end=std::min(film.frames-1,center+radius);
     std::set<int> positions{begin,std::max(begin,center-inside),center,std::min(end,center+inside),end};
     // At either end fill the largest available gap, never repeat/reflect an
@@ -221,25 +219,35 @@ QRect motionCrop(QSize image,const QList<Difference>& changes,const QList<bool>&
     return QRect(std::clamp(focus.x()-edge/2,0,w-edge),std::clamp(focus.y()-edge/2,0,h-edge),edge,edge);
 }
 
-QByteArray strip(const QList<QImage>& images,const QRect& crop) {
-    const QSize whole=images.front().size().scaled(280,280,Qt::KeepAspectRatio);
-    constexpr int detail=208, gap=6;
-    const int width=std::max(whole.width(),detail);
-    QImage page((width+gap)*int(images.size())+gap,whole.height()+detail+3*gap,QImage::Format_RGB32);
-    if(page.isNull())throw std::runtime_error("无法创建动作对照图");
-    page.fill(Qt::darkGray);
-    QPainter painter(&page);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    for(int i=0;i<images.size();++i) {
-        int left=gap+i*(width+gap);
-        painter.drawImage(QRect(QPoint(left+(width-whole.width())/2,gap),whole),images[i]);
-        painter.drawImage(QRect(left+(width-detail)/2,whole.height()+2*gap,detail,detail),images[i],crop);
+QByteArray detailImage(const QImage& image,const QRect& crop) {
+    QBuffer bytes;
+    if(!bytes.open(QIODevice::WriteOnly) || !image.copy(crop).save(&bytes,"JPEG",95))
+        throw std::runtime_error("无法编码局部细节");
+    return bytes.data();
+}
+
+// A, B and C are the before, candidate and after states in the same shot.
+// Each must persist into a second frame. Subtract within-pair variation so
+// even a single bright flash followed by a return to normal scores zero.
+double localStrength(const uchar* pixels,const std::vector<Difference>& changes,int i,int gap) {
+    const int a=i-gap,c=i+1+gap;
+    const auto left=difference(pixels+a*stride,pixels+i*stride);
+    const auto right=difference(pixels+i*stride,pixels+c*stride);
+    const auto outside=difference(pixels+a*stride,pixels+c*stride);
+    double score=0;
+    for(size_t k=0;k<left.local.size();++k) {
+        auto residual=[&](const Difference& diff,int p,int q) {
+            const auto unstable=changes[p].local[k]+changes[q].local[k];
+            const auto local=std::max(0.,diff.local[k]-diff.mean-unstable);
+            return local*(1.-diff.coverage)*(1.-diff.coverage);
+        };
+        const double in=residual(left,a,i+1),out=residual(right,i+1,c+1);
+        const double net=residual(outside,a,c+1);
+        // Prefer the brief intervening state over its two edges, while
+        // retaining localized changes that persist after the transition.
+        score=std::max({score,std::min(in,out)-net*.5,.7*std::min(in,net)});
     }
-    painter.end();
-    QBuffer out;
-    if(!out.open(QIODevice::WriteOnly) || !page.save(&out,"JPEG",95))
-        throw std::runtime_error("无法编码动作对照图");
-    return out.data();
+    return score;
 }
 }
 
@@ -266,7 +274,7 @@ QMap<int,QByteArray> Film::decodeFrames(const QString& path,const QList<int>& in
     return result;
 }
 
-QList<PlotFrame> Film::plotFrames(const QString& path) {
+QList<EvidenceWindow> Film::storyWindows(const QString& path) {
     if(frames<2)throw std::runtime_error("缺少可比较的时序画面");
     // Bound the RGB buffer even at unusual input frame rates.
     const int step=std::max(1,1+(frames-1)/7200);
@@ -282,52 +290,96 @@ QList<PlotFrame> Film::plotFrames(const QString& path) {
         changes[i]=difference(pixels+(i-1)*stride,pixels+i*stride);
     }
 
-    std::vector<std::pair<double,int>> peaks;
     QList<int> cuts;
+    std::vector<int> shot(count);
     for(int i=1;i<count;++i) {
         const auto& delta=changes[i];
         const auto neighbor=std::max(changes[i-1].mean,i+1<count?changes[i+1].mean:0.);
-        if(delta.abrupt() && (delta.mean>1.8*neighbor || delta.mean>70)) {
-            cuts.append(i*step);
-            continue;
+        if(delta.abrupt() && (delta.mean>1.8*neighbor || delta.mean>70))cuts.append(i*step);
+        shot[i]=int(cuts.size());
+    }
+    const int nearby=std::max(1,at(.4)/step);
+    const std::set<int> gaps{1,std::max(1,at(.2)/step),nearby};
+    std::vector<double> scores(count);
+    for(int i=2;i<count-3;++i) {
+        if(cancel_())throw std::runtime_error("已停止");
+        for(int gap:gaps) {
+            const int start=i-gap-1,end=i+gap+2;
+            if(start<0 || end>=count || shot[start]!=shot[end])continue;
+            scores[i]=std::max(scores[i],localStrength(pixels,changes,i,gap));
         }
-        const auto score=delta.peak-delta.mean;
-        if(score>5.)peaks.emplace_back(score,i*step);
+        const int transitions=shot[std::min(count-1,i+nearby)]-shot[std::max(0,i-nearby)];
+        scores[i]/=1.+transitions;
+        if(scores[i]<4.)scores[i]=0.;
     }
-    // Never move or remove a regular point to make room for a motion peak.
-    const int regular=std::min(frames,std::clamp(int(std::ceil(duration()))+1,10,36));
-    QMap<int,QString> picks;
-    for(int i=0;i<regular;++i)picks.insert(int(std::lround((frames-1.)*i/(regular-1))),"timeline");
-    std::stable_sort(peaks.begin(),peaks.end(),[](auto a,auto b){return a.first>b.first;});
-    const int room=std::min(36,regular+int(std::ceil(duration()/5.)));
-    const int distance=std::max(1,at(.26));
-    for(const auto& [score,frame]:peaks) {
-        if(picks.size()>=room)break;
-        auto next=picks.lowerBound(frame);
-        if(next!=picks.end() && next.key()-frame<distance)continue;
-        if(next!=picks.begin() && frame-std::prev(next).key()<distance)continue;
-        picks.insert(frame,"motion");
+
+    // Core intervals partition every source frame. Only the images around
+    // their boundaries overlap. Repeated states retain their own timestamps.
+    const int span=std::max(1,at(4.));
+    const int parts=1+(frames-1)/span;
+    const int overlap=std::max(1,at(.14));
+    QList<EvidenceWindow> result;
+    for(int part=0;part<parts;++part) {
+        const int begin=int(qint64(frames)*part/parts),end=int(qint64(frames)*(part+1)/parts);
+        const int first=std::max(0,begin-overlap),last=std::min(frames-1,end-1+overlap);
+        const int intervals=std::clamp(int(std::lround((last-first)*duration()/frames/.5)),1,7);
+        std::set<int> picks;
+        for(int j=0;j<=intervals;++j)
+            picks.insert(first+int(std::lround(double(last-first)*j/intervals)));
+
+        std::vector<int> candidates;
+        for(int i=(begin+step-1)/step;i*step<end;++i)
+            if(scores[i]>0.)candidates.push_back(i);
+        std::stable_sort(candidates.begin(),candidates.end(),[&](int a,int b){return scores[a]>scores[b];});
+        int center=(begin+end-1)/2;
+        double strength=0.;
+        if(!candidates.empty()) {
+            const int peak=candidates.front();
+            center=peak*step;
+            strength=scores[peak];
+            // Show both frames supporting a brief change, and reserve one
+            // sample for a separate occurrence in this same core interval.
+            picks.insert((peak+1)*step);
+            for(int other:candidates) {
+                if(std::abs(other-peak)*step<std::max(2,at(.25)))continue;
+                picks.insert(other*step);
+                break;
+            }
+        }
+        picks.insert(center);
+        EvidenceWindow window;
+        window.center=center;
+        window.frames=QList<int>(picks.begin(),picks.end());
+        window.evidence={{"coreBegin",begin},{"coreEnd",end},{"strength",strength},
+                         {"strengthUnit","local RGB difference 0-255"}};
+        result.append(std::move(window));
     }
-    const auto all=decodeFrames(path,picks.keys(),320);
-    QList<PlotFrame> result;
-    for(auto it=picks.cbegin();it!=picks.cend();++it)
-        result.append(PlotFrame{it.key(),all.value(it.key()),it.value()});
     scannedSource_=path;
     cuts_=std::move(cuts);
+    populateWindows(path,result,false);
     return result;
 }
 
-QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>& centers) {
+QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>& centers,double radiusSeconds) {
+    if(!std::isfinite(radiusSeconds) || radiusSeconds<=0)
+        throw std::runtime_error("无效的复核时间范围");
     QList<EvidenceWindow> result;
-    QList<int> indices;
     for(int center:centers) {
         EvidenceWindow window;
         window.center=center;
-        window.frames=nearbyFrames(*this,center);
-        indices.append(window.frames);
+        window.frames=nearbyFrames(*this,center,std::min(duration(),radiusSeconds));
         result.append(std::move(window));
     }
-    const auto all=decodeFrames(path,indices,640);
+    populateWindows(path,result,true);
+    return result;
+}
+
+void Film::populateWindows(const QString& path,QList<EvidenceWindow>& result,bool details) {
+    QList<int> indices;
+    for(const auto& window:result)indices.append(window.frames);
+    const auto all=decodeFrames(path,indices,details?640:416);
+    const auto& rate=metadata.at("frameRate");
+    const int num=rate.at("num"),den=rate.at("den");
     for(auto& window:result) {
         if(cancel_())throw std::runtime_error("已停止");
         const int centerIndex=int(window.frames.indexOf(window.center));
@@ -361,22 +413,27 @@ QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>
             images.append(image);
             window.fullFrames.append(jpeg);
             marks.push_back(frame);
-            times.push_back(std::llround(frame*duration()*1000./frames));
+            times.push_back(std::llround(1000.*frame*den/num));
             hashes.push_back(hashBytes(jpeg).toStdString());
             breaks.push_back(cut);
         }
+        window.evidence.update({{"center",window.center},{"centerIndex",centerIndex},
+            {"frames",marks},{"timesMs",times},{"cutBefore",breaks},{"frameSha256",hashes}});
+        if(!details)continue;
         const auto size=images.front().size();
         const auto crop=motionCrop(size,changes,cuts,centerIndex);
-        window.jpeg=strip(images,crop);
-        window.evidence={{"center",window.center},{"centerIndex",centerIndex},
-            {"frames",marks},{"timesMs",times},{"cutBefore",breaks},
-            {"crop",{{"x",double(crop.x())/size.width()},{"y",double(crop.y())/size.height()},
-                     {"width",double(crop.width())/size.width()},{"height",double(crop.height())/size.height()}}},
-            {"frameSha256",hashes},{"sheetSha256",hashBytes(window.jpeg).toStdString()}};
+        J detailHashes=J::array();
+        for(const auto& image:images) {
+            auto bytes=detailImage(image,crop);
+            detailHashes.push_back(hashBytes(bytes).toStdString());
+            window.details.append(std::move(bytes));
+        }
+        window.evidence["detailSha256"]=detailHashes;
+        window.evidence["crop"]={{"x",double(crop.x())/size.width()},{"y",double(crop.y())/size.height()},
+            {"width",double(crop.width())/size.width()},{"height",double(crop.height())/size.height()}};
         const auto shift=translation(images,cuts);
         if(!shift.is_null())window.evidence["translation"]=shift;
     }
-    return result;
 }
 
 Film::Film(const QString& data,const QString& source,std::function<bool()> cancel): cancel_(std::move(cancel)) {

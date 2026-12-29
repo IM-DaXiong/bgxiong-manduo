@@ -188,7 +188,13 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     if(MSVC)
       target_compile_options(manduo-evidence-test PRIVATE /utf-8 /bigobj)
     endif()
-    add_executable(manduo-plot-test EXCLUDE_FROM_ALL tests/PlotTest.cpp src/agent/audio/Grounding.cpp src/agent/audio/Plot.cpp
+    add_executable(manduo-coverage-test EXCLUDE_FROM_ALL tests/CoverageTest.cpp src/agent/audio/Coverage.cpp)
+    target_link_libraries(manduo-coverage-test PRIVATE Qt6::Core nlohmann_json::nlohmann_json)
+    target_include_directories(manduo-coverage-test PRIVATE src)
+    if(MSVC)
+      target_compile_options(manduo-coverage-test PRIVATE /utf-8 /bigobj)
+    endif()
+    add_executable(manduo-plot-test EXCLUDE_FROM_ALL tests/PlotTest.cpp src/agent/audio/Grounding.cpp src/agent/audio/Coverage.cpp src/agent/audio/Plot.cpp
       src/agent/audio/Film.cpp src/agent/audio/LocalDirector.cpp)
     target_link_libraries(manduo-plot-test PRIVATE Qt6::Gui Qt6::Network nlohmann_json::nlohmann_json)
     target_include_directories(manduo-plot-test PRIVATE src)
@@ -203,7 +209,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
       target_compile_options(manduo-balance-test PRIVATE /utf-8 /bigobj)
     endif()
     target_sources(manduo-cli PRIVATE src/agent/audio/Takes.cpp src/agent/audio/Film.cpp src/agent/audio/LocalDirector.cpp src/agent/audio/Agent.cpp
-      src/agent/audio/Balance.cpp src/agent/audio/Voice.cpp src/agent/audio/Grounding.cpp src/agent/audio/Plot.cpp)
+      src/agent/audio/Balance.cpp src/agent/audio/Voice.cpp src/agent/audio/Grounding.cpp src/agent/audio/Coverage.cpp src/agent/audio/Plot.cpp)
     if(MSVC)
       target_compile_options(manduo-cli PRIVATE /bigobj)
     endif()

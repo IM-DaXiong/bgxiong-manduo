@@ -270,6 +270,7 @@ public:
     Q_INVOKABLE bool applyRangeEdit();
     Q_INVOKABLE void cancelRangeEdit() {rangeOps_.clear();}
     Q_INVOKABLE bool insertFromMarks();
+    Q_INVOKABLE bool appendFromMarks();
     Q_INVOKABLE QString pairedDropTrack(const QString& videoTrack, int begin, int length) const;
     Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {},
                                    const QString& paired = {});
@@ -588,7 +589,7 @@ private:
                                            bool atPlayhead = false) const;
     manduo::SourceTime sourceAtFrame(const manduo::SourceTime& start, int64_t frames, const manduo::Rational& rate) const;
     manduo::SourceTime sourceFromFrames(int64_t frames, const manduo::Rational& rate) const;
-    bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
+    bool placeFromMarks(bool overwrite,bool push=false,bool preview=false,bool append=false);
     bool extractTimeline(bool gap,bool preview=false);
     manduo::project::DbPtr timelineLease_;
     enum class MarqueeEdit { Move, Copy, Levels };

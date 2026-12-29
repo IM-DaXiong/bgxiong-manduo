@@ -350,6 +350,31 @@ mlt_transition rgbTransition(mlt_profile profile) {
     return tr;
 }
 
+// Keep authored line breaks and title placement intact. For a short
+// Chinese subtitle spanning two lines, prefer pauses to isolated glyphs.
+// Layout is visual only; SRT/VTT and the editable cue retain the source text.
+static QString wrapSubtitle(const QString& text,const QFont& font,double width) {
+    if (text.size()<4 || text.size()>100 || text.contains('\n') || text.contains('\r')) return text;
+    const auto han=[](QChar c){return c.script()==QChar::Script_Han;};
+    if (std::none_of(text.begin(),text.end(),han)) return text;
+    QFontMetricsF metrics(font);
+    const auto full=metrics.horizontalAdvance(text);
+    if (full<=width || full>2*width) return text;
+    const QString pauses=QStringLiteral("，。！？；：、…,.!?;:");
+    int split=-1;
+    double best=3*width;
+    for (int i=2;i<=text.size()-2;++i) {
+        bool pause=pauses.contains(text[i-1]);
+        if (!han(text[i]) || (!pause && !han(text[i-1]))) continue;
+        const auto a=metrics.horizontalAdvance(text.left(i));
+        const auto b=metrics.horizontalAdvance(text.mid(i));
+        if (a>width || b>width) continue;
+        const auto cost=std::abs(a-b)+(pause?0.:width*.65);
+        if (cost<best) {best=cost;split=i;}
+    }
+    return split<0?text:text.left(split)+'\n'+text.mid(split);
+}
+
 static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) {
     const auto width=image.width(),height=image.height();
     QPainter painter(&image);
@@ -390,12 +415,13 @@ static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) 
         font.setLetterSpacing(QFont::AbsoluteSpacing,std::clamp(c.spacing,0,60)*unit);
         font.setBold(c.title || c.role=="title" || c.role=="name");
         painter.setFont(font);
-        const auto text=QString::fromStdString(c.text);
+        auto text=QString::fromStdString(c.text);
         const int flags=(c.align=="left"?Qt::AlignLeft:c.align=="right"?Qt::AlignRight:Qt::AlignHCenter)
             | Qt::AlignTop | Qt::TextWrapAnywhere;
         const double x=width*c.x/100.;
         const double maxWidth=std::max(1.,std::min(width*.88,
             c.align=="left"?width-x:c.align=="right"?x:2.*std::min(x,width-x)));
+        if (!c.title && (c.role.empty() || c.role=="subtitle")) text=wrapSubtitle(text,font,maxWidth);
         const double left=c.align=="left"?x:c.align=="right"?x-maxWidth:x-maxWidth*.5;
         QRectF bounds=painter.boundingRect(QRectF(left,0,maxWidth,height),flags,text);
         bounds.moveTop(height*c.y/100.-bounds.height()*.5);

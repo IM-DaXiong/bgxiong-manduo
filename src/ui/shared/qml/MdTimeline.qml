@@ -2802,6 +2802,7 @@ Rectangle {
                         MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
                         MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "速度 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
                         MdButton {
+                            id: gainKeyButton
                             objectName: "timelineAddGainKey"
                             readonly property var audio: clipProperties.audioOnly ? clipProperties.clip : null
                             readonly property var lane: audio && root.audioTracks.find(t => t.trackId === audio.trackId)
@@ -2816,6 +2817,19 @@ Rectangle {
                                 root.takeOver()
                                 backend.timelineGainKeys(audio.clipId, root.seq.revision, "add", -1,
                                                          backend.playhead - audio.timeline.begin, 0)
+                            }
+                        }
+                        MdButton {
+                            objectName: "timelineClipMix"
+                            text: "片段混音"
+                            flat: true
+                            pixelSize: 12
+                            visible: !!gainKeyButton.audio
+                            enabled: !!gainKeyButton.lane && !gainKeyButton.lane.locked &&
+                                     !root.clipCaptured && !root.pendingClipEdit
+                            onClicked: {
+                                const clip=gainKeyButton.audio
+                                if (clip && clip.clipId===backend.selectedClipId) mix.load(clip,false)
                             }
                         }
                     }

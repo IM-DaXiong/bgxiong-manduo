@@ -50,7 +50,7 @@ function Assert-IsolatedInstallation([string]$Version) {
     Write-Output "PASS Manduo $Version silent installation, receipt, shortcut, MCP and launch"
 }
 Write-Output "Test root $root"
-Build-IsolatedSetup '0.1.5'
+Build-IsolatedSetup '0.1.6'
 [void](New-Item -ItemType Directory -Path $target)
 [IO.File]::WriteAllText("$target\foreign.txt",'untouched')
 Invoke-IsolatedSetup $setup $false
@@ -58,11 +58,11 @@ if ((Test-Path $registry) -or (Get-Content "$target\foreign.txt") -ne 'untouched
 Rename-Item -LiteralPath $target -NewName 'OldEditor'
 Write-Output 'PASS foreign directory rejected'
 Invoke-IsolatedSetup $setup $true
-Assert-IsolatedInstallation '0.1.5'
-[IO.File]::WriteAllText("$target\unowned.txt",'keep')
-Build-IsolatedSetup '0.1.6'
-Invoke-IsolatedSetup $setup $true
 Assert-IsolatedInstallation '0.1.6'
+[IO.File]::WriteAllText("$target\unowned.txt",'keep')
+Build-IsolatedSetup '0.1.7'
+Invoke-IsolatedSetup $setup $true
+Assert-IsolatedInstallation '0.1.7'
 Invoke-IsolatedSetup "$target\uninstall.exe" $true
 for ($i=0; $i -lt 200 -and (Test-Path "$target\manduo-app.exe"); $i++) { Start-Sleep -Milliseconds 100 }
 foreach ($item in @($registry,"$target\manduo-app.exe","$root\Menu\BGXiong\Manduo.lnk","$root\BGXiong\Manduo\mcp-connect\mcp.json")) {

@@ -23,14 +23,14 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
                                   const std::string& assetVersionId,
                                   double startSec = 0.0,
                                   double durationSec = 5.0,
-                                  int audioStreamIndex = -1);
+                                  int audioStreamIndex = -1, const std::string& channel = "stereo");
 
 nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                                   const std::string& assetVersionId,
                                   double startSec = 0.0,
                                   double durationSec = 0.0,
                                   int buckets = 64,
-                                  int audioStreamIndex = -1);
+                                  int audioStreamIndex = -1, const std::string& channel = "stereo");
 
 nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const MediaInputs& mediaInputs,

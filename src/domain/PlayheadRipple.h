@@ -127,22 +127,15 @@ inline PlayheadRipple planRipple(const Sequence& seq, int64_t frame, bool left,
             if (first) envelope(c.clipId,a-c.timeline.begin,true);
             if (last) envelope(rightId,c.timeline.end-b,false);
         }
-    auto map=[&](int64_t t){return t<=a?t:t<b?a:t-(b-a);};
-    std::vector<Cue> cues;
-    for (auto c:seq.captions) {
-        if (c.end>a) ++plan.captions;
-        if (c.begin<b && c.end>a) plan.confirm=true;
-        c.begin=map(c.begin); c.end=map(c.end);
-        if (c.begin<c.end) cues.push_back(std::move(c));
+    // SpliceRange maps once, including bound objects. Preview counts only.
+    for (const auto& c:seq.captions) if (c.binding!="fixed" && c.end>a) {
+        ++plan.captions;
+        if (c.begin<b) plan.confirm=true;
     }
-    if (plan.captions) plan.ops.emplace_back(SetCaptions{std::move(cues)});
-    for (const auto& m:seq.markers) if (m.frame>=a) {
+    for (const auto& m:seq.markers) if (m.binding!="fixed" && m.frame>=a) {
         ++plan.markers;
         if (m.frame<b) plan.confirm=true;
-        plan.ops.emplace_back(SetMarker{m.frame,{}});
     }
-    for (const auto& m:seq.markers) if (m.frame>=b)
-        plan.ops.emplace_back(SetMarker{map(m.frame),m.name});
     return plan;
 }
 } // namespace manduo

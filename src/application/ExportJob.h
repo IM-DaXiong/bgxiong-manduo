@@ -14,12 +14,14 @@ namespace manduo::application {
 struct ExportJobRequest {
     std::string jobId;
     std::filesystem::path projectDir;
-    Id sequenceId{"seq-1"};
+    Id sequenceId{};
     std::filesystem::path outputPath;
     int64_t rangeStart{0};
     int64_t rangeEnd{0}; // 0 => full sequence
-    int sampleRate{48000};
-    int channels{2};
+    int width{},height{},fps{},fpsDen{1};
+    std::string codec{"h264"};
+    int sampleRate{};
+    int channels{};
     int kbps{0};
     bool captions{true};
     bool overwrite{false};
@@ -43,7 +45,11 @@ struct FrozenExportSnapshot {
     int64_t endFrame{0};
     std::filesystem::path tempPath;
     std::filesystem::path finalPath;
+    media::EncodeSettings encoding;
 };
+
+// Apply geometry and clock changes only to the frozen copy, before graph compilation.
+void configureDelivery(Sequence& sequence,int64_t& begin,int64_t& end,int width,int height,int fps,int fpsDen);
 
 struct ExportJobOutcome {
     bool ok{false};

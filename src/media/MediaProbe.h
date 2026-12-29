@@ -27,5 +27,12 @@ struct AudioStreamInfo {
     std::string language;
 };
 std::vector<AudioStreamInfo> probeAudioStreams(const std::filesystem::path& file);
+inline int streamNumber(const std::vector<AudioStreamInfo>& streams,const AudioParams& route) {
+    if (route.audioStreamIndex<0 || size_t(route.audioStreamIndex)>=streams.size()) return -1;
+    const auto& stream=streams[route.audioStreamIndex];
+    if ((route.channel=="right" && stream.channels<2) ||
+        (route.channel!="left" && route.channel!="right" && route.channel!="stereo")) return -1;
+    return stream.streamIndex;
+}
 SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate={24,1});
 }

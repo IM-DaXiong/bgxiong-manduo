@@ -23,7 +23,12 @@ struct SpeechAnalysisOptions {
     std::string ffmpegExecutable{"ffmpeg"};
     bool saveToAnalysis{true};
     bool cancelBeforeWrite{false}; // for late-write refusal testing
+    std::string channel{"stereo"};
 };
+
+// Read-only draft. An explicit setCaptions commit is the only write.
+nlohmann::json timelineSpeech(project::ProjectStore&, const nlohmann::json& selection,
+                              SpeechAnalysisOptions, const std::atomic_bool* cancel);
 
 /** T10 / A04 / H02: Headless speech extraction + Any2Text JSON-RPC stdio client.
     Only sends the selected audio stream & range; preserves language, transcript,

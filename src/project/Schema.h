@@ -81,7 +81,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS roughcut_one_audio_selection
   ON roughcut_audio_link(run_id,cue_id,kind) WHERE selection IS NOT NULL;
 )SQL";
 
-inline constexpr int kSchemaVersion = 7;
+inline constexpr int kSchemaVersion = 9;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.
@@ -144,6 +144,16 @@ CREATE TABLE IF NOT EXISTS asset_version (
   intent_source_json TEXT,
   FOREIGN KEY(source_node_id) REFERENCES source_node(source_node_id)
 );
+CREATE TABLE IF NOT EXISTS bin_directory (
+  path TEXT PRIMARY KEY NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bin_organization (
+  id TEXT PRIMARY KEY REFERENCES asset_version(asset_version_id) ON DELETE CASCADE,
+  directory TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '[]',
+  normalized TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bin_directory ON bin_organization(directory);
 CREATE TABLE IF NOT EXISTS asset_media_info (
   asset_version_id TEXT PRIMARY KEY REFERENCES asset_version(asset_version_id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('audio','video','image')),

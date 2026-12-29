@@ -1,5 +1,6 @@
 #pragma once
 #include "Commands.h"
+#include <functional>
 
 namespace manduo {
 
@@ -13,6 +14,9 @@ struct ApplyOutcome {
 };
 
 ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index);
-ApplyOutcome applyBatch(Sequence sequence, const std::vector<Command>& operations);
+using StepObserver=std::function<void(const Command&,const Sequence&,const Sequence&)>;
+using SoundProbe=std::function<bool(const Id&)>;
+ApplyOutcome applyBatch(Sequence sequence, const std::vector<Command>& operations,const StepObserver& observe={},
+                        const SoundProbe& hasSound={});
 
 }  // namespace manduo

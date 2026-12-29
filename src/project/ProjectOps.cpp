@@ -1,5 +1,6 @@
 ﻿#include "ProjectStore.h"
 #include "SourceIdentity.h"
+#include "Cube.h"
 #include "media/MediaProbe.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <chrono>
 #include <sstream>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,13 +46,24 @@ std::string padIndex(int i, int width = 5) {
 
 }  // namespace
 
+VisualEffects importCube(const std::filesystem::path& file) {
+    std::ifstream input(file,std::ios::binary);
+    if (!input) throw std::runtime_error("找不到 LUT，请重新选择 .cube 文件");
+    VisualEffects effects;
+    effects.cube.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
+    effects.cubeSha=sha256Bytes(effects.cube);
+    if (input.bad() || effects.cube.empty() || !Cube{}.parse(effects))
+        throw std::runtime_error("LUT 不完整或格式错误，请选择有效的 3D .cube");
+    return effects;
+}
+
 void ProjectStore::checkpoint() {
     std::lock_guard lock(*mutex_);
     sqlite3_wal_checkpoint_v2(db_.get(), nullptr, SQLITE_CHECKPOINT_FULL, nullptr, nullptr);
 }
 
 static void copySnapshot(const std::filesystem::path& root_, const std::filesystem::path& source,
-                         const std::filesystem::path& destination, bool media) {
+                         const std::filesystem::path& destination, bool media, const std::atomic_bool* cancel=nullptr) {
     const auto dest = std::filesystem::absolute(destination);
     if (std::filesystem::exists(dest) && std::filesystem::exists(root_) &&
         std::filesystem::equivalent(dest, root_)) {
@@ -94,8 +107,9 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
         auto* backup = sqlite3_backup_init(output.get(),"main",reader.get(),"main");
         if (!backup) throw std::runtime_error(sqlite3_errmsg(output.get()));
         int rc;
-        do { rc = sqlite3_backup_step(backup,256); } while (rc==SQLITE_OK);
+        do { rc = sqlite3_backup_step(backup,256); } while (rc==SQLITE_OK && !(cancel && *cancel));
         const int finished = sqlite3_backup_finish(backup);
+        if (cancel && *cancel) throw std::runtime_error("已取消复制");
         check(rc,output.get(),"copy project snapshot");
         check(finished,output.get(),"finish project snapshot");
         reader.reset();
@@ -141,79 +155,7 @@ void ProjectStore::saveRecovery(const std::filesystem::path& destination) {
     copySnapshot(root_,root_/"project.manduo",destination,false);
 }
 
-void ProjectStore::restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination) {
-    if (!std::filesystem::equivalent(source.parent_path().parent_path(),root_/".recovery") ||
-        source.filename()!="project.manduo" || std::filesystem::is_symlink(source))
-        throw std::runtime_error("Invalid recovery point");
-    copySnapshot(root_,source,destination,true);
-}
-
-int ProjectStore::package(const std::filesystem::path& destination) {
-    namespace fs = std::filesystem;
-    const auto dest = fs::absolute(destination);
-    if (fs::exists(dest)) throw std::runtime_error("Refusing to overwrite package");
-    fs::create_directories(dest.parent_path());
-    auto stage = dest.parent_path() / (".manduo-packing-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    if (!fs::create_directory(stage)) throw std::runtime_error("Package already in progress");
-    try {
-        copySnapshot(root_,root_/"project.manduo",stage,false);
-        fs::create_directory(stage/"media");
-        fs::create_directory(stage/"exports");
-        std::unordered_map<std::string,std::string> paths;
-        nlohmann::json entries = nlohmann::json::array();
-        {
-            auto db = openDb(pathToUtf8(stage/"project.manduo"));
-            Transaction tx(db.get());
-            auto rows = prepare(db.get(),"SELECT media_object_id,relative_path,original_path,sha256 FROM media_object ORDER BY media_object_id");
-            int rc;
-            while ((rc=sqlite3_step(rows.get()))==SQLITE_ROW) {
-                const auto id = columnText(rows.get(),0);
-                const auto rel = pathFromUtf8(columnText(rows.get(),1));
-                auto source = pathFromUtf8(columnText(rows.get(),2));
-                const auto expected = columnText(rows.get(),3);
-                if (!rel.empty() && !rel.has_root_path() && *rel.lexically_normal().begin()!=".." &&
-                    fs::is_regular_file(root_/rel)) source=root_/rel;
-                if (!fs::is_regular_file(source)) throw std::runtime_error("Package missing media: "+id);
-                const auto hash = sha256File(source);
-                if (expected.size()==64 && hash!=expected) throw std::runtime_error("Package changed media: "+id);
-                auto [entry,added] = paths.emplace(hash,"media/"+hash+pathToUtf8(source.extension()));
-                const auto& name = entry->second;
-                const auto target = stage/pathFromUtf8(name);
-                if (added) {
-                    fs::copy_file(source,target);
-                    if (sha256File(target)!=hash) throw std::runtime_error("Package changed media: "+id);
-                }
-                const auto bytes = static_cast<int64_t>(fs::file_size(target));
-                entries.push_back({{"id",id},{"path",name},{"sha256",hash},{"bytes",bytes}});
-            }
-            check(rc,db.get(),"read package media");
-            rows.reset();
-            for (const auto& row : entries) {
-                auto update=prepare(db.get(),"UPDATE media_object SET relative_path=?,original_path=NULL,sha256=?,byte_size=?,collected=1,available=1 WHERE media_object_id=?");
-                bindText(update.get(),1,row.at("path").get<std::string>());
-                bindText(update.get(),2,row.at("sha256").get<std::string>());
-                bindInt64(update.get(),3,row.at("bytes").get<int64_t>());
-                bindText(update.get(),4,row.at("id").get<std::string>());
-                check(sqlite3_step(update.get()),db.get(),"package media");
-            }
-            tx.commit();
-        }
-        std::ofstream out;
-        out.exceptions(std::ios::badbit | std::ios::failbit);
-        out.open(stage/"manifest.json",std::ios::binary);
-        out << nlohmann::json{{"format","manduo-package-1"},{"media",entries},
-            {"projectSha256",sha256File(stage/"project.manduo")}}.dump(2);
-        out.close();
-        if (fs::exists(dest)) throw std::runtime_error("Refusing to overwrite package");
-        fs::rename(stage,dest);
-        return static_cast<int>(paths.size());
-    } catch (...) {
-        std::error_code ec;
-        fs::remove_all(stage,ec);
-        throw;
-    }
-}
+#include "PortableProject.inc"
 
 int ProjectStore::collectMedia() {
     std::lock_guard lock(*mutex_);
@@ -265,7 +207,8 @@ int ProjectStore::collectMedia() {
     return collected;
 }
 
-int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
+int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot,std::function<bool()> cancelled) {
+    auto stop=[&]{return cancelled && cancelled();};
     if (!std::filesystem::is_directory(searchRoot)) return 0;
     struct Offline { std::string id, hash, original, relative; int64_t size; };
     std::vector<Offline> records;
@@ -276,21 +219,38 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
             records.push_back({columnText(rows.get(),0),columnText(rows.get(),1),columnText(rows.get(),2),
                                columnText(rows.get(),3),sqlite3_column_int64(rows.get(),4)});
     }
-    auto offline=[&](const Offline& r) {
-        return (r.original.empty() || !std::filesystem::is_regular_file(pathFromUtf8(r.original))) &&
-            (r.relative.empty() || !std::filesystem::is_regular_file(root_/pathFromUtf8(r.relative)));
+    namespace fs=std::filesystem;
+    auto matches=[](const Offline& r,const fs::path& f) {
+        std::error_code ec;
+        if (!fs::is_regular_file(f,ec) || (r.size>0 && fs::file_size(f,ec)!=r.size) || ec) return false;
+        try {return sha256File(f)==r.hash;} catch (const std::exception&) {return false;}
     };
-    std::erase_if(records,[&](const auto& record){return !offline(record);});
+    auto offline=[&](const Offline& r) {
+        std::error_code ec;
+        const auto relative=pathFromUtf8(r.relative);
+        if (!r.relative.empty() && fs::is_regular_file(root_/relative,ec))
+            return !matches(r,root_/relative);
+        return r.original.empty() || !matches(r,pathFromUtf8(r.original));
+    };
+    std::erase_if(records,[&](const auto& record){return stop() || !offline(record);});
+    if (stop()) return 0;
     if (records.empty()) return 0;
     std::unordered_set<int64_t> sizes;
     std::unordered_set<std::string> hashes;
     for (const auto& r:records) { sizes.insert(r.size); hashes.insert(r.hash); }
     std::unordered_map<std::string,std::filesystem::path> candidates;
-    for (const auto& entry:std::filesystem::recursive_directory_iterator(searchRoot,
+    for (const auto& r:records) {
+        if (stop()) return 0;
+        if (!r.original.empty() && matches(r,pathFromUtf8(r.original)))
+            candidates[r.hash]=fs::absolute(pathFromUtf8(r.original));
+    }
+    for (const auto& entry:std::filesystem::recursive_directory_iterator(fs::absolute(searchRoot),
             std::filesystem::directory_options::skip_permission_denied)) {
+        if (stop()) return 0;
         if (entry.is_symlink() || !entry.is_regular_file()) continue;
         if (!sizes.contains(0) && !sizes.contains(int64_t(entry.file_size()))) continue;
-        auto hash=sha256File(entry.path());
+        std::string hash;
+        try {hash=sha256File(entry.path());} catch (const std::exception&) {continue;}
         if (!hashes.contains(hash)) continue;
         auto& path=candidates[hash];
         if (path.empty() || entry.path()<path) path=std::filesystem::absolute(entry.path());
@@ -299,14 +259,16 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
     std::vector<Offline> confirmed;
     for (const auto& r:records) {
         auto it=candidates.find(r.hash);
-        if (it==candidates.end() || !offline(r) || sha256File(it->second)!=r.hash) continue;
+        if (stop()) return 0;
+        if (it==candidates.end() || !offline(r) || !matches(r,it->second)) continue;
         confirmed.push_back(r);
     }
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
     int count=0;
     for (const auto& r:confirmed) {
-        auto upd=prepare(db_.get(),"UPDATE media_object SET original_path=?,available=1 WHERE media_object_id=? AND sha256=? "
+        if (stop()) return 0;
+        auto upd=prepare(db_.get(),"UPDATE media_object SET original_path=?,relative_path=NULL,collected=0,available=1 WHERE media_object_id=? AND sha256=? "
             "AND coalesce(original_path,'')=? AND coalesce(relative_path,'')=?");
         bindText(upd.get(),1,pathToUtf8(candidates.at(r.hash)));
         bindText(upd.get(),2,r.id);

@@ -1,18 +1,24 @@
 #include "JsonCodec.h"
 
+#include "Cube.h"
+
 namespace manduo {
 
 Sequence sequenceFromJson(const nlohmann::json& document)
 {
     Sequence seq;
     seq.sequenceId = document.at("sequenceId").get<std::string>();
+    seq.name=document.value("name","");
+    seq.nested=document.value("nested",std::vector<NestedRef>{});
     seq.frameRate = rationalFromJson(document.at("frameRate"));
     seq.width = document.at("width");
     seq.height = document.at("height");
     seq.audioSampleRate = document.at("audioSampleRate");
     seq.audioChannels = document.at("audioChannels");
+    seq.masterGainDb = document.value("masterGainDb",0.);
     seq.colorSpace = document.at("colorSpace").get<std::string>();
     seq.markers=document.value("markers",std::vector<Marker>{});
+    seq.adjustments=document.value("adjustments",std::vector<Adjustment>{});
     seq.captions=document.value("captions",std::vector<Cue>{});
     seq.revision = document.at("revision");
     const auto tracks = [](const auto& rows, TrackKind kind) {
@@ -41,7 +47,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
                 clip.sourceStart = sourceTimeFromJson(item.at("sourceStart"));
                 clip.sourceEnd = sourceTimeFromJson(item.at("sourceEnd"));
                 clip.transform = image.template get<Transform>();
-                clip.audio = {audio.at("gainDb"), audio.at("fadeInFrames"), audio.at("fadeOutFrames"), audio.at("muted"),audio.value("pan",0.0)};
+                clip.audio = audioFromJson(audio);
                 if (item.contains("groupId")) clip.groupId=item.at("groupId").template get<Id>();
                 clip.pictureOnly = item.value("pictureOnly", false);
                 clip.enabled = item.at("enabled");
@@ -74,7 +80,7 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
-    if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>()};
+    if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>(),j.value("id",""),j.value("binding","timeline"),j.value("clipId","")};
     if (op=="setCaptions") return SetCaptions{j.at("cues").get<std::vector<Cue>>()};
     if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
     if (op=="setClipMembership")
@@ -90,7 +96,9 @@ Command commandFromJson(const nlohmann::json& j) {
                           rg(j, "timeline"),
                           st(j, "sourceStart"),
                           st(j, "sourceEnd"),
-                          optId(j, "linkGroupId"), j.value("pictureOnly", false)};
+                          optId(j, "linkGroupId"), j.value("pictureOnly", false),false,
+                          j.contains("speed") && !j.at("speed").is_null()
+                            ? std::optional<SpeedCurve>(j.at("speed").get<SpeedCurve>()) : std::nullopt};
     }
     if (op == "overwriteClip") {
         return OverwriteClip{j.at("trackId").get<std::string>(),
@@ -99,11 +107,14 @@ Command commandFromJson(const nlohmann::json& j) {
                              rg(j, "timeline"),
                              st(j, "sourceStart"),
                              st(j, "sourceEnd"),
-                             optId(j, "linkGroupId")};
+                             optId(j, "linkGroupId"),j.value("pictureOnly",false)};
     }
     if (op == "replaceClip") {
+        if (j.contains("component") && j.at("component")!="video" &&
+            j.at("component")!="audio" && j.at("component")!="av")
+            throw std::invalid_argument("invalid_component");
         return ReplaceClip{j.at("clipId").get<std::string>(), j.at("assetVersionId").get<std::string>(), st(j, "sourceStart"),
-                           st(j, "sourceEnd")};
+                           st(j, "sourceEnd"),j.contains("component") ? j.at("component").get<std::string>() : std::string{}};
     }
     if (op == "moveClip") {
         return MoveClip{j.at("clipId").get<std::string>(), j.at("toTrackId").get<std::string>(), j.at("toBegin").get<int64_t>()};
@@ -117,17 +128,24 @@ Command commandFromJson(const nlohmann::json& j) {
     }
     if (op == "deleteClip") return DeleteClip{j.at("clipId").get<std::string>()};
     if (op == "rippleDeleteClip") return RippleDeleteClip{j.at("clipId").get<std::string>()};
+    if (op=="setAdjustments") {
+        auto layers=j.at("adjustments").get<std::vector<Adjustment>>();
+        for (const auto& layer:layers) if (!project::Cube{}.parse(layer.transform.effects))
+            throw std::invalid_argument("invalid adjustment LUT data or content identity");
+        return SetAdjustments{std::move(layers)};
+    }
     if (op == "setTransform") {
         const auto& t = j.at("transform");
         if (!t.is_object() || !t.contains("scale") || !t.contains("rotationDeg") || !t.contains("x") || !t.contains("y"))
             throw std::invalid_argument("transform needs scale, rotationDeg, x and y");
-        return SetTransform{j.at("clipId").get<std::string>(),t.get<Transform>()};
+        auto tx=t.get<Transform>();
+        if (!project::Cube{}.parse(tx.effects)) throw std::invalid_argument("invalid clip LUT data or content identity");
+        return SetTransform{j.at("clipId").get<std::string>(),std::move(tx)};
     }
     if (op == "setAudioParams") {
         const auto& a = j.at("audio");
-        return SetAudioParams{j.at("clipId").get<std::string>(),
-                              AudioParams{a.at("gainDb").get<double>(), a.at("fadeInFrames").get<int64_t>(),
-                                          a.at("fadeOutFrames").get<int64_t>(), a.at("muted").get<bool>(),a.value("pan",0.0)}};
+        return SetAudioParams{j.at("clipId").get<std::string>(),audioFromJson(a),
+                              a.contains("audioStreamIndex"),a.contains("channel"),a.contains("duck")};
     }
     if (op == "setSpeedCurve") {
         SetSpeedCurve cmd;
@@ -141,6 +159,7 @@ Command commandFromJson(const nlohmann::json& j) {
     if (op == "setTrackLock") return SetTrackLock{j.at("trackId").get<std::string>(), j.at("locked").get<bool>()};
     if (op == "setTrackMute") return SetTrackMute{j.at("trackId").get<std::string>(), j.at("muted").get<bool>()};
     if (op == "setTrackGain") return SetTrackGain{j.at("trackId").get<std::string>(), j.at("gainDb").get<double>()};
+    if (op == "setMasterGain") return SetMasterGain{j.at("gainDb").get<double>()};
     if (op == "addTrack") {
         AddTrack cmd;
         cmd.trackId = j.at("trackId").get<std::string>();
@@ -157,7 +176,7 @@ nlohmann::json commandToJson(const Command& command) {
     return std::visit(
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, SetMarker>) return {{"op","setMarker"},{"frame",cmd.frame},{"name",cmd.name}};
+            if constexpr (std::is_same_v<T, SetMarker>) return {{"op","setMarker"},{"frame",cmd.frame},{"name",cmd.name},{"id",cmd.id},{"binding",cmd.binding},{"clipId",cmd.clipId}};
             else if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
             else if constexpr (std::is_same_v<T, EditTrack>) {
                 return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};
@@ -180,6 +199,7 @@ nlohmann::json commandToJson(const Command& command) {
                                     {"sourceEnd", toJson(cmd.sourceEnd)}};
                 if (cmd.linkGroupId) j["linkGroupId"] = *cmd.linkGroupId;
                 if (cmd.pictureOnly) j["pictureOnly"] = true;
+                if (cmd.speed) j["speed"]=*cmd.speed;
                 return j;
             } else if constexpr (std::is_same_v<T, OverwriteClip>) {
                 nlohmann::json j = {{"op", "overwriteClip"},
@@ -190,13 +210,16 @@ nlohmann::json commandToJson(const Command& command) {
                                     {"sourceStart", toJson(cmd.sourceStart)},
                                     {"sourceEnd", toJson(cmd.sourceEnd)}};
                 if (cmd.linkGroupId) j["linkGroupId"] = *cmd.linkGroupId;
+                if (cmd.pictureOnly) j["pictureOnly"]=true;
                 return j;
             } else if constexpr (std::is_same_v<T, ReplaceClip>) {
-                return {{"op", "replaceClip"},
+                nlohmann::json j={{"op", "replaceClip"},
                         {"clipId", cmd.clipId},
                         {"assetVersionId", cmd.assetVersionId},
                         {"sourceStart", toJson(cmd.sourceStart)},
                         {"sourceEnd", toJson(cmd.sourceEnd)}};
+                if (!cmd.component.empty()) j["component"]=cmd.component;
+                return j;
             } else if constexpr (std::is_same_v<T, MoveClip>) {
                 return {{"op", "moveClip"}, {"clipId", cmd.clipId}, {"toTrackId", cmd.toTrackId}, {"toBegin", cmd.toBegin}};
             } else if constexpr (std::is_same_v<T, SplitClip>) {
@@ -214,10 +237,16 @@ nlohmann::json commandToJson(const Command& command) {
                 return {{"op", "deleteClip"}, {"clipId", cmd.clipId}};
             } else if constexpr (std::is_same_v<T, RippleDeleteClip>) {
                 return {{"op", "rippleDeleteClip"}, {"clipId", cmd.clipId}};
+            } else if constexpr (std::is_same_v<T, SetAdjustments>) {
+                return {{"op","setAdjustments"},{"adjustments",cmd.adjustments}};
             } else if constexpr (std::is_same_v<T, SetTransform>) {
                 return {{"op", "setTransform"}, {"clipId", cmd.clipId}, {"transform", toJson(cmd.transform)}};
             } else if constexpr (std::is_same_v<T, SetAudioParams>) {
-                return {{"op", "setAudioParams"}, {"clipId", cmd.clipId}, {"audio", toJson(cmd.audio)}};
+                auto a=toJson(cmd.audio);
+                if (cmd.setStream) a["audioStreamIndex"]=cmd.audio.audioStreamIndex;
+                if (cmd.setChannel) a["channel"]=cmd.audio.channel;
+                if (cmd.setDuck) a["duck"]=cmd.audio.duck;
+                return {{"op", "setAudioParams"}, {"clipId", cmd.clipId}, {"audio", a}};
             } else if constexpr (std::is_same_v<T, SetSpeedCurve>) {
                 nlohmann::json j = {{"op", "setSpeedCurve"}, {"clipId", cmd.clipId}, {"durationMode", cmd.durationMode}};
                 if (cmd.speed) j["speed"] = nlohmann::json(*cmd.speed);
@@ -227,6 +256,8 @@ nlohmann::json commandToJson(const Command& command) {
                 return {{"op", "setTrackLock"}, {"trackId", cmd.trackId}, {"locked", cmd.locked}};
             } else if constexpr (std::is_same_v<T, SetTrackMute>) {
                 return {{"op", "setTrackMute"}, {"trackId", cmd.trackId}, {"muted", cmd.muted}};
+            } else if constexpr (std::is_same_v<T, SetMasterGain>) {
+                return {{"op","setMasterGain"},{"gainDb",cmd.gainDb}};
             } else if constexpr (std::is_same_v<T, SetTrackGain>) {
                 return {{"op", "setTrackGain"}, {"trackId", cmd.trackId}, {"gainDb", cmd.gainDb}};
             } else if constexpr (std::is_same_v<T, AddTrack>) {

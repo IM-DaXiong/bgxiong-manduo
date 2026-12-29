@@ -68,7 +68,8 @@ static int emitResult(const Json& result,int error=3) {
     return result.value("ok",true)?0:error;
 }
 static std::atomic<manduo::application::ToolCatalog*> activeCatalog{};
-static void interrupt(int) { if(auto* live=activeCatalog.load()) live->cancel(); }
+static std::atomic_bool cancelRecovery{};
+static void interrupt(int) { cancelRecovery=true; if(auto* live=activeCatalog.load()) live->cancel(); }
 struct ClearHandler {
     ~ClearHandler() { activeCatalog.store(nullptr); std::signal(SIGINT,SIG_DFL); }
 };
@@ -97,7 +98,8 @@ int main(int argc, char** argv) {
             listing["usage"]="call <manduo_tool> <project|-> <json-file|->; batch <project|-> <steps.json|->; tools";
             listing["batchExample"]=Json::array({{{"name","manduo_project_status"},{"arguments",Json::object()}}});
             listing["shortcuts"] = {"plan-decisions", "review-assets", "export-job", "verify-delivery",
-                                    "quality-check", "edit-history", "revert-edit", "speech", "multicam", "timeline-exchange"};
+                                    "quality-check", "edit-history", "revert-edit", "speech", "multicam", "timeline-exchange",
+                                    "recovery-list", "recovery-restore", "package"};
             listing["visualDirectory"]={{"firstStep","Call manduo_begin_editing immediately before preparing a visual edit"},{"start","Use manduo_import_directory.runStart with manduo_run_start"},
                 {"resume","manduo_run_status with bind=true on the original project"},
                 {"shot","batch: run_status(bind), run_observe, preview_edit(batch.runId), commit_edit(usePreviousRef=true)"},
@@ -215,7 +217,28 @@ int main(int argc, char** argv) {
             return invoke("manduo_save_as",{{"path",argv[3]}},2);
         }
         if(cmd=="collect") return invoke("manduo_collect",Json::object());
-        if(cmd=="package" || cmd=="relink") {
+        if(cmd=="recovery-list" || cmd=="recovery-restore") {
+            using Store=manduo::project::ProjectStore;
+            if (cmd=="recovery-list") {
+                require(3,"recovery-list <originalDir>");
+                return emitResult({{"ok",true},{"points",Store::inspectRecovery(manduo::pathFromUtf8(argv[2]))}});
+            }
+            require(5,"recovery-restore <originalDir> <pointId> <newDir>");
+            Store::recoverAt(manduo::pathFromUtf8(argv[2]),argv[3],manduo::pathFromUtf8(argv[4]),&cancelRecovery);
+            return emitResult({{"ok",true},{"path",argv[4]}});
+        }
+        if(cmd=="package") {
+            require(4,"package <dir> <newDir> [--used <sequenceId>] [--check]");
+            Json args={{"path",argv[3]}};
+            for (int i=4;i<argc;++i) {
+                const std::string flag=argv[i];
+                if (flag=="--used" && i+1<argc) {args["mode"]="used";args["sequenceId"]=argv[++i];}
+                else if (flag=="--check") args["checkOnly"]=true;
+                else return fail("invalid_argument","Expected --used <sequenceId> or --check");
+            }
+            return invoke("manduo_package",args,2);
+        }
+        if(cmd=="relink") {
             require(4,cmd+" <dir> <path>");
             return invoke("manduo_"+cmd,{{"path",argv[3]}},2);
         }
@@ -266,7 +289,7 @@ int main(int argc, char** argv) {
         if (cmd == "apply-cuts") {
             require(5, "apply-cuts <dir> <analysisId> <preview|commit> [sequenceId] [requestId] [candidateIdsComma]");
             const std::string mode = argv[4];
-            const std::string sequenceId = argc > 5 ? argv[5] : "seq-1";
+            const std::string sequenceId = argc > 5 ? argv[5] : "";
             const std::string requestId = argc > 6 ? argv[6] : "";
             std::vector<std::string> ids;
             if (argc > 7 && argv[7][0] != '\0' && std::string(argv[7]) != "all") {

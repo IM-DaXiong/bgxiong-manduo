@@ -19,6 +19,130 @@ ApplicationWindow {
     MdExchange { id: exchangeDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdMulticam { id: multicamDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdProjectLibrary { id: projectLibrary }
+    Connections {
+        target:backend
+        function onRecoveryInspected(original,points) {
+            projectLibrary.close()
+            restoreDialog.folder=original
+            restoreDialog.points=JSON.parse(points)
+            restoreDialog.open()
+        }
+        function onPackageInspected(original,report) {
+            packageDialog.folder=original
+            packageDialog.report=JSON.parse(report)
+            packageDialog.open()
+        }
+    }
+    MdDialog {
+        id:restoreDialog
+        objectName:"restoreDialog"
+        property string folder
+        property var points:[]
+        heading:"从恢复点另存"
+        anchors.centerIn:parent
+        width:Math.min(580,root.width-40)
+        contentItem:ColumnLayout {
+            spacing:12
+            Text {
+                Layout.fillWidth:true
+                text:restoreDialog.folder
+                textFormat:Text.PlainText
+                color:backend.displaySkin.textMuted
+                elide:Text.ElideMiddle
+            }
+            Text { visible:!restoreDialog.points.length; color:backend.displaySkin.text; text:"该目录没有恢复点" }
+            ListView {
+                id:pointList
+                Layout.fillWidth:true
+                Layout.preferredHeight:Math.min(260,contentHeight)
+                clip:true
+                model:restoreDialog.points
+                delegate:RowLayout {
+                    required property var modelData
+                    readonly property string stamp:modelData.id
+                    width:pointList.width-12
+                    height:46
+                    Text {
+                        text:Qt.formatDateTime(new Date(Date.UTC(+stamp.slice(1,5),+stamp.slice(5,7)-1,
+                             +stamp.slice(7,9),+stamp.slice(9,11),+stamp.slice(11,13),+stamp.slice(13,15))),"yyyy-MM-dd hh:mm:ss")
+                        color:backend.displaySkin.text
+                    }
+                    Text {
+                        Layout.fillWidth:true
+                        text:modelData.valid?modelData.name+" · 修订 "+modelData.revision:"无法读取"
+                        textFormat:Text.PlainText
+                        color:backend.displaySkin.textMuted
+                        elide:Text.ElideRight
+                    }
+                    MdButton {
+                        text:"恢复到新目录"
+                        enabled:modelData.valid && !backend.copyingProject
+                        onClicked:{
+                            backend.recoverFrom(restoreDialog.folder,modelData.id)
+                            if (backend.copyingProject) restoreDialog.close()
+                        }
+                    }
+                }
+                ScrollBar.vertical:ScrollBar {}
+            }
+            MdButton { text:"关闭"; Layout.alignment:Qt.AlignRight; onClicked:restoreDialog.close() }
+        }
+    }
+    MdDialog {
+        id:packageDialog
+        objectName:"packageDialog"
+        property string folder
+        property var report:({})
+        heading:report.mode==="used"?"仅打包当前序列已用原件":"打包全部原件"
+        anchors.centerIn:parent
+        width:Math.min(530,root.width-40)
+        onOpened:if (publish.enabled) publish.forceActiveFocus()
+        contentItem:ColumnLayout {
+            spacing:14
+            Text {
+                Layout.fillWidth:true
+                textFormat:Text.PlainText
+                color:backend.displaySkin.text
+                wrapMode:Text.WrapAnywhere
+                maximumLineCount:5
+                elide:Text.ElideRight
+                text:packageDialog.report.mode==="used"?
+                    "序列 "+(packageDialog.report.sequenceName || packageDialog.report.sequenceId)+
+                    " 及其嵌套内容，共 "+packageDialog.report.uniqueFiles+" 个原件。\n副本不含 "+
+                    packageDialog.report.omittedAssets+" 项未用素材及撤销历史。":
+                    "全部序列及撤销历史，共 "+(packageDialog.report.uniqueFiles||0)+" 个原件。"
+            }
+            ScrollView {
+                Layout.fillWidth:true
+                visible:detail.text.length>0
+                Layout.preferredHeight:Math.min(220,detail.implicitHeight)
+                TextArea {
+                    id:detail
+                    readOnly:true
+                    selectByMouse:true
+                    color:backend.displaySkin.text
+                    wrapMode:TextEdit.Wrap
+                    text:[packageDialog.report.message||"",
+                        packageDialog.report.missingFonts?.length?"本机缺少字体 "+packageDialog.report.missingFonts.join("、"):""].filter(Boolean).join("\n")
+                }
+            }
+            RowLayout {
+                Layout.alignment:Qt.AlignRight
+                MdButton {text:"取消";onClicked:packageDialog.close()}
+                MdButton {
+                    id:publish
+                    text:"选择保存位置"
+                    primary:true
+                    enabled:!!packageDialog.report.ok && !backend.copyingProject
+                    onClicked:{
+                        const r=packageDialog.report
+                        packageDialog.close()
+                        backend.publishPackage(packageDialog.folder,r.sequenceId,r.revision)
+                    }
+                }
+            }
+        }
+    }
     MdMotionProject { id: motion; anchors.centerIn: parent; width: Math.min(root.width-32,700) }
     MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
     MdDialog {
@@ -59,30 +183,84 @@ ApplicationWindow {
         objectName: "renderDialog"
         anchors.centerIn: parent
         heading: "导出"
-        width: Math.min(root.width-48,570)
-        property string format: "mp4"
+        width: Math.min(root.width-48,650)
+        property string codec: "h264"
+        property var supported: []
+        property bool probing: false
+        Connections {
+            target:backend
+            function onDeliveryCodecsReady(codecs) {
+                renderDialog.supported=codecs
+                renderDialog.probing=false
+            }
+        }
+        readonly property string format: codec==="prores"?"mov":codec==="h264" || codec==="hevc"?"mp4":codec
+        readonly property bool movie: format==="mp4" || format==="mov"
+        property var presets: ({})
+        property var sequence: ({})
         property bool marked: false
         property string warnings: ""
         property int sizeOption: 0
-        property int fps: 0
-        property int channels: 2
-        property int rate: 48000
+        property int channels: 0
+        property int rate: 0
         property bool burn: true
+        readonly property bool valid: (format==="wav" || sizeOption!==5 ||
+            (outW.acceptableInput && outH.acceptableInput && !(Number(outW.text)%2 || Number(outH.text)%2))) &&
+            (!movie || !outFps.text || (outFps.acceptableInput && frameRate()>=1 && frameRate()<=120)) &&
+            (format!=="mp4" || !bitrate.text || bitrate.acceptableInput)
+        function frameRate() {
+            const parts=outFps.text.split("/")
+            return Number(parts[0])/Number(parts[1]||1)
+        }
+        function preset(name) {
+            const p=presets[name]
+            if (!p) return
+            presetName.text=name
+            codec=p.codec;sizeOption=p.sizeOption;channels=p.channels;rate=p.rate;burn=p.burn
+            outW.text=p.width;outH.text=p.height;outFps.text=p.fps;bitrate.text=p.kbps
+        }
+        function savePreset(remove) {
+            const value=remove?{}:{codec:codec,sizeOption:sizeOption,channels:channels,rate:rate,burn:burn,
+                width:outW.text,height:outH.text,fps:outFps.text,kbps:bitrate.text}
+            if (backend.setDeliveryPreset(presetName.text,value)) {
+                presets=backend.deliveryPresets()
+                if (remove) presetName.clear()
+            }
+        }
+        component DeliveryField: TextField {
+            Layout.preferredWidth:84
+            selectByMouse:true
+            color:backend.displaySkin.text
+            placeholderTextColor:backend.displaySkin.textMuted
+            background:Rectangle {color:backend.displaySkin.bgSunken;radius:3}
+        }
         function settings() {
             const s={}
             if (format!=="wav") {
                 s.captions=burn
                 if (sizeOption>0) {
                     const sizes=[[0,0],[1280,720],[1920,1080],[720,1280],[1080,1920]]
-                    s.width=sizes[sizeOption][0]
-                    s.height=sizes[sizeOption][1]
+                    s.width=sizeOption===5?Number(outW.text):sizes[sizeOption][0]
+                    s.height=sizeOption===5?Number(outH.text):sizes[sizeOption][1]
                 }
             }
-            if (format!=="png") { s.rate=rate;s.channels=channels }
-            if (format==="mp4") {s.fps=fps;s.kbps=Number(bitrate.text)||0}
+            if (format!=="png") { if (rate) s.rate=rate;if (channels) s.channels=channels }
+            if (movie) {
+                s.codec=codec
+                if (outFps.text) {
+                    const parts=outFps.text.split("/")
+                    s.fps=Number(parts[0]);s.fpsDen=Number(parts[1]||1)
+                }
+                if (format==="mp4") s.kbps=Number(bitrate.text)||0
+            }
             return s
         }
         onOpened: {
+            sequence=JSON.parse(backend.sequenceJson||"{}")
+            presets=backend.deliveryPresets()
+            if (!probing) { probing=true; backend.probeDeliveryCodecs() }
+            if (!outW.text) outW.text=String(sequence.width||1920)
+            if (!outH.text) outH.text=String(sequence.height||1080)
             addJob.forceActiveFocus()
             Qt.callLater(()=>{if (visible) warnings=backend.renderWarnings()})
         }
@@ -90,12 +268,13 @@ ApplicationWindow {
             spacing: 10
             RowLayout {
                 Repeater {
-                    model: ["mp4","wav","png"]
+                    model: ["h264","hevc","prores","wav","png"]
                     MdButton {
                         required property string modelData
-                        text: modelData==="mp4"?"MP4 · H.264 / AAC":modelData==="wav"?"WAV":"PNG · 当前帧"
-                        flat: modelData!==renderDialog.format
-                        onClicked: renderDialog.format=modelData
+                        text: ({h264:"MP4 · H.264",hevc:"MP4 · H.265",prores:"MOV · ProRes 422",wav:"WAV",png:"PNG · 当前帧"})[modelData]
+                        flat: modelData!==renderDialog.codec
+                        enabled:modelData==="wav" || modelData==="png" || renderDialog.supported.includes(modelData)
+                        onClicked: renderDialog.codec=modelData
                     }
                 }
             }
@@ -116,7 +295,7 @@ ApplicationWindow {
             RowLayout {
                 visible:renderDialog.format!=="wav"
                 Repeater {
-                    model:["工程画幅","横 720p","横 1080p","竖 720p","竖 1080p"]
+                    model:["工程画幅","横 720p","横 1080p","竖 720p","竖 1080p","自定义"]
                     MdButton {
                         required property int index
                         required property string modelData
@@ -126,51 +305,108 @@ ApplicationWindow {
                 }
             }
             RowLayout {
-                visible:renderDialog.format==="mp4"
+                visible:renderDialog.format!=="wav" && renderDialog.sizeOption===5
+                DeliveryField {id:outW;objectName:"outputWidth";placeholderText:"宽";validator:IntValidator {bottom:16;top:8192}}
+                Text {text:"×";color:backend.displaySkin.text}
+                DeliveryField {id:outH;objectName:"outputHeight";placeholderText:"高";validator:IntValidator {bottom:16;top:8192}}
                 Repeater {
-                    model:[0,24,25,30,50,60]
+                    model:["16:9","9:16","1:1","4:3"]
                     MdButton {
-                        required property int modelData
-                        text:modelData?String(modelData):"工程帧率"
-                        flat:renderDialog.fps!==modelData
-                        implicitWidth:modelData?38:88
-                        onClicked:renderDialog.fps=modelData
+                        required property string modelData
+                        text:modelData
+                        enabled:outW.acceptableInput && outH.acceptableInput
+                        onClicked:{
+                            const a=modelData.split(":").map(Number)
+                            const units=Math.round(Math.max(Number(outW.text),Number(outH.text))/Math.max(...a)/2)*2
+                            outW.text=String(units*a[0]);outH.text=String(units*a[1])
+                        }
                     }
                 }
-                Text { text:"kbps"; color:backend.displaySkin.text }
-                TextField {
+                Text {visible:!renderDialog.valid;text:"请检查尺寸和帧率";color:backend.displaySkin.text}
+            }
+            RowLayout {
+                visible:renderDialog.movie
+                Text {text:"帧率";color:backend.displaySkin.text}
+                DeliveryField {
+                    id:outFps;objectName:"outputFps"
+                    Layout.preferredWidth:120
+                    placeholderText:"工程帧率"
+                    validator:RegularExpressionValidator {regularExpression:/[1-9]\d{0,7}(\/[1-9]\d{0,4})?/}
+                }
+                MdButton {text:"跟随工程";flat:!outFps.text;onClicked:outFps.clear()}
+                MdButton {text:"29.97";flat:outFps.text!=="30000/1001";onClicked:outFps.text="30000/1001"}
+                Text { text:"kbps"; color:backend.displaySkin.text;visible:renderDialog.format==="mp4" }
+                DeliveryField {
                     id:bitrate
-                    Layout.preferredWidth:88
-                    selectByMouse:true
+                    visible:renderDialog.format==="mp4"
                     placeholderText:"自动"
                     validator:IntValidator {bottom:1;top:200000}
-                    color:backend.displaySkin.text
-                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:3}
+                }
+                Text { text:renderDialog.codec==="prores"?"PCM":"AAC";color:backend.displaySkin.textMuted }
+                Text {
+                    visible:renderDialog.format==="mp4" && !bitrate.text
+                    text:"单源同规格随原片，其他自动"
+                    color:backend.displaySkin.textMuted
+                    Layout.fillWidth:true
+                    wrapMode:Text.Wrap
                 }
             }
             RowLayout {
                 visible:renderDialog.format!=="png"
                 Repeater {
-                    model:[44100,48000]
+                    model:[0,44100,48000]
                     MdButton {
                         required property int modelData
-                        text:(modelData/1000)+" kHz";flat:renderDialog.rate!==modelData
+                        text:modelData?(modelData/1000)+" kHz":"工程采样率";flat:renderDialog.rate!==modelData
                         onClicked:renderDialog.rate=modelData
                     }
                 }
+                MdButton {text:"工程声道";flat:renderDialog.channels!==0;onClicked:renderDialog.channels=0}
                 MdButton {text:"单声道";flat:renderDialog.channels!==1;onClicked:renderDialog.channels=1}
                 MdButton {text:"立体声";flat:renderDialog.channels!==2;onClicked:renderDialog.channels=2}
             }
             RowLayout {
                 visible:renderDialog.format!=="wav"
                 MdButton {text:renderDialog.burn?"烧录可见文字":"不烧录文字";flat:!renderDialog.burn;onClicked:renderDialog.burn=!renderDialog.burn}
+                Text {
+                    color:backend.displaySkin.textMuted
+                    text:"工程  "+(renderDialog.sequence.width||0)+" × "+(renderDialog.sequence.height||0)+"    "+
+                        (renderDialog.sequence.frameRate?.num / renderDialog.sequence.frameRate?.den).toFixed(3)+" fps"
+                }
+            }
+            RowLayout {
+                MdButton {
+                    text:"预设 ▾";enabled:Object.keys(renderDialog.presets).length>0
+                    onClicked:presetMenu.popup()
+                    MdMenu {
+                        id:presetMenu
+                        Instantiator {
+                            model:Object.keys(renderDialog.presets)
+                            delegate:MenuItem {required property string modelData;text:modelData;onTriggered:renderDialog.preset(modelData)}
+                            onObjectAdded:function(i,o){presetMenu.insertItem(i,o)}
+                            onObjectRemoved:function(i,o){presetMenu.removeItem(o)}
+                        }
+                    }
+                }
+                DeliveryField {id:presetName;objectName:"deliveryName";placeholderText:"预设名称";maximumLength:48;Layout.fillWidth:true}
+                MdButton {
+                    text:Object.keys(renderDialog.presets).includes(presetName.text.trim())?"更新预设":"保存预设"
+                    enabled:renderDialog.valid && !!presetName.text.trim()
+                    onClicked:renderDialog.savePreset(false)
+                }
+                MdButton {
+                    text:"移除预设"
+                    enabled:Object.keys(renderDialog.presets).includes(presetName.text.trim())
+                    onClicked:renderDialog.savePreset(true)
+                }
             }
             Text {
                 Layout.fillWidth:true;wrapMode:Text.Wrap
                 visible:text.length>0
                 textFormat:Text.PlainText
                 color:backend.displaySkin.text
-                text:renderDialog.warnings
+                text:renderDialog.probing?"正在检查编码器…":renderDialog.movie && !renderDialog.supported.includes(renderDialog.codec)?
+                     "当前编码不可用，请更换编码或检查驱动":renderDialog.warnings
             }
             ListView {
                 clip: true
@@ -203,7 +439,7 @@ ApplicationWindow {
                     id: addJob
                     text: "选择位置并导出"
                     enabled: (!renderDialog.marked || renderDialog.format==="png" || backend.programOut>backend.programIn) &&
-                             (renderDialog.format!=="mp4" || !bitrate.text || bitrate.acceptableInput)
+                             renderDialog.valid && (!renderDialog.movie || (!renderDialog.probing && renderDialog.supported.includes(renderDialog.codec)))
                     onClicked: backend.exportMediaPrompt(renderDialog.format,renderDialog.marked,renderDialog.settings())
                 }
             }
@@ -247,7 +483,7 @@ ApplicationWindow {
 
     readonly property bool shortcutOk: {
         var it = activeFocusItem
-        return !(it && (it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
+        return !(it && (it.inputMethodComposing || it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
     }
 
     function tc(frame) {
@@ -298,24 +534,31 @@ ApplicationWindow {
         }
     }
 
+    readonly property var actionBindings: {
+        const bindings = {}
+        for (const action of JSON.parse(backend.actionsJson).actions)
+            bindings[action.id] = action.sequences
+        return bindings
+    }
     Instantiator {
-        model: {
-            try { return JSON.parse(backend.actionsJson || "{}").actions || [] }
-            catch (e) { return [] }
-        }
+        // Keep one application shortcut alive for each command when bindings change.
+        model: []
+        Component.onCompleted: model = JSON.parse(backend.actionsJson).actions
         Shortcut {
             required property var modelData
+            objectName: "shortcut."+modelData.id
             context: Qt.ApplicationShortcut
             readonly property bool deletion: modelData.id==="edit.delete" || modelData.id==="edit.rippleDelete"
             enabled: (!deletion || (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset)) &&
                      (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
-                     !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
+                     !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !soundRoutes.visible && !mixer.visible && !sequencesDialog.visible && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
             autoRepeat: !ripple && !deletion
-            sequences: modelData.sequences
+            sequences: root.actionBindings[modelData.id] || []
             onActivated: backend.invokeAction(modelData.id)
+            onActivatedAmbiguously: console.warn("快捷键冲突",modelData.id)
         }
     }
 
@@ -417,10 +660,13 @@ ApplicationWindow {
                         Action { text: "多机位剪辑…"; enabled: backend.projectPath.length > 0; onTriggered: multicamDialog.open() }
                         Action { text: motion.label("动态模板…", "Motion templates…"); enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
-                        Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
+                        Action { text:"打包全部原件…"; enabled:!backend.copyingProject && !backend.canvasBusy && !!backend.projectPath; onTriggered:backend.inspectPackage(false) }
+                        Action { text:"仅打包当前序列已用原件…"; enabled:!backend.copyingProject && !backend.canvasBusy && !!backend.projectPath; onTriggered:backend.inspectPackage(true) }
+                        MenuItem { text:"取消复制"; visible:backend.copyingProject; height:visible?implicitHeight:0; onTriggered:backend.cancelProjectCopy() }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }
-                        Action { text: "重连离线素材"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.relinkPrompt() }
+                        Action { text: backend.relinking ? "取消重连" : "重连丢失或变更的素材"; enabled: backend.relinking || (!backend.canvasBusy && backend.projectPath.length > 0); onTriggered: backend.relinking ? backend.cancelRelink() : backend.relinkPrompt() }
                         Action { text: "创建恢复点"; enabled: backend.projectPath.length>0; onTriggered: backend.saveRecoveryPoint() }
+                        Action { text:"从工程目录恢复…"; enabled:!backend.copyingProject && !backend.canvasBusy; onTriggered:backend.inspectBackups() }
                         MdMenu {
                             title: "从恢复点另存"
                             enabled: projectMenu.points.length>0
@@ -664,7 +910,7 @@ ApplicationWindow {
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
-                bottomItem: MdTimeline { id: timelineSurface; english: motion.english; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
+                bottomItem: MdTimeline { id: timelineSurface; onChooseAudio: soundRoutes.showChoices(false); english: motion.english; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
             }
 
             MdBin {
@@ -742,6 +988,7 @@ ApplicationWindow {
                     }
                     leftItem: MdMonitor {
                         id: sourceView
+                        onChooseAudio: soundRoutes.showChoices(true)
                         english: motion.english
                         objectName: "sourceMonitor"
                         anchors.fill: parent
@@ -756,6 +1003,8 @@ ApplicationWindow {
                     }
                     rightItem: MdMonitor {
                         id: programView
+                        reviewWindow: root
+                        onChooseAudio: soundRoutes.showChoices(false)
                         objectName: "programMonitor"
                         timelineEnd: timelineSurface.lastFrame - 1
                         frameRate: timelineSurface.frameRate
@@ -825,9 +1074,15 @@ ApplicationWindow {
                         MdButton {
                             objectName: "mdButton"
                             actionId: "edit.replace"
-                            text: "替换所选镜头"
+                            text: "换条 ▾"
                             pixelSize: 12
-                            onClicked: backend.invokeAction("edit.replace")
+                            onClicked: replaceMenu.popup()
+                            MdMenu {
+                                id: replaceMenu
+                                Action { text:"仅画面"; onTriggered:backend.replaceSelected("video") }
+                                Action { text:"仅声音"; onTriggered:backend.replaceSelected("audio") }
+                                Action { text:"音画一起"; onTriggered:backend.replaceSelected("av") }
+                            }
                         }
                     }
                 }
@@ -855,6 +1110,20 @@ ApplicationWindow {
                 Text { text: backend.formatSummary; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }
                 MdButton {
+                    objectName: "openSequences"
+                    text: "序列"
+                    flat: true
+                    enabled: !!backend.projectPath
+                    onClicked: sequencesDialog.open()
+                }
+                MdButton {
+                    objectName: "openMixer"
+                    flat: true
+                    text: qsTr("混音台")
+                    enabled: !!backend.projectPath
+                    onClicked: mixer.open()
+                }
+                MdButton {
                     id: footerKeys
                     objectName: "footerKeys"
                     flat: true
@@ -867,31 +1136,106 @@ ApplicationWindow {
         }
     }
 
+    MdSequences { id: sequencesDialog }
+    MdMixer { id: mixer }
+    MdDialog {
+        id: soundRoutes
+        objectName: "audioRoutes"
+        anchors.centerIn: parent
+        property bool sourceMode: false
+        property var dataSet: ({})
+        property bool loading: false
+        property int generation: 0
+        heading: sourceMode ? qsTr("原片音流与声道") : qsTr("片段音流与声道")
+        width: Math.min(410,root.width*.95)
+        function showChoices(source) {
+            dataSet = {}
+            sourceMode = source
+            loading = true
+            open()
+            const serial=++generation
+            Qt.callLater(function(){
+                if (generation!==serial || !visible) return
+                dataSet=backend.audioChoices(source)
+                loading=false
+            })
+        }
+        contentItem: ColumnLayout {
+            spacing: 6
+            Text {
+                visible: !routeList.count
+                color: backend.displaySkin.text
+                text: soundRoutes.loading ? qsTr("正在读取音流…") : qsTr("没有可用音流，请选择带声素材或音频片段")
+            }
+            ListView {
+                id:routeList
+                Layout.fillWidth:true
+                Layout.preferredHeight: Math.min(320,count*36)
+                clip:true
+                model:soundRoutes.dataSet.choices || []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: MdButton {
+                    required property var modelData
+                    width:ListView.view.width-10
+                    height:36
+                    text:(modelData.selected?"✓  ":"")+modelData.label
+                    flat:!modelData.selected
+                    onClicked: {
+                        const opts=soundRoutes.dataSet
+                        if (backend.chooseAudioRoute(soundRoutes.sourceMode,opts.owner,opts.revision,
+                                                   modelData.ordinal,modelData.channel)) soundRoutes.close()
+                        else soundRoutes.showChoices(soundRoutes.sourceMode)
+                    }
+                }
+            }
+        }
+    }
     MdDialog {
         id: keysDialog
         objectName: "keysDialog"
         heading: "快捷键"
         anchors.centerIn: parent
-        width: Math.min(420, root.width * 0.95)
-        Column {
-            width: keysDialog.availableWidth
-            spacing: 8
-            Repeater {
-                model: [
-                    "滚轮　横向缩放时间线",
-                    "Shift＋滚轮　调整指针下的单条轨道高度",
-                    "拖动面板分界线调整布局，双击恢复默认。",
-                    "空格　播放或暂停（最近激活的监视器）",
-                    "← / →　逐帧　　J / K / L　倒放 / 停 / 正放（连按 1×/2×/4×）",
-                    "I / O　标记原素材入点和出点",
-                    "Ctrl+Shift+[ / ]　向前 / 向后波纹剪辑",
-                    "Ctrl+B　在播放头分割　　S　同一分割动作",
-                    "Backspace　普通删除　　Shift+Backspace　波纹删除",
-                    "E 插入　 D 覆盖　 R 换条",
-                    "Ctrl + Z / Ctrl + Shift + Z　撤销 / 重做",
-                    "双击媒体池节点可编辑文件别名。拖动片段两端可修剪。"
-                ]
-                Text { text: modelData; color: backend.displaySkin.textMuted; font.pixelSize: 14; wrapMode: Text.Wrap; width: keysDialog.availableWidth }
+        width: Math.min(550,root.width*.95)
+        height: Math.min(600,root.height*.9)
+        property string error: ""
+        function assign(id,slot,key) {error=backend.changeShortcut(id,slot,key)}
+        contentItem: ColumnLayout {
+            ListView {
+                Layout.fillWidth:true
+                Layout.fillHeight:true
+                clip:true
+                model: JSON.parse(backend.actionsJson).actions
+                delegate: RowLayout {
+                    required property var modelData
+                    width:ListView.view.width
+                    height:40
+                    id:entry
+                    Text { text:entry.modelData.label; color:backend.displaySkin.text; Layout.fillWidth:true; elide:Text.ElideRight }
+                    Repeater {
+                        model:Math.max(2,entry.modelData.sequences.length)
+                        Row {
+                            required property int index
+                            spacing:2
+                            TextField {
+                                width:130
+                                color:backend.displaySkin.text
+                                selectByMouse:true
+                                enabled:index<=entry.modelData.sequences.length
+                                text:entry.modelData.sequences[index] || ""
+                                onAccepted:keysDialog.assign(entry.modelData.id,index,text)
+                                background:Rectangle { color:backend.displaySkin.bgSunken; radius:4 }
+                            }
+                            MdButton { text:"×"; flat:true; enabled:index<entry.modelData.sequences.length
+                                onClicked:keysDialog.assign(entry.modelData.id,index,"") }
+                        }
+                    }
+                }
+                ScrollBar.vertical: ScrollBar {}
+            }
+            RowLayout {
+                Text { Layout.fillWidth:true; text:keysDialog.error; color:backend.displaySkin.text }
+                MdButton { text:"恢复默认"; onClicked:keysDialog.assign("",-1,"") }
+                MdButton { text:"完成"; onClicked:keysDialog.close() }
             }
         }
     }

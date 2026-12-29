@@ -20,7 +20,7 @@ nlohmann::json detectCutsForAsset(project::ProjectStore& store, const std::strin
 struct ApplyCutsOptions {
     std::string analysisId;
     std::string mode{"preview"};  // "preview" or "commit"
-    std::string sequenceId{"seq-1"};
+    std::string sequenceId{};
     std::string requestId;
     std::string targetClipId;     // optional: restrict splits to this clip instance & its right-hand chain
     std::string targetTrackId;    // optional: restrict to this track

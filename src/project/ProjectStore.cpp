@@ -1,3 +1,6 @@
+#include "domain/RateMap.h"
+#include "application/SequenceGraph.h"
+#include "media/MediaProbe.h"
 #include "application/EditRevert.h"
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -83,6 +86,11 @@ Json stepChanges(const Json& detail) {
         const auto& after=delta.at("after");
         const auto& current=after.is_null()?before:after;
         Json item={{"op",step.at("op")},{"object",key},{"clipId",""},{"trackId",""}};
+        if (key=="masterGainDb" || key=="adjustments") {
+            item["parameters"][key]={{"before",before},{"after",after}};
+            append(std::move(item));
+            continue;
+        }
         if (key=="captions") {
             // Match unchanged cues by content, not by position across revisions.
             std::unordered_map<std::string,int> counts;
@@ -124,7 +132,7 @@ Json stepChanges(const Json& detail) {
             for (const auto field : {"gainDb","pan","muted","locked","enabled","hidden","solo"})
                 compare(before,after,field);
             if (before.contains("audio") && after.contains("audio"))
-                for (const auto field : {"gainDb","pan","muted","fadeInFrames","fadeOutFrames"})
+                for (const auto field : {"gainDb","pan","muted","fadeInFrames","fadeOutFrames","channel","audioStreamIndex","duck"})
                     compare(before.at("audio"),after.at("audio"),field);
             if (before.contains("transform") && after.contains("transform"))
                 for (const auto field : {"fadeIn","fadeOut","opacity","scale","rotationDeg","x","y"})
@@ -167,6 +175,14 @@ static void ensureBin(sqlite3* db) {
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, markers TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sequence_captions (
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, cues TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sequence_nested (
+            sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE,
+            refs_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sequence_mix (
+            sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE,
+            master_db REAL NOT NULL, adjustments TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS clip_routing (
+            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_visual (
             clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_speed (
@@ -390,25 +406,43 @@ static void recoverAudioStage(sqlite3* db,const std::filesystem::path& root) {
     tx.commit();
 }
 
-// Two development builds assigned v7 to different layouts. Never create the
-// missing tables on a foreign v7. Replacing its clips would cascade-delete
-// routing, and its mix settings cannot be represented by this build.
+// Development v7 existed in two layouts. Identify them before switching the
+// journal mode or creating tables. Upgrading either leaves its original rows in
+// place, including the routing table whose foreign key cascades on clip removal.
 static void requireCompatibleAudioLayout(sqlite3* db) {
     auto version=prepare(db,"SELECT schema_version FROM project LIMIT 1");
     const auto rc=sqlite3_step(version.get());
     check(rc,db,"check project layout");
-    if(rc!=SQLITE_ROW || sqlite3_column_int(version.get(),0)!=7)return;
-    auto match=prepare(db,
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_audio_link') "
-        "AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name IN ('clip_routing','sequence_mix','roughcut_music_link')) "
-        "AND (SELECT count(*) FROM pragma_table_info('roughcut_audio_link') WHERE name IN ("
+    if(rc!=SQLITE_ROW)return;
+    const int v=sqlite3_column_int(version.get(),0);
+    if(v>kSchemaVersion)throw std::runtime_error("unsupported schema_version "+std::to_string(v));
+    if(v<7)return;
+    auto layout=prepare(db,
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_audio_link'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_music_link'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clip_routing'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequence_mix'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequence_nested'),"
+        "(SELECT count(*) FROM pragma_table_info('roughcut_audio_link') WHERE name IN ("
         "'run_id','cue_id','kind','attempt_id','request_key','fingerprint','host_task_id','change_set_id',"
-        "'plan_ref','state','outputs','evidence','choice_revision','selection','placement','origin','updated_at'))=17");
-    const auto step=sqlite3_step(match.get());
+        "'plan_ref','state','outputs','evidence','choice_revision','selection','placement','origin','updated_at'))=17,"
+        "(SELECT count(*) FROM pragma_table_info('roughcut_music_link') WHERE name IN ("
+        "'run_id','request_key','host_task_id','state','updated_at'))=5,"
+        "(SELECT count(*) FROM pragma_table_info('clip_routing') WHERE name IN ('clip_id','params'))=2,"
+        "(SELECT count(*) FROM pragma_table_info('sequence_mix') WHERE name IN ('sequence_id','master_db','adjustments'))=3,"
+        "(SELECT count(*) FROM pragma_table_info('sequence_nested') WHERE name IN ('sequence_id','refs_json'))=2");
+    const auto step=sqlite3_step(layout.get());
     check(step,db,"check audio layout");
-    if(step!=SQLITE_ROW || !sqlite3_column_int(match.get(),0))
-        throw std::runtime_error("incompatible_schema_v7: 工程由另一版剪辑台创建，请用原版本打开");
+    auto has=[&](int column){return sqlite3_column_int(layout.get(),column)!=0;};
+    const bool audio=has(0),legacy=has(1),routing=has(2),mix=has(3),nested=has(4);
+    const bool complete=(!audio || has(5)) && (!legacy || has(6)) &&
+        (!routing || has(7)) && (!mix || has(8)) && (!nested || has(9));
+    const bool candidateOnly=audio && !legacy && !routing && !mix && !nested;
+    const bool cut4=routing && mix;
+    const bool supported=v==7 ? candidateOnly || cut4 :
+        v==8 ? cut4 && nested : cut4 && nested && audio && !legacy;
+    if(step!=SQLITE_ROW || !complete || !supported)
+        throw std::runtime_error("incompatible_schema_v"+std::to_string(v)+": 工程结构不完整，请保留原件并用原版本检查");
 }
 
 ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
@@ -540,7 +574,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         }
 
         manduo::application::ensureRoughCutSchema(store.db_.get());
-        if (version < 7) {
+        {
             auto db=store.db_.get();
             auto old=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_music_link'");
             const auto exists=sqlite3_step(old.get());
@@ -550,10 +584,12 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
                 check(sqlite3_exec(db,
                     "INSERT INTO roughcut_audio_link(run_id,cue_id,kind,attempt_id,request_key,fingerprint,"
                     "host_task_id,state,origin,updated_at) SELECT run_id,'legacy','music','legacy',request_key,"
-                    "'',host_task_id,state,'legacy',updated_at FROM roughcut_music_link",
+                    "'',host_task_id,state,'legacy',updated_at FROM roughcut_music_link WHERE true "
+                    "ON CONFLICT(run_id,cue_id,kind,attempt_id) DO NOTHING",
                     nullptr,nullptr,nullptr),db,"migrate music links");
-                auto compare=prepare(db,"SELECT (SELECT count(*) FROM roughcut_music_link)="
-                    "(SELECT count(*) FROM roughcut_audio_link WHERE origin='legacy')");
+                auto compare=prepare(db,"SELECT NOT EXISTS(SELECT run_id,request_key,host_task_id,state,updated_at "
+                    "FROM roughcut_music_link EXCEPT SELECT run_id,request_key,host_task_id,state,updated_at "
+                    "FROM roughcut_audio_link WHERE origin='legacy' AND cue_id='legacy' AND kind='music' AND attempt_id='legacy')");
                 if (sqlite3_step(compare.get())!=SQLITE_ROW || sqlite3_column_int(compare.get(),0)!=1)
                     throw std::runtime_error("music link migration incomplete");
                 compare.reset();
@@ -586,6 +622,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         auto bump2 = prepare(store.db_.get(), "UPDATE schema_version SET version=?");
         bindInt64(bump2.get(), 1, kSchemaVersion);
         check(sqlite3_step(bump2.get()), store.db_.get(), "bump schema_version");
+        requireCompatibleAudioLayout(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
         migrateTx.commit();
     } else {
@@ -640,14 +677,23 @@ void ProjectStore::preferSequence(const Id& id) {
 
 Sequence ProjectStore::loadSequence(const Id& sequenceId) const {
     std::lock_guard lock(*mutex_);
-    return readSequence(db_.get(), sequenceId);
+    auto seq=readSequence(db_.get(), sequenceId.empty()?resolveSequence():sequenceId);
+    // Nested references cover the live child, including edits that changed its duration.
+    for (auto& ref:seq.nested) {
+        auto child=expandSequence(readSequence(db_.get(),ref.childId));
+        convertRate(child,seq.frameRate);
+        const auto duration=application::sequenceEnd(child);
+        if (ref.begin<0 || ref.begin>INT32_MAX-duration) throw std::runtime_error("复合片段超出时间线");
+        ref.end=ref.begin+duration;
+    }
+    return seq;
 }
 
 Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     Sequence seq;
     auto head = prepare(db,
                         "SELECT sequence_id,frame_rate_num,frame_rate_den,width,height,audio_sample_rate,audio_channels,"
-                        "color_space FROM sequence WHERE sequence_id=?");
+                        "color_space,name FROM sequence WHERE sequence_id=?");
     bindText(head.get(), 1, sequenceId);
     if (sqlite3_step(head.get()) != SQLITE_ROW) throw std::runtime_error("sequence not found: " + sequenceId);
     seq.sequenceId = columnText(head.get(), 0);
@@ -657,9 +703,20 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     seq.audioSampleRate = sqlite3_column_int(head.get(), 5);
     seq.audioChannels = sqlite3_column_int(head.get(), 6);
     seq.colorSpace = columnText(head.get(), 7);
+    seq.name=columnText(head.get(),8);
+    auto refs=prepare(db,"SELECT refs_json FROM sequence_nested WHERE sequence_id=?");
+    bindText(refs.get(),1,sequenceId);
+    if (sqlite3_step(refs.get())==SQLITE_ROW)
+        seq.nested=nlohmann::json::parse(columnText(refs.get(),0)).get<std::vector<NestedRef>>();
     auto rev = prepare(db, "SELECT MAX(revision) FROM revision");
     check(sqlite3_step(rev.get()), db, "revision");
     seq.revision = sqlite3_column_int64(rev.get(), 0);
+    auto mix=prepare(db,"SELECT master_db, adjustments FROM sequence_mix WHERE sequence_id=?");
+    bindText(mix.get(),1,sequenceId);
+    if (sqlite3_step(mix.get())==SQLITE_ROW) {
+        seq.masterGainDb=sqlite3_column_double(mix.get(),0);
+        seq.adjustments=nlohmann::json::parse(columnText(mix.get(),1)).get<std::vector<Adjustment>>();
+    }
     auto marks=prepare(db,"SELECT markers FROM sequence_markers WHERE sequence_id=?");
     bindText(marks.get(),1,sequenceId);
     if (sqlite3_step(marks.get())==SQLITE_ROW)
@@ -668,6 +725,10 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     bindText(captions.get(),1,sequenceId);
     if (sqlite3_step(captions.get())==SQLITE_ROW)
         seq.captions=nlohmann::json::parse(columnText(captions.get(),0)).get<std::vector<Cue>>();
+    // Legacy JSON had no identity. Derive once on read, persist on next edit.
+    for (auto& m:seq.markers) if (m.id.empty()) m.id="legacy-mark-"+std::to_string(m.frame);
+    for (size_t i=0;i<seq.captions.size();++i)
+        if (seq.captions[i].id.empty()) seq.captions[i].id="legacy-cue-"+std::to_string(i);
 
     auto tracks = prepare(db,
                           "SELECT track_id,kind,track_index,locked,muted,gain_db,name,hidden,solo,target,pan FROM track LEFT JOIN track_state USING(track_id) LEFT JOIN track_balance USING(track_id) WHERE sequence_id=? "
@@ -689,7 +750,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         auto clips = prepare(db,
                              "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                              "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id),(SELECT params FROM clip_routing r WHERE r.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;
@@ -716,6 +777,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             if (sqlite3_column_type(clips.get(), 16) != SQLITE_NULL) c.linkGroupId = columnText(clips.get(), 16);
             c.pictureOnly = sqlite3_column_int(clips.get(), 18) != 0;
             c.audio.pan=sqlite3_column_double(clips.get(),20);
+            if (sqlite3_column_type(clips.get(),23)!=SQLITE_NULL)
+                c.audio=audioFromJson(nlohmann::json::parse(columnText(clips.get(),23)));
             if (sqlite3_column_type(clips.get(),19)!=SQLITE_NULL) c.groupId=columnText(clips.get(),19);
             c.enabled = sqlite3_column_int(clips.get(), 17) != 0;
             t.clips.push_back(std::move(c));
@@ -727,8 +790,27 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
-    // A second editor can have added its own v7 layout since we opened.
+    // Refuse writes if another process restored an incompatible layout since open.
     requireCompatibleAudioLayout(db);
+    auto meta=prepare(db,"INSERT INTO sequence(sequence_id,name,frame_rate_num,frame_rate_den,width,height,audio_sample_rate,audio_channels,color_space) "
+        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(sequence_id) DO UPDATE SET name=coalesce(nullif(excluded.name,''),sequence.name),"
+        "frame_rate_num=excluded.frame_rate_num,frame_rate_den=excluded.frame_rate_den,width=excluded.width,height=excluded.height,"
+        "audio_sample_rate=excluded.audio_sample_rate,audio_channels=excluded.audio_channels,color_space=excluded.color_space");
+    bindText(meta.get(),1,seq.sequenceId);bindText(meta.get(),2,seq.name);
+    bindInt64(meta.get(),3,seq.frameRate.num);bindInt64(meta.get(),4,seq.frameRate.den);
+    bindInt64(meta.get(),5,seq.width);bindInt64(meta.get(),6,seq.height);
+    bindInt64(meta.get(),7,seq.audioSampleRate);bindInt64(meta.get(),8,seq.audioChannels);
+    bindText(meta.get(),9,seq.colorSpace);
+    check(sqlite3_step(meta.get()),db,"sequence properties");
+    auto refs=prepare(db,"INSERT OR REPLACE INTO sequence_nested VALUES(?,?)");
+    bindText(refs.get(),1,seq.sequenceId);
+    bindText(refs.get(),2,nlohmann::json(seq.nested).dump());
+    check(sqlite3_step(refs.get()),db,"nested references");
+    auto mix=prepare(db,"INSERT OR REPLACE INTO sequence_mix VALUES(?,?,?)");
+    bindText(mix.get(),1,seq.sequenceId);
+    sqlite3_bind_double(mix.get(),2,seq.masterGainDb);
+    bindText(mix.get(),3,nlohmann::json(seq.adjustments).dump());
+    check(sqlite3_step(mix.get()),db,"save mix and adjustment layers");
     auto marks=prepare(db,"INSERT OR REPLACE INTO sequence_markers VALUES(?,?)");
     bindText(marks.get(),1,seq.sequenceId);
     bindText(marks.get(),2,nlohmann::json(seq.markers).dump());
@@ -803,6 +885,12 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
             bindInt64(insClip.get(), 19, c.enabled ? 1 : 0);
             check(sqlite3_step(insClip.get()), db, "insert clip");
             persistPan(c.clipId,c.audio.pan,false);
+            if (c.audio.audioStreamIndex || c.audio.channel!="stereo" || !c.audio.duck.empty()) {
+                auto route=prepare(db,"INSERT INTO clip_routing VALUES(?,?)");
+                bindText(route.get(),1,c.clipId);
+                bindText(route.get(),2,toJson(c.audio).dump());
+                check(sqlite3_step(route.get()),db,"save audio routing");
+            }
             if (c.transform!=Transform{}) {
                 auto fx=prepare(db,"INSERT INTO clip_visual VALUES(?,?)");
                 bindText(fx.get(),1,c.clipId);
@@ -825,20 +913,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     };
     for (const auto& t : seq.videoTracks) writeTrack(t);
     for (const auto& t : seq.audioTracks) writeTrack(t);
-    auto upd = prepare(db,
-                       "UPDATE sequence SET frame_rate_num=?, frame_rate_den=?, width=?, height=?, audio_sample_rate=?, "
-                       "audio_channels=?, color_space=? WHERE sequence_id=?");
-    bindInt64(upd.get(), 1, seq.frameRate.num);
-    bindInt64(upd.get(), 2, seq.frameRate.den);
-    bindInt64(upd.get(), 3, seq.width);
-    bindInt64(upd.get(), 4, seq.height);
-    bindInt64(upd.get(), 5, seq.audioSampleRate);
-    bindInt64(upd.get(), 6, seq.audioChannels);
-    bindText(upd.get(), 7, seq.colorSpace);
-    bindText(upd.get(), 8, seq.sequenceId);
-    check(sqlite3_step(upd.get()), db, "update sequence");
-    // The transport and subtitle readers use the project clock. Change both
-    // clocks in the same transaction, including when undo restores a snapshot.
+    // Maintain the legacy project clock for a single sequence.
     auto clock=prepare(db,"UPDATE project SET frame_rate_num=?1,frame_rate_den=?2 "
                           "WHERE (frame_rate_num<>?1 OR frame_rate_den<>?2) AND (SELECT COUNT(*) FROM sequence)=1");
     bindInt64(clock.get(),1,seq.frameRate.num);
@@ -864,6 +939,15 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
                 (asset->kind==MediaKind::Image && (audio || clip.linkGroupId || (old && old->linkGroupId))) ||
                 (asset->kind==MediaKind::Video && audio && !asset->hasAudio))
                 return OperationError{-1,"media_kind_mismatch","素材与轨道不匹配，请检查轨道或解除音画关联"};
+#ifdef MANDUO_MEDIA_PROBE
+            if ((clip.audio.audioStreamIndex!=0 || clip.audio.channel!="stereo") &&
+                (!old || old->assetVersionId!=clip.assetVersionId || old->audio.channel!=clip.audio.channel ||
+                 old->audio.audioStreamIndex!=clip.audio.audioStreamIndex)) {
+                if (!asset->hasAudio || !asset->originalPath || media::streamNumber(
+                    media::probeAudioStreams(pathFromUtf8(*asset->originalPath)),clip.audio)<0)
+                    return OperationError{-1,"invalid_audio_route","请重新选择原片音流或声道"};
+            }
+#endif
             if (asset->kind==MediaKind::Image) continue;
             const auto limit=asset->frames(after.frameRate);
             try {
@@ -916,52 +1000,7 @@ Sequence ProjectStore::previewRate(Rational rate) const {
     rate=rate.reduced();
     if (rate==before.frameRate) throw std::runtime_error("请选择不同的目标帧率");
     auto seq=before;
-    seq.frameRate=rate;
-    const auto num=mulDivChecked(rate.num,before.frameRate.den,1,false);
-    const auto den=mulDivChecked(rate.den,before.frameRate.num,1,false);
-    auto convert=[&](int64_t f) {
-        auto result=mulDivRound(f,num,den);
-        if (result<0 || result>INT32_MAX) throw std::runtime_error("换算后超过工程帧数限制");
-        return result;
-    };
-    for (auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
-        c.timeline={convert(c.timeline.begin),convert(c.timeline.end)};
-        if (c.timeline.duration()<=0) throw std::runtime_error("有片段会缩为零帧，请先调整剪点");
-        const auto len=c.timeline.duration();
-        auto fade=[&](int64_t n){return std::min(len,convert(n));};
-        c.audio.fadeInFrames=fade(c.audio.fadeInFrames);
-        c.audio.fadeOutFrames=fade(c.audio.fadeOutFrames);
-        c.transform.fadeIn=int(fade(c.transform.fadeIn));
-        c.transform.fadeOut=int(fade(c.transform.fadeOut));
-        int64_t prior=-1;
-        for (auto& key:c.transform.keys) {
-            key.frame=convert(key.frame);
-            if (key.frame<=prior) throw std::runtime_error("有关键帧会重合，请先调整间隔");
-            prior=key.frame;
-        }
-        if (c.speed && !c.speed->keys.empty()) {
-            const double ratio = double(num) / double(den);
-            double prevSrc = -1e18;
-            for (auto& sk : c.speed->keys) {
-                sk.source *= ratio;
-                sk.outHandle.du *= ratio;
-                sk.inHandle.du *= ratio;
-                if (sk.source <= prevSrc + 1e-6) throw std::runtime_error("有速度关键帧会重合，请先调整间隔");
-                prevSrc = sk.source;
-            }
-            if (c.speed->fixedDuration > 0) c.speed->fixedDuration = convert(c.speed->fixedDuration);
-        }
-    }
-    for (auto& cue:seq.captions) {
-        cue.begin=convert(cue.begin);
-        cue.end=convert(cue.end);
-        if (cue.end<=cue.begin) throw std::runtime_error("字幕长度不足一帧，请先调整时间");
-    }
-    std::unordered_set<int64_t> marks;
-    for (auto& marker:seq.markers) {
-        marker.frame=convert(marker.frame);
-        if (!marks.insert(marker.frame).second) throw std::runtime_error("标记会重合，请先调整标记");
-    }
+    convertRate(seq,rate);
     if (validateEdits(before,seq)) throw std::runtime_error("源区间与目标帧率无法无损对齐，请调整剪点或另选帧率");
     return seq;
 }
@@ -1379,21 +1418,54 @@ void ProjectStore::stageUndo(HistoryStack& pending, int64_t revisionBefore, cons
     while (static_cast<int>(pending.size()) > kUndoLimit) pending.erase(pending.begin());
 }
 
+std::vector<std::string> ProjectStore::binDirectories() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt=prepare(db_.get(),"SELECT path FROM bin_directory ORDER BY path");
+    std::vector<std::string> paths;
+    for (;;) {
+        const int rc=sqlite3_step(stmt.get());
+        check(rc,db_.get(),"list directories");
+        if (rc==SQLITE_DONE) return paths;
+        paths.push_back(columnText(stmt.get(),0));
+    }
+}
+
 static nlohmann::json binState(sqlite3* db, const Id& id) {
-    auto stmt=prepare(db,"SELECT a.alias,b.folder,b.favorite,b.removed,EXISTS(SELECT 1 FROM canvas_local_alias l WHERE l.version_id=a.asset_version_id) FROM asset_version a LEFT JOIN bin_state b "
-                         "ON b.id=a.asset_version_id WHERE a.asset_version_id=?");
+    auto stmt=prepare(db,"SELECT a.alias,b.folder,b.favorite,b.removed,EXISTS(SELECT 1 FROM canvas_local_alias l WHERE l.version_id=a.asset_version_id),"
+                         "o.directory,COALESCE(o.tags,'[]') FROM asset_version a LEFT JOIN bin_state b "
+                         "ON b.id=a.asset_version_id LEFT JOIN bin_organization o ON o.id=a.asset_version_id WHERE a.asset_version_id=?");
     bindText(stmt.get(),1,id);
     if (sqlite3_step(stmt.get())!=SQLITE_ROW) throw std::runtime_error("素材不存在");
     return {{"assetVersionId",id},{"alias",columnText(stmt.get(),0)},{"folder",columnText(stmt.get(),1)},
             {"favorite",sqlite3_column_int(stmt.get(),2)},{"removed",sqlite3_column_int(stmt.get(),3)},
-            {"localAlias",sqlite3_column_int(stmt.get(),4)!=0}};
+            {"localAlias",sqlite3_column_int(stmt.get(),4)!=0},{"directory",columnText(stmt.get(),5)},
+            {"tags",nlohmann::json::parse(columnText(stmt.get(),6))}};
 }
 
 static void applyAliasExtrasLocked(sqlite3* db, const nlohmann::json& snap) {
-    if (!snap.contains("_extras") || !snap["_extras"].contains("aliases")) return;
+    if (!snap.contains("_extras")) return;
+    if (snap["_extras"].contains("directories")) {
+        auto clear=prepare(db,"DELETE FROM bin_directory");
+        check(sqlite3_step(clear.get()),db,"reset directories");
+        auto add=prepare(db,"INSERT INTO bin_directory(path) VALUES(?)");
+        for (const auto& path:snap["_extras"]["directories"]) {
+            sqlite3_reset(add.get());
+            bindText(add.get(),1,path.get<std::string>());
+            check(sqlite3_step(add.get()),db,"add directory");
+        }
+    }
+    if (!snap["_extras"].contains("aliases")) return;
     for (const auto& item : snap["_extras"]["aliases"]) {
         const auto id=item.at("assetVersionId").get<Id>();
         const auto alias=item.at("alias").get<std::string>();
+        if (item.contains("directory")) {
+            auto stmt=prepare(db,"INSERT OR REPLACE INTO bin_organization(id,directory,tags,normalized) VALUES(?,?,?,?)");
+            bindText(stmt.get(),1,id);
+            bindText(stmt.get(),2,item.at("directory").get<std::string>());
+            bindText(stmt.get(),3,item.at("tags").dump());
+            bindText(stmt.get(),4,normalizedTags(item.at("tags").get<std::vector<std::string>>()));
+            check(sqlite3_step(stmt.get()),db,"organize asset");
+        }
         if (item.contains("folder")) {
             auto stmt=prepare(db,"INSERT OR REPLACE INTO bin_state(id,folder,favorite,removed) VALUES(?,?,?,?)");
             bindText(stmt.get(),1,id);
@@ -1433,11 +1505,23 @@ static void applyAliasExtrasLocked(sqlite3* db, const nlohmann::json& snap) {
 
 static nlohmann::json currentAliasExtras(sqlite3* db, const nlohmann::json& snap) {
     nlohmann::json extras=nlohmann::json::object();
+    if (snap.contains("_extras") && snap["_extras"].contains("directories")) {
+        extras["directories"]=nlohmann::json::array();
+        auto stmt=prepare(db,"SELECT path FROM bin_directory ORDER BY path");
+        for (;;) {
+            const int rc=sqlite3_step(stmt.get());
+            check(rc,db,"directory snapshot");
+            if (rc==SQLITE_DONE) break;
+            extras["directories"].push_back(columnText(stmt.get(),0));
+        }
+    }
     if (snap.contains("_extras") && snap["_extras"].contains("aliases"))
         for (const auto& item:snap["_extras"]["aliases"])
             extras["aliases"].push_back(binState(db,item.at("assetVersionId").get<Id>()));
     return extras;
 }
+
+#include "SequenceOps.inc"
 
 CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     std::lock_guard lock(*mutex_);
@@ -1481,6 +1565,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     // consecutive undos and restarts. Preserve the exact edit, not a range.
     liveSnap["_undoSource"] = {{"revision", state.revision + 1}, {"requestId", state.requestId}};
     auto redoExtras = currentAliasExtras(db_.get(), before);
+    if (before.contains("_extras") && before["_extras"].contains("related")) redoExtras["related"]=restoreRelated(before);
     if (!redoExtras.empty()) liveSnap["_extras"] = redoExtras;
     auto pending = redo_;
     auto remaining = undo_;
@@ -1491,6 +1576,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     tx.commit();
     redo_.swap(pending);
     undo_.swap(remaining);
+    if (!preferredSequence_.empty()) preferredSequence_=restored.sequenceId;
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
@@ -1553,6 +1639,7 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     check(sqlite3_step(rev.get()), db_.get(), "redo revision");
     auto liveSnap = toJson(live);
     auto undoExtras = currentAliasExtras(db_.get(), snap);
+    if (snap.contains("_extras") && snap["_extras"].contains("related")) undoExtras["related"]=restoreRelated(snap);
     if (!undoExtras.empty()) liveSnap["_extras"] = undoExtras;
     auto pending = undo_;
     auto remaining = redo_;
@@ -1563,6 +1650,7 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     tx.commit();
     undo_.swap(pending);
     redo_.swap(remaining);
+    if (!preferredSequence_.empty()) preferredSequence_=restored.sequenceId;
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
@@ -1585,12 +1673,72 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
         return result;
     };
     const auto ids=sequenceIds();
-    if (ids.empty() || selected.empty()) return fail("no_selection","请先选择素材");
+    const bool treeEdit=action=="mkdir" || action=="moveDirectory" || action=="rmdir";
+    if (ids.empty() || (!treeEdit && selected.empty())) return fail("no_selection","请先选择素材");
     Transaction tx(db_.get());
     Sequence before=readSequence(db_.get(),ids.front());
     nlohmann::json extras, changes;
+    auto affected=treeEdit?std::vector<Id>{}:selected;
+    std::string from, to;
+    if (treeEdit || action=="directory") {
+        auto paths=binDirectories();
+        const auto exists=[&](const std::string& path) {
+            return path.empty() || std::find(paths.begin(),paths.end(),path)!=paths.end();
+        };
+        if (action=="directory") {
+            if (!exists(value)) return fail("missing_directory","目标目录不存在");
+        } else {
+            extras["directories"]=paths;
+            if (action=="moveDirectory") {
+                const auto move=nlohmann::json::parse(value,nullptr,false);
+                if (!move.is_object() || !move.contains("from") || !move["from"].is_string() ||
+                    !move.contains("to") || !move["to"].is_string()) return fail("invalid_directory","请选择目录");
+                from=move["from"].get<std::string>();
+                to=move["to"].get<std::string>();
+            } else if (action=="mkdir") to=value;
+            else from=value;
+            if (action!="mkdir" && (from.empty() || !exists(from))) return fail("missing_directory","请选择已有目录");
+            if (action!="rmdir") {
+                if (!from.empty() && (from==to || to.starts_with(from+"/")))
+                    return fail("directory_cycle","不能移入自身或子目录");
+                const auto slash=to.rfind('/');
+                const auto leaf=to.substr(slash+1);
+                if (leaf.empty() || leaf=="." || leaf==".." || to.starts_with("/") ||
+                    to.find_first_of("\\\r\n")!=std::string::npos || exists(to) ||
+                    (slash!=std::string::npos && !exists(to.substr(0,slash))))
+                    return fail("invalid_directory","目录名重复或父目录不存在");
+            }
+            if (action=="mkdir") paths.push_back(to);
+            else {
+                auto items=prepare(db_.get(),"SELECT id FROM bin_organization WHERE directory=?1 OR instr(directory,?1||'/')=1");
+                bindText(items.get(),1,from);
+                for (;;) {
+                    const auto rc=sqlite3_step(items.get());
+                    check(rc,db_.get(),"directory contents");
+                    if (rc==SQLITE_DONE) break;
+                    affected.push_back(columnText(items.get(),0));
+                }
+                if (action=="rmdir") {
+                    if (!affected.empty() || std::any_of(paths.begin(),paths.end(),[&](const auto& p){return p.starts_with(from+"/");}))
+                        return fail("directory_not_empty","请先移出目录中的素材和子目录");
+                    std::erase(paths,from);
+                } else for (auto& p:paths) if (p==from || p.starts_with(from+"/")) p=to+p.substr(from.size());
+            }
+            changes["_extras"]["directories"]=paths;
+        }
+    }
+    std::vector<std::string> tags;
+    if (action=="tags" || action=="addTags" || action=="removeTags") {
+        const auto arr=nlohmann::json::parse(value,nullptr,false);
+        if (!arr.is_array()) return fail("invalid_tags","请检查标签");
+        for (const auto& tag:arr) {
+            if (!tag.is_string()) return fail("invalid_tags","请检查标签");
+            auto name=tag.get<std::string>();
+            if (!name.empty()) tags.push_back(name);
+        }
+    }
     std::unordered_set<Id> seen;
-    for (const auto& id:selected) {
+    for (const auto& id:affected) {
         if (!seen.insert(id).second) continue;
         if (!getAssetUnlocked(id)) return fail("asset_not_found",id);
         auto state=binState(db_.get(),id), old=state;
@@ -1601,6 +1749,19 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
             if (sqlite3_step(source.get())==SQLITE_ROW) state["localAlias"]=true;
         }
         else if (action=="folder") state["folder"]=value;
+        else if (action=="directory") state["directory"]=value;
+        else if (action=="moveDirectory") state["directory"]=to+state["directory"].get<std::string>().substr(from.size());
+        else if (action=="tags" || action=="addTags" || action=="removeTags") {
+            auto out=state["tags"].get<std::vector<std::string>>();
+            if (action=="tags") out.clear();
+            for (const auto& tag:tags) {
+                auto found=std::find_if(out.begin(),out.end(),[&](const auto& t){return normalizeText(t)==normalizeText(tag);});
+                if (action=="removeTags") {
+                    if (found!=out.end()) out.erase(found);
+                } else if (found==out.end()) out.push_back(tag);
+            }
+            state["tags"]=out;
+        }
         else if (action=="favorite") state["favorite"]=value=="1"?1:0;
         else if (action=="restore") state["removed"]=0;
         else if (action=="remove") {
@@ -2065,7 +2226,8 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
         for (const auto& hit:search(query))
             if (matched.insert(hit.assetVersionId).second) matches.push_back(hit.assetVersionId);
         auto names=prepare(db_.get(),"SELECT a.asset_version_id FROM asset_version a "
-            "JOIN canvas_title n ON n.node_id=a.source_node_id WHERE instr(n.normalized,?)>0 ORDER BY a.asset_version_id");
+            "LEFT JOIN canvas_title n ON n.node_id=a.source_node_id LEFT JOIN bin_organization o ON o.id=a.asset_version_id "
+            "WHERE instr(n.normalized,?1)>0 OR instr(o.normalized,?1)>0 ORDER BY a.asset_version_id");
         bindText(names.get(),1,normalizeText(query.text));
         for (;;) {
             const int rc=sqlite3_step(names.get());
@@ -2083,7 +2245,8 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
           b.folder,b.favorite,(SELECT count(*) FROM clip c WHERE c.asset_version_id=a.asset_version_id) AS refs,
           n.title,CASE WHEN local.version_id IS NULL THEN orig.original END,
           a.context_id,a.play_order,a.stage,a.draft_json,ti.characters,g.prompt,te.editor_notes,
-          ti.scene,ti.role,ti.dialogue_notes,COALESCE(ti.revision,0),COALESCE(te.revision,0)
+          ti.scene,ti.role,ti.dialogue_notes,COALESCE(ti.revision,0),COALESCE(te.revision,0),
+          o.directory,COALESCE(o.tags,'[]')
         FROM asset_version a
         LEFT JOIN canvas_title n ON n.node_id=a.source_node_id
         LEFT JOIN canvas_import_alias orig ON orig.version_id=a.asset_version_id
@@ -2092,6 +2255,7 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
         LEFT JOIN asset_media_info i USING(asset_version_id)
         LEFT JOIN source_node s USING(source_node_id)
         LEFT JOIN bin_state b ON b.id=a.asset_version_id
+        LEFT JOIN bin_organization o ON o.id=a.asset_version_id
         LEFT JOIN intent ti ON ti.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id
                                         AND x.author_kind='import' ORDER BY x.revision DESC,x.rowid DESC LIMIT 1)
         LEFT JOIN intent te ON te.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id
@@ -2111,11 +2275,16 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
         AND (?3='' OR i.kind=?3)
         AND (?4='' OR b.folder=?4)
         AND (?5='' OR s.shot_index=CAST(?5 AS INTEGER))
-        AND (?6='' OR instr(COALESCE(ti.keywords,''),?6)>0)
+        AND (?6='' OR instr(COALESCE(ti.keywords,''),?6)>0 OR instr(o.normalized,?12)>0)
+        AND (?13 IS NULL OR COALESCE(o.directory,'')=?13)
         AND (?7='' OR a.duration_ticks*1.0*a.time_base_num/a.time_base_den>=CAST(?7 AS REAL))
         AND (?8='' OR a.duration_ticks*1.0*a.time_base_num/a.time_base_den<=CAST(?8 AS REAL))
     )SQL";
-    sql+=ranked ? " ORDER BY r.key" : " ORDER BY COALESCE(s.shot_index,100000),a.alias,a.asset_version_id";
+    const auto order=filters.value("sort",std::string{});
+    if (order=="short" || order=="long") {
+        sql+=" ORDER BY a.duration_ticks*1.0*a.time_base_num/a.time_base_den";
+        sql+=order=="long"?" DESC,a.asset_version_id":" ASC,a.asset_version_id";
+    } else sql+=ranked ? " ORDER BY r.key" : " ORDER BY COALESCE(s.shot_index,100000),a.alias,a.asset_version_id";
     const bool offline=filters.value("offline",false);
     sql+=" LIMIT ?9 OFFSET ?10";
     auto stmt=prepare(db_.get(),sql);
@@ -2127,6 +2296,9 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
     bindInt64(stmt.get(),9,offline?-1:limit);
     bindInt64(stmt.get(),10,offline?0:offset);
     if (!version.empty()) bindText(stmt.get(),11,version);
+    bindText(stmt.get(),12,normalizeText(filters.value("tag",std::string{})));
+    if (filters.contains("directory") && filters["directory"].is_string())
+        bindText(stmt.get(),13,filters["directory"].get<std::string>());
     std::vector<BinItem> result;
     int skipped=0;
     while (limit<0 || int(result.size())<limit) {
@@ -2140,7 +2312,8 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
             if (skipped++<offset) continue;
         }
         result.push_back({std::move(a),columnText(stmt.get(),22),sqlite3_column_int(stmt.get(),23)!=0,
-                          sqlite3_column_int(stmt.get(),24),columnText(stmt.get(),25),columnText(stmt.get(),26)});
+                          sqlite3_column_int(stmt.get(),24),columnText(stmt.get(),25),columnText(stmt.get(),26),
+                          columnText(stmt.get(),39),nlohmann::json::parse(columnText(stmt.get(),40)).get<std::vector<std::string>>()});
     }
     return result;
 }
@@ -2446,35 +2619,40 @@ std::string ProjectStore::projectName() const {
 
 int ProjectStore::frameRateNum() const {
     std::lock_guard lock(*mutex_);
-    auto stmt = prepare(db_.get(), "SELECT frame_rate_num FROM project LIMIT 1");
+    auto stmt = prepare(db_.get(), "SELECT frame_rate_num FROM sequence WHERE sequence_id=?");
+    bindText(stmt.get(),1,resolveSequence());
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
     return 24;
 }
 
 int ProjectStore::frameRateDen() const {
     std::lock_guard lock(*mutex_);
-    auto stmt = prepare(db_.get(), "SELECT frame_rate_den FROM project LIMIT 1");
+    auto stmt = prepare(db_.get(), "SELECT frame_rate_den FROM sequence WHERE sequence_id=?");
+    bindText(stmt.get(),1,resolveSequence());
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
     return 1;
 }
 
 int ProjectStore::pictureWidth() const {
     std::lock_guard lock(*mutex_);
-    auto stmt = prepare(db_.get(), "SELECT width FROM project LIMIT 1");
+    auto stmt = prepare(db_.get(), "SELECT width FROM sequence WHERE sequence_id=?");
+    bindText(stmt.get(),1,resolveSequence());
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
     return 1920;
 }
 
 int ProjectStore::pictureHeight() const {
     std::lock_guard lock(*mutex_);
-    auto stmt = prepare(db_.get(), "SELECT height FROM project LIMIT 1");
+    auto stmt = prepare(db_.get(), "SELECT height FROM sequence WHERE sequence_id=?");
+    bindText(stmt.get(),1,resolveSequence());
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
     return 1080;
 }
 
 int ProjectStore::audioChannels() const {
     std::lock_guard lock(*mutex_);
-    auto stmt = prepare(db_.get(), "SELECT audio_channels FROM project LIMIT 1");
+    auto stmt = prepare(db_.get(), "SELECT audio_channels FROM sequence WHERE sequence_id=?");
+    bindText(stmt.get(),1,resolveSequence());
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
     return 2;
 }

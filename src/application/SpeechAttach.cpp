@@ -62,7 +62,7 @@ J place(Scope& s,const J& args,const J& ref,const std::atomic<bool>& cancel) {
     if(!downloaded.value("ok",false) || downloaded.contains("_resource"))return downloaded;
     const auto src=pathFromUtf8(temp.fileName().toStdString());
     if(!s.live() || cancel)return fail("managed_write_refused");
-    const auto seq=store.loadSequence(s.seq);
+    const auto seq=store.loadSequence(store.resolveSequence(s.seq));
     auto info=media::probeLocal(src,seq.frameRate);
     if(!info.audio || info.video || info.duration<=0 || info.sampleRate<=0)return fail("invalid_audio_media");
     static const std::map<std::string,std::string> formats={{"audio/wav","wav"},{"audio/x-wav","wav"},

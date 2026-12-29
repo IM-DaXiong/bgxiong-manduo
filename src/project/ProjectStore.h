@@ -2,6 +2,7 @@
 #include "JsonCodec.h"
 #include "Sqlite.h"
 #include "domain/CommandApply.h"
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -202,6 +203,10 @@ public:
     std::filesystem::path exportsDir() const { return root_ / "exports"; }
 
     Sequence loadSequence(const Id& sequenceId) const;
+    Id resolveSequence(const Id& requested={}) const;
+    Sequence renderSequence(const Id& id) const;
+    Sequence expandSequence(const Sequence& seq) const;
+    nlohmann::json manageSequence(const nlohmann::json& request);
     void preferSequence(const Id& id);
     std::vector<Id> sequenceIds() const;
     int64_t currentRevision() const;
@@ -231,7 +236,10 @@ public:
         bool favorite{};
         int refs{};
         std::string nodeTitle, importedAlias;
+        std::string directory;
+        std::vector<std::string> tags;
     };
+    std::vector<std::string> binDirectories() const;
     std::vector<BinItem> binPage(SearchQuery query, const nlohmann::json& filters) const;
     CommitResult editBin(const std::vector<Id>& ids, const std::string& action, const std::string& value, const Id& requestId);
     void rebuildIndex();
@@ -264,9 +272,15 @@ public:
     void saveRateCopy(const std::filesystem::path& destination,Rational rate,int64_t expectedRevision);
     void saveRecovery(const std::filesystem::path& destination);
     void restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination);
+    static nlohmann::json inspectRecovery(const std::filesystem::path& original);
+    static void recoverAt(const std::filesystem::path& original, const Id& point,
+                          const std::filesystem::path& destination, const std::atomic_bool* cancel=nullptr);
     int package(const std::filesystem::path& destination);
+    nlohmann::json packageSnapshot(const std::filesystem::path& destination,const Id& usedSequence={},
+        bool checkOnly=false,const std::atomic_bool* cancel=nullptr,
+        const std::function<bool(const std::string&)>& fontInstalled={},int64_t expectedRevision=-1);
     int collectMedia();
-    int relinkByHash(const std::filesystem::path& searchRoot);
+    int relinkByHash(const std::filesystem::path& searchRoot, std::function<bool()> cancelled={});
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,
                      const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr, CanvasImportResult* result = nullptr);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,
@@ -286,6 +300,8 @@ public:
 private:
     ProjectStore() = default;
     std::optional<OperationError> validateEdits(const Sequence&,const Sequence&, const SoundInsertion* sound = nullptr) const;
+    nlohmann::json restoreRelated(const nlohmann::json& snap);
+    void removeSequence(const Id& id);
     void persistSequence(sqlite3* db, const Sequence& seq);
     Sequence readSequence(sqlite3* db, const Id& sequenceId) const;
     static void stageUndo(HistoryStack& pending, int64_t revisionBefore, const Sequence& before, const Id& requestId,

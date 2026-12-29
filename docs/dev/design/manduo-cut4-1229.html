@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>漫朵 · 精剪与交付操作稿</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#17191c;color:#f0f0f2;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;color-scheme:dark}main{width:min(1150px,100%);padding:18px;margin:auto}header,nav,.row,footer{display:flex;flex-wrap:wrap;gap:8px;align-items:center}header{justify-content:space-between;margin-bottom:16px}h1,h2,p{margin:0}h1{font-size:19px}h2{font-size:15px;margin-bottom:12px}small,footer,.dim{font-size:13px;color:#c0c3c9}nav{margin-bottom:12px}button,select,input{font:inherit;border:1px solid #494c50;border-radius:5px;padding:6px 10px;background:#2c2e32;color:inherit;max-width:100%;min-width:0}button{cursor:pointer}button:hover{background:#414347}button.active,button.primary{background:#ff9858;color:#241811;font-weight:600}input[type=range],input[type=checkbox]{accent-color:#ff9858}input[type=range]{width:100%;padding:0}label{display:block}article{display:grid;grid-template-columns:1.55fr 1fr;gap:8px}article[hidden],[hidden]{display:none}section,aside{min-width:0;padding:16px;border-radius:7px;background:#202124}.main{grid-column:1/-1}.read{color:#ffb584;font-variant-numeric:tabular-nums}.row{margin:10px 0}.wide{justify-content:space-between}.line{display:flex;gap:2px;height:36px;margin:4px 0;position:relative}.seg{padding:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:3px;background:#335676;color:#edf5ff;min-width:0}.snd .seg{background:#225850}.txt .seg{background:#584577}.gap{background:transparent!important}.sel{box-shadow:inset 0 0 0 2px #ffa367}.mini{font-size:12px}.meter{height:7px;margin:5px 0;background:linear-gradient(90deg,#61bd9d 0 54%,#ffb05a 54% 68%,#383b40 68%)}.panel{display:grid;gap:7px;margin-bottom:13px}.panel label{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px}.screen{position:relative;display:grid;align-items:end;min-height:180px;aspect-ratio:16/9;background:linear-gradient(155deg,#233344,#425362 52%,#213134 52%,#112322);overflow:hidden;border-radius:4px;margin:10px 0;padding:8%;text-shadow:0 1px 3px #000}.safe:after{content:"";position:absolute;inset:8%;border:1px dashed #ffffff99;background:linear-gradient(90deg,transparent 33%,#ffffff45 33%,#ffffff45 33.3%,transparent 33.3%,transparent 66%,#ffffff45 66%,#ffffff45 66.3%,transparent 66.3%);pointer-events:none}.mask{position:absolute;left:45%;top:26%;width:24%;height:36%;border:2px solid #ff9858;background:repeating-conic-gradient(#485863 0 25%,#303d43 0 50%) 0/16px 16px}.tag{display:inline-block;padding:2px 8px;background:#101519bf}.status{margin:10px 0;padding:10px 14px;background:#2c302e;border-radius:5px;min-height:42px;color:#d4eddf}footer{justify-content:space-between}a{color:#ffb584}progress{width:100%;accent-color:#ff9858}.keys{display:grid;grid-template-columns:1fr auto;gap:6px 12px;margin:8px 0}.keys span:nth-child(even){color:#ffd3b3;text-align:right}.space{height:8px}b{font-weight:600}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #ffb584;outline-offset:2px}
+@media(max-width:720px){main{padding:10px}article{grid-template-columns:1fr}section,aside{padding:12px}nav button{flex:1 1 42%}.row{gap:6px}.screen{min-height:146px}.seg{padding:6px 3px}.line{font-size:13px}.keys{grid-template-columns:minmax(0,1fr) auto}}
+</style>
+<main>
+<header><h1>Manduo　<span class="dim">雨夜 · 预告</span></h1><small>交互草案 R1　·　示例工程</small></header>
+<nav aria-label="流程"><button data-step="0" class="active">一　检查剪辑</button><button data-step="1">二　时间线精剪</button><button data-step="2">三　字幕与声画</button><button data-step="3">四　工程与交付</button></nav>
+<article>
+<section><h2>覆盖剪辑</h2>
+<div class="row"><label>替换内容　<select id="mode"><option>音画一起</option><option>仅画面</option><option>仅声音</option></select></label><button id="apply" class="primary">覆盖</button><button id="undo">撤销</button></div>
+<div class="line"><div class="seg sel" id="video" style="width:56%">V1　旧镜头</div><div class="seg" style="flex:1">后巷</div></div>
+<div class="line snd"><div class="seg" id="sound" style="width:56%">A1　旧声 440 Hz</div><div class="seg" style="flex:1">脚步</div></div>
+<div class="line snd"><div class="seg" style="width:100%">A2　独立配乐</div></div>
+<div class="row wide"><strong>变速导出对照</strong><span class="read">目标结果</span></div>
+<div class="keys"><span>成片 1.00 秒 · 25 fps</span><span>源帧 50</span><span>成片 1.00 秒 · 50 fps</span><span>源帧 50</span></div></section>
+<aside><h2>重连素材</h2><p>雨夜.mov　<span class="read">原文件内容已变</span></p>
+<div class="row"><select id="media" aria-label="候选原件"><option>同名异片</option><option>备份原件</option></select><button id="verify">核对并重连</button></div>
+<div class="space"></div><h2>波纹删除</h2><div class="line txt"><div class="seg" id="cueA" style="width:45%">字幕 A</div><div class="seg" style="width:45%">字幕 B</div></div>
+<div class="row"><button id="remove">删除首段</button><button id="restore">恢复</button></div></aside>
+</article>
+<article hidden>
+<section><div class="row wide"><h2>波纹修剪</h2><label><input type="checkbox" id="lock"> A1 锁定</label></div>
+<label>修剪边缘　<select id="edge"><option>右边缘</option><option>左边缘</option></select></label>
+<div class="row wide"><span>25 fps</span><output class="read" id="delta"></output></div>
+<div id="lanes"></div><input type="range" min="-50" max="50" value="25" id="trim" aria-label="片段 A 增减帧数">
+<div class="row"><button id="commit" class="primary">提交修剪</button><button id="reset">撤销或取消</button></div>
+<div id="pos" class="dim"></div>
+</section><aside><h2>精剪选项</h2><div class="panel">
+<label>分割<select><option>已选轨道</option><option>当前片段</option></select></label>
+<label>粘贴<select><option>V2 / A2 · 推移</option><option>V1 / A1 · 普通</option></select></label>
+<label>声音<select><option>提前 8 帧</option><option>延后 12 帧</option><option>恢复同步</option></select></label>
+<label>转场<select><option>叠化 · 12 帧</option><option>淡黑</option><option>淡白</option><option>擦除</option><option>交叉淡化</option><option>删除转场</option></select></label></div>
+<h2>快捷键</h2><div class="keys"><span>重做</span><span>Ctrl+Shift+Z</span></div><label>选区缩放　<input id="key" value="Alt+Z" size="11"></label><div class="row"><button id="keyCheck">检查冲突</button></div></aside>
+</article>
+<article hidden>
+<section><div class="row wide"><h2>节目监视器</h2><label><input type="checkbox" id="grid" checked> 安全框与构图线</label></div>
+<div class="screen safe" id="screen"><div class="mask" id="mask"></div><div id="caption"><span class="tag" id="captionText">林月　现场记者</span></div></div>
+<div class="line txt"><div class="seg" style="width:47%">标题 · 林月</div><div class="seg" style="width:53%">字幕 · 雨停了</div></div>
+<div class="row"><input id="name" aria-label="编辑文字" value="林月　现场记者" size="20"><select id="align" aria-label="对齐"><option value="left">靠左</option><option value="center">居中</option><option value="right">靠右</option></select></div>
+<div class="row"><label>蒙版　<select id="shape"><option>矩形</option><option>圆形</option><option>自定义</option><option>关闭</option></select></label><label>效果　<select><option>马赛克</option><option>局部模糊</option><option>绿幕抠像</option></select></label></div>
+<div class="dim">调整图层　·　白平衡　/　曲线　/　LUT　/　混合模式</div></section>
+<aside><h2>识别字幕</h2><div class="panel"><label>音源<select id="stream"><option>音流 2 · 右声道</option><option>音流 1 · 立体声</option></select></label><label>范围<select id="scope"><option>整条对白轨</option><option>选区</option><option>当前片段</option></select></label></div>
+<div class="row"><button id="asr">预览识别范围</button></div>
+<h2>混音台</h2><div class="keys"><span>A1　对白</span><span>0 dB</span></div><div class="meter"></div><div class="keys"><span>A2　配乐</span><span id="music">−9 dB</span></div><div class="meter" id="level" style="width:42%"></div>
+<div class="row"><label><input id="talk" type="checkbox" checked> 说话时压低配乐</label></div><label>总线　<output id="db">−6 dB</output><input type="range" id="gain" min="-36" max="6" value="-6"></label>
+</aside>
+</article>
+<article hidden>
+<section><h2>工程与素材</h2>
+<div class="row"><label>序列　<select id="sequence"><option>正片</option><option>预告</option><option>竖版</option></select></label><button id="copy">复制序列</button></div>
+<div class="line"><div class="seg" style="width:42%">子序列 · 街景</div><div class="seg" style="flex:1">复合片段 · 采访</div></div>
+<div class="keys"><span>素材箱 / 雨夜 / 外景</span><span>跨页选中 3 项</span><span>标签 · 远景、夜景</span><span>时长 ↑</span></div>
+<div class="row"><button id="proxy">生成代理</button><button id="pause">暂停</button><button id="cancel">取消任务</button></div>
+<progress id="progress" max="100" value="0"></progress>
+<div class="space"></div><h2>恢复工程副本</h2>
+<div class="row"><select id="backup" aria-label="恢复点"><option>10:12 · 已损坏</option><option>10:10 · 可恢复</option></select><button id="recover">另存副本</button></div></section>
+<aside><h2>成片与工程包</h2><div class="panel">
+<label>交付预设<select id="profile"><option>原画幅 · H.264</option><option>竖版 · H.265</option><option>中间片 · ProRes 422</option></select></label>
+<label>尺寸<input id="size" value="1920 × 1080" size="14"></label>
+<label>打包范围<select id="pack"><option>全部素材</option><option>仅已用素材</option></select></label>
+<label>时间线<select id="format"><option>达芬奇 OTIO</option><option>FCP 7 XML</option><option>FCPXML</option></select></label></div>
+<p class="read">镜头 03 含变速曲线</p>
+<div class="row"><label><input type="checkbox" id="bake"> 只预渲染镜头 03</label></div>
+<div class="row"><button id="check" class="primary">交接预检</button><button id="render">预览成片规格</button></div></aside>
+</article>
+<div class="status" role="status" id="status">选择覆盖方式后核对 V1、A1 和独立配乐。</div>
+<footer><a href="../plans/20261229T101850+0800-PLAN-漫朵剪辑基础与交付四阶段.md">文件级计划与验收</a><span>MD-CUT4-UI · 2026-12-29 · 本地演示，不读写工程</span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), say=s=>$('status').textContent=s
+const pages=[...document.querySelectorAll('article')], steps=[...document.querySelectorAll('nav button')]
+const hints=['选择覆盖方式后核对 V1、A1 和独立配乐。','拖动滑块查看三段素材的联动位置。','可编辑标题、对齐、蒙版形状和混音示例。','生成代理后切换序列，核对进度与交接选项。']
+steps.forEach((b,i)=>b.onclick=()=>{pages.forEach((p,j)=>p.hidden=j!==i);steps.forEach((a,j)=>a.classList.toggle('active',j===i));say(hints[i])})
+function replace(mode){$('video').textContent='V1　'+(mode===0||mode===1?'新镜头':'旧镜头');$('sound').textContent='A1　'+(mode===0||mode===2?'新声 880 Hz':'旧声 440 Hz');say(mode<0?'已撤销覆盖':'已覆盖 · '+$('mode').value+'，独立配乐保留')}
+$('apply').onclick=()=>replace($('mode').selectedIndex)
+$('undo').onclick=()=>replace(-1)
+$('verify').onclick=()=>say($('media').selectedIndex?'已重连 1 项，原路径异片保留':'内容不符，请选择备份原件。')
+$('remove').onclick=()=>{$('cueA').hidden=true;say('字幕 B 前移 100 帧，旧字幕和旧标记已移除。')}
+$('restore').onclick=()=>{$('cueA').hidden=false;say('已恢复两段。')}
+function draw(){
+ const d=Number($('trim').value), left=$('edge').selectedIndex===1
+ $('delta').textContent=(d>=0?'+':'')+d+' 帧 · 源'+(left?'入 '+(-d):'出 '+(d>0?'+':'')+d)
+ $('pos').textContent='A 起点 0　B 起点 '+(125+d)+'　C 起点 '+(225+d)+'　空隙 25 帧'
+ $('lanes').replaceChildren()
+ for(const t of ['V1','A1']){
+  const line=document.createElement('div');line.className='line '+(t==='A1'?'snd':'')
+  ;[125+d,75,25,75].forEach((n,i)=>{const el=document.createElement('div');el.className='seg '+(i===0?'sel':i===2?'gap':'');el.style.width=(n/350*100)+'%';el.textContent=[t+' · A','B','','C'][i];line.append(el)})
+  $('lanes').append(line)
+ }
+ say($('lock').checked?'A1 已锁定，整组不能提交。':'预览中 · 关联音画同步')
+}
+$('trim').oninput=$('edge').onchange=$('lock').onchange=draw
+$('commit').onclick=()=>say($('lock').checked?'A1 已锁定，未写入。':Number($('trim').value)?'已提交 1 次修剪，可一次撤销。':'位置未变，无新增历史。')
+$('reset').onclick=()=>{$('trim').value=0;draw();say('已回到原位置。')}
+$('keyCheck').onclick=()=>say(['CTRL+SHIFT+Z','CTRL+Y'].includes($('key').value.trim().toUpperCase())?'与重做冲突，请更换组合键。':'与重做键无冲突。')
+$('grid').onchange=()=>$('screen').classList.toggle('safe',$('grid').checked)
+$('name').oninput=()=>$('captionText').textContent=$('name').value
+$('align').onchange=()=>$('caption').style.textAlign=$('align').value
+$('shape').onchange=()=>{let i=$('shape').selectedIndex;$('mask').hidden=i===3;$('mask').style.borderRadius=i===1?'50%':'0';$('mask').style.clipPath=i===2?'polygon(25% 0,95% 38%,80% 95%,0 75%)':'none'}
+$('asr').onclick=()=>say($('stream').value+' · '+$('scope').value+' · 识别结果先进入草稿')
+$('talk').onchange=()=>{$('music').textContent=$('talk').checked?'−9 dB':'0 dB';$('level').style.width=$('talk').checked?'42%':'90%'}
+$('gain').oninput=()=>$('db').textContent=$('gain').value+' dB'
+let timer=0
+function stop(){clearInterval(timer);timer=0;$('pause').textContent='继续'}
+function start(){
+ if(timer)return
+ $('pause').textContent='暂停';say('正在生成 3 项代理')
+ timer=setInterval(()=>{let p=$('progress');p.value+=2;if(p.value===100){stop();$('pause').textContent='暂停';if(!pages[3].hidden)say('3 项代理已就绪。')}},150)
+}
+$('proxy').onclick=()=>{if(!timer){$('progress').value=0;start()}}
+$('pause').onclick=()=>{if(timer){stop();say('已暂停。')}else if($('pause').textContent==='继续')start();else say('暂无运行中的任务。')}
+$('cancel').onclick=()=>{stop();$('progress').value=0;$('pause').textContent='暂停';say('已取消，原片未变。')}
+$('sequence').onchange=()=>say('当前序列 · '+$('sequence').value)
+$('copy').onclick=()=>{const s=$('sequence');s.add(new Option('副本 '+(s.length-2)));s.selectedIndex=s.length-1;s.onchange()}
+$('recover').onclick=()=>say($('backup').selectedIndex?'已另存恢复副本，原库未变。':'恢复点损坏，请选择更早的记录。')
+$('profile').onchange=()=>$('size').value=$('profile').selectedIndex===1?'1080 × 1920':'1920 × 1080'
+$('render').onclick=()=>say($('sequence').value+' · '+$('profile').value+' · '+$('size').value)
+$('check').onclick=()=>say(!$('bake').checked?'镜头 03 无法直接交换。可预渲染该片段。':$('format').value+' · '+$('pack').value+' · 预渲染 1 段，其余引用原片。')
+draw();steps[0].click()
+</script></html>

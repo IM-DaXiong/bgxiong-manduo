@@ -28,7 +28,9 @@ J flatten(const Sequence& seq) {
         out["track/"+id]=std::move(track);
     }
     out["captions"]=doc.at("captions");
-    for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m.name;
+    out["masterGainDb"]=seq.masterGainDb;
+    out["adjustments"]=doc.at("adjustments");
+    for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m;
     return out;
 }
 
@@ -71,17 +73,19 @@ J operationDelta(const Sequence& before,const Sequence& after) {
 Sequence unflatten(const Sequence& original,const J& flat) {
     J doc=toJson(original);
     doc["captions"]=flat.at("captions");
+    doc["masterGainDb"]=flat.at("masterGainDb");
+    doc["adjustments"]=flat.at("adjustments");
     doc["markers"]=J::array();
     std::map<std::string,J> tracks;
-    std::map<int64_t,std::string> markers;
+    std::map<int64_t,J> markers;
     for(const auto& [key,v]:flat.items()) {
         if(key.starts_with("track/")) {
             tracks[key.substr(6)]=v;
             tracks[key.substr(6)]["clips"]=J::array();
         }
-        if(key.starts_with("marker/")) markers.emplace(std::stoll(key.substr(7)),v.get<std::string>());
+        if(key.starts_with("marker/")) markers.emplace(std::stoll(key.substr(7)),v);
     }
-    for(auto& [frame,name]:markers) doc["markers"].push_back(Marker{frame,name});
+    for(auto& [frame,name]:markers) doc["markers"].push_back(name.is_string()?J(Marker{frame,name.get<std::string>()}):name);
     for(const auto& [key,v]:flat.items()) if(key.starts_with("clip/")) {
         auto it=tracks.find(v.at("trackId").get<Id>());
         if(it==tracks.end()) throw std::runtime_error("track_missing");
@@ -171,12 +175,26 @@ ApplyOutcome compensate(sqlite3* db,const Sequence& current,const EditBatch& bat
         int rc;
         while((rc=sqlite3_step(stmt.get()))==SQLITE_ROW) {
             auto delta=J::parse(columnText(stmt.get(),0));
-            for(const auto& d:delta) {
+            for(auto& d:delta) {
                 auto k=d.at("key").get<std::string>();
+                // v6 and the candidate-only v7 stored complete transforms before
+                // transition/effects existed. Compare against the same defaults
+                // as sequenceFromJson, without ignoring any subsequent edits.
+                for (auto side:{"before","after"}) {
+                    auto& value=d.at(side);
+                    if (k.starts_with("clip/") && value.contains("transform")) {
+                        auto& t=value.at("transform");
+                        if (!t.contains("transition")) t["transition"]=CutTransition{};
+                        if (!t.contains("effects")) t["effects"]=VisualEffects{};
+                    } else if (k.starts_with("marker/") && value.is_string()) {
+                        const auto frame=std::stoll(k.substr(7));
+                        value=Marker{frame,value.get<std::string>(),"legacy-mark-"+std::to_string(frame)};
+                    }
+                }
                 if(flat.value(k,J(nullptr))!=d.at("after")) throw std::runtime_error(k);
                 for(auto key:{"before","after"}) {
                     const auto& v=d.at(key);
-                    if(!v.contains("clipId")) continue;
+                    if(!k.starts_with("clip/") || !v.contains("clipId")) continue;
                     auto t=flat.find("track/"+v.at("trackId").get<Id>());
                     if(t!=flat.end() && t->at("locked").get<bool>()) throw std::runtime_error("locked/"+k);
                     for(auto group:{"linkGroupId","groupId"}) if(v.contains(group)) {
@@ -235,21 +253,16 @@ ApplyOutcome compensate(sqlite3* db,const Sequence& current,const EditBatch& bat
 
 ApplyOutcome applyForStore(sqlite3* db,const Sequence& seq,const EditBatch& batch,J* detail) {
     if(batch.revertTarget) return compensate(db,seq,batch,detail);
-    if(!detail) return applyBatch(seq,batch.operations);
-    ApplyOutcome all;
-    all.sequence=seq;
-    for(int i=0;i<int(batch.operations.size());++i) {
-        const auto& command=batch.operations[i];
-        auto step=applyCommand(all.sequence,command,i);
-        if(!step.ok) return step;
-        J delta=operationDelta(all.sequence,step.sequence);
-        detail->push_back({{"op",commandToJson(command).at("op")},{"delta",std::move(delta)}});
-        all.sequence=std::move(step.sequence);
-        all.changes.insert(all.changes.end(),step.changes.begin(),step.changes.end());
-        all.newClipIds.insert(all.newClipIds.end(),step.newClipIds.begin(),step.newClipIds.end());
-    }
-    all.ok=true;
-    return all;
+    const auto hasSound=[db](const Id& id) {
+        auto st=prepare(db,"SELECT has_audio FROM asset_media_info WHERE asset_version_id=?");
+        bindText(st.get(),1,id);
+        const int rc=sqlite3_step(st.get());
+        check(rc,db,"lookup embedded sound");
+        return rc==SQLITE_ROW && sqlite3_column_int(st.get(),0)!=0;
+    };
+    return applyBatch(seq,batch.operations,[&](const Command& command,const Sequence& before,const Sequence& after) {
+        if(detail) detail->push_back({{"op",commandToJson(command).at("op")},{"delta",operationDelta(before,after)}});
+    },hasSound);
 }
 
 void recordEditDetail(sqlite3* db,const EditBatch& batch,int64_t rev,const J& detail) {
@@ -283,7 +296,7 @@ J revertEditSchema() {
     return J::parse(R"({"type":"object","properties":{"sequenceId":{"type":"string"},"targetRequestId":{"type":"string","minLength":1},"targetRunId":{"type":"string","minLength":1},"step":{"type":"integer","minimum":0},"mode":{"enum":["preview","commit"]},"expectedRevision":{"type":"integer","minimum":0},"requestId":{"type":"string","minLength":1},"previewRef":{"type":"string"}},"required":["mode","expectedRevision","requestId"],"oneOf":[{"required":["targetRequestId"]},{"required":["targetRunId"],"not":{"required":["step"]}}],"if":{"properties":{"mode":{"const":"commit"}}},"then":{"required":["previewRef"]},"additionalProperties":false})");
 }
 J editHistory(ProjectStore& store,const J& args) {
-    auto seq=args.value("sequenceId","seq-1");
+    auto seq=store.resolveSequence(args.value("sequenceId",""));
     const int limit=args.value("limit",50), offset=args.value("offset",0);
     if(limit<1 || limit>100 || offset<0) throw std::runtime_error("invalid_page");
     J rows=J::array();
@@ -307,7 +320,7 @@ J revertEdit(ProjectStore& store,const J& args) {
     auto target=args.value("targetRequestId",""),run=args.value("targetRunId","");
     auto mode=args.at("mode").get<std::string>();
     EditBatch batch;
-    batch.projectId=store.projectId(); batch.sequenceId=args.value("sequenceId","seq-1");
+    batch.projectId=store.projectId(); batch.sequenceId=store.resolveSequence(args.value("sequenceId",""));
     batch.requestId=args.at("requestId").get<Id>();
     batch.expectedRevision=args.at("expectedRevision").get<int64_t>();
     if(target.empty()==run.empty() || batch.requestId.empty() || (mode!="preview" && mode!="commit") ||

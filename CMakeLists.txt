@@ -40,7 +40,7 @@ if(MSVC)
   target_compile_options(manduo_domain PRIVATE /utf-8 /W4 /wd4324)
 endif()
 
-add_library(manduo_project STATIC src/application/EditRevert.cpp src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/SfxAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp)
+add_library(manduo_project STATIC src/application/SequenceGraph.cpp src/application/EditRevert.cpp src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/SfxAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp)
 if(WIN32)
   target_sources(manduo_project PRIVATE src/project/FileDigest.cpp)
   target_link_libraries(manduo_project PRIVATE bcrypt)
@@ -174,6 +174,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
       src/application/CreatorAudio.cpp src/application/AudioChoice.cpp src/application/MusicCreator.cpp)
     target_compile_definitions(manduo_tools PRIVATE MANDUO_MOTION_CARDS MANDUO_CAPTIONS QT_NO_KEYWORDS)
     target_link_libraries(manduo_tools PRIVATE Qt6::Gui Qt6::Network)
+    target_sources(manduo_media PRIVATE src/media/ColorOps.cpp src/media/Mask.cpp)
     target_link_libraries(manduo_media PRIVATE Qt6::Gui)
     target_link_libraries(manduo-cli PRIVATE Qt6::Gui)
     target_compile_definitions(manduo-cli PRIVATE MANDUO_CAPTIONS QT_NO_KEYWORDS)
@@ -214,7 +215,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
   if(QT_KNOWN_POLICY_QTP0001)
     qt_policy(SET QTP0001 NEW)
   endif()
-  qt_add_executable(manduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp
+  qt_add_executable(manduo-app src/ui/workspace/ProxyQueue.cpp src/ui/workspace/ProxyQueue.h src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp
     src/ui/workspace/ProjectLibrary.cpp src/ui/workspace/CanvasSyncCache.cpp src/ui/workspace/AgentRunMonitor.cpp)
   target_include_directories(manduo-app PRIVATE src/ui/workspace)
   configure_file(assets/motion-flow.json motion-flow.json COPYONLY)
@@ -245,6 +246,9 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdButton.qml
       src/ui/shared/qml/MdSplit.qml
       src/ui/shared/qml/MdMonitor.qml
+      src/ui/shared/qml/MdMixer.qml
+      src/ui/shared/qml/MdSequences.qml
+      src/ui/shared/qml/MdLayerEditor.qml
       src/ui/shared/qml/MdTimeline.qml
       src/ui/shared/qml/MdSpeedLane.qml
       src/ui/shared/qml/MdCurveWindow.qml

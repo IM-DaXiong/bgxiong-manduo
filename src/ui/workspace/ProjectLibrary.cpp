@@ -237,6 +237,13 @@ QVariantList Backend::projectLibrary() const {
         rows.append(QVariantMap{{"name",QFileInfo(path).fileName()},{"key",path},{"source",path},
             {"current",sameProjectDir(path,projectPath())},{"managed",false}});
     }
+    for (auto& row:rows) {
+        auto info=row.toMap();
+        auto key=info["key"].toString();
+        auto path=info["managed"].toBool()?manduo::library::projectPath(key):key;
+        if (QFileInfo(QDir(path).filePath(".recovery")).isDir()) info["recoveryRoot"]=path;
+        row=info;
+    }
     return rows;
 }
 

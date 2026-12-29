@@ -55,8 +55,8 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
     int64_t until = INT64_MAX;
     if (bounded) {
         const int video = av_find_best_stream(raw, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-        if (video < 0 || decoder->sample_rate <= 0) return false;
-        const auto* source = raw->streams[video];
+        if (decoder->sample_rate <= 0) return false;
+        const auto* source = video<0 ? audio : raw->streams[video];
         origin = source->start_time == AV_NOPTS_VALUE ? 0 :
             av_rescale_q(source->start_time, source->time_base, audio->time_base);
         const auto rate = decoder->sample_rate;
@@ -321,16 +321,35 @@ std::vector<float> alignmentEnvelope(const std::filesystem::path& path, int wind
     return result;
 }
 
+std::vector<float> dialogueLevels(const std::filesystem::path& path,SourceTime start,SourceTime end,
+                                  Rational fps,int stream,int channel,const std::atomic_bool* cancel) {
+    if (stream<0 || channel< -1 || channel>1 || fps.num<=0 || fps.den<=0) return {};
+    std::vector<float> values;
+    int64_t pos=0;
+    Envelope bin;
+    const auto ok=decode(path,[&](float v,int hz,int n,int c) {
+        if (channel>=n || (cancel && cancel->load(std::memory_order_relaxed))) return false;
+        if (channel<0 || c==channel) bin.add(v);
+        if (c==n-1 && double(++pos)*fps.num>=double(values.size()+1)*fps.den*hz) {
+            values.push_back(float(bin.rms()));
+            bin={};
+        }
+        return true;
+    },nullptr,stream,start,end);
+    if (!ok) return {};
+    if (bin.count) values.push_back(float(bin.rms()));
+    return values;
+}
+
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,
                                     int width,SourceTime start,SourceTime end,int requestedStream,
-                                    int offset,int fullWidth) try {
-    if (width<=0 || width>16384) return {};
+                                    int offset,int fullWidth,int selectedChannel) try {
+    if (width<=0 || width>16384 || selectedChannel< -1 || selectedChannel>1) return {};
     if (!fullWidth) fullWidth=width;
     if (fullWidth<width || offset<0 || offset>fullWidth-width) return {};
     // A source analysis selects one physical stream and a finite video interval.
     // Keep the editor's full-waveform cache separate and avoid decoding the rest of the file.
-    if (requestedStream >= 0 && end.pts > 0) {
-        if (fullWidth!=width) return {};
+    if (requestedStream >= 0 && end.pts > 0 && fullWidth==width) {
         if (start.pts < 0 || end.timeBase.den <= 0 || start.timeBase.den <= 0 ||
             end.timeBase.num <= 0 || start.timeBase.num <= 0) return {};
         std::vector<Envelope> bins(width);
@@ -342,7 +361,9 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
                 if (count <= 0) return false;
             }
             if (pos >= count) return false;
-            bins[static_cast<size_t>((pos * width) / count)].add(v);
+            if (selectedChannel>=channels) return false;
+            if (selectedChannel<0 || selectedChannel==channel)
+                bins[static_cast<size_t>((pos * width) / count)].add(v);
             if (channel == channels - 1) ++pos;
             return true;
         }, nullptr, requestedStream, start, end);
@@ -352,13 +373,17 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
         return bins;
     }
     static std::mutex mutex;
-    const auto key=pathToUtf8(path)+"|"+identity+"|"+std::to_string(requestedStream);
+    const auto key=pathToUtf8(path)+"|"+identity+"|"+std::to_string(requestedStream)+"|"+std::to_string(selectedChannel);
     static std::deque<Summary> cache;
     std::lock_guard guard(mutex);
     auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& data){return data.key==key;});
     if (found==cache.end()) {
         Summary next;next.key=key;
-        if (!decode(path,[&](float v,int rate,int channels,int c){return next.append(v,rate,channels,c);},nullptr,requestedStream) || !next.frames) return {};
+        if (!decode(path,[&](float v,int rate,int channels,int c){
+            if (selectedChannel>=channels) return false;
+            if (selectedChannel<0) return next.append(v,rate,channels,c);
+            return selectedChannel!=c || next.append(v,rate,1,0);
+        },nullptr,requestedStream) || !next.frames) return {};
         next.finish();
         if (cache.size()>=3) cache.pop_back();
         cache.push_front(std::move(next));
@@ -395,6 +420,11 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
     int64_t pos=0;
     int x=0;
     if (!decode(path,[&](float v,int rate,int n,int channel){
+        if (selectedChannel>=n) return false;
+        if (selectedChannel>=0) {
+            if (channel!=selectedChannel) return true;
+            channel=0;n=1;
+        }
         if(rate!=data.rate || n!=data.channels) return false;
         if(pos>=first && pos<last) {
             while(x+1<width && boundary(x+1)<=pos) ++x;

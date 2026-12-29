@@ -1,3 +1,7 @@
+#include "application/ClipProcess.h"
+#include <QKeySequence>
+#include "application/PrecisionEdit.h"
+#include "domain/Placement.h"
 #include "application/EditRevert.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "application/Multicam.h"
@@ -12,6 +16,7 @@
 #endif
 #include "domain/SpeedMap.h"
 #include "media/AudioEnvelope.h"
+#include "media/MediaProbe.h"
 #include "media/ProxyFrame.h"
 #include <QThreadPool>
 #include "domain/PlayheadRipple.h"
@@ -30,6 +35,7 @@
 #include "domain/Commands.h"
 #include "domain/CommandApply.h"
 #include "project/JsonCodec.h"
+#include "project/Cube.h"
 #include "project/Sha256.h"
 #include "project/SourceIdentity.h"
 #include "common/PathUtf8.h"
@@ -544,6 +550,10 @@ void Backend::rebuildEngine(bool deferProgram) {
         return;
     }
     auto seq = viewSequence();
+    if (!seq.nested.empty()) {
+        try {seq=store.expandSequence(seq);}
+        catch (const std::exception& e) {refresh(QString::fromUtf8(e.what()));emit framesChanged();return;}
+    }
     manduo::media::MediaInputs map;
     auto add = [&](const manduo::Track& track) {
         for (const auto& clip : track.clips) {
@@ -781,8 +791,15 @@ void Backend::pullFrames(bool playback) {
         const auto url=audio?cachedThumbUrl(*audio):QString{};
         sourceFrame_=url.isEmpty()?QImage{}:QImage(QUrl(url).toLocalFile());
     } else if (!proxyFile_.isEmpty()) {
-        sourceFrame_=proxyFrame(proxyFile_,sourcePlayhead_);
-        if (sourceFrame_.isNull()) refresh("代理帧损坏，请重建代理或切回原片");
+        sourceFrame_=proxyFrame(proxyFile_,sourcePlayhead_,sourceLength_);
+        if (sourceFrame_.isNull()) {
+            proxyFile_.clear();
+            programProxies_.erase(selectedAssetId_.toStdString());
+            if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb, 0, 0, sourceRate_))
+                sourceFrame_=rgbToImage(w,h,rgb);
+            emit proxyChanged();
+            refresh("代理帧损坏，已切回原片，请重建代理");
+        }
     } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb, 0, 0, sourceRate_)) {
         sourceFrame_ = rgbToImage(w, h, rgb);
     } else {
@@ -828,6 +845,8 @@ static bool isCanvasProjectId(const QString& id) {
     return validId.match(id).hasMatch();
 }
 
+#include "BackendSequences.inc"
+
 void Backend::activateProject(std::shared_ptr<manduo::application::Session> next, std::shared_ptr<QLockFile> lease) {
     const auto incoming = QString::fromStdString(manduo::pathToUtf8(next->root()));
     const auto key = manduo::library::managedKey(incoming);
@@ -848,7 +867,13 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     cancelProcessing();
     QString clipId;
     QString assetId;
-    const auto ids = next->store().sequenceIds();
+    sequenceParents_.clear();
+    const auto prior=appSettings().value(sequencePreference(incoming)).toString().toStdString();
+    auto ids = next->store().sequenceIds();
+    if (!ids.empty()) {
+        next->store().preferSequence(std::find(ids.begin(),ids.end(),prior)!=ids.end()?prior:ids.front());
+        ids=next->store().sequenceIds();
+    }
     if (!ids.empty()) {
         const auto seq = next->store().loadSequence(ids.front());
         for (const auto& track : seq.videoTracks) {
@@ -879,6 +904,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     indexedSource_.clear();
     ++indexRequest_;
     for(const auto& token : std::as_const(toolTokens_)) token->store(true);
+    proxyQueue_.close();
     session_ = std::move(next);
     libraryLease_ = std::move(lease);
     lastRecoveryRevision_=-1;
@@ -906,6 +932,9 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     clearProxySelection();
 #ifdef MANDUO_HAS_MEDIA
     programProxies_.clear();
+    proxyQueue_.open(projectPath(),[this](const QString& id){return proxyRequest(id);},
+        [this](const auto& request,const auto& result){proxyFinished(request,result);},
+        [this]{emit proxyChanged();});
 #endif
     sourceLength_ = programLength_ = 0;
     programIn_=programOut_=monitor_[1].loop=0;
@@ -970,6 +999,7 @@ bool Backend::openProject(const QString& path) {
         return true;
     } catch (const std::exception& ex) {
         refresh(mapProjectError(QString::fromUtf8(ex.what())));
+        if (QFileInfo(QDir(path).filePath(".recovery")).isDir()) inspectBackups(path);
         return false;
     }
 }
@@ -1004,6 +1034,12 @@ bool Backend::undo() {
         return false;
     }
     invalidateNames();
+    if (result.ok && !stripSequence_.sequenceId.empty() && stripSequence_.sequenceId!=session_->store().resolveSequence()) {
+        sequenceParents_.clear();
+        focusSequence(session_->store().resolveSequence());
+        refresh("已撤销 · "+QString::fromStdString(viewSequence().name));
+        return true;
+    }
     refresh(result.ok ? QStringLiteral("已撤销") : QStringLiteral("没有可撤销的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -1019,6 +1055,12 @@ bool Backend::redo() {
         return false;
     }
     invalidateNames();
+    if (result.ok && !stripSequence_.sequenceId.empty() && stripSequence_.sequenceId!=session_->store().resolveSequence()) {
+        sequenceParents_.clear();
+        focusSequence(session_->store().resolveSequence());
+        refresh("已重做 · "+QString::fromStdString(viewSequence().name));
+        return true;
+    }
     refresh(result.ok ? QStringLiteral("已重做") : QStringLiteral("没有可重做的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -1109,6 +1151,7 @@ void Backend::applyShuttleTimer() {
     if (media_) media_->stopPreview();
     listener_.reset();
     busPeak_=0;busLufs_=-200;
+    mixLevels_.clear();meterClock_.invalidate();emit mixLevelsChanged();
     peaks_[0] = peaks_[1] = 0;
     emit levelsChanged();
 #endif
@@ -1153,6 +1196,12 @@ void Backend::applyShuttleTimer() {
         auto seq = scrubGraph_->sequence;
         if (program) {
             engine->setMediaInputs(scrubGraph_->originals);
+            const auto& saved=viewSequence();
+            seq.masterGainDb=saved.masterGainDb;
+            for (auto* tracks:{&seq.audioTracks,&seq.videoTracks}) for (auto& t:*tracks)
+                if (auto* applied=manduo::findTrack(saved,t.trackId)) {
+                    t.gainDb=applied->gainDb;t.pan=applied->pan;t.solo=applied->solo;t.muted=applied->muted;
+                }
             // A later play, seek or device change needs the saved gains without
             // modifying a snapshot that the picture workers may still be using.
             if (!programGainEdits_.empty() || !programGainCurves_.empty()) {
@@ -1166,6 +1215,7 @@ void Backend::applyShuttleTimer() {
         }
         else {
             seq.frameRate = sourceRate_;
+            seq.masterGainDb=0;
             seq.videoTracks.clear();
             seq.audioTracks.clear();
             manduo::Track audio;
@@ -1173,6 +1223,7 @@ void Backend::applyShuttleTimer() {
             audio.kind = manduo::TrackKind::Audio;
             audio.clips.push_back({"source","input","A1",{0,clockEnd_},sourceFromFrames(0,seq.frameRate),
                                    sourceFromFrames(clockEnd_,seq.frameRate)});
+            audio.clips.front().audio=sourceRoute(selectedAssetId_.toStdString());
             seq.audioTracks.push_back(audio);
             engine->setMediaInputs({{"input",{sourceMedia_,"audio",true}}});
         }
@@ -1216,11 +1267,22 @@ void Backend::tickPlayback() {
             next = !monitor_[program].loop && samples>=span ? clockEnd_ :
                 clockStart_ + qint64(std::max<qint64>(0,samples-1) * clockFps_ / 48000.);
             busPeak_=listener_->busPeak();busLufs_=listener_->momentaryLufs();
+            if (program && (!meterClock_.isValid() || meterClock_.elapsed()>=40)) {
+                meterClock_.start();
+                for (const auto& [id,p]:listener_->takeMixPeaks()) {
+                    auto& row=mixLevels_[QString::fromStdString(id)];
+                    auto prev=row.toList();
+                    row=QVariantList{std::max(double(p[0]),prev.value(0).toDouble()*.70),
+                                     std::max(double(p[1]),prev.value(1).toDouble()*.70)};
+                }
+                emit mixLevelsChanged();
+            }
             for (int i=0;i<2;++i) peaks_[i] = listener_->listenPeak(i);
             emit levelsChanged();
         } else {
             listener_.reset();
             refresh(QStringLiteral("监听已中断，请在「更多播放选项 → 音频输出」中重选设备"));
+            mixLevels_.clear();emit mixLevelsChanged();
             busPeak_=0;busLufs_=-200;
             peaks_[0] = peaks_[1] = 0;
             emit levelsChanged();
@@ -1273,8 +1335,8 @@ void Backend::step(int frames) {
     pullFrames();
 }
 
-bool Backend::setMarker(int frame,const QString& name) {
-    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString()}},"Marker");
+bool Backend::setMarker(int frame,const QString& name,const QString& binding,const QString& clipId) {
+    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString(),{},binding.toStdString(),clipId.toStdString()}},"Marker");
 }
 
 void Backend::setPlayhead(int frame) {
@@ -1452,12 +1514,16 @@ void Backend::selectRange(const QStringList& tracks,int begin,int end,bool addit
     emit selectionChanged();
 }
 
+bool Backend::pasteToTrack(const QString& id,bool push) {
+    return selectionEdit(push?"pastePush":"paste",0,id);
+}
+
 bool Backend::selectionEdit(const QString& action,int begin,const QString& track) {
     if (!session_) return false;
     if (action=="selectAll") {selectRange({},0,INT_MAX,false);return true;}
     auto& store=session_->store();
     const auto seq=store.loadSequence(store.sequenceIds().front());
-    const bool paste=action=="paste", move=action=="move";
+    const bool paste=action=="paste" || action=="pastePush", move=action=="move";
     std::vector<manduo::Clip> clips;
     std::unordered_set<std::string> chosen,groups,links;
     if (paste) clips=clipboard_;
@@ -1484,30 +1550,12 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     std::vector<manduo::Command> ops;
     QStringList next;
     if (action=="rippleDelete") {
-        // Process cuts from the end. Ripple the shared markers/captions
-        // once per span, and close the same gap on each companion track.
+        // Keep the original coordinates of every cut. The domain folds coincident
+        // A/V spans and overlaps before mapping annotations.
         std::sort(clips.begin(),clips.end(),[](const auto& a,const auto& b) {
             return a.timeline.begin>b.timeline.begin;
         });
-        std::unordered_map<manduo::Id,int64_t> shifts;
-        for (size_t i=0;i<clips.size();++i) {
-            const auto& cut=clips[i];
-            const auto span=cut.timeline;
-            if (i && clips[i-1].timeline.begin<span.end && clips[i-1].timeline!=span) {
-                refresh(tr("请分别波纹删除范围不同的重叠片段"));
-                return false;
-            }
-            const bool primary=!i || clips[i-1].timeline!=span;
-            if (primary) ops.emplace_back(manduo::RippleDeleteClip{cut.clipId});
-            else ops.emplace_back(manduo::DeleteClip{cut.clipId});
-            const auto* lane=manduo::findTrack(seq,cut.trackId);
-            for (const auto& after:lane->clips) {
-                if (after.timeline.begin<span.end || chosen.contains(after.clipId)) continue;
-                auto& shift=shifts[after.clipId];
-                shift+=span.duration();
-                if (!primary) ops.emplace_back(manduo::MoveClip{after.clipId,cut.trackId,after.timeline.begin-shift});
-            }
-        }
+        for (const auto& cut:clips) ops.emplace_back(manduo::RippleDeleteClip{cut.clipId});
     }
     if (action=="cut" || action=="delete" || move)
         for (const auto& c:clips) ops.emplace_back(manduo::DeleteClip{c.clipId});
@@ -1535,6 +1583,28 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
         if (move && !anchor) return false;
         const auto shift=move ? begin-anchor->timeline.begin : (paste ? playhead_:last)-first;
         if (first+shift<0 || last+shift>INT_MAX) {refresh(QStringLiteral("移动超出时间线范围"));return false;}
+        if (paste && !track.isEmpty()) {
+            const auto* dest=findTrack(seq,track.toStdString());
+            const manduo::Track* origin=nullptr;
+            for (const auto& c:clips) {
+                const auto* from=findTrack(seq,c.trackId);
+                if (dest && from && from->kind==dest->kind && (!origin || from->index<origin->index)) origin=from;
+            }
+            if (!origin) {refresh(tr("目标轨与剪贴板内容不匹配"));return false;}
+            std::set<manduo::Id> lanes;
+            for (auto& c:clips) {
+                auto* from=findTrack(seq,c.trackId);
+                if (!from) {refresh(tr("原轨已移除，请重新复制"));return false;}
+                const auto& tracks=from->kind==manduo::TrackKind::Video?seq.videoTracks:seq.audioTracks;
+                const int index=from->index+dest->index-origin->index;
+                const auto it=std::find_if(tracks.begin(),tracks.end(),[&](const auto& t){return t.index==index;});
+                if (it==tracks.end() || it->locked) {refresh(tr("请添加或解锁对应的音画目标轨"));return false;}
+                c.trackId=it->trackId;
+                lanes.insert(c.trackId);
+            }
+            if (action=="pastePush") ops.emplace_back(manduo::SpliceRange{{first+shift,last+shift},
+                std::vector<manduo::Id>(lanes.begin(),lanes.end()),newClipId("paste"),true});
+        }
         const auto prefix=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
         std::unordered_map<std::string,std::string> groupKeys,linkKeys;
         int serial=0;
@@ -1550,7 +1620,7 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
             }
             c.timeline.begin+=shift;
             c.timeline.end+=shift;
-            ops.emplace_back(manduo::InsertClip{c.trackId,c.clipId,c.assetVersionId,c.timeline,c.sourceStart,c.sourceEnd,c.linkGroupId});
+            ops.emplace_back(manduo::InsertClip{c.trackId,c.clipId,c.assetVersionId,c.timeline,c.sourceStart,c.sourceEnd,c.linkGroupId,c.pictureOnly,false,c.speed});
             if (c.transform!=manduo::Transform{}) ops.emplace_back(manduo::SetTransform{c.clipId,c.transform});
             if (c.audio!=manduo::AudioParams{}) ops.emplace_back(manduo::SetAudioParams{c.clipId,c.audio});
             ops.emplace_back(manduo::SetClipMembership{c.clipId,c.groupId,c.linkGroupId,c.pictureOnly,c.enabled});
@@ -1569,141 +1639,112 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
 }
 
 QString Backend::proxyState() const {
-    if (proxyTask_) return proxyTask_->load()==1?"paused":"building";
+    const auto state=proxyQueue_.state(proxyKey_);
+    if (state=="building" || state=="queued") return "building";
+    if (state=="paused") return "paused";
     return proxyFile_.isEmpty()?"original":"proxy";
 }
 
 void Backend::clearProxySelection() {
-    if (proxyTask_) proxyTask_->store(-1);
-    proxyTask_.reset();
     proxyFile_.clear();
     proxyKey_.clear();
     proxyCache_.clear();
     emit proxyChanged();
 }
 
+ProxyQueue::Request Backend::proxyRequest(const QString& id) const {
+    ProxyQueue::Request request;
+    if (!session_ || id.isEmpty()) return request;
+    const auto rec=session_->store().getAsset(id.toStdString());
+    if (!rec || (rec->kind && rec->kindName()!="video")) return request;
+    request.id=id;
+    request.label=QString::fromStdString(rec->alias);
+    request.file=QString::fromStdString(rec->originalPath.value_or(""));
+    request.hash=QString::fromStdString(rec->sha256.value_or(""));
+    request.width=rec->width.value_or(0);
+    request.height=rec->height.value_or(0);
+    request.projectRate={session_->store().frameRateNum(),session_->store().frameRateDen()};
+    const auto route=sourceRoute(id.toStdString());
+    request.audio=route.audioStreamIndex;
+    request.channel=QString::fromStdString(route.channel);
+    return request;
+}
+
+void Backend::enqueueProxies(const QStringList& ids) {
+#ifdef MANDUO_HAS_MEDIA
+    int skipped=0;
+    for (const auto& id:ids) {
+        const auto request=proxyRequest(id);
+        if (request.id.isEmpty()) {++skipped;continue;}
+        proxyQueue_.enqueue(request,"auto");
+    }
+    if (skipped) refresh(tr("已跳过 %1 项非视频素材").arg(skipped));
+#endif
+}
+
+bool Backend::proxyJobAction(const QString& key,const QString& action) {
+#ifdef MANDUO_HAS_MEDIA
+    if (action=="clear") {
+        if (key==proxyKey_) {proxyAction("clear");return true;}
+        for (const auto& row:proxyJobs()) {
+            const auto item=row.toMap();
+            if (item["key"].toString()!=key) continue;
+            const auto id=item["id"].toString();
+            if (proxyRequest(id).key()==key && programProxies_.erase(id.toStdString())) rebuildEngine();
+        }
+    }
+    if (proxyQueue_.action(key,action)) return true;
+    refresh(tr("任务或缓存已变更，请检查原片和代理目录"));
+#endif
+    return false;
+}
+
+void Backend::proxyFinished(const ProxyQueue::Request& request,const ProxyQueue::Result& result) {
+#ifdef MANDUO_HAS_MEDIA
+    const auto version=request.id.toStdString();
+    if (proxyRequest(request.id).key()!=request.key()) return;
+    const bool current=request.key()==proxyKey_;
+    if (!result.error.isEmpty()) {
+        if (current) {
+            proxyFile_.clear();
+            refresh(result.error);
+        }
+        const bool active=programProxies_.erase(version)>0;
+        if (active && !playing_) rebuildEngine();
+    } else {
+        programProxies_[version]={manduo::pathFromUtf8(result.target.toStdString()),request.hash.toStdString(),
+                                  result.rate,result.count};
+        if (current) proxyFile_=result.target;
+        // Do not stop playback or reload a different selected source. The
+        // next timeline edit uses the map even if selection changed mid-job.
+        if (current && !playing_) rebuildEngine();
+    }
+    emit proxyChanged();
+#endif
+}
+
 void Backend::proxyAction(const QString& action) {
 #ifdef MANDUO_HAS_MEDIA
-    if (!session_ || sourceMedia_.empty() || selectedMediaKind()!="video" || sourceLength_<=0) return;
-    if (action=="pause" || action=="resume") {
-        if (proxyTask_) proxyTask_->store(action=="pause"?1:0);
-        emit proxyChanged();
+    if (!session_ || selectedAssetId_.isEmpty() || proxyKey_.isEmpty()) return;
+    if (action=="pause" || action=="resume" || action=="cancel") {
+        proxyQueue_.action(proxyKey_,action);
         return;
     }
-    if (proxyTask_) {
-        if (action!="cancel") return;
-        proxyTask_->store(-1);
-        proxyTask_.reset();
-        emit proxyChanged();
-        return;
-    }
-    const auto version=selectedAssetId_.toStdString();
-    const auto metadata=proxyCache_+".json";
     if (action=="original" || action=="clear") {
         proxyFile_.clear();
-        const bool rebuild=programProxies_.erase(version)>0;
+        const bool rebuild=programProxies_.erase(selectedAssetId_.toStdString())>0;
         if (rebuild) rebuildEngine();
         else pullFrames();
-        if (action=="clear" && ((QFileInfo::exists(proxyCache_) && !QFile::remove(proxyCache_)) ||
-            (QFileInfo::exists(metadata) && !QFile::remove(metadata))))
-            refresh("代理文件使用中，请稍后再清理");
+        if (action=="clear") {
+            proxyQueue_.action(proxyKey_,"cancel");
+            for (const QString& path:{proxyCache_,proxyCache_+".json"})
+                if (!path.isEmpty() && QFileInfo::exists(path) && !QFile::remove(path))
+                    refresh(tr("代理文件使用中，请稍后再清理"));
+        }
         emit proxyChanged();
         return;
     }
-    if (action!="build" && action!="use") return;
-    auto token=std::make_shared<std::atomic<int>>(0);
-    proxyTask_=token;
-    emit proxyChanged();
-    const auto file=sourceMedia_;
-    const auto key=proxyKey_;
-    const auto target=proxyCache_;
-    const int limit=key.endsWith("|1920-v1")?1920:960;
-    const auto count=sourceLength_;
-    const auto rate=sourceRate_;
-    auto* worker=new QFutureWatcher<QString>(this);
-    connect(worker,&QFutureWatcher<QString>::finished,this,[=,this] {
-        const auto err=worker->result();
-        worker->deleteLater();
-        if (token!=proxyTask_ || key!=proxyKey_) return;
-        proxyTask_.reset();
-        if (!err.isEmpty()) {
-            proxyFile_.clear();
-            if (programProxies_.erase(version)) rebuildEngine();
-            refresh(err);
-        } else {
-            proxyFile_=target;
-            programProxies_[version]={manduo::pathFromUtf8(target.toStdString()),key.section("|",-4,-4).toStdString(),rate,count};
-            rebuildEngine();
-        }
-        emit proxyChanged();
-    });
-    worker->setFuture(QtConcurrent::run([=]()->QString {
-        try {
-            if (target.isEmpty() || count>10000000 || !QDir().mkpath(QFileInfo(target).absolutePath()))
-                return "代理目录不可写或素材过长";
-            const auto sha=manduo::project::sha256File(file);
-            if (key.section("|",-4,-4)!=QString::fromStdString(sha)) return "素材内容已变更，请重新导入";
-            manduo::media::Engine engine;
-            const auto info=engine.probeMedia(file);
-            auto identity=manduo::project::sourceIdentity(info,file);
-            identity["version"]=version;
-            identity["sourceHash"]=sha;
-            identity["profile"]=key.section("|",-1).toStdString();
-            identity["slotCount"]=count;
-            // MDP1 slots use the original monitor's nominal display grid. Bind
-            // the actual presentation boundaries as well for irregular streams.
-            if (info.variable) {
-                auto pts=manduo::media::presentationTimes(file,info);
-                if (pts.size()<2) return "无法确认原片显示时间，请检查原片";
-                identity["presentationTimes"]=std::move(pts);
-            }
-            const auto cache=manduo::pathFromUtf8(target.toStdString());
-            if (action=="use") {
-                QFile sidecar(metadata);
-                if (!sidecar.open(QIODevice::ReadOnly) || !QFileInfo(target).isFile())
-                    return "代理或原片对应表缺失，请重建代理";
-                identity["cacheHash"]=manduo::project::sha256File(cache);
-                if (nlohmann::json::parse(sidecar.readAll().toStdString(),nullptr,false)!=identity ||
-                    proxyFrame(target,0).isNull() || proxyFrame(target,count-1).isNull())
-                    return "代理损坏或原片不匹配，请重建代理";
-                return {};
-            }
-            QSaveFile out(target);
-            if (!out.open(QIODevice::WriteOnly) || out.write("MDP1",4)!=4) return "无法创建代理，请检查缓存目录";
-            QDataStream stream(&out);
-            stream<<qint32(count);
-            QVector<qint64> offsets(count+1);
-            if (!out.seek(8+8LL*(count+1))) return "无法写入代理索引";
-            auto size=QSize(info.width,info.height);
-            if (std::abs(info.rotation)%180==90) size.transpose();
-            if (std::max(size.width(),size.height())>limit) size.scale(limit,limit,Qt::KeepAspectRatio);
-            std::vector<uint8_t> rgb;
-            int w=0,h=0;
-            for (int i=0;i<count;++i) {
-                while (token->load()==1) QThread::msleep(60);
-                if (token->load()<0) return "已取消代理";
-                if (!engine.getMediaFrameRgb(file,i,w,h,rgb,size.width(),size.height(),rate)) return QString("原片第 %1 帧不可读").arg(i);
-                auto image=rgbToImage(w,h,rgb);
-                if (std::max(w,h)>limit) image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::SmoothTransformation);
-                offsets[i]=out.pos();
-                QByteArray bytes;
-                QBuffer buffer(&bytes);
-                buffer.open(QIODevice::WriteOnly);
-                if (!image.save(&buffer,"JPEG",86) || out.write(bytes)!=bytes.size()) return "代理写入失败，请检查磁盘空间";
-            }
-            offsets[count]=out.pos();
-            if (!out.seek(8)) return "无法写入代理索引";
-            for (auto offset:offsets) stream<<offset;
-            if (stream.status()!=QDataStream::Ok || token->load()<0 || manduo::project::sha256File(file)!=sha ||
-                token->load()<0 || !out.commit()) return "代理未完成，请检查原片和缓存空间";
-            identity["cacheHash"]=manduo::project::sha256File(cache);
-            const auto data=QByteArray::fromStdString(identity.dump());
-            QSaveFile sidecar(metadata);
-            if (!sidecar.open(QIODevice::WriteOnly) || sidecar.write(data)!=data.size() ||
-                token->load()<0 || !sidecar.commit()) return "代理对应表写入失败，请重建代理";
-            return {};
-        } catch (...) {return "代理生成失败，请检查原片是否可读";}
-    }));
+    if (action=="build" || action=="use") proxyQueue_.enqueue(proxyRequest(selectedAssetId_),action);
 #else
     Q_UNUSED(action);
 #endif
@@ -1733,6 +1774,93 @@ void Backend::selectAsset(const QString& assetVersionId) {
     emit selectionChanged();
 }
 
+manduo::AudioParams Backend::sourceRoute(const std::string& asset) const {
+    return sourceRoutes_.value(projectPath()+"/"+QString::fromStdString(asset));
+}
+
+static const manduo::Clip* playableSound(const manduo::Sequence& seq,const QString& id) {
+    const auto* clip=manduo::findClip(seq,id.toStdString());
+    if (!clip) return nullptr;
+    if (manduo::findTrack(seq,clip->trackId)->kind==manduo::TrackKind::Audio) return clip;
+    if (!clip->linkGroupId) return clip->pictureOnly?nullptr:clip;
+    const manduo::Clip* result=nullptr;
+    for (const auto& track:seq.audioTracks) for (const auto& c:track.clips)
+        if (c.linkGroupId==clip->linkGroupId && c.timeline.overlaps(clip->timeline)) {
+            if (result) return nullptr;
+            result=&c;
+        }
+    return result;
+}
+
+QVariantMap Backend::audioChoices(bool source) {
+    QVariantMap result;
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_) return result;
+    const auto* clip=source?nullptr:playableSound(viewSequence(),selectedClipId_);
+    if (!source && !clip) return result;
+    const auto asset=clip?clip->assetVersionId:selectedAssetId_.toStdString();
+    const auto rec=session_->store().getAsset(asset);
+    if (!rec || !rec->originalPath) return result;
+    const auto selection=clip?clip->audio:sourceRoute(asset);
+    QVariantList choices;
+    for (const auto& s:manduo::media::probeAudioStreams(manduo::pathFromUtf8(*rec->originalPath))) {
+        for (const QString channel:{"stereo","left","right"}) {
+            if (channel=="right" && s.channels<2) continue;
+            const QString label=tr("音流 %1 · %2 %3").arg(s.ordinal+1).arg(QString::fromStdString(s.language),
+                channel=="stereo"?tr("原声道"):channel=="left"?tr("仅左声道"):tr("仅右声道"));
+            choices.push_back(QVariantMap{{"label",label},{"ordinal",s.ordinal},{"channel",channel},
+                {"selected",selection.audioStreamIndex==s.ordinal && selection.channel==channel.toStdString()}});
+        }
+    }
+    result={{"choices",choices},{"owner",clip?QString::fromStdString(clip->clipId):selectedAssetId_},{"revision",revision()}};
+#endif
+    return result;
+}
+
+bool Backend::chooseAudioRoute(bool source,const QString& owner,int rev,int ordinal,const QString& channel) {
+    if (!session_ || owner.isEmpty() || rev!=revision()) return false;
+    const auto choices=audioChoices(source);
+    if (choices.value("owner").toString()!=owner) return false;
+    bool valid=false;
+    for (const auto& row:choices.value("choices").toList()) {
+        const auto value=row.toMap();
+        if (value["ordinal"].toInt()==ordinal && value["channel"].toString()==channel) valid=true;
+    }
+    if (!valid) {refresh(tr("音流或声道不可用，请重新选择"));return false;}
+    pause();
+    if (source) {
+        auto& route=sourceRoutes_[projectPath()+"/"+owner];
+        route.audioStreamIndex=ordinal;
+        route.channel=channel.toStdString();
+        updateSourceLength();
+        emit selectionChanged();
+        refresh(tr("已切换原片音流"));
+        return true;
+    }
+    const auto* clip=playableSound(viewSequence(),selectedClipId_);
+    if (!clip) return false;
+    auto audio=clip->audio;
+    audio.audioStreamIndex=ordinal;
+    audio.channel=channel.toStdString();
+    return audio==clip->audio || commitOps({manduo::SetAudioParams{clip->clipId,audio}},tr("切换片段音流"));
+}
+
+void Backend::addSourceRoute(std::vector<manduo::Command>& ops,const manduo::Sequence& seq) const {
+    std::vector<manduo::Command> extra;
+    auto append=[&](const auto& op,bool linked) {
+        const auto route=sourceRoute(op.assetVersionId);
+        if (!route.audioStreamIndex && route.channel=="stereo") return;
+        const auto* lane=manduo::findTrack(seq,op.trackId);
+        if (lane && (lane->kind==manduo::TrackKind::Audio || linked))
+            extra.emplace_back(manduo::SetAudioParams{op.clipId,route});
+    };
+    for (const auto& op:ops) {
+        if (auto* ins=std::get_if<manduo::InsertClip>(&op)) append(*ins,ins->linkSourceAudio);
+        if (auto* put=std::get_if<manduo::OverwriteClip>(&op)) append(*put,put->linkSourceAudio);
+    }
+    ops.insert(ops.end(),extra.begin(),extra.end());
+}
+
 void Backend::updateSourceLength() {
 #ifdef MANDUO_HAS_MEDIA
     int frames = 0;
@@ -1742,16 +1870,16 @@ void Backend::updateSourceLength() {
         const auto info = media_->probeMedia(sourceMedia_);
         sourceRate_ = info.fps;
         const auto hash=rec && rec->sha256?QString::fromStdString(*rec->sha256):QString{};
-        const auto identity=selectedAssetId_+"|"+hash+"|"+QString::number(info.fps.num)+"/"+QString::number(info.fps.den)
-            +"|"+QString::number(info.width)+"x"+QString::number(info.height)+(std::max(info.width,info.height)>1920?"|1920-v1":"|960-v1");
+        const auto request=proxyRequest(selectedAssetId_);
+        const auto identity=request.key();
         if (identity!=proxyKey_) {
             clearProxySelection();
             proxyKey_=identity;
-            const auto digest=QCryptographicHash::hash(identity.toUtf8(),QCryptographicHash::Sha256).toHex();
-            proxyCache_=QDir(projectPath()).filePath("cache/proxy/"+QString::fromLatin1(digest)+".mdp");
+            proxyCache_=ProxyQueue::cache(projectPath(),request,info.fps,info.width,info.height);
             const auto active=programProxies_.find(selectedAssetId_.toStdString());
             if (active!=programProxies_.end() && active->second.sourceHash==hash.toStdString() &&
                 active->second.file==manduo::pathFromUtf8(proxyCache_.toStdString())) proxyFile_=proxyCache_;
+            emit proxyChanged();
         }
         sourceTimeBase_ = info.timeBase;
         variable_ = info.variable;
@@ -1928,22 +2056,30 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
 bool Backend::splitAtPlayhead() {
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
-    const auto* target = resolveTargetClip(seq, nullptr, true);
-    if (!target || !target->timeline.contains(playhead_) || playhead_ == target->timeline.begin ||
-        playhead_ == target->timeline.end) {
-        refresh("No clip under playhead to split");
-        return false;
-    }
     std::vector<manduo::Command> ops;
-    for (const auto& c : linkGroupCopies(seq, *target)) {
-        if (!c.timeline.contains(playhead_) || playhead_ == c.timeline.begin || playhead_ == c.timeline.end) continue;
-        ops.emplace_back(manduo::SplitClip{c.clipId, playhead_, newClipId("split-" + c.clipId)});
-    }
-    if (ops.empty()) {
-        refresh("No clip under playhead to split");
-        return false;
-    }
-    return commitOps(std::move(ops), "Split");
+    std::set<manduo::Id> chosen;
+    bool skipped=false;
+    auto include=[&](const manduo::Clip& c) {
+        if (!c.timeline.contains(playhead_) || c.timeline.begin==playhead_) return;
+        const auto* t=manduo::findTrack(seq,c.trackId);
+        if (t->locked && !c.linkGroupId) {skipped=true;return;}
+        for (const auto& member:linkGroupCopies(seq,c))
+            if (member.timeline.contains(playhead_) && member.timeline.begin<playhead_ &&
+                chosen.insert(member.clipId).second)
+                ops.emplace_back(manduo::SplitClip{member.clipId,playhead_,newClipId("split-"+member.clipId)});
+    };
+    bool targeted=false;
+    for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*tracks)
+        if (selectedClips_.size()>1 || t.target) {
+            targeted=true;
+            for (const auto& c:t.clips)
+                if (selectedClips_.size()<=1 || selectedClips_.contains(QString::fromStdString(c.clipId))) include(c);
+        }
+    if (!targeted) if (const auto* target=resolveTargetClip(seq,nullptr,true)) include(*target);
+    if (ops.empty()) { refresh(skipped ? tr("目标轨已锁定") : tr("播放头未在片段内部"));return false; }
+    const bool ok=commitOps(std::move(ops),tr("分割"),&seq);
+    if (ok && skipped) refresh(tr("已分割，跳过锁定的独立轨道"));
+    return ok;
 }
 
 bool Backend::deleteSelected() {
@@ -2019,7 +2155,10 @@ QVariantMap Backend::finishTimelineGesture(const QVariantMap& draft, int expecte
     QScopedValueRollback<const GestureCheck*> guard(gestureCheck_, &check);
     bool ok=false;
     if (same && (edge=="in" || edge=="out")) {
-        ok=trimSelected(begin,end,id,expected,projectPath());
+        if (draft.value("ripple").toBool()) {
+            const int delta=edge=="in"?begin-int(clip->timeline.begin):end-int(clip->timeline.end);
+            ok=precisionEdit("ripple",delta,false,edge=="in"?"start":"end",id);
+        } else ok=trimSelected(begin,end,id,expected,projectPath());
     } else if (same && edge=="move" && selectedClipId_==id &&
                draft.value("selection").toStringList()==selectedClips_) {
         bool complete=true;
@@ -2134,70 +2273,30 @@ bool Backend::trimOutToPlayhead() {
 bool Backend::slipSelected(int delta) { return precisionEdit("slip",delta); }
 bool Backend::slideSelected(int delta) { return precisionEdit("slide",delta); }
 
-int Backend::transitionFrames(int duration) {
+int Backend::transitionFrames(int duration,const QString& type,int expected) {
+#ifdef MANDUO_HAS_MEDIA
     if (!session_) return 0;
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
+    if (expected>=0 && expected!=seq.revision) {refresh(tr("剪点已变化，请重新选择"));return 0;}
     const auto* target=resolveTargetClip(seq);
     if (!target) return 0;
-    const auto members=linkGroupCopies(seq,*target);
+    manduo::application::TransitionRequest req;
+    req.outgoingClipId=target->clipId;
+    req.durationFrames=duration;
+    req.type=type.toStdString();
     std::vector<manduo::Command> ops;
-    int64_t available=target->timeline.duration();
-    std::optional<manduo::Id> link;
-    if (members.size()>1) link=newClipId("transition");
-    const auto cut=target->timeline.end;
-    for (const auto& clip:members) {
-        const auto* track=findTrack(seq,clip.trackId);
-        if (!track || track->locked || clip.timeline!=target->timeline || !clip.enabled) return 0;
-        auto next=std::find_if(track->clips.begin(),track->clips.end(),[&](const auto& c){return c.timeline.begin==cut;});
-        if (next==track->clips.end() || !next->enabled) return 0;
-        const auto incoming=linkGroupCopies(seq,*next);
-        if (incoming.size()!=members.size() || std::any_of(incoming.begin(),incoming.end(),[&](const auto& peer){
-            return peer.timeline.begin!=cut || std::none_of(members.begin(),members.end(),[&](const auto& c){return c.trackId==peer.trackId;});
-        })) return 0;
-        const auto asset=store.getAsset(next->assetVersionId);
-        if (!asset) return 0;
-        const bool still=asset->kind==manduo::project::MediaKind::Image;
-        if (!still) {
-            if (next->speed && !next->speed->keys.empty()) {
-                const double uStart = manduo::ticksToProjectFrameDouble(next->sourceStart.pts, next->sourceStart.timeBase, seq.frameRate);
-                const int64_t headAvail = uStart > 0.0 ? manduo::SpeedMap(next->speed, 0.0, uStart).roundedDuration() : 0;
-                available = std::min(available, headAvail);
-            } else {
-                const auto source=manduo::ticksToProjectFrame(next->sourceStart.pts,next->sourceStart.timeBase,seq.frameRate);
-                available=std::min(available,source);
-                while (available>0 && sourceAtFrame(next->sourceStart,-available,seq.frameRate).pts<0) --available;
-            }
-        }
-        if (duration<=0) continue;
-        if (duration>available) return 0;
-        const auto v=track->kind==manduo::TrackKind::Video;
-        const auto layer=newClipId((v?"V-":"A-")+track->trackId+"-blend");
-        const auto id=layer+"-clip";
-        const auto start=still?sourceFromFrames(0,seq.frameRate):sourceAtFrame(next->sourceStart,-duration,seq.frameRate);
-        const auto end=still?sourceFromFrames(duration,seq.frameRate):next->sourceStart;
-        ops.emplace_back(manduo::AddTrack{layer,track->kind,-1});
-        ops.emplace_back(manduo::EditTrack{layer,"rename",v?"叠化":"交叉淡化"});
-        if (track->muted) ops.emplace_back(manduo::SetTrackMute{layer,true});
-        if (track->hidden && v) ops.emplace_back(manduo::EditTrack{layer,"hidden","1"});
-        if (track->solo) ops.emplace_back(manduo::EditTrack{layer,"solo","1"});
-        if (track->pan!=0) ops.emplace_back(manduo::EditTrack{layer,"pan",std::to_string(track->pan)});
-        if (track->gainDb!=0) ops.emplace_back(manduo::SetTrackGain{layer,track->gainDb});
-        ops.emplace_back(manduo::InsertClip{layer,id,next->assetVersionId,{cut-duration,cut},start,end,link});
-        ops.emplace_back(manduo::SetClipMembership{id,std::nullopt,link,next->pictureOnly,true});
-        auto image=next->transform;
-        image.fadeIn=duration;
-        image.fadeOut=0;
-        ops.emplace_back(manduo::SetTransform{id,image});
-        auto out=clip.audio,in=next->audio;
-        out.fadeOutFrames=duration;
-        in.fadeInFrames=duration;
-        in.fadeOutFrames=0;
-        ops.emplace_back(manduo::SetAudioParams{clip.clipId,out});
-        ops.emplace_back(manduo::SetAudioParams{id,in});
+    const auto plan=manduo::application::planTransition(store,seq,req,ops);
+    const int available=plan.value("availableFrames",0);
+    if (!plan.value("ok",false)) {
+        if (duration) refresh(tr("请检查剪点与锁轨，可用余量 %1 帧").arg(available));
+        return 0;
     }
-    if (!duration) return int(std::max<int64_t>(0,available));
-    return duration>0 && commitOps(std::move(ops),"Dissolve",&seq)?duration:0;
+    if (!duration && type!="remove") return available;
+    return commitOps(std::move(ops),tr("编辑转场"),&seq)?std::max(1,duration):0;
+#else
+    return 0;
+#endif
 }
 
 QVariantMap Backend::rollLimits() {
@@ -2230,63 +2329,68 @@ bool Backend::rollAt(const QString& clip,int rev,int delta,bool preview) {
     return precisionEdit("roll",delta,preview);
 }
 
-bool Backend::precisionEdit(const QString& mode,int delta,bool preview) {
+int Backend::soundOffset(const QString& edge) const {
+    if (!session_) return 0;
+    const auto& seq=viewSequence();
+    const auto* c=manduo::findClip(seq,selectedClipId_.toStdString());
+    if (!c || !c->linkGroupId) return 0;
+    const manduo::Clip* video=nullptr;
+    const manduo::Clip* audio=nullptr;
+    for (const auto* lanes:{&seq.videoTracks,&seq.audioTracks})
+        for (const auto& t:*lanes) for (const auto& peer:t.clips) if (peer.linkGroupId==c->linkGroupId)
+            (t.kind==manduo::TrackKind::Audio?audio:video)=&peer;
+    if (!audio || !video) return 0;
+    return int(edge=="start"?audio->timeline.begin-video->timeline.begin:audio->timeline.end-video->timeline.end);
+}
+
+bool Backend::setSoundOffset(const QString& edge,int frames,int expected,bool preview) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || expected!=revision()) {refresh(tr("剪点已变化，请重新选择"));return false;}
+    const int delta=frames-soundOffset(edge);
+    if (!delta) return false;
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    if (seq.revision!=expected) return false;
+    manduo::application::PrecisionEditRequest req;
+    req.mode="lj_cut"; req.edge=edge.toStdString(); req.deltaFrames=delta;
+    req.clipId=selectedClipId_.toStdString(); req.previewOnly=preview;
+    std::vector<manduo::Command> ops;
+    auto plan=manduo::application::planPrecisionEdit(store,seq,req,ops);
+    if (!plan.value("ok",false)) {refresh(tr("请检查声音余量、相邻剪点和关联轨锁定"));return false;}
+    if (preview) {
+        manduo::EditBatch batch;
+        batch.projectId=session_->projectId();batch.sequenceId=seq.sequenceId;batch.expectedRevision=expected;
+        batch.requestId=newClipId("sound");batch.operations=ops;
+        return store.preview(batch).ok;
+    }
+    return commitOps(std::move(ops),tr("调整声音剪点"),&seq);
+#else
+    return false;
+#endif
+}
+
+bool Backend::precisionEdit(const QString& mode,int delta,bool preview,const QString& edge,const QString& id) {
     if (!session_ || (!delta && !preview)) return false;
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
-    const auto* target=resolveTargetClip(seq);
+    const auto* target=id.isEmpty()?resolveTargetClip(seq):manduo::findClip(seq,id.toStdString());
     if (!target) {refresh("请选择要精剪的片段");return false;}
-    std::vector<manduo::Command> shrink,move,extend;
     const auto cut=target->timeline.end;
-    const auto members=linkGroupCopies(seq,*target);
-    std::set<manduo::Id> involved;
-    auto trim=[&](const manduo::Clip& c,int left,int right) {
-        const manduo::HalfOpenRange range{c.timeline.begin+left,c.timeline.end+right};
-        if (range.begin<0 || range.begin>=range.end) return false;
-        const auto start=sourceAtFrame(c.sourceStart,left,seq.frameRate);
-        const auto end=sourceAtFrame(c.sourceEnd,right,seq.frameRate);
-        if (start.pts<0 || end.pts<=start.pts) return false;
-        (left>0 || right<0 ? shrink:extend).emplace_back(manduo::TrimClip{c.clipId,range,start,end});
-        involved.insert(c.clipId);
-        return true;
-    };
+    std::vector<manduo::Command> shrink;
     auto boundary=[&]{refresh("已到剪点边界，请检查相邻片段、关联轨和源余量");return false;};
-    for (const auto& c:members) {
-        if (c.timeline!=target->timeline) return boundary();
-        involved.insert(c.clipId);
-        if (mode=="slip") {
-            const auto start=sourceAtFrame(c.sourceStart,delta,seq.frameRate);
-            const auto end=sourceAtFrame(c.sourceEnd,delta,seq.frameRate);
-            if (start.pts<0) return boundary();
-            move.emplace_back(manduo::TrimClip{c.clipId,c.timeline,start,end});
-            continue;
-        }
-        if (mode=="ripple") {
-            if (!trim(c,0,delta)) return boundary();
-            continue;
-        }
-        auto* track=findTrack(seq,c.trackId);
-        const manduo::Clip *prev=nullptr,*next=nullptr;
-        for (const auto& item:track->clips) {
-            if (item.timeline.end==c.timeline.begin) prev=&item;
-            if (item.timeline.begin==c.timeline.end) next=&item;
-        }
-        if (!next || !trim(*next,delta,0)) return boundary();
-        if (mode=="slide") {
-            if (!prev || !trim(*prev,0,delta)) return boundary();
-            move.emplace_back(manduo::MoveClip{c.clipId,c.trackId,c.timeline.begin+delta});
-        } else if (!trim(c,0,delta)) return boundary();
+#ifdef MANDUO_HAS_MEDIA
+    manduo::application::PrecisionEditRequest req;
+    req.mode=mode.toStdString();req.clipId=target->clipId;req.edge=edge.toStdString();
+    req.deltaFrames=delta;req.previewOnly=preview;
+    auto result=manduo::application::planPrecisionEdit(store,seq,req,shrink);
+    if (!result.value("ok",false)) {
+        if (mode=="ripple") refresh(QString::fromStdString(result.value("message","请检查剪点")));
+        else boundary();
+        return false;
     }
-    for (const auto& id:involved)
-        for (const auto& peer:linkGroupCopies(seq,*manduo::findClip(seq,id)))
-            if (!involved.contains(peer.clipId)) return boundary();
-    if (mode=="ripple") {
-        const auto from=std::min(cut,cut+delta);
-        const auto end=std::max(cut,cut+delta);
-        move.emplace_back(manduo::SpliceRange{{from,end},{},newClipId("ripple"),delta>0,delta<0});
-    }
-    shrink.insert(shrink.end(),move.begin(),move.end());
-    shrink.insert(shrink.end(),extend.begin(),extend.end());
+#else
+    return boundary();
+#endif
     if (preview) {
 #ifdef MANDUO_HAS_MEDIA
         if (!scrubGraph_ || trimStatus_=="busy") return false;
@@ -2338,57 +2442,6 @@ bool Backend::precisionEdit(const QString& mode,int delta,bool preview) {
     return commitOps(std::move(shrink),mode,&seq);
 }
 
-// Clip intervals are sorted and disjoint. Dragging near the end of a long
-// cut must not scan its entire history on each pointer move.
-static auto firstDropClip(const manduo::Track& track, manduo::HalfOpenRange range) {
-    return std::upper_bound(track.clips.begin(),track.clips.end(),range.begin,
-        [](auto frame,const auto& clip){ return frame<clip.timeline.end; });
-}
-
-// Only pointer placement can clear space. Split at the far edge first so
-// both tracks keep matching right-hand links, speed curves and source clocks.
-static void clearDropRange(std::vector<manduo::Command>& ops, const manduo::Track& track,
-                           manduo::HalfOpenRange range, const manduo::Clip* moving=nullptr) {
-    for (auto it=firstDropClip(track,range);it!=track.clips.end() && it->timeline.begin<range.end;++it) {
-        const auto& old=*it;
-        if (moving && (old.clipId==moving->clipId ||
-            (moving->linkGroupId && old.linkGroupId==moving->linkGroupId))) continue;
-        auto freshId=[] { return "cut-"+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(); };
-        if (old.timeline.end > range.end)
-            ops.emplace_back(manduo::SplitClip{old.clipId,range.end,freshId()});
-        auto removed=old.clipId;
-        if (old.timeline.begin < range.begin) {
-            removed=freshId();
-            ops.emplace_back(manduo::SplitClip{old.clipId,range.begin,removed});
-        }
-        ops.emplace_back(manduo::DeleteClip{removed});
-    }
-}
-
-// On an implicit audio destination, protect unrelated dialogue and music.
-// Match the old picture's sound before considering an empty track.
-static const manduo::Track* dropPartner(const manduo::Sequence& seq, const manduo::Track& video,
-                                       manduo::HalfOpenRange range) {
-    std::set<manduo::Id> links;
-    for (auto it=firstDropClip(video,range);it!=video.clips.end() && it->timeline.begin<range.end;++it)
-        if (it->linkGroupId) links.insert(*it->linkGroupId);
-    const bool targeted=std::any_of(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& a){return a.target;});
-    const manduo::Track *free=nullptr, *paired=nullptr;
-    for (const auto& a:seq.audioTracks) {
-        bool matching=false, other=false;
-        for (auto it=firstDropClip(a,range);it!=a.clips.end() && it->timeline.begin<range.end;++it) {
-            if (it->linkGroupId && links.contains(*it->linkGroupId)) matching=true;
-            else other=true;
-        }
-        const bool usable=!a.locked && !a.muted && !a.hidden && (!targeted || a.target);
-        if (matching) {
-            if (paired || !usable || (other && !a.target)) return nullptr;
-            paired=&a;
-        } else if (!free && usable && (!other || a.target)) free=&a;
-    }
-    return paired ? paired : free;
-}
-
 QString Backend::pairedDropTrack(const QString& videoTrack,int begin,int length) const {
     // sequenceJson populated this snapshot. No database or decoder in pointer moves.
     if (!session_ || begin<0 || length<=0 || begin>INT_MAX-length) return {};
@@ -2417,7 +2470,7 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
         if (gestureCheck_) {
             const auto* dest=manduo::findTrack(seq,destTrack);
             if (!dest || dest->locked || destBegin>INT_MAX-c.timeline.duration()) return false;
-            clearDropRange(ops,*dest,{destBegin,destBegin+c.timeline.duration()},&c);
+            clearDropRange(ops,*dest,{destBegin,destBegin+c.timeline.duration()},newClipId("move"),&c);
         }
         ops.emplace_back(manduo::MoveClip{c.clipId, destTrack, destBegin});
     }
@@ -2595,15 +2648,10 @@ bool Backend::placeDrop(const manduo::Sequence& seq,const QString& track,const Q
         refresh(tr("原声音轨不可用，请检查音轨锁定和目标轨道"));
         return false;
     }
-    const auto link=linked ? std::optional<std::string>(newClipId("link")) : std::nullopt;
     std::vector<manduo::Command> ops;
-    auto place=[&](const manduo::Track& lane) {
-        clearDropRange(ops,lane,range);
-        const auto id=newClipId(lane.kind==manduo::TrackKind::Audio ? "drop-a" : "drop-v");
-        ops.emplace_back(manduo::InsertClip{lane.trackId,id,asset,range,start,end,link});
-    };
-    place(*dest);
-    if (partner) place(*partner);
+    ops.emplace_back(manduo::OverwriteClip{dest->trackId,newClipId(audio?"drop-a":"drop-v"),
+        asset,range,start,end,std::nullopt,false,linked});
+    addSourceRoute(ops,seq);
     const bool preview=gestureCheck_ && gestureCheck_->preview;
     if (!preview) pause();
     if (!commitOps(std::move(ops),tr("拖入素材"),&seq)) return false;
@@ -2649,6 +2697,10 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
     const auto dur=markedDuration(seq.frameRate,srcStart,srcEnd);
     if (dur <= 0 || dur > INT_MAX - playhead_) return false;
     manduo::HalfOpenRange timeline{playhead_, playhead_ + dur};
+    auto place=[&](std::vector<manduo::Command> operations,const QString& label) {
+        addSourceRoute(operations,seq);
+        return commitOps(std::move(operations),label,&seq);
+    };
     const auto clipId = newClipId(overwrite ? "ow" : "ins");
     const auto audioTarget=std::find_if(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& t){return t.target;});
     if (push) {
@@ -2662,6 +2714,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
         }
         ops.emplace_back(manduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group});
         pause();
+        addSourceRoute(ops,seq);
         if (preview) {rangeOps_=std::move(ops);rangeRevision_=seq.revision;return true;}
         return commitOps(std::move(ops),QStringLiteral("推移插入"),&seq);
     }
@@ -2670,7 +2723,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
             if (audioTarget!=seq.audioTracks.end() && !track.target) continue;
             if (track.locked || manduo::hasCollision(track, timeline)) continue;
             const auto group = newClipId("link");
-            return commitOps({manduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group},
+            return place({manduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group},
                               manduo::InsertClip{track.trackId,newClipId("ins-a"),assetId,timeline,srcStart,srcEnd,group}},
                              "Insert linked source");
         }
@@ -2678,10 +2731,11 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
         return false;
     }
     if (overwrite) {
-        return commitOps({manduo::OverwriteClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt}},
+        return place({manduo::OverwriteClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt,
+                          false,asset && asset->kind==manduo::project::MediaKind::Video && asset->hasAudio}},
                          "Overwrite");
     }
-    return commitOps({manduo::InsertClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt}},
+    return place({manduo::InsertClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt}},
                      "Insert");
 }
 
@@ -2690,7 +2744,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
 bool Backend::insertFromMarks() { return placeFromMarks(false); }
 bool Backend::overwriteFromMarks() { return placeFromMarks(true); }
 
-bool Backend::replaceSelected() {
+bool Backend::replaceSelected(const QString& component) {
     if (variable_ && pts_.empty()) {
         refresh(QStringLiteral("等待素材画面索引完成后重试"));
         return false;
@@ -2711,7 +2765,8 @@ bool Backend::replaceSelected() {
         refresh("No replacement asset selected");
         return false;
     }
-    const auto needed = target->timeline.duration();
+    const auto needed=target->speed ? manduo::ticksToProjectFrame(target->sourceEnd.pts-target->sourceStart.pts,
+        target->sourceStart.timeBase,seq.frameRate) : target->timeline.duration();
     const auto replacement=session_->store().getAsset(assetId);
     if ((!replacement || replacement->kind!=manduo::project::MediaKind::Image) && (markOut_ - markIn_) * seq.frameRate.toDouble() + 1e-9 < needed * sourceFps()) {
         refresh("Replacement source range is shorter than the clip; reselect In/Out");
@@ -2719,7 +2774,13 @@ bool Backend::replaceSelected() {
     }
     const auto srcStart = sourceBoundary(markIn_,false);
     const auto srcEnd = sourceAtFrame(srcStart,needed,seq.frameRate);
-    return commitOps({manduo::ReplaceClip{target->clipId, assetId, srcStart, srcEnd}}, "Replace");
+    const auto mode=component.isEmpty() ?
+        (manduo::findTrack(seq,target->trackId)->kind==manduo::TrackKind::Video?"video":"audio"):component.toStdString();
+    if (!replacement || (mode!="audio" && replacement->kind==manduo::project::MediaKind::Audio) ||
+        (mode!="video" && replacement->kind!=manduo::project::MediaKind::Audio && !replacement->hasAudio)) {
+        refresh(tr("原素材缺少所选画面或声音"));return false;
+    }
+    return commitOps({manduo::ReplaceClip{target->clipId,assetId,srcStart,srcEnd,mode}},tr("换条"),&seq);
 }
 
 int Backend::visualFrame() const {
@@ -2736,6 +2797,82 @@ int Backend::visualFrame() const {
         return int(std::llround(sm.sourceAtTimeline(double(rel))));
     }
     return int(manduo::ticksToProjectFrame(c->sourceStart.pts, c->sourceStart.timeBase, seq.frameRate) + rel);
+}
+
+QString Backend::importColorCube(const QString& path) {
+    auto file=path;
+#ifdef Q_OS_WIN
+    if (file.trimmed().isEmpty()) {
+        wchar_t buffer[32768]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize=sizeof(ofn);
+        ofn.lpstrFile=buffer;ofn.nMaxFile=32768;
+        ofn.lpstrTitle=L"导入 3D LUT";
+        ofn.lpstrFilter=L"3D LUT\0*.cube\0\0";
+        ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+        if (auto* w=QGuiApplication::focusWindow()) ofn.hwndOwner=reinterpret_cast<HWND>(w->winId());
+        if (!GetOpenFileNameW(&ofn)) return {};
+        file=QString::fromWCharArray(buffer);
+    }
+#endif
+    try {
+        const auto fx=manduo::project::importCube(manduo::pathFromUtf8(file.toStdString()));
+        return QString::fromStdString(nlohmann::json{{"cube",fx.cube},{"cubeSha",fx.cubeSha}}.dump());
+    } catch (const std::exception& e) {refresh(QString::fromUtf8(e.what()));return {};}
+}
+
+QString Backend::sampleProgramColor(double x,double y) const {
+    if (programFrame_.isNull() || !(x>=0 && x<=1 && y>=0 && y<=1)) return {};
+    const int w=programFrame_.width(),h=programFrame_.height();
+    return programFrame_.pixelColor(std::min(w-1,int(x*w)),std::min(h-1,int(y*h))).name();
+}
+
+bool Backend::saveLayer(const QString& clipId,const QString& json,int rev,bool preview,int selected) {
+    if (!session_) return false;
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    if (seq.revision!=rev || (!clipId.isEmpty() && clipId!=selectedClipId_)) {
+        refresh("工程或所选片段已改变，请重新打开画面编辑");return false;
+    }
+    try {
+        const auto doc=nlohmann::json::parse(json.toStdString());
+        std::vector<manduo::Command> ops;
+        QString focusTrack;
+        if (clipId.isEmpty()) {
+            auto layers=doc.get<std::vector<manduo::Adjustment>>();
+            for (auto& a:layers) {
+                if (a.id.empty()) a.id="adjust-"+QUuid::createUuid().toString(QUuid::Id128).toStdString();
+                if (a.trackId.empty()) {
+                    a.trackId="V-"+a.id;
+                    ops.emplace_back(manduo::AddTrack{a.trackId,manduo::TrackKind::Video,-1});
+                    ops.emplace_back(manduo::EditTrack{a.trackId,"rename","调整图层"});
+                }
+                if (!manduo::project::Cube{}.parse(a.transform.effects)) {refresh("请重新选择有效的 3D LUT");return false;}
+            }
+            if (selected>=0 && size_t(selected)<layers.size()) focusTrack=QString::fromStdString(layers[selected].trackId);
+            ops.emplace_back(manduo::SetAdjustments{layers});
+        } else {
+            auto t=doc.get<manduo::Transform>();
+            if (!manduo::project::Cube{}.parse(t.effects)) {refresh("请重新选择有效的 3D LUT");return false;}
+            ops.emplace_back(manduo::SetTransform{clipId.toStdString(),t});
+        }
+        if (!preview) {
+            const auto ok=commitOps(std::move(ops),"画面与调整图层",&seq);
+            if (ok && !focusTrack.isEmpty()) emit adjustmentSelected(focusTrack);
+            return ok;
+        }
+#ifdef MANDUO_HAS_MEDIA
+        if (!media_) return false;
+        auto trial=manduo::applyBatch(seq,ops);
+        if (!trial.ok) {refresh(QString::fromStdString(trial.error.message));return false;}
+        ensureProgramGraph();
+        if (!media_->buildGraph(trial.sequence)) {rebuildEngine();refresh("无法预览，请检查画面参数和 LUT");return false;}
+        pullFrames();
+        return true;
+#else
+        return false;
+#endif
+    } catch (...) {refresh("请检查控制点、区间和校色参数");return false;}
 }
 
 QString Backend::visualDraft() const {
@@ -2983,7 +3120,7 @@ bool Backend::setSpeedCurve(const QString& clipId, const QString& curveJson, boo
             if (media_) {
                 if (playing_) pause();
                 ensureProgramGraph();
-                if (media_->buildGraph(applied.sequence)) pullFrames();
+                if (media_->buildGraph(store.expandSequence(applied.sequence))) pullFrames();
             }
 #endif
             return true;
@@ -3090,59 +3227,7 @@ bool Backend::setClipTransform(double scale, double rotationDeg, double x, doubl
 
 // Dialogue is the occupied time of the chosen track. Preview and commit
 // share the frozen revision. Never erase a manually authored envelope.
-QVariantList Backend::duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int rev,bool apply) {
-    if (!session_ || reduction<1 || reduction>48 || ramp<1 || ramp>300) return {};
-    auto& store=session_->store();
-    auto seq=store.loadSequence(store.sequenceIds().front());
-    if (seq.revision!=rev) {refresh("工程已变更，请重新预演");return {};}
-    const auto* bed=manduo::findClip(seq,clip.toStdString());
-    const auto* track=manduo::findTrack(seq,speech.toStdString());
-    if (!bed || !track || track->kind!=manduo::TrackKind::Audio || track->muted || track->trackId==bed->trackId ||
-        manduo::findTrack(seq,bed->trackId)->kind!=manduo::TrackKind::Audio ||
-        manduo::findTrack(seq,bed->trackId)->locked) {refresh("请选择未锁定的配乐片段及另一条有声对白轨");return {};}
-    auto fx=bed->transform;
-    if (!fx.keys.empty()) {refresh("所选片段已有关键帧，请先另存或移除曲线");return {};}
-    const auto start=bed->timeline.begin, last=bed->timeline.end-1;
-    std::vector<std::pair<int64_t,int64_t>> spans;
-    for (const auto& c:track->clips) {
-        auto a=std::max(start,c.timeline.begin), b=std::min(last,c.timeline.end-1);
-        if (a<=b && c.enabled && !c.audio.muted) spans.emplace_back(a,b);
-    }
-    if (spans.empty()) {refresh("所选对白轨与配乐没有重叠");return {};}
-    std::sort(spans.begin(),spans.end());
-    std::vector<std::pair<int64_t,int64_t>> merged;
-    for (auto [a,b]:spans) {
-        if (!merged.empty() && a<=merged.back().second+2*ramp) merged.back().second=std::max(merged.back().second,b);
-        else merged.emplace_back(a,b);
-    }
-    QVariantList envelope;
-    const auto origin=manduo::ticksToProjectFrame(bed->sourceStart.pts,bed->sourceStart.timeBase,seq.frameRate);
-    auto add=[&](int64_t f,double db) {
-        auto key=manduo::motionAt(bed->transform,origin+f-start);
-        key.frame=origin+f-start;key.gainDb=db;
-        if (!fx.keys.empty() && fx.keys.back().frame==key.frame) return;
-        fx.keys.push_back(key);
-        envelope<<QVariantMap{{"x",double(f-start)/std::max<int64_t>(1,last-start)},{"db",db}};
-    };
-    if (merged.front().first>start) add(start,0);
-    for (auto [a,b]:merged) {
-        if (a>start) add(std::max(start,a-ramp),0);
-        add(a,-reduction);add(b,-reduction);
-        if (b<last) add(std::min(last,b+ramp),0);
-    }
-    if (merged.back().second<last) add(last,0);
-    if (apply && !commitOps({manduo::SetTransform{bed->clipId,fx}},"配乐避让",&seq)) return {};
-    return envelope;
-}
-
-bool Backend::setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut) {
-    if (!session_ || id.isEmpty() || !std::isfinite(db) || !std::isfinite(pan) ||
-        db < -96 || db>24 || pan<-1 || pan>1) return false;
-    const auto key=id.toStdString();
-    if (track) return commitOps({manduo::SetTrackGain{key,db},manduo::SetTrackMute{key,mute},
-                                manduo::EditTrack{key,"pan",std::to_string(pan)}},QStringLiteral("轨道混音"));
-    return commitOps({manduo::SetAudioParams{key,{db,fadeIn,fadeOut,mute,pan}}},QStringLiteral("片段混音"));
-}
+#include "BackendMixer.inc"
 
 #include "BackendGainKeys.inc"
 
@@ -3306,11 +3391,70 @@ void Backend::loadActionCatalog() {
     if (!path.isEmpty()) {
         QFile f(path);
         if (f.open(QIODevice::ReadOnly)) {
-            actionsJson_ = QString::fromUtf8(f.readAll());
+            auto catalog=QJsonDocument::fromJson(f.readAll()).object();
+            auto actions=catalog["actions"].toArray();
+            auto settings=appSettings();
+            for (int i=0;i<actions.size();++i) {
+                auto item=actions[i].toObject();
+                const auto key="shortcuts/"+item["id"].toString();
+                if (settings.contains(key)) {
+                    item["sequences"]=QJsonArray::fromStringList(settings.value(key).toStringList());
+                    actions[i]=item;
+                }
+            }
+            catalog["actions"]=actions;
+            const auto next=QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact));
+            if (next!=actionsJson_) {
+                actionsJson_=next;
+                emit actionsChanged();
+            }
             return;
         }
     }
     actionsJson_ = QStringLiteral("{\"schemaVersion\":1,\"actions\":[]}");
+}
+
+QString Backend::changeShortcut(const QString& id,int slot,const QString& text) {
+    auto settings=appSettings();
+    if (id.isEmpty() && slot==-1) {
+        settings.remove("shortcuts");
+    } else {
+        auto actions=QJsonDocument::fromJson(actionsJson_.toUtf8()).object()["actions"].toArray();
+        auto parse=[](QString value) {
+            value=value.trimmed();
+            if (value.endsWith("Del",Qt::CaseInsensitive)) value.chop(3),value+="Delete";
+            return QKeySequence::fromString(value,QKeySequence::PortableText);
+        };
+        auto seq=parse(text);
+        const auto normalized=seq.toString(QKeySequence::PortableText);
+        if (!text.trimmed().isEmpty() && (seq.count()!=1 || normalized.isEmpty() || seq[0].key()==Qt::Key_unknown))
+            return tr("请输入一个有效组合键");
+        if (QStringList{"Esc","Alt+F4","F11","Tab","Alt+Tab","Return","Enter","Ctrl+Alt+Delete"}.contains(normalized))
+            return tr("此键由系统或窗口保留");
+        QStringList own;
+        bool found=false;
+        for (const auto& value:actions) {
+            auto item=value.toObject();
+            const bool current=item["id"].toString()==id;
+            auto keys=item["sequences"].toArray();
+            if (current) found=true;
+            for (int i=0;i<keys.size();++i) {
+                auto key=keys[i].toString();
+                if (current) own.append(key);
+                if (!normalized.isEmpty() && (!current || i!=slot) && parse(key)==seq)
+                    return tr("该按键已用于「%1」").arg(item["label"].toString());
+            }
+        }
+        if (!found || slot<0 || slot>own.size()) return tr("请重新选择操作");
+        if (normalized.isEmpty()) { if (slot<own.size()) own.removeAt(slot); }
+        else if (slot==own.size()) own.append(normalized);
+        else own[slot]=normalized;
+        settings.setValue("shortcuts/"+id,own);
+    }
+    settings.sync();
+    if (settings.status()!=QSettings::NoError) return tr("无法写入快捷键设置");
+    loadActionCatalog();
+    return {};
 }
 
 QString Backend::actionsJson() const { return actionsJson_; }
@@ -3929,6 +4073,7 @@ QSettings Backend::appSettings() const {
 void Backend::setSettingsFileForTest(const QString& path) {
     settingsFileOverride_ = path;
     g_settingsFileOverride = path;
+    loadActionCatalog();
     loadRecentProjects();
 }
 
@@ -3995,6 +4140,8 @@ bool Backend::isInternalManagedPath(const QString& path) const {
 
 QString Backend::mapProjectError(const QString& detail) const {
     const auto d = detail.toLower();
+    if (d.contains("disk is full") || d.contains("no space left") || d.contains("database or disk is full"))
+        return QStringLiteral("目标磁盘空间不足，请清理空间或另选目录。");
     if (d.startsWith("package missing media") || d.startsWith("package changed media"))
         return QStringLiteral("工程包未生成，请重新链接缺失或已变化的素材后再试。%1").arg(detail.section(": ",1));
     if (d.contains("missing project.manduo"))
@@ -4324,6 +4471,8 @@ bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& dir
     if (!preflightDirectory(purpose, path, &err)) {
         clearPendingSwitch();
         refresh(err);
+        if (purpose==SwitchPurpose::OpenDir && QFileInfo(QDir(path).filePath(".recovery")).isDir())
+            inspectBackups(path);
         return false;
     }
     if (purpose == SwitchPurpose::OpenDir && session_ && sameProjectDir(path, projectPath())) {
@@ -4618,7 +4767,7 @@ bool Backend::endVoice(bool keep) {
         if (seq.revision!=voiceRevision_) {refresh("工程已变更，录音已放入素材箱");return true;}
         int n=int(seq.audioTracks.size());
         std::string id;
-        do {id="A"+std::to_string(++n);} while (manduo::findTrack(seq,id));
+        do {id=(seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"A"+std::to_string(++n);} while (manduo::findTrack(seq,id));
         std::vector<manduo::Command> ops;
         if (retake_) for (const auto& track:seq.audioTracks) {
             if (!track.locked && track.clips.size()==1 && track.clips.front().assetVersionId==priorVoice_ &&
@@ -5142,11 +5291,14 @@ static QThreadPool* stripPool() {
 
 static QImage waveform(const QString& path, const QString& hash, QSize size, const QString& accent,
                        manduo::SourceTime from={},manduo::SourceTime to={},bool timeline=false,
-                       int offset=0,int fullWidth=0) {
+                       int offset=0,int fullWidth=0,const manduo::AudioParams& route={}) {
+    const auto streams=manduo::media::probeAudioStreams(manduo::pathFromUtf8(path.toStdString()));
+    const auto stream=manduo::media::streamNumber(streams,route);
+    if (stream<0) return {};
     const auto info=QFileInfo(path);
     const auto identity=path+"|"+hash+"|"+QString::number(info.size())+"|"+QString::number(info.lastModified().toMSecsSinceEpoch());
     const auto values=manduo::media::audioEnvelope(manduo::pathFromUtf8(path.toStdString()),identity.toStdString(),
-                                                  size.width(),from,to,-1,offset,fullWidth);
+                                                  size.width(),from,to,stream,offset,fullWidth,route.channel=="stereo"?-1:route.channel=="left"?0:1);
     if (values.empty()) return {};
     QImage image(size,timeline ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32);
     image.fill(timeline ? QColor(Qt::transparent) : QColor("#161c23"));
@@ -5435,8 +5587,31 @@ QString Backend::ensureBinThumbs() {
     return QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
 }
 
+QStringList Backend::binDirectories() const {
+    QStringList paths;
+    if (session_) for (const auto& path:session_->store().binDirectories()) paths<<QString::fromStdString(path);
+    return paths;
+}
+
+static QString selectionKey(const QString& path) {
+    return "binSelection/"+QString::fromLatin1(QCryptographicHash::hash(path.toUtf8(),QCryptographicHash::Sha256).toHex());
+}
+
+QStringList Backend::binSelection() const {
+    QStringList ids;
+    if (session_) {
+        const auto saved=layoutValue(selectionKey(projectPath()),QStringList{}).toStringList();
+        for (const auto& id:saved) if (session_->store().getAsset(id.toStdString())) ids<<id;
+    }
+    return ids;
+}
+
+void Backend::saveBinSelection(const QStringList& ids) {
+    if (session_) setLayoutValue(selectionKey(projectPath()),ids);
+}
+
 bool Backend::editBin(const QStringList& ids,const QString& action,const QString& value) {
-    if (!session_ || ids.empty()) return false;
+    if (!session_ || (ids.empty() && action!="mkdir" && action!="moveDirectory" && action!="rmdir")) return false;
     try {
         auto& store=session_->store();
         if (action=="locate") {
@@ -5449,17 +5624,22 @@ bool Backend::editBin(const QStringList& ids,const QString& action,const QString
             return false;
         }
         if (action=="refs") {
-            auto seq=store.loadSequence(store.sequenceIds().front());
             QStringList refs;
+            const auto current=viewSequence().sequenceId;
+            bool located=false;
+            for (const auto& id:store.sequenceIds()) {
+            auto seq=store.loadSequence(id);
             for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks})
                 for (const auto& track:*tracks) for (const auto& c:track.clips) {
                     if (!ids.contains(QString::fromStdString(c.assetVersionId))) continue;
-                    if (refs.empty()) {
+                    if (!located && id==current) {
+                        located=true;
                         setPlayhead(int(c.timeline.begin));
                         selectClip(QString::fromStdString(c.clipId));
                     }
-                    refs << QString::fromStdString(track.trackId)+"@"+QString::number(c.timeline.begin);
+                    refs << QString::fromStdString((seq.name.empty()?id:seq.name)+"/"+track.trackId)+"@"+QString::number(c.timeline.begin);
                 }
+            }
             refresh(refs.empty()?QStringLiteral("未在时间线使用"):refs.join("  "));
             return !refs.empty();
         }
@@ -5576,6 +5756,10 @@ QString Backend::binJson(const QString& scope, const QString& text,int limit,int
         insertAssetNames(item,o);
         o.insert("favorite",item.favorite);
         o.insert("folder",QString::fromStdString(item.folder));
+        o.insert("directory",QString::fromStdString(item.directory));
+        QJsonArray tags;
+        for (const auto& t:item.tags) tags.append(QString::fromStdString(t));
+        o.insert("tags",tags);
         o.insert("references",item.refs);
         o.insert("hasPrompt", rec->hasPrompt);
         o.insert("hasDialogue", rec->hasDialogue);
@@ -5717,7 +5901,7 @@ bool Backend::addVideoTrack() {
     std::string id;
     do {
         ++n;
-        id = "V" + std::to_string(n);
+        id = (seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"V"+std::to_string(n);
     } while (manduo::findTrack(seq, id));
     return commitOps({manduo::AddTrack{id, manduo::TrackKind::Video, -1}}, "Add video track");
 }
@@ -5729,7 +5913,7 @@ bool Backend::addAudioTrack() {
     std::string id;
     do {
         ++n;
-        id = "A" + std::to_string(n);
+        id = (seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"A"+std::to_string(n);
     } while (manduo::findTrack(seq, id));
     return commitOps({manduo::AddTrack{id, manduo::TrackKind::Audio, -1}}, "Add audio track");
 }
@@ -6580,40 +6764,14 @@ void Backend::saveRecoveryPoint(bool automatic) {
     }));
 }
 
-void Backend::recoverCopy(const QString& id, QString destination) {
-    if (!session_ || canvasBusy() || recoveryBusy_ || !recoveryPoints().contains(id)) return;
-    if (destination.isEmpty()) destination=nativePickFolder(L"将恢复点还原到新目录");
-    if (destination.isEmpty()) return;
-    const auto path = normalizeProjectDir(destination);
-    QString err;
-    if (!preflightDirectory(SwitchPurpose::CreateDir,path,&err)) { refresh(err); return; }
-    const auto source=QDir(projectPath()).filePath(".recovery/"+id+"/project.manduo");
-    auto* job = new QFutureWatcher<QString>(this);
-    const auto target=session_;
-    recoveryBusy_=true;
-    refresh(QStringLiteral("正在恢复到新工程"));
-    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
-        auto error=job->result();
-        job->deleteLater();
-        recoveryBusy_=false;
-        if (session_!=target) return;
-        if (!error.isEmpty()) { refresh(mapProjectError(error)); return; }
-        openProjectPrompt(path);
-    });
-    job->setFuture(QtConcurrent::run([target,source,path]() -> QString {
-        try {
-            target->store().restoreRecovery(manduo::pathFromUtf8(source.toStdString()),
-                                            manduo::pathFromUtf8(path.toStdString()));
-            return {};
-        } catch (const std::exception& e) { return QString::fromUtf8(e.what()); }
-    }));
-}
+#include "BackendPortable.inc"
 
 void Backend::relinkPrompt() {
     if (!session_ || canvasBusy()) return;
-    const auto root=nativePickFolder(L"查找与离线素材内容一致的文件");
+    const auto root=nativePickFolder(L"查找与丢失或变更的素材内容一致的文件");
     if (root.isEmpty()) return;
     auto target=session_;
+    auto token=relinkCancel_=std::make_shared<std::atomic_bool>(false);
     canvasJob_=true;
     emit canvasWorkflowChanged();
     refresh(QStringLiteral("正在校验候选文件"));
@@ -6621,21 +6779,26 @@ void Backend::relinkPrompt() {
     connect(job,&QFutureWatcher<QPair<int,QString>>::finished,this,[this,job,target] {
         const auto result=job->result();
         job->deleteLater();
+        const bool cancelled=relinkCancel_->load();
+        relinkCancel_.reset();
         canvasJob_=false;
         emit canvasWorkflowChanged();
         if (session_!=target) return;
         if (!result.second.isEmpty()) { refresh(mapProjectError(result.second)); return; }
+        if (!result.first && cancelled) {refresh(tr("已取消重连"));return;}
         if (result.first) {
+            clearProxySelection();
+            sourceFpsCache_.clear();
             ++canvasMediaEdits_;
             indexedSource_.clear();
             rebuildEngine();
             pullFrames();
         }
-        refresh(result.first ? QStringLiteral("已重连 %1 项离线素材").arg(result.first)
-                             : QStringLiteral("未找到匹配的离线素材，请选择包含原文件的目录"));
+        refresh(result.first ? QStringLiteral("已重连 %1 项丢失或变更的素材").arg(result.first)
+                             : QStringLiteral("未找到匹配的丢失或变更的素材，请选择包含原文件的目录"));
     });
-    job->setFuture(QtConcurrent::run([target,root]() -> QPair<int,QString> {
-        try { return {target->store().relinkByHash(manduo::pathFromUtf8(root.toStdString())),{}}; }
+    job->setFuture(QtConcurrent::run([target,root,token]() -> QPair<int,QString> {
+        try { return {target->store().relinkByHash(manduo::pathFromUtf8(root.toStdString()),[token]{return token->load();}),{}}; }
         catch(const std::exception& e) { return {0,QString::fromUtf8(e.what())}; }
     }));
 }
@@ -6690,15 +6853,16 @@ bool Backend::copyRate(int num,int den,int rev) {
 
 void Backend::saveCopyPrompt(bool portable) {
     if (!session_ || canvasBusy()) return;
-    const auto path = nativePickFolder(portable ? L"选择存放工程包的上级目录" : L"另存工程副本");
+    if (portable) {inspectPackage(false); return;}
+    const auto path = nativePickFolder(L"另存工程副本");
     if (path.isEmpty()) return;
     const auto norm = normalizeProjectDir(path);
     QString error;
     if (!preflightDirectory(SwitchPurpose::CreateDir,norm,&error)) { refresh(error); return; }
-    saveCopyAsync(portable ? QDir(norm).filePath("Manduo-"+QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss")) : norm,false,portable);
+    saveCopyAsync(norm,false);
 }
 
-void Backend::saveCopyAsync(const QString& norm, bool leaving, bool portable) {
+void Backend::saveCopyAsync(const QString& norm, bool leaving) {
     if (!session_ || canvasBusy()) return;
     const auto target = session_;
     const auto rev = revision();
@@ -6728,10 +6892,9 @@ void Backend::saveCopyAsync(const QString& norm, bool leaving, bool portable) {
         savedCanvasMediaEdits_=edits;
         finishCanvasChange();
     });
-    job->setFuture(QtConcurrent::run([target,norm,leaving,portable]() -> QString {
+    job->setFuture(QtConcurrent::run([target,norm,leaving]() -> QString {
         try {
             auto path = manduo::pathFromUtf8(norm.toStdString());
-            if (portable) { target->store().package(path); return {}; }
             target->store().saveAs(path);
             if (leaving) {
                 auto saved = manduo::project::ProjectStore::open(path);
@@ -6926,11 +7089,11 @@ static QString nativeExportPath(bool video,const QString& format={})
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrFilter = format=="srt"?L"SRT\0*.srt\0":format=="vtt"?L"WebVTT\0*.vtt\0":format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
+    ofn.lpstrFilter = format=="mov"?L"ProRes (*.mov)\0*.mov\0":format=="srt"?L"SRT\0*.srt\0":format=="vtt"?L"WebVTT\0*.vtt\0":format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"\u5bfc\u51fa\u5de5\u7a0b";
-    ofn.lpstrDefExt = format=="srt"?L"srt":format=="vtt"?L"vtt":format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
+    ofn.lpstrDefExt = format=="mov"?L"mov":format=="srt"?L"srt":format=="vtt"?L"vtt":format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
     if (!GetSaveFileNameW(&ofn)) return {};
     return QString::fromWCharArray(buf.c_str());
 }
@@ -6954,14 +7117,33 @@ bool Backend::saveCaptions(const QString& json,int expectedRevision) {
 }
 
 bool Backend::recognizeClip(const QString& language) {
+    return recognizeCaptions(language,QStringLiteral("clip"));
+}
+
+bool Backend::captionFontAvailable(const QString& family) const {
+    return family.isEmpty() || QFontDatabase::families().contains(family,Qt::CaseInsensitive);
+}
+
+bool Backend::recognizeCaptions(const QString& language,const QString& scope) {
+#ifndef MANDUO_HAS_MEDIA
+    refresh("请检查媒体组件");return false;
+#else
     if (!session_ || recognition_ || language.trimmed().isEmpty()) return false;
     auto owner=session_;
     auto& store=owner->store();
     const auto seq=store.loadSequence(store.sequenceIds().front());
-    const auto* selected=manduo::findClip(seq,selectedClipId_.toStdString());
-    if (!selected) {refresh("请先在时间线上选择一段带声素材");return false;}
-    auto rec=store.getAsset(selected->assetVersionId);
-    if (!rec || !rec->originalPath || !rec->hasAudio) {refresh("请选择已连接且有声音的片段");return false;}
+    QJsonObject request{{"scope",scope},{"clipId",selectedClipId_},{"language",language},
+        {"sequenceId",QString::fromStdString(seq.sequenceId)},{"expectedRevision",qint64(seq.revision)},
+        {"beginFrame",programIn_},{"endFrame",programOut_},{"projectPath",projectPath()}};
+    if (scope=="retry") {
+        request=recognitionRetry_;
+        if (request["projectPath"].toString()!=projectPath() || request["expectedRevision"].toInteger()!=seq.revision)
+            {refresh("工程已变化，请重新选择识别范围");return false;}
+    } else {
+        if (!manduo::findClip(seq,selectedClipId_.toStdString())) {refresh("请先在时间线上选择一段带声素材");return false;}
+        if (scope=="range" && programOut_<=programIn_) {refresh("请先设置时间线入出点");return false;}
+        clearCaptionRetry();
+    }
     auto service=qEnvironmentVariable("MANDUO_ANY2TEXT");
     if (service.isEmpty()) {
         auto name=QStringLiteral("bgxiong-any2text");
@@ -6977,46 +7159,41 @@ bool Backend::recognizeClip(const QString& language) {
     if (ff.isEmpty() || !QFileInfo(service).isAbsolute() || !QFileInfo(service).isExecutable()) {
         refresh("请安装 Any2Text 和 FFmpeg，或导入已有字幕");return false;
     }
-    const auto clip=*selected;
     const auto rev=seq.revision;
-    const auto fps=seq.frameRate;
-    auto stage=std::make_shared<QTemporaryDir>();
     auto token=recognition_=std::make_shared<std::atomic_bool>(false);
     emit recognizingChanged();
-    auto* job=new QFutureWatcher<QString>(this);
-    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
-        const auto error=job->result();job->deleteLater();
+    auto* job=new QFutureWatcher<QJsonObject>(this);
+    connect(job,&QFutureWatcher<QJsonObject>::finished,this,[=,this] {
+        const auto result=job->result();job->deleteLater();
         recognition_.reset();emit recognizingChanged();
         if (*token || owner!=session_) return;
-        if (!error.isEmpty()) {emit captionDraft({},error);return;}
+        clearCaptionRetry();
         if (revision()!=rev) {emit captionDraft({},"工程有新编辑，请重新选择片段");return;}
-        const auto data=importCaptions(stage->filePath("output/clip.wav.srt"));
-        if (data.isEmpty()) {emit captionDraft({},statusText());return;}
-        QJsonArray draft;
-        for (auto item:QJsonDocument::fromJson(data.toUtf8()).array()) {
-            auto cue=item.toObject();
-            const auto a=clip.timeline.begin+cue["begin"].toInteger();
-            const auto b=std::min<int64_t>(clip.timeline.end,clip.timeline.begin+cue["end"].toInteger());
-            if (a>=b) continue;
-            cue["begin"]=qint64(a);cue["end"]=qint64(b);cue["language"]=language;
-            draft.append(cue);
+        QJsonArray failed;
+        for (const auto& item:result.value("failures").toArray()) failed.append(item.toObject()["clipId"]);
+        QString notice=result.value("message").toString();
+        if (!failed.isEmpty()) {
+            recognitionRetry_=request;
+            recognitionRetry_.insert("retryClipIds",failed);
+            notice=tr("%1 段失败，%2").arg(failed.size()).arg(notice);
         }
-        if (draft.isEmpty()) {emit captionDraft({},"没有与片段相交的字幕");return;}
-        emit captionDraft(QString::fromUtf8(QJsonDocument(draft).toJson(QJsonDocument::Compact)),"");
+        const auto draft=result.value("cues").toArray();
+        emit captionDraft(draft.isEmpty()?QString{}:QString::fromUtf8(QJsonDocument(draft).toJson(QJsonDocument::Compact)),notice);
     });
-    job->setFuture(QtConcurrent::run([=]()->QString {
+    job->setFuture(QtConcurrent::run([=]()->QJsonObject {
         try {
-            if (rec->sha256 && manduo::project::sha256File(manduo::pathFromUtf8(*rec->originalPath))!=*rec->sha256)
-                return "素材已改变，请重新链接";
-            const auto& s=clip.sourceStart;
-            const auto& e=clip.sourceEnd;
-            double start=double(s.pts)*s.timeBase.num/s.timeBase.den;
-            double end=double(e.pts)*e.timeBase.num/e.timeBase.den;
-            return manduo::captions::run(service,{"--mcp"},ff,QString::fromStdString(*rec->originalPath),
-                start,std::min(end-start,double(clip.timeline.duration())*fps.den/fps.num),language,*stage,*token);
-        } catch (...) {return "读取素材失败，请检查原件";}
+            manduo::application::SpeechAnalysisOptions opts;
+            opts.asrCommand=service.toStdString();
+            opts.asrArgs={"--mcp"};
+            opts.ffmpegExecutable=ff.toStdString();
+            opts.language=request.value("language").toString().toStdString();
+            const auto params=nlohmann::json::parse(QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString());
+            const auto report=manduo::application::timelineSpeech(owner->store(),params,opts,token.get());
+            return QJsonDocument::fromJson(QByteArray::fromStdString(report.dump())).object();
+        } catch (...) {return QJsonObject{{"message","读取素材失败，请检查原件"}};}
     }));
     return true;
+#endif
 }
 
 QString Backend::importCaptions(const QString& path) {
@@ -7033,7 +7210,7 @@ QString Backend::importCaptions(const QString& path) {
     const double fps=double(store.frameRateNum())/store.frameRateDen();
     std::vector<manduo::Cue> cues;
     auto invalid=[this]()->QString {refresh("字幕时码或正文有误，请检查文件");return {};};
-    for (auto block:doc.split(QRegularExpression("\\n[ \\t]*\\n+"),Qt::SkipEmptyParts)) {
+    for (auto block:doc.split(QRegularExpression("\\n(?:[ \\t]*\\n)+(?=(?:[^\\n]*\\n)?[^\\n]*-->|NOTE |STYLE|REGION)"),Qt::SkipEmptyParts)) {
         auto lines=block.trimmed().split('\n');
         if (lines.first().startsWith("WEBVTT") || lines.first().startsWith("NOTE ") ||
             lines.first()=="STYLE" || lines.first()=="REGION") continue;
@@ -7049,6 +7226,8 @@ QString Backend::importCaptions(const QString& path) {
         manduo::Cue cue;
         cue.begin=frame(1);
         cue.end=frame(5);
+        // SRT and VTT sidecars encode interior empty lines as a single space.
+        for (auto& line:lines) if (line==" ") line.clear();
         cue.text=lines.join('\n').trimmed().toStdString();
         if (cue.begin<0 || cue.end<=cue.begin || cue.text.empty()) return invalid();
         cues.push_back(std::move(cue));
@@ -7071,10 +7250,10 @@ bool Backend::exportCaptions(const QString& json,const QString& format,const QSt
         auto cues=nlohmann::json::parse(json.toStdString()).get<std::vector<manduo::Cue>>();
         std::stable_sort(cues.begin(),cues.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
         for (const auto& c:cues) {
-            if (c.title) continue;
+            if (!c.isSubtitle()) continue;
             if (c.begin<0 || c.end<=c.begin || c.text.empty()) {refresh("请检查字幕起止帧及正文");return false;}
             auto text=QString::fromStdString(c.text);
-            text.replace("\n\n","\n \n");
+            text.replace(QRegularExpression("\\n(?=\\n)"),"\n ");
             body+=QString::number(++index)+"\n"+stamp(c.begin)+" --> "+stamp(c.end)+"\n"+text+"\n\n";
         }
     } catch (...) {refresh("请检查字幕格式");return false;}
@@ -7132,10 +7311,46 @@ bool Backend::exportProjectPrompt()
     return exportProjectFile(path);
 }
 
+void Backend::probeDeliveryCodecs() {
+#ifdef MANDUO_HAS_MEDIA
+    auto* task=new QFutureWatcher<QStringList>(this);
+    connect(task,&QFutureWatcher<QStringList>::finished,this,[this,task]{
+        task->deleteLater();
+        emit deliveryCodecsReady(task->result());
+    });
+    task->setFuture(QtConcurrent::run([] {
+        QStringList available;
+        for (const auto& codec:manduo::media::Engine::deliveryCodecs()) available<<QString::fromStdString(codec);
+        return available;
+    }));
+#else
+    emit deliveryCodecsReady({});
+#endif
+}
+
+QVariantMap Backend::deliveryPresets() const {
+    return appSettings().value("delivery/presets").toMap();
+}
+
+bool Backend::setDeliveryPreset(const QString& name,const QVariantMap& value) {
+    const auto key=name.trimmed();
+    if (key.isEmpty() || key.size()>48) return false;
+    auto all=deliveryPresets();
+    if (value.isEmpty()) all.remove(key); else all.insert(key,value);
+    auto settings=appSettings();
+    settings.setValue("delivery/presets",all);
+    settings.sync();
+    if (settings.status()!=QSettings::NoError) { refresh("保存导出预设失败");return false; }
+    refresh(value.isEmpty()?"已移除预设":"已保存预设");
+    return true;
+}
+
 QString Backend::renderWarnings() const {
     if (!session_) return "请先打开工程";
     auto& store=session_->store();
-    auto seq=store.loadSequence(store.sequenceIds().front());
+    manduo::Sequence seq;
+    try { seq=store.renderSequence(store.resolveSequence()); }
+    catch (const std::exception& e) {return QString::fromUtf8(e.what());}
     QStringList empty,muted,missing,fonts;
     for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*tracks) {
         const auto name=QString::fromStdString(track.name.empty()?track.trackId:track.name);
@@ -7167,7 +7382,7 @@ QString Backend::renderWarnings() const {
 bool Backend::exportMediaPrompt(const QString& format,bool range,const QVariantMap& settings)
 {
 #ifdef MANDUO_HAS_MEDIA
-    if (format!="mp4" && format!="wav" && format!="png") return false;
+    if (format!="mp4" && format!="mov" && format!="wav" && format!="png") return false;
     if (!session_ || session_->store().sequenceIds().empty()) {
         refresh(QStringLiteral("请先打开工程"));
         return false;
@@ -7229,13 +7444,15 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
     if (path.isEmpty()) return false;
     auto& store = session_->store();
     const auto revision = store.currentRevision();
-    const auto sequence = store.loadSequence(store.sequenceIds().front());
+    manduo::Sequence sequence;
+    try { sequence=store.renderSequence(store.resolveSequence()); }
+    catch (const std::exception& e) {refresh(QString::fromUtf8(e.what()));return false;}
     const auto format=QFileInfo(path).suffix().toLower();
     const bool still=format=="png";
     const int first=still?playhead_:range?programIn_:0;
     const int last=still?playhead_+1:range?programOut_:programLength_;
     if (first<0 || last<=first || last>programLength_) {refresh(QStringLiteral("请先选择有效的时间线范围"));return false;}
-    if (format!="png" && format!="mp4" && format!="wav") return false;
+    if (format!="png" && format!="mp4" && format!="mov" && format!="wav") return false;
     for (const auto& job:renders_) if ((job.status=="queued" || job.status=="running")
         && QFileInfo(job.path).absoluteFilePath().compare(QFileInfo(path).absoluteFilePath(),Qt::CaseInsensitive)==0) {
         refresh(QStringLiteral("该文件已在队列中，请选择其他文件名"));return false;
@@ -7279,10 +7496,12 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
     }
     auto options=QJsonObject::fromVariantMap(settings);
     options.insert("progress",true);
-    const auto rate=options.value("rate").toInt(48000),ch=options.value("channels").toInt(2);
+    const auto rate=options.value("rate").toInt(sequence.audioSampleRate),ch=options.value("channels").toInt(sequence.audioChannels);
     const auto duration=(last-first)/sequence.frameRate.toDouble();
     const auto kbps=options.value("kbps").toInt();
-    const qint64 need=still?0:qint64(duration*(format=="wav"?rate*ch*2.:(kbps?kbps+128:128)*125.));
+    const double proresRate=options.value("width").toDouble(sequence.width)*options.value("height").toDouble(sequence.height)*
+        (options.value("fps").toDouble()>0 ? options.value("fps").toDouble()/std::max(1,options.value("fpsDen").toInt(1)) : sequence.frameRate.toDouble())*.25;
+    const qint64 need=still?0:qint64(duration*(format=="wav"?rate*ch*2.:format=="mov"?proresRate+rate*ch*2.:(kbps+128)*125.));
     const QStorageInfo disk(destination.absolutePath());
     if (disk.isValid() && disk.bytesAvailable()>=0 && disk.bytesAvailable()<need) {
         refresh("保存空间不足，请更换磁盘");return false;
@@ -7405,7 +7624,9 @@ void Backend::startRender() {
             qWarning().noquote()<<message;
             for (auto& j:renders_) if (j.id==runningRender_ && !j.canceled && j.error.isEmpty())
                 j.error=message.contains("media_changed")?"原件已变更":message.contains("short_")?"请提高帧率":
-                    message.contains("media_graph")?"检查素材和效果":code==0?"请关闭目标文件":"检查参数及空间";
+                    message.contains("media_graph")?"检查素材和效果":message.contains("disk space")?"保存空间不足":
+                    message.contains("encoder unavailable") || message.contains("hevc_") || message.contains("prores_")?
+                        "编码不可用，请更换编码或检查驱动":code==0?"请关闭目标文件":"检查参数及空间";
         }
         endRender(promoted);
     });
@@ -7419,7 +7640,7 @@ bool Backend::previewClipTransform(double scale, double rotationDeg, double x, d
 #ifdef MANDUO_HAS_MEDIA
     if (!session_ || !media_ || session_->store().sequenceIds().empty()) return false;
     ensureProgramGraph();
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
+    auto seq = session_->store().renderSequence(session_->store().resolveSequence());
     auto* clip = manduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;
     auto& t=clip->transform;
@@ -7438,7 +7659,7 @@ bool Backend::previewClipGain(double gainDb)
 #ifdef MANDUO_HAS_MEDIA
     if (!session_ || !media_ || session_->store().sequenceIds().empty()) return false;
     ensureProgramGraph();
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
+    auto seq = session_->store().renderSequence(session_->store().resolveSequence());
     auto* clip = manduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;
     clip->audio.gainDb = gainDb;
@@ -7473,7 +7694,8 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     const auto accent=audioClip ? readableColor(QColor(displaySkin_.value("dot").toString()),
                                                  QColor(displaySkin_.value("mediaMatte").toString()), 5.).name()
                                 : skinToken("accent");
-    const auto keySrc = (audioClip ? "wave5|" : "strip4|")+QString::number(offset)+"|"+QString::number(fullWidth)+"|"
+    const auto keySrc = (audioClip ? "wave6|"+QString::number(clip->audio.audioStreamIndex)+"|"+
+        QString::fromStdString(clip->audio.channel)+"|" : QStringLiteral("strip4|"))+QString::number(offset)+"|"+QString::number(fullWidth)+"|"
         + accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
         + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
@@ -7496,7 +7718,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                 QSaveFile file(outPath);
                 return !strip.isNull() && file.open(QIODevice::WriteOnly) && strip.save(&file,"PNG") && file.commit();
             };
-            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd,true,offset,fullWidth));
+            if (audioClip) return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd,true,offset,fullWidth,clip.audio));
             const auto fsPath=manduo::pathFromUtf8(mediaPath.toStdString());
             const auto src0=manduo::ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,rate);
             const auto src1=std::max(src0+1,manduo::ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));

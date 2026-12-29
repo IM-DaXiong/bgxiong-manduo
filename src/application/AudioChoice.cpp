@@ -14,7 +14,7 @@ using namespace project;
 Scope::Scope(Session& s,const J& a,bool music)
     :session(s),store(s.store()),db(store.raw()),runs(store),kind(music?"music":"speech"),
     run(a.value("runId",s.boundRunId().value_or(""))),
-    seq(a.value("sequenceId",s.boundSequenceId().value_or("seq-1"))),
+    seq(a.value("sequenceId",s.boundSequenceId().value_or(""))),
     cue(a.value("cueId","")),attempt(a.value("attemptId","")) {}
 
 bool Scope::live() const {

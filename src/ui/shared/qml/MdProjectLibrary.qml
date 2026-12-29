@@ -86,6 +86,12 @@ MdDialog {
                         }
                     }
                     MdButton {
+                        text:"恢复"
+                        visible:!!modelData.recoveryRoot
+                        enabled:!library.busy && !backend.copyingProject
+                        onClicked:{backend.inspectBackups(modelData.recoveryRoot);library.close()}
+                    }
+                    MdButton {
                         text: "清理缓存"
                         visible: modelData.managed
                         enabled: !library.busy && !modelData.current

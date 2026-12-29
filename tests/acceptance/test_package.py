@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as folder:
             pixels.write(row*240)
     run("ffmpeg","-v","error","-f","rawvideo","-pix_fmt","gray","-s","320x240","-r","24","-i",raw,
         "-f","lavfi","-i","sine=frequency=440:duration=5:sample_rate=48000","-c:v","mpeg4","-c:a","aac",media)
-    call("create","demo","Demo")
+    call("create","demo","Demo","24","1")
     meta=root/"meta.json"
     meta.write_text('{"isCurrent":true}')
     call("import-asset","av","test",media,meta)
@@ -66,4 +66,19 @@ with tempfile.TemporaryDirectory() as folder:
             media.write_bytes(b"changed")
         result=subprocess.run([cli,"package",original,root/bad],capture_output=True)
         assert result.returncode and not (root/bad).exists() and not list(root.glob(".manduo-packing-*")), result
+    project=original
+    candidates=root/"candidates"
+    candidates.mkdir()
+    foreign=media.read_bytes()
+    candidate=candidates/"renamed.mp4"
+    candidate.write_bytes((root/"offline.mp4").read_bytes())
+    (candidates/"a.mp4").write_bytes(candidate.read_bytes())
+    assert call("relink",candidates)["relinked"]==2
+    assert media.read_bytes()==foreign
+    with sqlite3.connect(project/"project.manduo") as conn:
+        found=conn.execute("select original_path from media_object").fetchall()
+        assert len(found)==2 and all(pathlib.Path(p)==candidates/"a.mp4" for p, in found)
+    conn.close()
+    assert call("relink",candidates)["relinked"]==0
+    assert call("package",root/"recovered")["uniqueFiles"]==1
     print("PASS portable project, dedup, relocation, render, repackage, missing and changed")

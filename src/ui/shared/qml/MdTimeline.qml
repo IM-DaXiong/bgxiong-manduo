@@ -27,7 +27,48 @@ Rectangle {
         Action { text: qsTr("删除"); enabled: clipMenu.valid; onTriggered: backend.deleteSelected() }
         Action { text: qsTr("波纹删除"); enabled: clipMenu.valid; onTriggered: backend.rippleDeleteSelected() }
     }
+    readonly property var actionKeys: {
+        const keys={}
+        for (const a of JSON.parse(backend.actionsJson).actions) keys[a.id]=a.sequences.join(" / ")
+        return keys
+    }
+    signal chooseAudio()
     signal editCaption(int index)
+    MdDialog {
+        id:soundEdit
+        heading:"声音剪点"
+        anchors.centerIn:parent
+        property int base:0
+        property string edge:"start"
+        property string owner:""
+        function show(which) {
+            edge=which
+            owner=backend.selectedClipId
+            base=backend.revision
+            soundFrameOffset.text=String(backend.soundOffset(which))
+            open()
+            soundFrameOffset.forceActiveFocus()
+            soundFrameOffset.selectAll()
+        }
+        function apply(n) {
+            if (owner===backend.selectedClipId && backend.setSoundOffset(edge,n,base,true) &&
+                backend.setSoundOffset(edge,n,base,false)) close()
+        }
+        contentItem:RowLayout {
+            Text { color:backend.displaySkin.text; text:"提前 − / 延后 +" }
+            TextField {
+                id:soundFrameOffset
+                Layout.preferredWidth:85
+                color:backend.displaySkin.text
+                validator:IntValidator {bottom:-100000;top:100000}
+                onAccepted:if(acceptableInput) soundEdit.apply(Number(text))
+                background:Rectangle { color:backend.displaySkin.bgSunken; radius:4 }
+            }
+            Text { text:"帧"; color:backend.displaySkin.text }
+            MdButton {text:"恢复同步";onClicked:soundEdit.apply(0)}
+            MdButton {text:"确定";enabled:soundFrameOffset.acceptableInput;onClicked:soundEdit.apply(Number(soundFrameOffset.text))}
+        }
+    }
 
     // Project the immutable receipt onto the current viewport. Never add ghost
     // clips to the sequence, its hit test model or the export range.
@@ -187,6 +228,8 @@ Rectangle {
     }
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
     property real scrollX: 0
+    property bool rippleTrim: Boolean(backend.layoutValue("rippleTrim",false))
+    onRippleTrimChanged: if (gesture?.pressed) gesture.abortMove()
     property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
     MdDialog {
         id: marker
@@ -194,7 +237,12 @@ Rectangle {
         anchors.centerIn: parent
         heading: "时间线标记"
         property int frame: 0
+        property string mode: "timeline"
+        property string ownerId: ""
         function showAt(pos) {
+            const m=(root.seq.markers||[]).find(m=>m.frame===pos)
+            mode=m?.binding || "timeline"
+            ownerId=m?.clipId || ""
             backend.pause()
             frame=pos
             markerName.text=(root.seq.markers||[]).find(m=>m.frame===pos)?.name || ("标记 "+pos)
@@ -209,10 +257,18 @@ Rectangle {
                 color:backend.displaySkin.text
                 maximumLength:120
                 background:Rectangle { color:backend.displaySkin.bgSunken;radius:3 }
-                onAccepted: if (markerName.text.trim() && backend.setMarker(marker.frame,markerName.text)) marker.close()
+                onAccepted: if (markerName.text.trim() && backend.setMarker(marker.frame,markerName.text,marker.mode,marker.ownerId)) marker.close()
+            }
+            MdButton {
+                text: marker.mode==="fixed" ? "固定" : marker.mode==="clip" ? "随片段" : "随时间线"
+                onClicked: {
+                    marker.mode=marker.mode==="timeline" ? (backend.selectedClipId ? "clip" : "fixed") :
+                                marker.mode==="clip" ? "fixed" : "timeline"
+                    marker.ownerId=marker.mode==="clip" ? backend.selectedClipId : ""
+                }
             }
             MdButton { text:"移除";onClicked:if (backend.setMarker(marker.frame,"")) marker.close() }
-            MdButton { text:"确定";enabled:!!markerName.text.trim();onClicked:if (backend.setMarker(marker.frame,markerName.text)) marker.close() }
+            MdButton { text:"确定";enabled:!!markerName.text.trim();onClicked:if (backend.setMarker(marker.frame,markerName.text,marker.mode,marker.ownerId)) marker.close() }
         }
     }
     MdDialog {
@@ -325,6 +381,8 @@ Rectangle {
     }
     MdDialog {
         id: duck
+        objectName:"duckDialog"
+        width:Math.min(parent.width-24,530)
         parent: Overlay.overlay
         anchors.centerIn: parent
         heading:"配乐避让对白"
@@ -332,15 +390,30 @@ Rectangle {
         property int rev:0
         property string music:""
         property string speech:""
-        function run(commit) {
-            points=backend.duckMusic(music,speech,Number(depth.text),Number(ramp.text),rev,commit)
-            graph.requestPaint()
-            if (commit && points.length) close()
+        property bool busy:false
+        property string message:""
+        function resetPreview() {
+            backend.cancelDuck()
+            points=[];message="";busy=false
+        }
+        function run(bypass) {
+            if (backend.applyDuck(music,rev,bypass)) close()
+            else message=backend.statusText
+        }
+        onClosed:resetPreview()
+        Connections {
+            target:backend
+            function onDuckPreviewReady(points,message) {
+                duck.busy=false
+                duck.message=message
+                duck.points=points
+                graph.requestPaint()
+            }
         }
         onAboutToShow: {
             rev=backend.revision
             music=backend.selectedClipId
-            points=[]
+            resetPreview()
             speech=""
         }
         contentItem: ColumnLayout {
@@ -356,7 +429,7 @@ Rectangle {
                                 required property var modelData
                                 text:modelData.trackId+" "+(modelData.name||"")
                                 enabled:!modelData.muted && !modelData.clips.some(c=>c.clipId===duck.music)
-                                onTriggered:{duck.speech=modelData.trackId;duck.points=[]}
+                                onTriggered:{duck.speech=modelData.trackId;duck.resetPreview()}
                             }
                         }
                     }
@@ -366,7 +439,7 @@ Rectangle {
                     id:depth;text:"12";Layout.preferredWidth:48
                     color:backend.displaySkin.text
                     validator:IntValidator{bottom:1;top:48}
-                    onTextEdited:duck.points=[]
+                    onTextEdited:duck.resetPreview()
                     background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
                 }
                 Text {text:"缓变帧";color:backend.displaySkin.text}
@@ -374,7 +447,7 @@ Rectangle {
                     id:ramp;text:"6";Layout.preferredWidth:48
                     color:backend.displaySkin.text
                     validator:IntValidator{bottom:1;top:300}
-                    onTextEdited:duck.points=[]
+                    onTextEdited:duck.resetPreview()
                     background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
                 }
             }
@@ -394,11 +467,40 @@ Rectangle {
                     ctx.stroke()
                 }
             }
-            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:backend.displaySkin.text;text:duck.points.length?"":backend.statusText}
+            Text {
+                Layout.fillWidth:true;wrapMode:Text.Wrap;color:backend.displaySkin.text
+                visible:!!text
+                text:duck.busy?"正在分析对白…":duck.message
+            }
+            Text {
+                Layout.fillWidth:true;elide:Text.ElideRight;color:backend.displaySkin.text
+                visible:duck.points.length>0
+                text:{
+                    let spans=[]
+                    for(let i=0;i<duck.points.length-1;i++) {
+                        const a=duck.points[i], b=duck.points[i+1]
+                        if(a.db<0 && a.db===b.db) spans.push(a.frame+"–"+(b.frame-1))
+                    }
+                    return "降低 "+depth.text+" dB　帧 "+spans.join("、")
+                }
+            }
             RowLayout {
+                MdButton {
+                    text:"移除避让"
+                    visible:root.audioTracks.some(t=>t.clips.some(c=>c.clipId===duck.music && c.audio.duck && c.audio.duck.length))
+                    enabled:!duck.busy
+                    onClicked:duck.run(true)
+                }
+                Item {Layout.fillWidth:true}
                 MdButton {text:"取消";onClicked:duck.close()}
-                MdButton {text:"预演包络";enabled:!!duck.speech && depth.acceptableInput && ramp.acceptableInput;onClicked:duck.run(false)}
-                MdButton {text:"应用";enabled:duck.points.length>0;onClicked:duck.run(true)}
+                MdButton {
+                    text:"预演包络";enabled:!duck.busy && !!duck.speech && depth.acceptableInput && ramp.acceptableInput
+                    onClicked:{
+                        duck.resetPreview();duck.busy=true
+                        backend.previewDuck(duck.music,duck.speech,Number(depth.text),Number(ramp.text),duck.rev)
+                    }
+                }
+                MdButton {text:"应用";primary:true;enabled:!duck.busy && duck.points.length>0;onClicked:duck.run(false)}
             }
         }
     }
@@ -516,13 +618,23 @@ Rectangle {
     }
     MdDialog {
         id: dissolve
+        objectName: "transitionEditor"
         parent: Overlay.overlay
         anchors.centerIn:parent
         property int limit:0
-        heading:"片尾叠化与交叉淡化"
+        heading:"剪点转场"
+        property int expected:0
+        property string kind:"dissolve"
+        property string owner:""
+        property bool exists:false
         onOpened:{
-            limit=backend.transitionFrames()
-            blendFrames.text=String(Math.min(limit,12))
+            owner=backend.selectedClipId
+            expected=backend.revision
+            const fx=JSON.parse(backend.selectedClipJson||"{}").transform?.transition
+            exists=!!fx?.id
+            kind=fx?.type||"dissolve"
+            limit=backend.transitionFrames(0,kind)
+            blendFrames.text=String(fx?.frames||Math.min(limit,12))
         }
         contentItem: ColumnLayout {
             Text {
@@ -530,8 +642,31 @@ Rectangle {
                 text:dissolve.limit?"可用余量 "+dissolve.limit+" 帧":"请检查相邻剪点、锁轨及下一片段的源入点"
             }
             RowLayout {
+                Repeater {
+                    model:[["叠化","dissolve"],["淡黑","black"],["淡白","white"],["擦除","wipe"],["声音交叉","audio"]]
+                    MdButton {
+                        required property var modelData
+                        text:modelData[0]
+                        flat:dissolve.kind!==modelData[1]
+                        onClicked:{dissolve.kind=modelData[1];dissolve.limit=backend.transitionFrames(0,dissolve.kind)}
+                    }
+                }
+            }
+            Slider {
+                Layout.fillWidth:true
+                from:1
+                objectName:"transitionLength"
+                to:Math.max(1,dissolve.limit)
+                stepSize:1
+                value:Number(blendFrames.text)
+                onMoved:blendFrames.text=String(Math.round(value))
+            }
+            RowLayout {
+                MdButton {text:"移除";enabled:dissolve.exists;onClicked:if(dissolve.owner===backend.selectedClipId &&
+                    backend.transitionFrames(0,"remove",dissolve.expected)) dissolve.close()}
                 TextField {
                     id:blendFrames
+                    objectName:"transitionFrameCount"
                     Layout.preferredWidth:80
                     color:backend.displaySkin.text
                     validator:IntValidator {bottom:1;top:dissolve.limit}
@@ -539,7 +674,7 @@ Rectangle {
                 }
                 Text {text:"帧";color:backend.displaySkin.text}
                 MdButton {text:"取消";onClicked:dissolve.close()}
-                MdButton {text:"确定";enabled:dissolve.limit>0 && blendFrames.acceptableInput;onClicked:if (backend.transitionFrames(Number(blendFrames.text))) dissolve.close()}
+                MdButton {objectName:"transitionApply";text:"确定";enabled:dissolve.limit>0 && blendFrames.acceptableInput;onClicked:if (dissolve.owner===backend.selectedClipId && backend.transitionFrames(Number(blendFrames.text),dissolve.kind,dissolve.expected)) dissolve.close()}
             }
         }
     }
@@ -727,6 +862,10 @@ Rectangle {
                 MdButton { text: trackSettings.row.locked?"解锁":"锁定"; onClicked: { backend.setTrackLocked(trackSettings.row.trackId,!trackSettings.row.locked); trackSettings.close() } }
             }
             RowLayout {
+                MdButton { text:"粘贴至此轨"; onClicked:if(backend.pasteToTrack(trackSettings.row.trackId,false)) trackSettings.close() }
+                MdButton { text:"推移粘贴"; onClicked:if(backend.pasteToTrack(trackSettings.row.trackId,true)) trackSettings.close() }
+            }
+            RowLayout {
                 MdButton { text: "混音"; onClicked: { trackSettings.close(); mix.load(root.editingTrack,true) } }
                 MdButton { text: "上移"; onClicked: trackSettings.change("up","") }
                 MdButton { text: "下移"; onClicked: trackSettings.change("down","") }
@@ -773,10 +912,15 @@ Rectangle {
     property var trackHeights: ({})
     readonly property var videoTracks: (seq.videoTracks || []).slice().reverse()
     readonly property var audioTracks: seq.audioTracks || []
+    MdLayerEditor {id: adjustmentEditor}
+    property string selectedAdjustment: ""
+    readonly property int layerExtent:[...(seq.adjustments || []),...(seq.nested || [])].reduce((n,a)=>Math.max(n,a.end),0)
     readonly property real frameRate: seq.frameRate ? seq.frameRate.num / seq.frameRate.den : 24
     readonly property int lastFrame: videoTracks.concat(audioTracks).reduce((end, track) =>
         (track.clips || []).reduce((trackEnd, clip) => clip.enabled === false ? trackEnd : Math.max(trackEnd, clip.timeline.end), end), 0)
-    readonly property real maxScroll: Math.max(200, lastFrame + Math.ceil(frameRate * 2)) * pixelsPerFrame
+    // An adjustment is visible and editable beyond the last shot. It never
+    // manufactures black frames or lengthens the playable media.
+    readonly property real maxScroll: Math.max(200, Math.max(lastFrame,layerExtent) + Math.ceil(frameRate * 2)) * pixelsPerFrame
 
     function reload() {
         // Keep the pressed delegate alive if an earlier writer finishes mid-drag.
@@ -795,6 +939,12 @@ Rectangle {
         trackHeights = heights
     }
     function boundedHeight(height) { return Math.max(18, Math.min(120, Math.round(height))) }
+    Connections {
+        target:backend
+        function onAdjustmentSelected(trackId) {
+            Qt.callLater(videoPane.revealAdjustment,trackId)
+        }
+    }
     function resizeTrack(trackId, height) {
         const next = Object.assign({}, trackHeights)
         next[trackId] = boundedHeight(height)
@@ -896,7 +1046,7 @@ Rectangle {
     }
     function canSnapClip(track, clip, begin, end, edge) {
         if (begin < 0 || begin >= end || track.locked ||
-            (edge !== "move" && overlaps(track, begin, end, clip))) return false
+            (edge !== "move" && !rippleTrim && overlaps(track, begin, end, clip))) return false
         const delta = begin - clip.timeline.begin
         if (edge === "in" && clip.sourceStart && clip.sourceStart.timeBase) {
             const tb = clip.sourceStart.timeBase
@@ -909,7 +1059,7 @@ Rectangle {
             const linkedBegin = member.timeline.begin + delta
             const duration = edge === "move" ? member.timeline.end - member.timeline.begin : end - begin
             return linkedBegin < 0 || otherTrack.locked
-                || (edge !== "move" && overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip))
+                || (edge !== "move" && !rippleTrim && overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip))
                 || (otherTrack === track && begin < linkedBegin + duration && end > linkedBegin)
         })
     }
@@ -1088,7 +1238,10 @@ Rectangle {
             allowed = allowed && inSource
             label = allowed ? begin + " – " + end + "   ·   " + (end-begin) + " 帧"
                             : !inSource ? "素材时长不足" : "请检查轨道锁定与相邻片段"
-            trimDraft = allowed ? {clip:clip, shift:begin-clip.timeline.begin, duration:end-begin} : null
+            const shift=rippleTrim ? 0 : begin-clip.timeline.begin
+            const change=end-begin-duration
+            if (rippleTrim && allowed) label=(change>0?"+":"")+change+" 帧   →   "+(clip.timeline.end+change)
+            trimDraft = allowed ? {clip:clip, shift:shift, duration:end-begin, delta:change} : null
         }
         showGhost(row, begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed)
         const partner=allowed && edge==="move" && track.kind==="video" && clip.linkGroupId
@@ -1736,15 +1889,22 @@ Rectangle {
             pressPoint = mapToItem(body, mouse.x, mouse.y)
             root.forceActiveFocus()
             pressClipId = gestureClip.clipId
-            gainCandidate = nearGain && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
-            waveCandidate = waveZone && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
+            // The previous hover may still be in the old row after selection
+            // reflows the toolbar. Hit-test the press in this clip's coordinates.
+            const audio = !!gainLine && !originRow.modelData.locked
+            const line = audio ? gainLine.yAt(gainLine.stored + gainLine.automationAt(mouse.x + x)) : 0
+            const distance = Math.abs(mouse.y - line)
+            gainCandidate = audio && distance <= Math.min(5, height / 4) &&
+                !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
+            waveCandidate = audio && mouse.y >= Math.min(12, height * .30) && distance > 1.5 &&
+                !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
             if (waveCandidate) waveStart = (mouse.x + x) * gainLine.duration / gainLine.width
             gainSegment = gainCandidate ? gainLine.segmentAt(mouse.x + x) : null
             // Latch Alt on press. Releasing it while dragging cannot turn
             // a copy into a move. A click without a drag still adds one key.
             copyIntent = !!(mouse.modifiers & Qt.AltModifier)
             groupCandidate = (gainSegment?.group || gainSegment?.blocked || false) &&
-                             (copyIntent || Math.abs(mouse.y - gainLine.lineY) <= 2.5)
+                             (copyIntent || distance <= 2.5)
             if (groupCandidate) waveCandidate = false
             else if (waveCandidate && gainSegment?.batch) gainCandidate = false
             slidingGroup = false
@@ -1882,7 +2042,7 @@ Rectangle {
             root.dropFeedbackPresented = false
             root.pendingClipEdit = {clipId: gestureClip.clipId, begin: target.begin, end: target.end,
                 originTrack:gestureClip.trackId, originBegin:gestureClip.timeline.begin, originEnd:gestureClip.timeline.end,
-                asset:gestureClip.assetVersionId, selection:pressSelection,
+                asset:gestureClip.assetVersionId, selection:pressSelection, ripple:root.rippleTrim,
                 trackId: target.track.trackId, edge: edge, projectId: ownerId, path:ownerPath, revision:pressRevision}
         }
         onCanceled: abortMove()
@@ -1913,6 +2073,13 @@ Rectangle {
         readonly property real maxY: Math.max(0, contentHeight - height)
 
         function panTo(y) { contentY = Math.max(0, Math.min(maxY, y)) }
+        function revealAdjustment(trackId) {
+            rows.forceLayout()
+            const row=trackItem(trackId)
+            if (!row) return
+            if (row.y<contentY) panTo(row.y)
+            else if (row.y+row.height>contentY+height) panTo(row.y+row.height-height)
+        }
         function revealSpeed() {
             if (!hasSpeed) return
             rows.forceLayout()
@@ -2040,6 +2207,100 @@ Rectangle {
                             width: parent.width + root.scrollX
                             height: parent.height
                             Repeater {
+                                model:pane.video && trackRow.modelData.trackId===root.seq.videoTracks?.[0]?.trackId ? (root.seq.nested || []) : []
+                                delegate: Rectangle {
+                                    id:nestedBlock
+                                    required property var modelData
+                                    objectName:"nested."+modelData.id
+                                    x:modelData.begin*root.pixelsPerFrame
+                                    y:2
+                                    width:Math.max(4,(modelData.end-modelData.begin)*root.pixelsPerFrame)
+                                    height:Math.max(10,Math.min(22,trackRow.mediaHeight-4))
+                                    z:6
+                                    color:backend.displaySkin.bgRaised
+                                    border.color:backend.displaySkin.accent
+                                    radius:3
+                                    Text {
+                                        anchors.fill:parent
+                                        anchors.leftMargin:6
+                                        color:backend.displaySkin.text
+                                        verticalAlignment:Text.AlignVCenter
+                                        elide:Text.ElideRight
+                                        text:"复合 · "+nestedBlock.modelData.childId
+                                    }
+                                    MouseArea {
+                                        anchors.fill:parent
+                                        onClicked:backend.setPlayhead(nestedBlock.modelData.begin)
+                                        onDoubleClicked:backend.sequenceAction("enter",{childId:nestedBlock.modelData.childId})
+                                    }
+                                }
+                            }
+                            Repeater {
+                                model:pane.video ? (root.seq.adjustments || []).filter(a=>a.trackId===trackRow.modelData.trackId):[]
+                                delegate: Rectangle {
+                                    id: gradeBlock
+                                    required property var modelData
+                                    objectName:"timelineAdjustment."+modelData.id
+                                    property int delta:0
+                                    property int edge:0
+                                    readonly property int startFrame:modelData.begin+(edge===1?0:delta)
+                                    readonly property int stopFrame:modelData.end+(edge===-1?0:delta)
+                                    x:startFrame*root.pixelsPerFrame
+                                    y:3
+                                    width:Math.max(4,(stopFrame-startFrame)*root.pixelsPerFrame)
+                                    height:Math.max(4,trackRow.mediaHeight-6)
+                                    color:root.selectedAdjustment===modelData.id?backend.displaySkin.clipSelected:backend.displaySkin.clipVideo
+                                    border.color:backend.displaySkin.accent
+                                    opacity:modelData.enabled?1:.55
+                                    radius:3
+                                    Text {
+                                        anchors.fill:parent;anchors.margins:5
+                                        text:"调整图层   "+gradeBlock.startFrame+" – "+gradeBlock.stopFrame
+                                        color:backend.displaySkin.text
+                                        elide:Text.ElideRight
+                                        verticalAlignment:Text.AlignVCenter
+                                    }
+                                    MouseArea {
+                                        anchors.fill:parent
+                                        hoverEnabled:true
+                                        preventStealing:true
+                                        property real startX
+                                        property int baseRevision
+                                        readonly property real grip:Math.min(8,width*.25)
+                                        cursorShape:trackRow.modelData.locked?Qt.ArrowCursor:
+                                            mouseX<grip || mouseX>width-grip?Qt.SizeHorCursor:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
+                                        onPressed:m=>{
+                                            root.selectedAdjustment=gradeBlock.modelData.id
+                                            backend.selectClip("")
+                                            backend.activateMonitor("program")
+                                            startX=mapToItem(body,m.x,m.y).x
+                                            baseRevision=backend.revision
+                                            gradeBlock.edge=m.x<grip?-1:m.x>width-grip?1:0
+                                        }
+                                        onPositionChanged:m=>{
+                                            if (!pressed || trackRow.modelData.locked) return
+                                            const layer=gradeBlock.modelData,span=layer.end-layer.begin
+                                            const offset=Math.round((mapToItem(body,m.x,m.y).x-startX)/root.pixelsPerFrame)
+                                            gradeBlock.delta=gradeBlock.edge===1 ? Math.max(1-span,offset) :
+                                                Math.max(-layer.begin,gradeBlock.edge===-1?Math.min(span-1,offset):offset)
+                                        }
+                                        onCanceled:gradeBlock.delta=0
+                                        onReleased:m=>{
+                                            if (!gradeBlock.delta) return
+                                            const list=root.seq.adjustments.map(a=>a.id!==gradeBlock.modelData.id?a:
+                                                Object.assign({},a,{begin:gradeBlock.startFrame,end:gradeBlock.stopFrame}))
+                                            gradeBlock.delta=0
+                                            backend.saveLayer("",JSON.stringify(list),baseRevision,false)
+                                        }
+                                        onDoubleClicked:{
+                                            const idx=root.seq.adjustments.findIndex(a=>a.id===gradeBlock.modelData.id)
+                                            adjustmentEditor.start(true)
+                                            if (idx>=0) adjustmentEditor.selectLayer(idx)
+                                        }
+                                    }
+                                }
+                            }
+                            Repeater {
                                 id: visibleClips
                                 readonly property var items: root.viewportClips(trackRow.modelData.clips || [])
                                 model: items.length
@@ -2052,7 +2313,12 @@ Rectangle {
                                     readonly property var clipData: visibleClips.items[index] || {clipId:"",timeline:{begin:0,end:0},audio:{}}
                                     readonly property var draft: root.trimDraft && root.sameGroup(clipData, root.trimDraft.clip) ? root.trimDraft : null
                                     readonly property int duration: clipData.timeline.end - clipData.timeline.begin
-                                    x: (clipData.timeline.begin + (draft ? draft.shift : 0)) * root.pixelsPerFrame
+                                    readonly property int rippleShift: root.rippleTrim && root.trimDraft &&
+                                        clipData.timeline.begin>=root.trimDraft.clip.timeline.end &&
+                                        (clipData.trackId===root.trimDraft.clip.trackId ||
+                                         (root.links.get(root.trimDraft.clip.linkGroupId)||[]).some(e=>e.track.trackId===clipData.trackId))
+                                        ? root.trimDraft.delta : 0
+                                    x: (clipData.timeline.begin + (draft ? draft.shift : rippleShift)) * root.pixelsPerFrame
                                     y: 3
                                     width: Math.max(8, (draft ? draft.duration : duration) * root.pixelsPerFrame)
                                     height: trackRow.mediaHeight - 6
@@ -2405,8 +2671,8 @@ Rectangle {
                         spacing: 4
                         y: editCluster.wrapped ? 0 : (editCluster.height - height) / 2
                         x: editCluster.wrapped ? (editCluster.width - width) / 2 : 0
-                        MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 Ctrl+Z"; onClicked: backend.invokeAction("edit.undo") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.redo"; flat: true; text: "重做"; pixelSize: 12; tooltipText: "重做 Ctrl+Shift+Z"; onClicked: backend.invokeAction("edit.redo") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 "+root.actionKeys["edit.undo"]; onClicked: backend.invokeAction("edit.undo") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.redo"; flat: true; text: "重做"; pixelSize: 12; tooltipText: "重做 "+root.actionKeys["edit.redo"]; onClicked: backend.invokeAction("edit.redo") }
                         Rectangle { width: 1; height: 18; color: backend.displaySkin.border; anchors.verticalCenter: parent.verticalCenter }
                         MdButton {
                             text: "区间"
@@ -2415,6 +2681,7 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem {text:qsTr("片段音流与声道…");enabled:!!backend.selectedClipId;onTriggered:root.chooseAudio()}
                                 MenuItem {text:"滚动修剪双画面";enabled:!!backend.selectedClipId;onTriggered:roll.showCut()}
                                 MenuItem {text:"配乐避让对白";enabled:!!backend.selectedClipId;onTriggered:duck.open()}
                                 MenuItem {text:"录制旁白";onTriggered:voice.open()}
@@ -2427,43 +2694,45 @@ Rectangle {
                                 MenuItem { text: "画面与关键帧"; enabled: !!backend.selectedClipId; onTriggered:clipProperties.openVisual() }
                                 MdMenu {
                                     title: "精剪与导航"
-                                    MenuItem {text:"编辑标记   M";onTriggered:marker.showAt(backend.playhead)}
-                                    MenuItem {text:"上一标记   PgUp";onTriggered:backend.invokeAction("edit.timeline.prevMark")}
-                                    MenuItem {text:"下一标记   PgDown";onTriggered:backend.invokeAction("edit.timeline.nextMark")}
-                                    MenuItem { text: "滚动修剪 −1   Shift+Left"; onTriggered: backend.invokeAction("edit.rollBack") }
-                                    MenuItem { text: "滚动修剪 +1   Shift+Right"; onTriggered: backend.invokeAction("edit.rollForward") }
-                                    MenuItem { text: "向前波纹剪辑   Ctrl+Shift+["; onTriggered: backend.invokeAction("edit.timeline.leftRipple") }
-                                    MenuItem { text: "向后波纹剪辑   Ctrl+Shift+]"; onTriggered: backend.invokeAction("edit.timeline.rightRipple") }
-                                    MenuItem { text: "波纹修剪 −1   Ctrl+Shift+Left"; onTriggered: backend.invokeAction("edit.rippleBack") }
-                                    MenuItem { text: "波纹修剪 +1   Ctrl+Shift+Right"; onTriggered: backend.invokeAction("edit.rippleForward") }
-                                    MenuItem { text: "上一剪点   Up"; onTriggered: backend.invokeAction("edit.timeline.previous") }
-                                    MenuItem { text: "下一剪点   Down"; onTriggered: backend.invokeAction("edit.timeline.next") }
-                                    MenuItem { text: "全览   Shift+Z"; onTriggered: backend.invokeAction("edit.timeline.fit") }
-                                    MenuItem { text: "选区缩放   Ctrl+Shift+Z"; onTriggered: backend.invokeAction("edit.timeline.range") }
-                                    MenuItem { text: "播放跟随   Alt+F"; onTriggered: backend.invokeAction("edit.timeline.follow") }
-                                    MenuItem { text: "滑移 −1   Alt+Left"; onTriggered: backend.invokeAction("edit.slipBack") }
-                                    MenuItem { text: "滑移 +1   Alt+Right"; onTriggered: backend.invokeAction("edit.slipForward") }
-                                    MenuItem { text: "滑动 −1   Ctrl+Left"; onTriggered: backend.invokeAction("edit.slideBack") }
-                                    MenuItem { text: "滑动 +1   Ctrl+Right"; onTriggered: backend.invokeAction("edit.slideForward") }
+                                    MenuItem { text:"调整声音入点"; onTriggered:soundEdit.show("start") }
+                                    MenuItem { text:"调整声音出点"; onTriggered:soundEdit.show("end") }
+                                    MenuItem {text:"编辑标记   "+root.actionKeys["edit.timeline.marker"];onTriggered:marker.showAt(backend.playhead)}
+                                    MenuItem {text:"上一标记   "+root.actionKeys["edit.timeline.prevMark"];onTriggered:backend.invokeAction("edit.timeline.prevMark")}
+                                    MenuItem {text:"下一标记   "+root.actionKeys["edit.timeline.nextMark"];onTriggered:backend.invokeAction("edit.timeline.nextMark")}
+                                    MenuItem { text: "滚动修剪 −1   "+root.actionKeys["edit.rollBack"]; onTriggered: backend.invokeAction("edit.rollBack") }
+                                    MenuItem { text: "滚动修剪 +1   "+root.actionKeys["edit.rollForward"]; onTriggered: backend.invokeAction("edit.rollForward") }
+                                    MenuItem { text: "向前波纹剪辑   "+root.actionKeys["edit.timeline.leftRipple"]; onTriggered: backend.invokeAction("edit.timeline.leftRipple") }
+                                    MenuItem { text: "向后波纹剪辑   "+root.actionKeys["edit.timeline.rightRipple"]; onTriggered: backend.invokeAction("edit.timeline.rightRipple") }
+                                    MenuItem { text: "波纹修剪 −1   "+root.actionKeys["edit.rippleBack"]; onTriggered: backend.invokeAction("edit.rippleBack") }
+                                    MenuItem { text: "波纹修剪 +1   "+root.actionKeys["edit.rippleForward"]; onTriggered: backend.invokeAction("edit.rippleForward") }
+                                    MenuItem { text: "上一剪点   "+root.actionKeys["edit.timeline.previous"]; onTriggered: backend.invokeAction("edit.timeline.previous") }
+                                    MenuItem { text: "下一剪点   "+root.actionKeys["edit.timeline.next"]; onTriggered: backend.invokeAction("edit.timeline.next") }
+                                    MenuItem { text: "全览   "+root.actionKeys["edit.timeline.fit"]; onTriggered: backend.invokeAction("edit.timeline.fit") }
+                                    MenuItem { text: "选区缩放   "+root.actionKeys["edit.timeline.range"]; onTriggered: backend.invokeAction("edit.timeline.range") }
+                                    MenuItem { text: "播放跟随   "+root.actionKeys["edit.timeline.follow"]; onTriggered: backend.invokeAction("edit.timeline.follow") }
+                                    MenuItem { text: "滑移 −1   "+root.actionKeys["edit.slipBack"]; onTriggered: backend.invokeAction("edit.slipBack") }
+                                    MenuItem { text: "滑移 +1   "+root.actionKeys["edit.slipForward"]; onTriggered: backend.invokeAction("edit.slipForward") }
+                                    MenuItem { text: "滑动 −1   "+root.actionKeys["edit.slideBack"]; onTriggered: backend.invokeAction("edit.slideBack") }
+                                    MenuItem { text: "滑动 +1   "+root.actionKeys["edit.slideForward"]; onTriggered: backend.invokeAction("edit.slideForward") }
                                 }
                                 MenuItem { text: "片段混音"; enabled: !!backend.selectedClipId; onTriggered: mix.load(JSON.parse(backend.selectedClipJson),false) }
-                                MenuItem { text: "全选   Ctrl+A"; onTriggered: backend.invokeAction("edit.selectAll") }
-                                MenuItem { text: "复制   Ctrl+C"; onTriggered: backend.invokeAction("edit.copy") }
-                                MenuItem { text: "剪切   Ctrl+X"; onTriggered: backend.invokeAction("edit.cut") }
-                                MenuItem { text: "粘贴到播放头   Ctrl+V"; onTriggered: backend.invokeAction("edit.paste") }
-                                MenuItem { text: "复制副本   Ctrl+D"; onTriggered: backend.invokeAction("edit.duplicate") }
-                                MenuItem { text: "编组   Ctrl+G"; onTriggered: backend.invokeAction("edit.group") }
-                                MenuItem { text: "解组   Ctrl+Shift+G"; onTriggered: backend.invokeAction("edit.ungroup") }
-                                MenuItem { text: "重新关联   Ctrl+Shift+U"; onTriggered: backend.invokeAction("edit.relink") }
+                                MenuItem { text: "全选   "+root.actionKeys["edit.selectAll"]; onTriggered: backend.invokeAction("edit.selectAll") }
+                                MenuItem { text: "复制   "+root.actionKeys["edit.copy"]; onTriggered: backend.invokeAction("edit.copy") }
+                                MenuItem { text: "剪切   "+root.actionKeys["edit.cut"]; onTriggered: backend.invokeAction("edit.cut") }
+                                MenuItem { text: "粘贴到播放头   "+root.actionKeys["edit.paste"]; onTriggered: backend.invokeAction("edit.paste") }
+                                MenuItem { text: "复制副本   "+root.actionKeys["edit.duplicate"]; onTriggered: backend.invokeAction("edit.duplicate") }
+                                MenuItem { text: "编组   "+root.actionKeys["edit.group"]; onTriggered: backend.invokeAction("edit.group") }
+                                MenuItem { text: "解组   "+root.actionKeys["edit.ungroup"]; onTriggered: backend.invokeAction("edit.ungroup") }
+                                MenuItem { text: "重新关联   "+root.actionKeys["edit.relink"]; onTriggered: backend.invokeAction("edit.relink") }
 
-                                MenuItem { text: "推移插入   Shift+E"; onTriggered: rangeDraft.present("push","推移插入") }
-                                MenuItem { text: "提取选区   Ctrl+Shift+X"; onTriggered: rangeDraft.present("extract","提取选区") }
-                                MenuItem { text: "删除空隙   Alt+G"; onTriggered: rangeDraft.present("gap","删除空隙") }
+                                MenuItem { text: "推移插入   "+root.actionKeys["edit.push"]; onTriggered: rangeDraft.present("push","推移插入") }
+                                MenuItem { text: "提取选区   "+root.actionKeys["edit.extract"]; onTriggered: rangeDraft.present("extract","提取选区") }
+                                MenuItem { text: "删除空隙   "+root.actionKeys["edit.closeGap"]; onTriggered: rangeDraft.present("gap","删除空隙") }
                             }
                         }
-                        MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
                         MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "速度 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
                         MdButton {
                             objectName: "timelineAddGainKey"
@@ -2494,9 +2763,21 @@ Rectangle {
                         MdInspector {
                             id: clipProperties
                             previewGainDb: root.activeGainLine ? root.activeGainLine.db : null
-                            width: Math.min(implicitWidth, headWrap.width - snapButton.width - 4)
+                            width: Math.min(implicitWidth, headWrap.width - snapButton.width - rippleSwitch.width - 8)
                             height: implicitHeight
                             showDivider: !editCluster.wrapped
+                        }
+                        MdButton {
+                            id: rippleSwitch
+                            objectName: "timelineRippleButton"
+                            text: "波纹"
+                            flat: !root.rippleTrim
+                            anchors.verticalCenter: parent.verticalCenter
+                            tooltipText: "拖边波纹修剪"
+                            onClicked: {
+                                root.rippleTrim=!root.rippleTrim
+                                backend.setLayoutValue("rippleTrim",root.rippleTrim)
+                            }
                         }
                         MdIconButton {
                             id: snapButton
@@ -2640,27 +2921,26 @@ Rectangle {
                 objectName: "timelineRuler"
                 width: parent.width
                 readonly property var layoutRows: {
-                    const labels=[], offsets=[], tracks=new Map(), titles=[]
-                    const entries=(root.seq.captions || []).map((c,i)=>({c,i})).sort((a,b)=>a.c.begin-b.c.begin)
+                    const labels=[], offsets=[], tracks=new Map(), keys=[]
+                    const entries=(root.seq.captions || []).map((c,i)=>({c,i})).sort((a,b)=>
+                        (b.c.layer||0)-(a.c.layer||0) || a.c.begin-b.c.begin)
                     for (const {c,i} of entries) {
-                        if (c.title) {
-                            let lane=titles.find(t=>t.end<=c.begin)
-                            if (!lane) {
-                                lane={row:labels.length}
-                                titles.push(lane)
-                                labels.push("标题 "+titles.length)
-                            }
-                            lane.end=c.end
-                            offsets[i]=lane.row
-                        } else {
-                            if (!tracks.has(c.language)) {
-                                tracks.set(c.language,labels.length)
-                                labels.push(c.language)
-                            }
-                            offsets[i]=tracks.get(c.language)
+                        const role=c.role==="name"?"人名条":c.role==="text"?"文字":c.title||c.role==="title"?"标题":"字幕"
+                        const key=JSON.stringify([c.language,role,c.layer||0])
+                        if (!tracks.has(key)) tracks.set(key,[])
+                        const lanes=tracks.get(key)
+                        let lane=lanes.find(t=>t.end<=c.begin)
+                        if (!lane) {
+                            lane={row:labels.length}
+                            lanes.push(lane)
+                            keys.push(key)
+                            labels.push((role==="字幕"?c.language:role)+(c.layer?" · "+c.layer:"")+
+                                        (lanes.length>1?" ("+lanes.length+")":""))
                         }
+                        lane.end=c.end
+                        offsets[i]=lane.row
                     }
-                    return {labels,offsets}
+                    return {labels,offsets,keys}
                 }
                 height: 14+20*Math.min(3,layoutRows.labels.length)
                 color: backend.displaySkin.bgRaised
@@ -2759,6 +3039,16 @@ Rectangle {
                 Flickable {
                     id: captionLanes
                     objectName: "captionLanes"
+                    property var picked: []
+                    property var preview: ({})
+                    function choose(ids) {picked=ids}
+                    Connections {
+                        target:backend
+                        function onProjectChanged() {
+                            captionLanes.choose([])
+                            cueGesture.abort()
+                        }
+                    }
                     y: 14
                     width: parent.width
                     height: parent.height-y
@@ -2789,11 +3079,15 @@ Rectangle {
                         delegate: Rectangle {
                             required property int index
                             required property var modelData
-                            x: root.xOf(modelData.begin)
+                            objectName: "timelineCue."+modelData.id
+                            readonly property var span:captionLanes.preview[modelData.id] || modelData
+                            x: root.xOf(span.begin)
                             y: 20*(ruler.layoutRows.offsets[index] ?? 0)
-                            width: Math.max(1,(modelData.end-modelData.begin)*root.pixelsPerFrame-1)
+                            width: Math.max(1,(span.end-span.begin)*root.pixelsPerFrame-1)
                             height: 19
                             color: backend.displaySkin.border
+                            border.width: captionLanes.picked.includes(modelData.id)?2:0
+                            border.color: backend.displaySkin.accent
                             opacity: root.presentation && root.presentation.waiting("cut", "cue:" + index) ? 0 : modelData.visible ? 1 : .5
                             enabled: opacity > 0
                             Text {
@@ -2801,11 +3095,115 @@ Rectangle {
                                 text: modelData.text.split("\\n")[0]
                                 textFormat: Text.PlainText; elide: Text.ElideRight; color: backend.displaySkin.text
                             }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: backend.setPlayhead(parent.modelData.begin)
-                                onDoubleClicked: root.editCaption(parent.index)
+                        }
+                    }
+                    MouseArea {
+                        id:cueGesture
+                        objectName:"captionGesture"
+                        x:root.nameWidth
+                        width:Math.max(0,captionLanes.width-x)
+                        height:captionLanes.contentHeight
+                        preventStealing:true
+                        hoverEnabled:true
+                        property var pressInfo:null
+                        property bool moved:false
+                        readonly property var rows:root.seq.captions || []
+                        function hit(px,py) {
+                            const line=Math.floor(py/20)
+                            const frame=(px+root.scrollX)/root.pixelsPerFrame
+                            return rows.findIndex((c,i)=>ruler.layoutRows.offsets[i]===line &&
+                                c.begin<=frame && frame<c.end)
+                        }
+                        function edge(i,px) {
+                            if (i<0) return "box"
+                            const c=rows[i], a=root.xOf(c.begin)-x, b=root.xOf(c.end)-x
+                            const grip=Math.min(5,(b-a)/4)
+                            return px-a<grip?"begin":b-px<grip?"end":"move"
+                        }
+                        cursorShape:{
+                            const i=hit(mouseX,mouseY)
+                            const mode=pressInfo?pressInfo.mode:edge(i,mouseX)
+                            return mode==="box"?Qt.CrossCursor:mode==="move"?
+                                (pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor):Qt.SizeHorCursor
+                        }
+                        function abort() {
+                            pressInfo=null
+                            captionLanes.preview=({})
+                            root.snapGuideFrame=-1
+                        }
+                        onPressed:mouse=>{
+                            const i=hit(mouse.x,mouse.y), c=rows[i]
+                            moved=false
+                            const mode=edge(i,mouse.x)
+                            let ids=captionLanes.picked
+                            if (c) {
+                                if (mouse.modifiers & Qt.ControlModifier)
+                                    ids=ids.includes(c.id)?ids.filter(id=>id!==c.id):ids.concat(c.id)
+                                else if (mode!=="move" || !ids.includes(c.id)) ids=[c.id]
+                            } else if (!(mouse.modifiers & Qt.ControlModifier)) ids=[]
+                            captionLanes.choose(ids)
+                            pressInfo={mode,x:mouse.x,y:mouse.y,index:i,ids,rev:backend.revision,
+                                key:ruler.layoutRows.keys[Math.floor(mouse.y/20)],path:backend.projectPath}
+                        }
+                        onPositionChanged:mouse=>{
+                            const p=pressInfo
+                            if (!pressed || !p) return
+                            if (p.rev!==backend.revision || p.path!==backend.projectPath) {abort();return}
+                            if (!moved && Math.hypot(mouse.x-p.x,mouse.y-p.y)<3) return
+                            moved=true
+                            if (p.mode==="box") {
+                                const a=Math.min(p.x,mouse.x)+x, b=Math.max(p.x,mouse.x)+x
+                                let ids=p.ids.slice()
+                                rows.forEach((c,i)=>{
+                                    const line=ruler.layoutRows.offsets[i]
+                                    if (c.visible && ruler.layoutRows.keys[line]===p.key &&
+                                        line*20<=Math.max(p.y,mouse.y) && line*20+20>Math.min(p.y,mouse.y) &&
+                                        root.xOf(c.begin)<b && root.xOf(c.end)>a && !ids.includes(c.id)) ids.push(c.id)
+                                })
+                                captionLanes.choose(ids)
+                                return
                             }
+                            const c=rows[p.index]
+                            if (!c || !p.ids.includes(c.id)) return
+                            let delta=Math.round((mouse.x-p.x)/root.pixelsPerFrame)
+                            if (p.mode==="begin") delta=Math.min(delta,c.end-c.begin-1)
+                            if (p.mode==="end") delta=Math.max(delta,1-c.end+c.begin)
+                            const edges=p.mode==="move"?[c.begin,c.end]:[c[p.mode]]
+                            root.snapGuideFrame=-1
+                            if (!(mouse.modifiers & Qt.AltModifier))
+                                delta+=root.snapOffset(edges.map(v=>v+delta),null,v=>
+                                    p.mode==="move" || (p.mode==="begin"?c.begin+delta+v<c.end:c.end+delta+v>c.begin))
+                            const spans=Object.create(null)
+                            for (const item of rows) if (p.ids.includes(item.id)) {
+                                spans[item.id]={begin:item.begin+(p.mode==="end"?0:delta),
+                                                end:item.end+(p.mode==="begin"?0:delta)}
+                            }
+                            captionLanes.preview=spans
+                        }
+                        onReleased:mouse=>{
+                            const p=pressInfo, spans=captionLanes.preview
+                            abort()
+                            if (!p || p.rev!==backend.revision || p.path!==backend.projectPath || p.index<0) return
+                            if (!moved) {backend.setPlayhead(rows[p.index].begin);return}
+                            const next=rows.map(c=>spans[c.id]?Object.assign({},c,spans[c.id]):c)
+                            if (next.some((c,i)=>c.begin!==rows[i].begin || c.end!==rows[i].end))
+                                backend.saveCaptions(JSON.stringify(next),p.rev)
+                        }
+                        onDoubleClicked:mouse=>{
+                            const i=hit(mouse.x,mouse.y)
+                            abort()
+                            if (i>=0) root.editCaption(i)
+                        }
+                        onCanceled:abort()
+                        Shortcut {sequence:"Esc";enabled:!!cueGesture.pressInfo;onActivated:cueGesture.abort()}
+                        Rectangle {
+                            visible:cueGesture.pressInfo?.mode==="box" && cueGesture.moved
+                            x:Math.min(cueGesture.pressInfo?.x??0,cueGesture.mouseX)
+                            y:Math.min(cueGesture.pressInfo?.y??0,cueGesture.mouseY)
+                            width:Math.abs((cueGesture.pressInfo?.x??0)-cueGesture.mouseX)
+                            height:Math.abs((cueGesture.pressInfo?.y??0)-cueGesture.mouseY)
+                            color:backend.displaySkin.accent
+                            opacity:0.3
                         }
                     }
                 }

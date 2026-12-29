@@ -1,5 +1,10 @@
 #include "SpeechAnalysis.h"
 #include "application/AsrBatch.h"
+#include "domain/SpeedMap.h"
+#include "media/MediaProbe.h"
+#include "project/JsonCodec.h"
+#include <unordered_set>
+#include <unordered_map>
 #include "common/PathUtf8.h"
 #include "project/Sha256.h"
 #include <algorithm>
@@ -454,8 +459,13 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
         ffArgs.push_back("-t");
         ffArgs.push_back(std::to_string(opts.durationSec));
     }
-    ffArgs.push_back("-map");
-    ffArgs.push_back("0:a:" + std::to_string(std::max(0, opts.audioStreamIndex)));
+    AudioParams route;
+    route.audioStreamIndex=opts.audioStreamIndex;
+    route.channel=opts.channel;
+    const auto args=asrRoute(opts.audioStreamIndex,opts.channel);
+    if (args.empty() || media::streamNumber(media::probeAudioStreams(mediaPath),route)<0)
+        return {{"ok",false},{"code","audio_extract_failed"},{"message","所选音流或声道不可用，请重新选择"}};
+    ffArgs.insert(ffArgs.end(),args.begin(),args.end());
     ffArgs.insert(ffArgs.end(), {"-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", pathToUtf8(wavPath)});
 
 #ifdef _WIN32
@@ -511,14 +521,17 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     capabilityGaps.push_back("speaker_diarization");
 
     // A different model or recognition result is a distinct take. Identical takes retain human edits.
-    const auto keyInput = nlohmann::json::array({opts.assetVersionId, opts.audioStreamIndex,
-        s0, opts.durationSec, opts.language, rpcRes.modelId, segments}).dump();
-    const std::string analysisId = "speech-" + project::sha256Bytes(keyInput).substr(0, 16);
+    auto keyInput = nlohmann::json::array({opts.assetVersionId, opts.audioStreamIndex,
+        s0, opts.durationSec, opts.language, rpcRes.modelId, segments});
+    // Keep existing stereo analysis IDs and their manual transcript corrections.
+    if (opts.channel!="stereo") keyInput.push_back(opts.channel);
+    const std::string analysisId = "speech-" + project::sha256Bytes(keyInput.dump()).substr(0, 16);
 
     nlohmann::json payload = {
         {"analysisId", analysisId},
         {"assetVersionId", opts.assetVersionId},
         {"audioStreamIndex", opts.audioStreamIndex},
+        {"channel",opts.channel},
         {"language", opts.language},
         {"modelId",rpcRes.modelId},
         {"modelName",rpcRes.modelName},
@@ -565,6 +578,117 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
 #else
     return {{"ok", false}, {"code", "unsupported_platform"}, {"message", "SpeechAnalysis currently implemented for Windows"}};
 #endif
+}
+
+nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json& request,
+                              SpeechAnalysisOptions opts,const std::atomic_bool* cancel) {
+    using J=nlohmann::json;
+    auto fail=[](const char* code,const std::string& message) -> J {
+        return {{"ok",false},{"code",code},{"message",message},{"cues",J::array()}};
+    };
+    const auto seq=store.loadSequence(store.resolveSequence(request.value("sequenceId","")));
+    const auto stale=[&]{return store.currentRevision()!=seq.revision ||
+        request.at("expectedRevision").get<int64_t>()!=seq.revision;};
+    const auto scope=request.at("scope").get<std::string>();
+    if (scope!="clip" && scope!="range" && scope!="track")
+        return fail("invalid_scope","请选择片段、选区或整轨");
+    const auto lo=scope=="range"?request.at("beginFrame").get<int64_t>():int64_t{0};
+    const auto hi=scope=="range"?request.at("endFrame").get<int64_t>():int64_t{INT32_MAX};
+    if (lo<0 || hi<=lo) return fail("invalid_range","请先设置时间线入出点");
+    auto selected=findClip(seq,request.at("clipId").get<std::string>());
+    if (!selected) return fail("clip_not_found","请先选择要识别的片段或音轨");
+    auto track=findTrack(seq,selected->trackId);
+    // A video and its linked source may now refer to different takes or J/L cuts.
+    if (track && track->kind==TrackKind::Video && selected->linkGroupId) {
+        const Clip* peer=nullptr;
+        for (const auto& t:seq.audioTracks) for (const auto& c:t.clips)
+            if (c.linkGroupId==selected->linkGroupId) {
+                if (peer) return fail("ambiguous_audio","请选择具体的声音片段");
+                peer=&c;
+            }
+        if (!peer) return fail("missing_audio","请选择已连接的声音片段");
+        selected=peer;
+        track=findTrack(seq,peer->trackId);
+    }
+    if (!track || track->muted) return fail("track_muted","请先选择未静音的轨道");
+    const auto retry=request.value("retryClipIds",std::unordered_set<Id>{});
+    std::vector<Cue> cues;
+    J failures=J::array(), parts=J::array();
+    const auto fps=seq.frameRate.toDouble();
+    std::unordered_map<Id,bool> verified;
+    std::unordered_map<std::string,J> takes;
+    opts.saveToAnalysis=false;
+    for (const auto& clip:track->clips) {
+        if ((scope=="clip" && clip.clipId!=selected->clipId) || !clip.enabled || clip.audio.muted ||
+            (track->kind==TrackKind::Video && (clip.pictureOnly || clip.linkGroupId)) ||
+            (!retry.empty() && !retry.contains(clip.clipId))) continue;
+        const auto begin=std::max(lo,clip.timeline.begin),end=std::min(hi,clip.timeline.end);
+        if (end<=begin) continue;
+        if (cancel && *cancel) return fail("cancelled","已停止转写");
+        if (stale()) return fail("revision_conflict","工程有新编辑，请重新选择片段");
+        const auto frame=[&](const SourceTime& p){return ticksToProjectFrameDouble(p.pts,p.timeBase,seq.frameRate);};
+        const auto u0=frame(clip.sourceStart),u1=frame(clip.sourceEnd);
+        SpeedMap map(clip.speed,u0,u1);
+        const auto a=std::max(u0,map.sourceAtTimeline(double(begin-clip.timeline.begin)));
+        const auto b=std::min(u1,map.sourceAtTimeline(double(end-clip.timeline.begin)));
+        if (b-a<1.e-8) continue; // Range wholly inside a silent freeze.
+        opts.assetVersionId=clip.assetVersionId;
+        opts.audioStreamIndex=clip.audio.audioStreamIndex;
+        opts.channel=clip.audio.channel;
+        opts.startSec=a/fps;
+        opts.durationSec=(b-a)/fps;
+        const auto key=J::array({opts.assetVersionId,opts.audioStreamIndex,opts.channel,a,b}).dump();
+        if (!takes.contains(key)) {
+            try {
+                if (!verified.contains(clip.assetVersionId)) {
+                    const auto asset=store.getAsset(clip.assetVersionId);
+                    verified[clip.assetVersionId]=asset && asset->originalPath &&
+                        (!asset->sha256 || project::sha256File(pathFromUtf8(*asset->originalPath))==*asset->sha256);
+                }
+                takes[key]=verified[clip.assetVersionId]?runSpeechAnalysis(store,opts,cancel):
+                    fail("media_offline","素材已改变，请重新链接");
+            } catch (const std::exception&) {takes[key]=fail("source_error","请检查原件和识别服务");}
+        }
+        const auto& result=takes.at(key);
+        if (!result.value("ok",false)) {
+            if (result.value("code","")!="empty_transcript")
+                failures.push_back({{"clipId",clip.clipId},{"code",result.value("code","source_error")},
+                                    {"message",result.value("message","请检查识别服务")}});
+            continue;
+        }
+        parts.push_back({{"clipId",clip.clipId},{"audioStreamIndex",opts.audioStreamIndex},
+                         {"channel",opts.channel},{"modelId",result.at("modelId")},{"startSec",opts.startSec},
+                         {"durationSec",opts.durationSec}});
+        // A freeze maps many timeline positions to the same source sample. Use the
+        // trailing edge for speech onset and the leading edge for speech end.
+        const auto project=[&](double sec,bool onset) {
+            const double u=std::clamp(sec*fps,a,b);
+            double t=map.timelineAtSource(u);
+            if (clip.speed) for (const auto& k:clip.speed->keys)
+                if (k.holdFrames>0 && std::abs(k.source-u)<1.e-7) {
+                    const auto start=k.source<=u0+1.e-7?0.:map.timelineAtSource(k.source)-k.holdFrames;
+                    t=start+(onset?k.holdFrames:0.);
+                }
+            return std::clamp(clip.timeline.begin+int64_t(std::llround(t)),begin,end);
+        };
+        for (const auto& row:result.at("segments")) {
+            Cue c;
+            c.begin=project(row.at("beginSec").get<double>(),true);
+            c.end=project(row.at("endSec").get<double>(),false);
+            if (c.end<=c.begin) continue;
+            c.text=row.at("text").get<std::string>();
+            c.language=opts.language;
+            c.binding="clip";
+            c.clipId=clip.clipId;
+            cues.push_back(std::move(c));
+        }
+    }
+    if (cancel && *cancel) return fail("cancelled","已停止转写");
+    if (stale()) return fail("revision_conflict","工程有新编辑，请重新选择片段");
+    const bool empty=cues.empty(), partial=!failures.empty();
+    return {{"ok",!empty},{"code",partial?"partial":empty?"empty_transcript":"ok"},
+            {"message",partial?failures.front().at("message").get<std::string>():empty?"未识别到语音":""},
+            {"revision",seq.revision},{"trackId",track->trackId},{"cues",cues},{"failures",failures},{"parts",parts}};
 }
 
 nlohmann::json reviseSpeechSegment(project::ProjectStore& store,

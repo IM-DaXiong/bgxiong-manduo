@@ -17,6 +17,7 @@ struct InsertClip {
     std::optional<Id> linkGroupId;
     bool pictureOnly{};
     bool linkSourceAudio{}; // Resolved by the caller from probed media, never inferred by the domain.
+    std::optional<SpeedCurve> speed;
     // CollisionPolicy: default reject (ordinary drag must not silently overwrite).
 };
 
@@ -28,6 +29,7 @@ struct OverwriteClip {
     SourceTime sourceStart;
     SourceTime sourceEnd;
     std::optional<Id> linkGroupId;
+    bool pictureOnly{}, linkSourceAudio{};
 };
 
 struct ReplaceClip {
@@ -35,6 +37,7 @@ struct ReplaceClip {
     Id assetVersionId;
     SourceTime sourceStart;
     SourceTime sourceEnd;
+    std::string component;
 };
 
 struct MoveClip {
@@ -72,6 +75,8 @@ struct SetTransform {
 struct SetAudioParams {
     Id clipId;
     AudioParams audio;
+    // Distinguish older mix-only requests from an explicit reset to stream 0 / stereo.
+    bool setStream{true}, setChannel{true}, setDuck{true};
 };
 
 struct SetSpeedCurve {
@@ -96,6 +101,8 @@ struct SetTrackGain {
     double gainDb;
 };
 
+struct SetMasterGain { double gainDb{}; };
+
 struct AddTrack {
     Id trackId;
     TrackKind kind{TrackKind::Video};
@@ -116,8 +123,9 @@ struct SpliceRange {
     bool gapsOnly{};
 };
 
-struct SetMarker { int64_t frame; std::string name; };
+struct SetMarker { int64_t frame; std::string name; Id id; std::string binding{"timeline"}; Id clipId; };
 struct SetCaptions { std::vector<Cue> cues; };
+struct SetAdjustments { std::vector<Adjustment> adjustments; };
 
 struct SetClipMembership {
     Id clipId;
@@ -134,7 +142,7 @@ struct EditTrack {
 
 using Command = std::variant<EditTrack,SetCaptions,SetMarker,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetSpeedCurve, SetTrackLock, SetTrackMute, SetTrackGain,
-                             AddTrack, UnlinkClip>;
+                             AddTrack, UnlinkClip, SetMasterGain, SetAdjustments>;
 
 struct EditBatch {
     Id projectId;

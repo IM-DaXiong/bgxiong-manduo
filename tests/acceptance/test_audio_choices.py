@@ -186,18 +186,22 @@ def test_pair(build,root):
         assert tool(bind)["ok"]
         preview=tool(step("speech","preview",**speech_placement))
         assert preview["ok"],preview
-        # A foreign v7 application may have opened this same project between
-        # preview and commit. Its cascading routing table must remain intact.
+        # A v9 edit must not erase a valid audio route if an older writer
+        # reintroduces its legacy link table after the preview.
+        bed_id=committed[-1]["clipId"]
+        route=json.dumps(dict(channel="left",gainDb=-4,fadeInFrames=0,fadeOutFrames=2,muted=False,pan=0))
         with closing(sqlite3.connect(db)) as con:
-            con.execute("create table clip_routing(clip_id text primary key references clip(clip_id) on delete cascade,params text not null)")
-            con.execute("insert into clip_routing values(?,?)",(committed[-1]["clipId"],'{"channel":"left"}'))
+            con.execute("insert into clip_routing(clip_id,params) values(?,?)",(bed_id,route))
+            con.execute("create table roughcut_music_link(run_id text primary key,request_key text,"
+                        "host_task_id text,state text,updated_at text)")
             con.commit()
         blocked=tool(step("speech","commit",**speech_placement,previewRef=preview["previewRef"]))
         assert not blocked["ok"],blocked
         with closing(sqlite3.connect(db)) as con:
-            assert con.execute("select params from clip_routing").fetchall()==[('{"channel":"left"}',)]
+            assert con.execute("select clip_id,params from clip_routing").fetchall()==[(bed_id,route)]
             assert con.execute("select max(revision) from revision").fetchone()[0]==1
-            con.execute("drop table clip_routing")
+            con.execute("drop table roughcut_music_link")
+            con.execute("delete from clip_routing where clip_id=? and params=?",(bed_id,route))
             con.commit()
         preview=tool(step("speech","preview",**speech_placement))
         result=tool(step("speech","commit",**speech_placement,previewRef=preview["previewRef"]))
@@ -209,12 +213,22 @@ def test_pair(build,root):
         assert not reduce()["ok"]
         assert not reduce(musicTrackId="voice-track",dialogueTrackId="score-track",previewOnly=True)["ok"]
         dp=reduce(previewOnly=True)
-        assert dp["ok"] and dp["regions"]==[dict(clipId=committed[-1]["clipId"],begin=10,end=17)],dp
-        assert reduce(previewRef=dp["previewRef"])["revision"]==3
+        assert dp["ok"] and dp["regions"]==[dict(clipId=bed_id,begin=10,end=17)],dp
+        expected=[dict(frame=0,db=0),dict(frame=6,db=0),dict(frame=8,db=-9),dict(frame=15,db=-9)]
+        assert dp["envelopes"]=={bed_id:expected} and dp["unchangedRevision"]==2,dp
+        assert not reduce(previewRef=dp["previewRef"],duckGainDb=-8)["ok"]
+        assert not reduce(previewRef=dp["previewRef"])["ok"]
+        dp=reduce(previewOnly=True)
+        assert not reduce(previewRef=dp["previewRef"],expectedRevision=1)["ok"]
+        dp=reduce(previewOnly=True)
+        applied=reduce(previewRef=dp["previewRef"])
+        assert applied["revision"]==3 and applied["envelopes"]=={bed_id:expected},applied
         dump=tool(dict(name="manduo_dump_sequence",arguments=dict(sequenceId=seq)))["sequence"]
         bed=next(t for t in dump["audioTracks"] if t["trackId"]=="score-track")["clips"][0]
         assert bed["audio"]["gainDb"]==-4 and bed["audio"]["fadeOutFrames"]==2
-        assert {k["frame"]:k["gainDb"] for k in bed["transform"]["keys"]}=={6:0,8:-9,14:-9},bed
+        assert bed["audio"]["duck"]==expected and not bed["transform"]["keys"],bed
+        voice=next(t for t in dump["audioTracks"] if t["trackId"]=="voice-track")["clips"][0]
+        assert not voice["audio"].get("duck"),voice
         status=tool(dict(name="manduo_run_status",arguments=dict(runId=rid,audioLimit=1)))
         assert status["audioLinks"]["nextOffset"]==1
         assert tool(dict(name="manduo_run_stop",arguments=dict(runId=rid)))["ok"]

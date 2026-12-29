@@ -54,6 +54,17 @@ inline std::string normalizeText(std::string_view input) {
     return out;
 }
 
+// Keep the user's spelling for display. Query only individual tag text,
+// independent of the import intent and FTS revision history.
+inline std::string normalizedTags(const std::vector<std::string>& tags) {
+    std::string out;
+    for (const auto& tag:tags) {
+        if (!out.empty()) out+='\n';
+        out+=normalizeText(tag);
+    }
+    return out;
+}
+
 // CJK unigrams and bigrams, plus whitespace-delimited latin tokens.
 
 inline size_t unicodeLength(std::string_view input) {

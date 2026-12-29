@@ -1,3 +1,4 @@
+#include "domain/RateMap.h"
 #include "application/RoughCutPlanner.h"
 #include "application/EditRevert.h"
 #include "application/ToolCatalog.h"
@@ -34,6 +35,7 @@
 #ifdef MANDUO_CAPTIONS
 #include "agent/WorkspaceClient.h"
 #include <QGuiApplication>
+#include <QFontDatabase>
 #include <QLockFile>
 #include <cstdlib>
 #endif
@@ -305,38 +307,39 @@ Json withNext(Json error) {
     return error;
 }
 
-// Only agent inserts request automatic source audio. UI gestures, explicit pairs
+// Agent inserts and overwrites request automatic source audio. UI gestures, explicit pairs
 // and internal compositing commands retain their own track routing.
 manduo::EditBatch agentEditBatch(manduo::project::ProjectStore& store, const Json& input) {
     using namespace manduo;
     auto batch = batchFromJson(input);
     if (std::none_of(batch.operations.begin(), batch.operations.end(),
-            [](const Command& op){ return std::holds_alternative<InsertClip>(op); })) return batch;
+            [](const Command& op){ return std::holds_alternative<InsertClip>(op) || std::holds_alternative<OverwriteClip>(op); })) return batch;
     const auto seq = store.loadSequence(batch.sequenceId);
     std::unordered_set<Id> audioTracks;
     for (const auto& track : seq.audioTracks) audioTracks.insert(track.trackId);
-    std::unordered_multimap<Id, const InsertClip*> explicitAudio;
+    std::unordered_multimap<Id, HalfOpenRange> explicitAudio;
     std::unordered_set<Id> manual;
     for (const auto& op : batch.operations) {
         if (const auto* add = std::get_if<AddTrack>(&op); add && add->kind == TrackKind::Audio)
             audioTracks.insert(add->trackId);
         if (const auto* insert = std::get_if<InsertClip>(&op); insert && audioTracks.contains(insert->trackId))
-            explicitAudio.emplace(insert->assetVersionId, insert);
+            explicitAudio.emplace(insert->assetVersionId, insert->timeline);
+        if (const auto* over=std::get_if<OverwriteClip>(&op); over && audioTracks.contains(over->trackId))
+            explicitAudio.emplace(over->assetVersionId,over->timeline);
         if (const auto* membership = std::get_if<SetClipMembership>(&op);
             membership && (membership->pictureOnly || membership->linkGroupId || !membership->enabled))
             manual.insert(membership->clipId);
     }
     std::unordered_map<Id, bool> hasAudio;
-    for (auto& op : batch.operations) {
-        auto* cmd = std::get_if<InsertClip>(&op);
+    auto resolve=[&](auto* cmd) {
         if (!cmd || cmd->pictureOnly || cmd->linkGroupId || manual.contains(cmd->clipId)
-                 || audioTracks.contains(cmd->trackId)) continue;
+                 || audioTracks.contains(cmd->trackId)) return;
         // Explicit source audio, including an independent J/L cut, owns the
         // mix. Suppress embedded audio as well, otherwise it would play twice.
         const auto [first, last] = explicitAudio.equal_range(cmd->assetVersionId);
-        if (std::any_of(first, last, [&](const auto& item){ return item.second->timeline.overlaps(cmd->timeline); })) {
+        if (std::any_of(first, last, [&](const auto& item){ return item.second.overlaps(cmd->timeline); })) {
             cmd->pictureOnly = true;
-            continue;
+            return;
         }
         auto [it, fresh] = hasAudio.try_emplace(cmd->assetVersionId, false);
         if (fresh) {
@@ -344,6 +347,10 @@ manduo::EditBatch agentEditBatch(manduo::project::ProjectStore& store, const Jso
             it->second = asset && asset->kind == project::MediaKind::Video && asset->hasAudio;
         }
         cmd->linkSourceAudio = it->second;
+    };
+    for (auto& op:batch.operations) {
+        resolve(std::get_if<InsertClip>(&op));
+        resolve(std::get_if<OverwriteClip>(&op));
     }
     return batch;
 }
@@ -680,42 +687,15 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
     auto begin=snapshot.value("beginFrame",int64_t{0});
     auto end=snapshot.value("endFrame",int64_t{frames});
     if (begin<0 || end<=begin || end>frames) return fail("invalid_range","expected [beginFrame,endFrame) in project frames");
-    const auto width=options.value("width",sequence.width),height=options.value("height",sequence.height);
-    const auto fps=options.value("fps",0);
-    if (width<16 || width>8192 || height<16 || height>8192 || width%2 || height%2 || (fps && (fps<1 || fps>120)))
-        return fail("output_format","Use even frame sizes and valid output rate");
-    const auto old=sequence.frameRate;
-    const auto mapFrame=[&](int64_t n)->int64_t{return fps?manduo::mulDivRound(n,int64_t(fps)*old.den,old.num):n;};
-    if (width!=sequence.width || height!=sequence.height || fps) {
-        for (auto* tracks:{&sequence.videoTracks,&sequence.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
-            if (!c.enabled) continue;
-            c.timeline={mapFrame(c.timeline.begin),mapFrame(c.timeline.end)};
-            if (c.timeline.empty()) return fail("short_clip","A clip is shorter than one output frame");
-            c.audio.fadeInFrames=mapFrame(c.audio.fadeInFrames);
-            c.audio.fadeOutFrames=mapFrame(c.audio.fadeOutFrames);
-            auto& image=c.transform;
-            image.fadeIn=int(mapFrame(image.fadeIn));
-            image.fadeOut=int(mapFrame(image.fadeOut));
-            auto convert=[&](auto& p){p.x*=double(width)/sequence.width;p.y*=double(height)/sequence.height;};
-            convert(image);
-            int64_t previous=-1;
-            for (auto& k:image.keys) {
-                k.frame=mapFrame(k.frame);
-                if (k.frame<=previous) return fail("short_keys","Keyframes collide at the selected output rate");
-                previous=k.frame;convert(k);
-            }
-        }
-        for (auto& c:sequence.captions) {
-            c.begin=mapFrame(c.begin);c.end=mapFrame(c.end);
-            if (c.end<=c.begin) return fail("short_caption","Caption is shorter than one output frame");
-        }
-        begin=mapFrame(begin);end=mapFrame(end);
-        sequence.width=width;sequence.height=height;
-        if (fps) sequence.frameRate={fps,1};
-    }
+    if (!sequence.nested.empty()) return fail("nested_snapshot","Freeze nested sequences before export");
+    try { manduo::application::configureDelivery(sequence,begin,end,options.value("width",0),
+              options.value("height",0),options.value("fps",0),options.value("fpsDen",1)); }
+    catch (const manduo::RateError& e) { return fail(e.code,e.what()); }
     manduo::media::EncodeSettings settings;
-    settings.rate=options.value("rate",48000);
-    settings.channels=options.value("channels",2);
+    settings.rate=options.value("rate",sequence.audioSampleRate);
+    settings.channels=options.value("channels",sequence.audioChannels);
+    settings.codec=options.value("codec","h264");
+    settings.hwAccel=options.value("hwAccel",settings.codec=="hevc"?"auto":"off");
     settings.kbps=options.value("kbps",0);
     if (options.value("progress",false))
         settings.progress=[](int p){std::cerr<<"MD_PROGRESS "<<p<<std::endl;};
@@ -814,6 +794,8 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"undoToken", "requestId"})},
              {"additionalProperties", false}},
             false);
+        add("manduo_sequence","Manage project sequences. Select sequenceId explicitly. Writes need requestId and expectedRevision.",
+            Json::parse(R"({"type":"object","properties":{"action":{"enum":["list","new","copy","rename","configure","delete","compound","insert","dissolve","remove","move"]},"sequenceId":{"type":"string"},"name":{"type":"string"},"childId":{"type":"string"},"refId":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"fpsNum":{"type":"integer"},"fpsDen":{"type":"integer"},"begin":{"type":"integer"},"clipIds":{"type":"array","items":{"type":"string"}},"requestId":{"type":"string"},"expectedRevision":{"type":"integer"}},"required":["action"],"additionalProperties":false})"),false);
         add("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
             {{"type", "object"},
              {"properties",
@@ -1212,13 +1194,22 @@ Json handle(const Json& request, ServerState& state) {
             {{"type", "object"},
              {"properties", {{"kind", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}}}},
             true);
-        add("manduo_patch_captions", "Safely apply partial caption/title edits (update/insert/delete) at expectedRevision while preserving untouched cues, styles, and titles.",
+        Json patchCue = Json::object();
+        for (const auto& op : editSchema.at("properties").at("operations").at("items").at("oneOf")) {
+            const auto& fields=op.at("properties");
+            if (fields.at("op").value("const","")=="setCaptions")
+                patchCue=fields.at("cues").at("items");
+        }
+        patchCue.erase("required");
+        patchCue["properties"]["action"]={{"enum",Json::array({"update","delete","insert"})}};
+        patchCue["properties"]["index"]={{"type","integer"},{"minimum",0}};
+        add("manduo_patch_captions", "Atomic cue edits at expectedRevision. Update (default) or delete by stable id or zero-based index. Insert requires begin/end in project frames [begin,end) and text; omit id to generate it. Only supplied fields change. Example patches: [{\"id\":\"cue-1\",\"begin\":20,\"end\":30,\"color\":\"#FFEEDD\"}].",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}},
-               {"patches", {{"type", "array"}, {"items", {{"type", "object"}}}}}}},
+               {"patches", {{"type", "array"}, {"minItems",1}, {"items", patchCue}}}}},
              {"required", Json::array({"expectedRevision", "requestId", "patches"})}},
             false);
         add("manduo_plan_decisions", "Translate decisions.schema.json into a real nested-SourceTime EditBatch using exact rational math (no 30s cutoff) with decisionId->clipId bindings and an instance-scoped planRef. Preview and commit link source audio by default. Set pictureOnly=true per decision for a separate mix.",
@@ -1256,6 +1247,11 @@ Json handle(const Json& request, ServerState& state) {
                {"outputPath", {{"type", "string"}}},
                {"rangeStart", {{"type", "integer"}, {"minimum", 0}}},
                {"rangeEnd", {{"type", "integer"}, {"minimum", 0}}},
+               {"width",{{"type","integer"},{"minimum",16},{"maximum",8192},{"multipleOf",2}}},
+               {"height",{{"type","integer"},{"minimum",16},{"maximum",8192},{"multipleOf",2}}},
+               {"fps",{{"type","integer"},{"minimum",1},{"description","Output frame rate numerator (omitted follows sequence)"}}},
+               {"fpsDen",{{"type","integer"},{"minimum",1},{"maximum",100000}}},
+               {"codec",{{"type","string"},{"enum",Json::array({"h264","hevc","prores"})},{"description","h264 or hevc MP4 with AAC, prores 422 MOV with PCM and no kbps"}}},
                {"sampleRate", {{"type", "integer"}}},
                {"channels", {{"type", "integer"}}},
                {"kbps", {{"type", "integer"}}},
@@ -1266,7 +1262,7 @@ Json handle(const Json& request, ServerState& state) {
                {"jobId", {{"type", "string"}}}}},
              {"required", Json::array({"outputPath"})}},
             false);
-        add("manduo_verify_delivery", "Independently re-open and decode a delivered MP4 file (streams, geometry, fps, duration, first/mid/last frames, audio levels, sha256, and dependency manifest).",
+        add("manduo_verify_delivery", "Independently re-open and decode a delivered MP4 or MOV file (streams, geometry, fps, duration, first/mid/last frames, audio levels, sha256, and dependency manifest).",
             {{"type", "object"},
              {"properties",
               {{"filePath", {{"type", "string"}}},
@@ -1274,6 +1270,10 @@ Json handle(const Json& request, ServerState& state) {
                {"expectedWidth", {{"type", "integer"}}},
                {"expectedHeight", {{"type", "integer"}}},
                {"expectedFrames", {{"type", "integer"}}},
+               {"expectedFps",{{"type","integer"},{"minimum",1}}},
+               {"expectedFpsDen",{{"type","integer"},{"minimum",1}}},
+               {"expectedChannels",{{"type","integer"}}},
+               {"videoCodec",{{"type","string"}}},{"audioCodec",{{"type","string"}}},
                {"expectAudio", {{"type", "boolean"}}},
                {"expectedSampleRate", {{"type", "integer"}}}}},
              {"required", Json::array({"filePath"})}},
@@ -1313,7 +1313,8 @@ Json handle(const Json& request, ServerState& state) {
               {{"assetVersionId", {{"type", "string"}}},
                {"startSec", {{"type", "number"}}},
                {"durationSec", {{"type", "number"}}},
-               {"audioStreamIndex", {{"type", "integer"}}}}},
+               {"audioStreamIndex", {{"type", "integer"},{"description","Absolute streamIndex from asset detail"}}},
+               {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}},
              {"required", Json::array({"assetVersionId"})}},
             true);
         add("manduo_analyze_source_audio", "Analyze source audio waveform, peaks, RMS, silence, speech activity and noise floor.",
@@ -1323,7 +1324,8 @@ Json handle(const Json& request, ServerState& state) {
                {"startSec", {{"type", "number"}}},
                {"durationSec", {{"type", "number"}}},
                {"buckets", {{"type", "integer"}}},
-               {"audioStreamIndex", {{"type", "integer"}}}}},
+               {"audioStreamIndex", {{"type", "integer"},{"description","Absolute streamIndex from asset detail"}}},
+               {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}},
              {"required", Json::array({"assetVersionId"})}},
             true);
         add("manduo_review_program_frames", "Render composite program frames (and optional contact sheet) keyed by sequence revision.",
@@ -1345,10 +1347,18 @@ Json handle(const Json& request, ServerState& state) {
             true);
         add("manduo_asr_models", "List BGXiong local ASR models, isDefault and canPrepare without loading a model.",
             emptyObjectSchema(), true);
-        add("manduo_transcribe_source", "T10: Extract a selected audio stream & range and run user-initiated Any2Text ASR, saving transcript/segments to analysis.",
+        add("manduo_transcribe_source", "Any2Text ASR. Supply assetVersionId for source analysis, optionally with zero-based audioStreamIndex, channel and seconds. For a read-only timeline draft supply scope, clipId and expectedRevision. The clip selects one audible track and its recorded channel settings. Range requires project frames [beginFrame,endFrame). Retry with retryClipIds from failures. Review returned cues and merge with existing captions via setCaptions before committing.",
             {{"type", "object"},
              {"properties",
               {{"assetVersionId", {{"type", "string"}}},
+               {"scope", {{"enum",Json::array({"clip","range","track"})}}},
+               {"clipId", {{"type","string"}}},
+               {"sequenceId", {{"type","string"}}},
+               {"expectedRevision", {{"type","integer"}}},
+               {"beginFrame", {{"type","integer"},{"minimum",0}}},
+               {"endFrame", {{"type","integer"},{"minimum",1}}},
+               {"retryClipIds", {{"type","array"},{"items",{{"type","string"}}},{"minItems",1}}},
+               {"channel", {{"enum",Json::array({"stereo","left","right"})}}},
                {"audioStreamIndex", {{"type", "integer"}, {"minimum", 0}}},
                {"startSec", {{"type", "number"}, {"minimum", 0}}},
                {"durationSec", {{"type", "number"}, {"minimum", 0}}},
@@ -1358,7 +1368,8 @@ Json handle(const Json& request, ServerState& state) {
                {"asrArgs", {{"type", "array"}, {"items", {{"type", "string"}}}}},
                {"saveToAnalysis", {{"type", "boolean"}}},
                {"cancelBeforeWrite", {{"type", "boolean"}}}}},
-             {"required", Json::array({"assetVersionId"})}},
+             {"oneOf",Json::array({{{"required",Json::array({"assetVersionId"})}},
+                                   {{"required",Json::array({"clipId","scope","expectedRevision"})}}})}},
             false);
         add("manduo_revise_transcript", "T10: Apply manual text/speaker revision to a persisted speech_transcript analysis record while preserving originalText.",
             {{"type", "object"},
@@ -1400,7 +1411,8 @@ Json handle(const Json& request, ServerState& state) {
                {"clipId", {{"type", "string"}}},
                {"mode", {{"type", "string"}}},
                {"deltaFrames", {{"type", "integer"}}},
-               {"edge", {{"type", "string"}}},
+               {"edge", {{"type", "string"},{"enum",{"start","end"}}}},
+               {"tracks", {{"type","array"},{"items",{{"type","string"}}}}},
                {"previewOnly", {{"type", "boolean"}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}}}},
@@ -1423,7 +1435,8 @@ Json handle(const Json& request, ServerState& state) {
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"outgoingClipId", {{"type", "string"}}},
-               {"durationFrames", {{"type", "integer"}, {"minimum", 1}}},
+               {"type", {{"enum",{"dissolve","black","white","wipe","audio","remove"}}}},
+               {"durationFrames", {{"type", "integer"}, {"minimum", 0}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}}}},
              {"required", Json::array({"outgoingClipId", "durationFrames"})}},
@@ -1442,15 +1455,17 @@ Json handle(const Json& request, ServerState& state) {
                {"note", {{"type", "string"}}}}},
              {"required", Json::array({"action"})}},
             false);
-        add("manduo_duck_audio", "T16: Duck music track clips overlapping dialogue track with fade-in/out and bypass parameter preservation.",
+        add("manduo_duck_audio", "Detect active dialogue on the selected stream/channel. Preview or apply a separate music envelope in dB. Set bypass=true to remove it without editing manual gain keys. A managed run requires its own music and speech placements and a same-session previewRef with identical requestId, revision and parameters.",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"runId", {{"type", "string"}}}, {"previewRef", {{"type", "string"}}},
                {"dialogueTrackId", {{"type", "string"}}},
                {"musicTrackId", {{"type", "string"}}},
-               {"duckGainDb", {{"type", "number"}}},
-               {"fadeFrames", {{"type", "integer"}}},
+               {"musicClipId", {{"type","string"}}},
+               {"bypass", {{"type","boolean"}}},
+               {"duckGainDb", {{"type", "number"},{"minimum",-48},{"maximum",0}}},
+               {"fadeFrames", {{"type", "integer"},{"minimum",1},{"maximum",300}}},
                {"previewOnly", {{"type", "boolean"}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}}}}},
@@ -1501,9 +1516,17 @@ Json handle(const Json& request, ServerState& state) {
         pathSchema["required"]={"path"};
         add("manduo_edit_history","List committed changes, including zero-based steps and previous locations.",manduo::application::editHistorySchema(),true);
         add("manduo_revert_edit","Preview or commit compensation for a request, step or whole run without rolling back later edits.",manduo::application::revertEditSchema(),false);
-        add("manduo_package","Package the project with verified original media into a new directory.",pathSchema,false);
+        auto packageSchema=pathSchema;
+        packageSchema["properties"]["mode"]={{"enum",Json::array({"all","used"})}};
+        packageSchema["properties"]["sequenceId"]={{"type","string"},{"minLength",1}};
+        packageSchema["properties"]["checkOnly"]={{"type","boolean"}};
+        packageSchema["properties"]["expectedRevision"]={{"type","integer"},{"minimum",0}};
+        add("manduo_package","Package verified originals at a new path. Default all keeps every sequence and history. "
+            "Use mode=used and sequenceId to snapshot that sequence and its descendants without unused assets or undo history. "
+            "Set checkOnly=true first to review omittedAssets, missingFonts and issues. Pin expectedRevision when publishing.",
+            packageSchema,false);
         add("manduo_collect","Collect originals into this project.",emptyObjectSchema(),false);
-        add("manduo_relink","Relink offline original media by content hash under path.",pathSchema,false);
+        add("manduo_relink","Relink missing or changed original media by content hash under path.",pathSchema,false);
 #ifdef MANDUO_HAS_MEDIA
         add("manduo_timeline_exchange","Check or write an original-media timeline package.",manduo::application::timelineExchangeSchema(),false);
         add("manduo_multicam","Align sources, inspect, preview, commit, suggest or switch a camera.",manduo::application::multicamSchema(),false);
@@ -1537,7 +1560,18 @@ Json handle(const Json& request, ServerState& state) {
                 target=Runs(state.session->store()).workspaceId(*state.session->boundRunId());
             manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui,target);
 #endif
-            if(name=="manduo_edit_history" || name=="manduo_revert_edit") {
+            auto targetId=[&] {
+                auto session=requireSession(state);
+                const auto requested=arguments.value("sequenceId",session->boundSequenceId().value_or(""));
+                if (session->boundSequenceId() && requested!=*session->boundSequenceId())
+                    throw std::runtime_error("当前任务已绑定其他序列");
+                return session->store().resolveSequence(requested);
+            };
+            if (name=="manduo_sequence") {
+                auto session=requireSession(state);
+                if(session->boundRunId() && arguments.value("action","")!="list") result=managedBlock(*session,"","",false);
+                else result=okCall(session->store().manageSequence(arguments));
+            } else if(name=="manduo_edit_history" || name=="manduo_revert_edit") {
                 auto session=requireSession(state);
                 if(name=="manduo_edit_history") result=okCall(manduo::application::editHistory(session->store(),arguments));
                 else if(session->boundRunId()) result=managedBlock(*session,"","",false);
@@ -1548,22 +1582,47 @@ Json handle(const Json& request, ServerState& state) {
                 if (name=="manduo_collect") {
                     if(!arguments.empty()) return failure(id,-32602,"Expected empty arguments");
                     result=okCall({{"ok",true},{"collected",session->store().collectMedia()}});
+                } else if (name=="manduo_package") {
+                    for (const auto& [key,value]:arguments.items())
+                        if (key!="path" && key!="mode" && key!="sequenceId" && key!="checkOnly" && key!="expectedRevision")
+                            return failure(id,-32602,"Unknown package argument");
+                    const auto mode=arguments.value("mode","all");
+                    const auto selected=arguments.value("sequenceId","");
+                    if (arguments.value("path","").empty() || (mode!="all" && mode!="used") ||
+                        (mode=="used")!=!selected.empty() || (arguments.contains("expectedRevision") &&
+                        (!arguments["expectedRevision"].is_number_integer() || arguments["expectedRevision"]<0)))
+                        return failure(id,-32602,"Expected path, mode all or used, and sequenceId for used only");
+                    std::function<bool(const std::string&)> fontCheck;
+#ifdef MANDUO_CAPTIONS
+                    ensureGui();
+                    fontCheck=[names=QFontDatabase::families()](const std::string& font) {
+                        return names.contains(QString::fromStdString(font),Qt::CaseInsensitive);
+                    };
+#endif
+                    auto report=session->store().packageSnapshot(manduo::pathFromUtf8(arguments.at("path").get<std::string>()),
+                        selected,arguments.value("checkOnly",false),&state.cancelled,fontCheck,
+                        arguments.value("expectedRevision",int64_t{-1}));
+                    report.erase("media");
+                    result=okCall(report);
                 } else {
                     if(arguments.size()!=1 || !arguments.contains("path") || !arguments["path"].is_string() || arguments["path"]=="")
                         return failure(id,-32602,"Expected a path");
                     const auto path=manduo::pathFromUtf8(arguments.at("path").get<std::string>());
-                    result=name=="manduo_package" ? okCall({{"ok",true},{"uniqueFiles",session->store().package(path)}})
-                                                 : okCall({{"ok",true},{"relinked",session->store().relinkByHash(path)}});
+                    result=okCall({{"ok",true},{"relinked",session->store().relinkByHash(path)}});
                 }
 #ifdef MANDUO_HAS_MEDIA
             } else if (name=="manduo_timeline_exchange") {
                 auto session=requireSession(state);
                 if(session->boundRunId()) result=managedBlock(*session,"","",false);
-                else result=okCall(manduo::application::timelineExchange(session->store(),arguments,&state.cancelled));
+                else {
+                    if (arguments.value("preRender",false) && !arguments.value("preview",false))
+                        ensureGuiForCaptions(session->store().renderSequence(targetId()));
+                    result=okCall(manduo::application::timelineExchange(session->store(),arguments,&state.cancelled));
+                }
             } else if (name=="manduo_multicam") {
                 auto session=requireSession(state);
                 auto action=arguments.value("action","");
-                auto blocked=managedBlock(*session,arguments.value("runId",""),arguments.value("sequenceId","seq-1"),true);
+                auto blocked=managedBlock(*session,arguments.value("runId",""),targetId(),true);
                 if ((action=="commit" || action=="switch") && blocked.is_object()) result=blocked;
                 else result=okCall(manduo::application::multicam(session->store(),arguments,&state.cancelled));
             } else if (name=="manduo_export_snapshot") {
@@ -1914,7 +1973,7 @@ Json handle(const Json& request, ServerState& state) {
                 }
             } else if (name == "manduo_dump_sequence") {
                 auto& store = requireSession(state)->store();
-                auto seq = store.loadSequence(arguments.value("sequenceId", "seq-1"));
+                auto seq = store.loadSequence(targetId());
                 const auto review = manduo::application::pendingSfxReviews(store,seq);
                 const bool summaryOnly = arguments.value("summaryOnly", false);
                 std::unordered_set<std::string> filterTracks;
@@ -2018,7 +2077,7 @@ Json handle(const Json& request, ServerState& state) {
 #ifdef MANDUO_HAS_MEDIA
                     {
                         const auto p = std::filesystem::u8path(*rec.originalPath);
-                        const auto info = manduo::media::probeLocal(p, {session->store().frameRateNum(), session->store().frameRateDen()});
+                        const auto info = manduo::media::probeLocal(p, session->store().loadSequence(targetId()).frameRate);
                         if (info.video || info.audio || info.still) {
                             rec.sourceIdentity=manduo::project::sourceIdentity(info,p);
                             rec.timeBase = info.timeBase;
@@ -2058,7 +2117,7 @@ Json handle(const Json& request, ServerState& state) {
                         manduo::project::AssetVersionRecord rec;
                     };
                     std::vector<ImportTaskResult> results(n);
-                    const manduo::Rational projRate{session->store().frameRateNum(), session->store().frameRateDen()};
+                    const manduo::Rational projRate=session->store().loadSequence(targetId()).frameRate;
                     const int defaultThreads = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 2, 8);
                     const int maxConc = std::clamp(arguments.value("maxConcurrency", defaultThreads), 1, 8);
                     const size_t workerCount = std::min<size_t>(n, static_cast<size_t>(maxConc));
@@ -2364,7 +2423,7 @@ Json handle(const Json& request, ServerState& state) {
                     manduo::media::ApplyCutsOptions opts;
                     opts.analysisId = arguments.at("analysisId").get<std::string>();
                     opts.mode = mode;
-                    opts.sequenceId = arguments.value("sequenceId", "seq-1");
+                    opts.sequenceId = targetId();
                     opts.requestId = arguments.value("requestId", "");
                     opts.targetClipId = arguments.value("targetClipId", "");
                     opts.targetTrackId = arguments.value("targetTrackId", "");
@@ -2483,7 +2542,7 @@ Json handle(const Json& request, ServerState& state) {
                         std::error_code ec;
                         if (std::filesystem::is_regular_file(p, ec) && !ec) {
                             const auto info = manduo::media::probeLocal(
-                                p, {session->store().frameRateNum(), session->store().frameRateDen()});
+                                p, session->store().loadSequence(targetId()).frameRate);
                             if (info.audio) {
                                 if (info.sampleRate > 0) enriched["_probedSampleRate"] = info.sampleRate;
                                 if (info.channels > 0) enriched["_probedChannels"] = info.channels;
@@ -2609,7 +2668,7 @@ Json handle(const Json& request, ServerState& state) {
                     if (rec->keywords) out["keywords"] = *rec->keywords;
 #ifdef MANDUO_HAS_MEDIA
                     if (online) {
-                        const auto info = manduo::media::probeLocal(p, {store.frameRateNum(), store.frameRateDen()});
+                        const auto info = manduo::media::probeLocal(p, store.loadSequence(targetId()).frameRate);
                         out["probe"] = {
                             {"video", info.video}, {"audio", info.audio}, {"still", info.still},
                             {"variable", info.variable}, {"width", info.width}, {"height", info.height},
@@ -2714,7 +2773,7 @@ Json handle(const Json& request, ServerState& state) {
                 }
             } else if (name == "manduo_inspect_cut") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
+                const auto seqId = targetId();
                 const auto seq = store.loadSequence(seqId);
                 const std::string targetClipId = arguments.value("clipId", "");
                 const int64_t targetFrame = arguments.value("frame", -1);
@@ -2844,7 +2903,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_patch_captions") {
                 auto sess = requireSession(state);
                 auto& store = sess->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
+                const auto seqId = targetId();
                 const auto expRev = arguments.at("expectedRevision").get<int64_t>();
                 const auto reqId = arguments.at("requestId").get<std::string>();
                 auto seq = store.loadSequence(seqId);
@@ -2854,50 +2913,38 @@ Json handle(const Json& request, ServerState& state) {
                 } else {
                     auto cues = seq.captions;
                     const auto& patches = arguments.at("patches");
+                    if (!patches.is_array() || patches.empty()) throw std::invalid_argument("caption patches required");
                     int updated = 0, inserted = 0, deleted = 0;
                     std::vector<size_t> toDelete;
                     for (const auto& patch : patches) {
                         const auto action = patch.value("action", "update");
-                        if (action == "update") {
-                            const int idx = patch.value("index", -1);
-                            if (idx >= 0 && static_cast<size_t>(idx) < cues.size()) {
-                                auto& c = cues[idx];
-                                if (patch.contains("text")) c.text = patch["text"].get<std::string>();
-                                if (patch.contains("begin")) c.begin = patch["begin"].get<int64_t>();
-                                if (patch.contains("end")) c.end = patch["end"].get<int64_t>();
-                                if (patch.contains("language")) c.language = patch["language"].get<std::string>();
-                                if (patch.contains("visible")) c.visible = patch["visible"].get<bool>();
-                                if (patch.contains("title")) c.title = patch["title"].get<bool>();
-                                if (patch.contains("font")) c.font = patch["font"].get<std::string>();
-                                if (patch.contains("size")) c.size = patch["size"].get<int>();
-                                if (patch.contains("y")) c.y = patch["y"].get<int>();
-                                updated++;
-                            }
-                        } else if (action == "insert") {
-                            manduo::Cue c;
-                            c.begin = patch.at("begin").get<int64_t>();
-                            c.end = patch.at("end").get<int64_t>();
-                            c.text = patch.at("text").get<std::string>();
-                            c.language = patch.value("language", "zh");
-                            c.visible = patch.value("visible", true);
-                            c.title = patch.value("title", false);
-                            cues.push_back(std::move(c));
+                        if (action == "insert") {
+                            if (!patch.contains("begin") || !patch.contains("end") || !patch.contains("text"))
+                                throw std::invalid_argument("insert needs begin, end and text");
+                            cues.push_back(patch.get<manduo::Cue>());
                             inserted++;
-                        } else if (action == "delete") {
-                            const int idx = patch.value("index", -1);
-                            if (idx >= 0 && static_cast<size_t>(idx) < cues.size()) toDelete.push_back(static_cast<size_t>(idx));
+                            continue;
                         }
+                        auto idx=patch.value("index", -1);
+                        if (patch.contains("id")) {
+                            const auto cueId=patch.at("id").get<std::string>();
+                            auto it=std::find_if(cues.begin(),cues.end(),[&](const auto& c){return c.id==cueId;});
+                            if (cueId.empty() || it==cues.end() || (patch.contains("index") && idx!=it-cues.begin()))
+                                throw std::invalid_argument("caption id not found or stale index");
+                            idx=int(it-cues.begin());
+                        }
+                        if (idx<0 || size_t(idx)>=cues.size()) throw std::invalid_argument("caption index not found");
+                        if (action=="delete") {toDelete.push_back(size_t(idx));continue;}
+                        if (action!="update") throw std::invalid_argument("unknown caption edit");
+                        Json changed=cues[idx];
+                        changed.update(patch);
+                        cues[idx]=changed.get<manduo::Cue>();
+                        updated++;
                     }
                     std::sort(toDelete.rbegin(), toDelete.rend());
                     toDelete.erase(std::unique(toDelete.begin(), toDelete.end()), toDelete.end());
                     for (auto idx : toDelete) { cues.erase(cues.begin() + idx); deleted++; }
-                    Json cuesJson = Json::array();
-                    for (const auto& c : cues) {
-                        cuesJson.push_back({{"begin", c.begin}, {"end", c.end}, {"text", c.text},
-                                            {"language", c.language}, {"font", c.font}, {"title", c.title},
-                                            {"background", c.background}, {"visible", c.visible},
-                                            {"size", c.size}, {"y", c.y}, {"spacing", c.spacing}, {"outline", c.outline}});
-                    }
+                    Json cuesJson = cues;
                     Json batchJson = {
                         {"requestId", reqId},
                         {"projectId", store.projectId()},
@@ -2921,7 +2968,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_plan_decisions") {
                 auto sess = requireSession(state);
                 auto& store = sess->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
+                const auto seqId = targetId();
                 auto seq = store.loadSequence(seqId);
                 const auto trackId = arguments.value("trackId", "V1");
                 const auto reqId = arguments.at("requestId").get<std::string>();
@@ -3030,16 +3077,21 @@ Json handle(const Json& request, ServerState& state) {
                 manduo::application::ExportJobRequest req;
                 req.jobId = arguments.value("jobId", "");
                 req.projectDir = store.root();
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.outputPath = manduo::pathFromUtf8(arguments.at("outputPath").get<std::string>());
                 req.rangeStart = arguments.value("rangeStart", int64_t{0});
                 req.rangeEnd = arguments.value("rangeEnd", int64_t{0});
-                req.sampleRate = arguments.value("sampleRate", 48000);
-                req.channels = arguments.value("channels", 2);
+                req.sampleRate = arguments.value("sampleRate", 0);
+                req.channels = arguments.value("channels", 0);
+                req.width=arguments.value("width",0);
+                req.height=arguments.value("height",0);
+                req.fps=arguments.value("fps",0);
+                req.fpsDen=arguments.value("fpsDen",1);
+                req.codec=arguments.value("codec","h264");
                 req.kbps = arguments.value("kbps", 0);
                 req.captions = arguments.value("captions", true);
                 req.overwrite = arguments.value("overwrite", false);
-                req.hwAccel = arguments.value("hwAccel", "off");
+                req.hwAccel = arguments.value("hwAccel", req.codec=="hevc"?"auto":"off");
                 const bool isAsync = arguments.value("async", false);
                 if(state.cancelled.load()) return {{"jsonrpc","2.0"},{"id",id},{"result",okCall({{"ok",false},{"code","cancelled"}})}};
                 if(!req.jobId.empty()) {
@@ -3175,9 +3227,13 @@ Json handle(const Json& request, ServerState& state) {
                 exp.expectAudio = arguments.value("expectAudio", true);
                 exp.expectedSampleRate = arguments.value("expectedSampleRate", 48000);
                 const auto fpath = manduo::pathFromUtf8(arguments.at("filePath").get<std::string>());
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                auto seq = store.loadSequence(seqId);
-                exp.expectedFps = seq.frameRate;
+                const auto seqId = targetId();
+                auto seq = store.renderSequence(seqId);
+                exp.expectedFps = arguments.contains("expectedFps")?
+                    manduo::Rational::reduced(arguments.value("expectedFps",0),arguments.value("expectedFpsDen",1)):seq.frameRate;
+                exp.expectedChannels=arguments.value("expectedChannels",0);
+                exp.videoCodec=arguments.value("videoCodec","");
+                exp.audioCodec=arguments.value("audioCodec","");
                 auto check = manduo::application::verifyDeliveredFile(fpath, exp);
                 manduo::project::SearchQuery aq; aq.limit = 100000;
                 std::vector<manduo::project::AssetVersionRecord> assets;
@@ -3188,8 +3244,8 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(j);
             } else if (name == "manduo_quality_check") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                auto seq = store.loadSequence(seqId);
+                const auto seqId = targetId();
+                auto seq = store.renderSequence(seqId);
                 manduo::project::SearchQuery aq; aq.limit = 100000;
                 std::vector<manduo::project::AssetVersionRecord> assets;
                 for (const auto& item : store.binPage(aq, Json::object())) assets.push_back(item.asset);
@@ -3288,11 +3344,12 @@ Json handle(const Json& request, ServerState& state) {
                     const double startSec = arguments.value("startSec", 0.0);
                     const double durSec = arguments.value("durationSec", 5.0);
                     const int streamIdx = arguments.value("audioStreamIndex", -1);
+                    const auto channel=arguments.value("channel",std::string{"stereo"});
                     const auto key = manduo::project::sha256Bytes(assetId + "|" + std::to_string(startSec) + "|" +
-                                                                  std::to_string(durSec) + "|" + std::to_string(streamIdx)).substr(0, 12);
+                                                                  std::to_string(durSec) + "|" + std::to_string(streamIdx)+"|"+channel).substr(0, 12);
                     const auto wavPath = store.root() / "cache" / "review" / ("src-audio-" + key + ".wav");
                     auto res = manduo::media::readSourceAudioWav(resolveAssetPath(store, *rec), wavPath,
-                                                                   assetId, startSec, durSec, streamIdx);
+                                                                   assetId, startSec, durSec, streamIdx,channel);
                     const auto jid = recordJob(store, "source_audio", res.value("ok", false) ? "succeeded" : "failed",
                                                store.currentRevision(), arguments, res);
                     res["jobId"] = jid;
@@ -3309,7 +3366,7 @@ Json handle(const Json& request, ServerState& state) {
                                                                    arguments.value("startSec", 0.0),
                                                                    arguments.value("durationSec", 0.0),
                                                                    arguments.value("buckets", 64),
-                                                                   arguments.value("audioStreamIndex", -1));
+                                                                   arguments.value("audioStreamIndex", -1),arguments.value("channel",std::string{"stereo"}));
                     const auto jid = recordJob(store, "source_audio_analysis", res.value("ok", false) ? "succeeded" : "failed",
                                                store.currentRevision(), arguments, res);
                     res["jobId"] = jid;
@@ -3321,8 +3378,8 @@ Json handle(const Json& request, ServerState& state) {
                                  {"message", "frames must contain at least one program frame number."}});
             } else if (name == "manduo_review_program_frames") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                const auto seq = store.loadSequence(seqId);
+                const auto seqId = targetId();
+                const auto seq = store.renderSequence(seqId);
                 std::vector<int64_t> frames;
                 for (const auto& f : arguments.at("frames")) frames.push_back(f.get<int64_t>());
                 ensureGuiForCaptions(seq);
@@ -3360,8 +3417,8 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(res);
             } else if (name == "manduo_review_program_range") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                const auto seq = store.loadSequence(seqId);
+                const auto seqId = targetId();
+                const auto seq = store.renderSequence(seqId);
                 const int64_t beginFrame = arguments.at("beginFrame").get<int64_t>();
                 const int64_t endFrame = arguments.at("endFrame").get<int64_t>();
                 const auto outMp4 = store.root() / "cache" / "review" /
@@ -3402,8 +3459,9 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_transcribe_source") {
                 auto& store = requireSession(state)->store();
                 manduo::application::SpeechAnalysisOptions opts;
-                opts.assetVersionId = arguments.at("assetVersionId").get<std::string>();
+                opts.assetVersionId = arguments.value("assetVersionId","");
                 opts.audioStreamIndex = arguments.value("audioStreamIndex", 0);
+                opts.channel = arguments.value("channel","stereo");
                 opts.startSec = arguments.value("startSec", 0.0);
                 opts.durationSec = arguments.value("durationSec", 0.0);
                 opts.language = arguments.value("language", "zh");
@@ -3414,7 +3472,13 @@ Json handle(const Json& request, ServerState& state) {
                 }
                 opts.saveToAnalysis = arguments.value("saveToAnalysis", true);
                 opts.cancelBeforeWrite = arguments.value("cancelBeforeWrite", false);
-                result = okCall(manduo::application::runSpeechAnalysis(store, opts, &state.cancelled));
+                if (arguments.contains("scope")) {
+                    if (arguments.contains("assetVersionId") || arguments.contains("channel") ||
+                        arguments.contains("audioStreamIndex") || arguments.contains("startSec") ||
+                        arguments.contains("durationSec") || (arguments.contains("retryClipIds") && arguments.at("retryClipIds").empty()))
+                        throw std::invalid_argument("timeline transcription uses the clip route, frame range and nonempty retry IDs");
+                    result=okCall(manduo::application::timelineSpeech(store,arguments,opts,&state.cancelled));
+                } else result = okCall(manduo::application::runSpeechAnalysis(store, opts, &state.cancelled));
             } else if (name == "manduo_revise_transcript") {
                 auto& store = requireSession(state)->store();
                 result = okCall(manduo::application::reviseSpeechSegment(
@@ -3449,11 +3513,12 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_precision_edit") {
                 auto& store = requireSession(state)->store();
                 manduo::application::PrecisionEditRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.clipId = arguments.at("clipId").get<std::string>();
                 req.mode = arguments.at("mode").get<std::string>();
                 req.deltaFrames = arguments.at("deltaFrames").get<int64_t>();
-                req.edge = arguments.value("edge", "start");
+                req.edge = arguments.value("edge", req.mode=="ripple"?"end":"start");
+                req.tracks=arguments.value("tracks",std::vector<manduo::Id>{});
                 req.previewOnly = arguments.value("previewOnly", false);
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
                 req.requestId = arguments.value("requestId", "");
@@ -3461,7 +3526,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_process_clip") {
                 auto& store = requireSession(state)->store();
                 manduo::application::ClipProcessRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.clipId = arguments.at("clipId").get<std::string>();
                 req.action = arguments.at("action").get<std::string>();
                 req.parameter = arguments.value("parameter", 1.0);
@@ -3472,8 +3537,9 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_add_transition") {
                 auto& store = requireSession(state)->store();
                 manduo::application::TransitionRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.outgoingClipId = arguments.at("outgoingClipId").get<std::string>();
+                req.type=arguments.value("type","dissolve");
                 req.durationFrames = arguments.at("durationFrames").get<int64_t>();
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
                 req.requestId = arguments.value("requestId", "");
@@ -3513,12 +3579,14 @@ Json handle(const Json& request, ServerState& state) {
                 auto session=requireSession(state);
                 auto& store=session->store();
                 manduo::application::AudioDuckRequest req;
-                req.runId=arguments.value("runId","");
-                req.previewRef=arguments.value("previewRef","");
-                req.sequenceId=arguments.value("sequenceId",session->boundSequenceId().value_or("seq-1"));
+                req.runId = arguments.value("runId", "");
+                req.previewRef = arguments.value("previewRef", "");
+                req.sequenceId = targetId();
                 req.dialogueTrackId = arguments.value("dialogueTrackId", "A1");
                 req.musicTrackId = arguments.value("musicTrackId", "A2");
                 req.duckGainDb = arguments.value("duckGainDb", -12.0);
+                req.musicClipId = arguments.value("musicClipId", "");
+                req.bypass = arguments.value("bypass",false);
                 req.fadeFrames = arguments.value("fadeFrames", int64_t{6});
                 req.previewOnly = arguments.value("previewOnly", false);
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
@@ -3535,7 +3603,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_export_captions") {
                 auto& store = requireSession(state)->store();
                 manduo::application::CaptionExportRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.format = arguments.at("format").get<std::string>();
                 req.outputPath = arguments.at("outputPath").get<std::string>();
                 req.rangeBeginFrame = arguments.value("rangeBeginFrame", int64_t{0});
@@ -3544,7 +3612,7 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(manduo::application::exportCaptionsSidecar(store, req));
             } else if (name == "manduo_set_speed_curve") {
                 auto& store = requireSession(state)->store();
-                const std::string seqId = arguments.value("sequenceId", store.sequenceIds().front());
+                const std::string seqId = targetId();
                 const auto seq = store.loadSequence(seqId);
                 const std::string clipId = arguments.at("clipId").get<std::string>();
                 const auto* clip = manduo::findClip(seq, clipId);
@@ -3609,7 +3677,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_inspect_visual") {
                 auto& store = requireSession(state)->store();
                 result = okCall(manduo::application::inspectVisualPackaging(
-                    store, arguments.value("sequenceId", "seq-1")));
+                    store, targetId()));
 #endif
             } else if (name == "manduo_update_status") {
                 auto query = arguments;

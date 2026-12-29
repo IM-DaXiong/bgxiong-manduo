@@ -170,7 +170,10 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
         if(item==methods.end()) return fail("invalid_audio_action");
         return call(item->second,p,false,music);
     }
-    if(!s.managed() && !a.contains("sequenceId") && s.store.sequenceIds().size()!=1)return fail("sequence_required");
+    if(!s.managed()) {
+        try {s.seq=s.store.resolveSequence(s.seq);}
+        catch(const std::runtime_error&) {return fail("sequence_required");}
+    }
     if(!s.live()) return fail("managed_write_refused");
     if(action=="preflight" && music) return submitMusic(s,p,a.value("requestKey",""),true);
     if((action=="preflight" || action=="quote" || action=="generate") && !music && !artifact(p)) return fail("artifact_only");

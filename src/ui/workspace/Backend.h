@@ -1,6 +1,7 @@
 #pragma once
 #include "application/Session.h"
 #include "AgentRunMonitor.h"
+#include "ProxyQueue.h"
 #include "project/ProjectStore.h"
 #include <QCache>
 #include <QImage>
@@ -65,9 +66,11 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList exportJobs READ exportJobs NOTIFY exportChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
     Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
+    Q_PROPERTY(QVariantList proxyJobs READ proxyJobs NOTIFY proxyChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
     Q_PROPERTY(double busPeak READ busPeak NOTIFY levelsChanged)
+    Q_PROPERTY(QVariantMap mixLevels READ mixLevels NOTIFY mixLevelsChanged)
     Q_PROPERTY(double busLufs READ busLufs NOTIFY levelsChanged)
     Q_PROPERTY(double leftPeak READ leftPeak NOTIFY levelsChanged)
     Q_PROPERTY(double rightPeak READ rightPeak NOTIFY levelsChanged)
@@ -93,7 +96,7 @@ class Backend : public QObject {
     Q_PROPERTY(QImage sourceFrame READ sourceFrame NOTIFY framesChanged)
     Q_PROPERTY(QString programFrameUrl READ programFrameUrl NOTIFY framesChanged)
     Q_PROPERTY(QString sourceFrameUrl READ sourceFrameUrl NOTIFY framesChanged)
-    Q_PROPERTY(QString actionsJson READ actionsJson CONSTANT)
+    Q_PROPERTY(QString actionsJson READ actionsJson NOTIFY actionsChanged)
     Q_PROPERTY(QString skinJson READ skinJson NOTIFY skinChanged)
     Q_PROPERTY(QString skinId READ skinId NOTIFY skinChanged)
     Q_PROPERTY(QVariantMap displaySkin READ displaySkin NOTIFY skinChanged)
@@ -119,18 +122,24 @@ public:
     explicit Backend(QObject* parent = nullptr,bool prepareTrailer=false);
     bool preparingTrailer() const { return preparingTrailer_; }
     void finishTrailerPreparation();
-    ~Backend() override { cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
+    ~Backend() override { cancelProjectCopy(); cancelRelink(); cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); proxyQueue_.close(); }
     QString voiceState() const {return voiceLabel_;}
     Q_INVOKABLE QStringList voiceDevices() const;
     Q_INVOKABLE bool beginVoice(const QString& name,int count,int delay,bool retake);
     Q_INVOKABLE bool endVoice(bool keep);
     bool processingClip() const {return bool(processing_);}
-    Q_INVOKABLE int transitionFrames(int duration=0);
+    Q_INVOKABLE int transitionFrames(int duration=0,const QString& type="dissolve",int expected=-1);
     Q_INVOKABLE bool processClip(const QString& action,double parameter=1,bool pitch=true);
     Q_INVOKABLE void cancelProcessing() { if (processing_) processing_->store(true); }
     Q_INVOKABLE void proxyAction(const QString& action);
+    Q_INVOKABLE void enqueueProxies(const QStringList& ids);
+    Q_INVOKABLE void openProxyQueue() { emit showProxyQueue(); }
+    Q_INVOKABLE bool proxyJobAction(const QString& key,const QString& action);
+    QVariantList proxyJobs() const {return proxyQueue_.items();}
     QString proxyState() const;
     QString projectPath() const;
+    Q_INVOKABLE QVariantMap audioChoices(bool source);
+    Q_INVOKABLE bool chooseAudioRoute(bool source,const QString& owner,int revision,int ordinal,const QString& channel);
     QString projectId() const;
     QString projectName() const;
     QString canvasName() const { return canvasName_; }
@@ -189,24 +198,38 @@ public:
     void setSettingsFileForTest(const QString& path);
     void setRememberRecentEnabled(bool enabled) { rememberRecentEnabled_ = enabled; }
     Q_INVOKABLE QString search(const QString& text) const;
+    Q_INVOKABLE QVariantList sequences() const;
+    Q_INVOKABLE bool sequenceAction(const QString& action,const QVariantMap& params);
+    Q_PROPERTY(bool insideSequence READ insideSequence NOTIFY projectChanged)
+    bool insideSequence() const { return !sequenceParents_.isEmpty(); }
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
     Q_INVOKABLE bool splitAtPlayhead();
     Q_INVOKABLE QStringList recoveryPoints() const;
     Q_INVOKABLE void saveRecoveryPoint(bool automatic=false);
     Q_INVOKABLE void recoverCopy(const QString& id, QString destination={});
+    Q_INVOKABLE void inspectBackups(QString original={});
+    Q_INVOKABLE void recoverFrom(const QString& original,const QString& id,QString destination={});
+    Q_INVOKABLE void inspectPackage(bool used);
+    Q_INVOKABLE void publishPackage(const QString& original,const QString& id,qint64 rev,QString destination={});
+    Q_PROPERTY(bool copyingProject READ copyingProject NOTIFY canvasWorkflowChanged)
+    bool copyingProject() const {return bool(copyCancel_);}
+    Q_INVOKABLE void cancelProjectCopy() {if (copyCancel_) copyCancel_->store(true);}
+    Q_PROPERTY(bool relinking READ relinking NOTIFY canvasWorkflowChanged)
+    bool relinking() const { return bool(relinkCancel_); }
+    Q_INVOKABLE void cancelRelink() { if (relinkCancel_) relinkCancel_->store(true); }
     Q_INVOKABLE void relinkPrompt();
     Q_INVOKABLE QVariantMap previewRate(int num,int den) const;
     Q_INVOKABLE bool copyRate(int num,int den,int revision);
     Q_INVOKABLE void saveCopyPrompt(bool portable = false);
-    void saveCopyAsync(const QString& directory, bool leaving, bool portable = false);
+    void saveCopyAsync(const QString& directory, bool leaving);
     Q_INVOKABLE bool saveAs(const QString& path);
     Q_INVOKABLE void togglePlay();
     Q_INVOKABLE void pause();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void step(int frames);
     Q_INVOKABLE void setPlayhead(int frame);
-    Q_INVOKABLE bool setMarker(int frame,const QString& name);
+    Q_INVOKABLE bool setMarker(int frame,const QString& name,const QString& binding="timeline",const QString& clipId={});
     Q_INVOKABLE void setSourcePlayhead(int frame);
     Q_INVOKABLE void scrubMonitor(bool program, int frame, bool dragging = false);
     Q_INVOKABLE void activateMonitor(const QString& which);
@@ -235,7 +258,7 @@ public:
                                   int expectedRevision = -1, const QString& ownerPath = {});
     Q_INVOKABLE bool slipSelected(int deltaFrames);
     Q_INVOKABLE bool slideSelected(int deltaFrames);
-    bool precisionEdit(const QString& mode,int delta,bool preview=false);
+    bool precisionEdit(const QString& mode,int delta,bool preview=false,const QString& edge={},const QString& id={});
     Q_INVOKABLE QVariantMap rollLimits();
     Q_INVOKABLE bool rollAt(const QString& clip,int revision,int delta,bool preview);
     Q_PROPERTY(QString trimState READ trimState NOTIFY trimChanged)
@@ -267,6 +290,9 @@ public:
     Q_INVOKABLE QString binJson(const QString& scope = QStringLiteral("all"), const QString& text = {},
                                   int limit=-1, int offset=0, const QString& filters=QStringLiteral("{}")) const;
     Q_INVOKABLE bool editBin(const QStringList& ids, const QString& action, const QString& value={});
+    Q_INVOKABLE QStringList binDirectories() const;
+    Q_INVOKABLE QStringList binSelection() const;
+    Q_INVOKABLE void saveBinSelection(const QStringList& ids);
     Q_INVOKABLE QString assetThumbUrl(const QString& assetVersionId);
     Q_INVOKABLE QString assetThumbPath(const QString& assetVersionId) const;
     Q_INVOKABLE QString existingThumbUrl(const QString& id) const;
@@ -295,7 +321,10 @@ public:
     qint64 playedSamples() const { return playedSamples_; }
     double sourceFps() const { return sourceRate_.toDouble(); }
     Q_INVOKABLE int sourceDurationFrames() const;
-    Q_INVOKABLE bool replaceSelected();
+    Q_INVOKABLE bool replaceSelected(const QString& component={});
+    Q_INVOKABLE bool pasteToTrack(const QString& id,bool push);
+    Q_INVOKABLE int soundOffset(const QString& edge) const;
+    Q_INVOKABLE bool setSoundOffset(const QString& edge,int frames,int expected,bool preview);
     Q_INVOKABLE bool addVideoTrack();
     Q_INVOKABLE bool addAudioTrack();
     Q_INVOKABLE bool unlinkSelected();
@@ -325,12 +354,19 @@ public:
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision);
     bool recognizing() const {return bool(recognition_);}
     Q_INVOKABLE bool recognizeClip(const QString& language);
+    Q_INVOKABLE bool recognizeCaptions(const QString& language,const QString& scope);
+    Q_INVOKABLE bool canRetryCaptions() const {return !recognitionRetry_.isEmpty();}
+    Q_INVOKABLE void clearCaptionRetry() {recognitionRetry_={};}
+    Q_INVOKABLE bool captionFontAvailable(const QString& family) const;
     Q_INVOKABLE void cancelRecognition() {if (recognition_) recognition_->store(true);}
     Q_INVOKABLE QString importCaptions(const QString& path = {});
     Q_INVOKABLE bool exportCaptions(const QString& json,const QString& format,const QString& path = {});
     Q_INVOKABLE bool exportProjectPrompt();
     Q_INVOKABLE QString renderWarnings() const;
     Q_INVOKABLE bool exportMediaPrompt(const QString& format=QStringLiteral("mp4"),bool range=false,const QVariantMap& settings={});
+    Q_INVOKABLE QVariantMap deliveryPresets() const;
+    Q_INVOKABLE void probeDeliveryCodecs();
+    Q_INVOKABLE bool setDeliveryPreset(const QString& name,const QVariantMap& value);
     bool exportMediaFile(const QString& path,bool range=false,const QVariantMap& settings={});
     QVariantList exportJobs() const;
     Q_INVOKABLE void manageExport(int id,const QString& action);
@@ -343,6 +379,9 @@ public:
     Q_INVOKABLE int prepareTransformPreview(bool active,int viewportPixels=0);
     QImage transformLayer(const QString& name) const;
     Q_INVOKABLE QString visualDraft() const;
+    Q_INVOKABLE QString importColorCube(const QString& path);
+    Q_INVOKABLE QString sampleProgramColor(double x,double y) const;
+    Q_INVOKABLE bool saveLayer(const QString& clipId,const QString& json,int revision,bool preview,int selected=-1);
     Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }
     Q_INVOKABLE int visualFrame() const;
     Q_INVOKABLE QString speedCurveDraft(const QString& clipId = {}) const;
@@ -365,6 +404,12 @@ public:
                                             const QString& targetClipId = QString(),
                                             const QVariantList& selectedGroups = QVariantList());
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
+    Q_INVOKABLE void previewDuck(const QString& clip,const QString& speech,int reduction,int ramp,int rev);
+    Q_INVOKABLE void cancelDuck();
+    Q_INVOKABLE bool applyDuck(const QString& clip,int rev,bool bypass);
+    Q_INVOKABLE bool mixerEdit(const QString& track,const QString& field,double value,int rev,bool commit);
+    Q_INVOKABLE void cancelMixerEdit();
+    QVariantMap mixLevels() const {return mixLevels_;}
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
@@ -373,7 +418,9 @@ public:
     bool seedDragFixture(int total);
     Q_INVOKABLE QVariant layoutValue(const QString& key, const QVariant& fallback) const;
     Q_INVOKABLE void setLayoutValue(const QString& key, const QVariant& value);
+    Q_SIGNAL void actionsChanged();
     Q_INVOKABLE QString actionsJson() const;
+    Q_INVOKABLE QString changeShortcut(const QString& id,int slot,const QString& text);
     Q_INVOKABLE bool uiAnimationsEnabled() const;
     Q_INVOKABLE QString actionLabel(const QString& actionId) const;
     Q_INVOKABLE bool invokeAction(const QString& actionId);
@@ -432,13 +479,19 @@ signals:
     void projectChanged();
     void playingChanged();
     void recoveryChanged();
+    void recoveryInspected(QString original,QString points);
+    void packageInspected(QString original,QString report);
     void outputDeviceChanged();
     void levelsChanged();
+    void mixLevelsChanged();
+    void duckPreviewReady(QVariantList points,QString message);
     void playheadChanged();
     void sourcePlayheadChanged();
     void marksChanged();
     void exportChanged();
+    void deliveryCodecsReady(QStringList codecs);
     void proxyChanged();
+    void showProxyQueue();
     void activeMonitorChanged();
     void timelineCommand(const QString& command);
     void selectionChanged();
@@ -476,6 +529,7 @@ signals:
     void agentFollowLiveChanged();
     void speedDraftChanged(const QString& clipId, const QString& draftJson);
     void curveWindowRequested(const QString& tab);
+    void adjustmentSelected(const QString& trackId);
 
 private:
     friend class AgentWorkspace;
@@ -586,6 +640,7 @@ private:
     AgentRunMonitor agentMonitor_;
     bool presentingAgent_=false, pendingAgentRefresh_=false;
     std::shared_ptr<std::atomic_bool> recognition_;
+    QJsonObject recognitionRetry_;
     void releaseInput();
     void voiceTick();
     bool pumpVoice();
@@ -615,6 +670,9 @@ private:
     int savedCanvasRevision_{-1};
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
+    std::shared_ptr<std::atomic_bool> relinkCancel_;
+    std::shared_ptr<std::atomic_bool> copyCancel_;
+    void runPackage(const QString& id,const QString& destination,qint64 rev);
     bool canvasJob_{false}, recoveryBusy_{false};
     qint64 lastRecoveryRevision_=-1, lastRecoveryEdits_=-1;
     QString appliedContentFingerprint_;
@@ -654,7 +712,8 @@ private:
     int shuttleRate_{0};
     QString activeMonitor_{"program"};
     bool selectionEdit(const QString& action,int begin=0,const QString& track={});
-    QStringList selectedClips_;
+    QStringList selectedClips_,sequenceParents_;
+    void focusSequence(const manduo::Id& id);
     std::vector<manduo::Clip> clipboard_;
     QString selectedClipId_;
     struct SourceDrag {
@@ -666,6 +725,9 @@ private:
         manduo::SourceTime start,end;
     } sourceDrag_;
     QString selectedAssetId_;
+    QHash<QString,manduo::AudioParams> sourceRoutes_;
+    manduo::AudioParams sourceRoute(const std::string& asset) const;
+    void addSourceRoute(std::vector<manduo::Command>& ops,const manduo::Sequence& seq) const;
     QString lastSelectionSource_;
     bool framesReady_{false};
     bool programBlank_{false};
@@ -685,6 +747,12 @@ private:
     QElapsedTimer clock_;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;
+    QVariantMap mixLevels_;
+    QElapsedTimer meterClock_;
+    std::shared_ptr<std::atomic_bool> duckCancel_;
+    std::vector<manduo::Command> duckOps_;
+    QString duckClip_,duckProject_,duckSequence_;
+    int duckRevision_{-1};
     double peaks_[2]{};
     qint64 playedSamples_ = 0;
     struct MonitorOptions {
@@ -696,7 +764,9 @@ private:
     int clockStart_ = 0, clockBegin_ = 0, clockEnd_ = 0;
     std::shared_ptr<std::atomic_bool> processing_;
     void clearProxySelection();
-    std::shared_ptr<std::atomic<int>> proxyTask_;
+    ProxyQueue proxyQueue_;
+    ProxyQueue::Request proxyRequest(const QString& id) const;
+    void proxyFinished(const ProxyQueue::Request& request,const ProxyQueue::Result& result);
     QString proxyFile_,proxyKey_,proxyCache_;
 #ifdef MANDUO_HAS_MEDIA
     std::unordered_map<manduo::Id,manduo::media::ProgramProxy> programProxies_;

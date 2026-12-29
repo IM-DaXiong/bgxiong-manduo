@@ -1425,6 +1425,19 @@ namespace {
 // Only the decoder touches MLT. The real-time callback consumes interleaved
 // stereo without locks, file I/O or allocations. Silence on underrun does
 // not advance the edit clock.
+// SDL2 subsystem reference counting is shared by recording, enumeration
+// and the monitor. Only lifecycle operations participate in this lock.
+static std::mutex audioLifecycle;
+
+static SDL_AudioSpec monitorFormat() {
+    SDL_AudioSpec spec{};
+    spec.freq = 48000;
+    spec.channels = 2;
+    spec.samples = 512;
+    spec.format = AUDIO_F32SYS;
+    return spec;
+}
+
 struct MonitorStream {
     PlaybackTrace* trace=PlaybackTrace::capture.load();
     static int64_t cycles() {
@@ -1469,9 +1482,12 @@ struct MonitorStream {
     bool loop = false;
     ~MonitorStream() {
         stopping = true;
-        if (device) SDL_CloseAudioDevice(device);
+        if (device) {
+            std::lock_guard lock(audioLifecycle);
+            SDL_CloseAudioDevice(device);
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        }
         if (decoder.joinable()) decoder.join();
-        if (device) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     static void SDLCALL consume(void* context, Uint8* bytes, int size) {
         auto& self = *static_cast<MonitorStream*>(context);
@@ -1663,6 +1679,7 @@ float Engine::listenPeak(int channel) const {
 }
 
 std::vector<std::string> Engine::inputDevices() {
+    std::lock_guard lock(audioLifecycle);
     std::vector<std::string> names;
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
     const auto count=SDL_GetNumAudioDevices(1);
@@ -1673,6 +1690,7 @@ std::vector<std::string> Engine::inputDevices() {
 }
 
 unsigned Engine::startInput(const std::string& name) {
+    std::lock_guard lock(audioLifecycle);
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
     SDL_AudioSpec spec{};
     spec.freq=48000;
@@ -1691,12 +1709,14 @@ int Engine::readInput(unsigned device,char* bytes,unsigned size) {
 }
 
 void Engine::stopInput(unsigned device) {
+    std::lock_guard lock(audioLifecycle);
     if (!device) return;
     SDL_CloseAudioDevice(device);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 std::vector<std::string> Engine::outputDevices() {
+    std::lock_guard lock(audioLifecycle);
     std::vector<std::string> names;
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
     const int count = SDL_GetNumAudioDevices(0);
@@ -1704,6 +1724,29 @@ std::vector<std::string> Engine::outputDevices() {
         if (const auto* name=SDL_GetAudioDeviceName(i,0)) names.emplace_back(name);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     return names;
+}
+
+void Engine::prepareOutputDriver(const std::string& device) {
+#ifdef _WIN32
+    // WASAPI pays a process-cold cost on the first actual format open,
+    // even after enumeration. Never reserve a route across an edit or use
+    // a live callback here. Play resolves the current device independently.
+    std::lock_guard lock(audioLifecycle);
+    if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) return;
+    const auto* driver=SDL_GetCurrentAudioDriver();
+    if (driver && std::strcmp(driver,"wasapi")==0) {
+        auto* trace=PlaybackTrace::capture.load();
+        const auto before=trace ? PlaybackTrace::now() : 0;
+        auto spec=monitorFormat();
+        const auto id=SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
+        if (trace) trace->closes.put({before,"pausedOpen",0,0,PlaybackTrace::now()-before,
+            id && SDL_GetAudioDeviceStatus(id)==SDL_AUDIO_PAUSED,id ? SDL_GetQueuedAudioSize(id) : 0});
+        if (id) SDL_CloseAudioDevice(id);
+    }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+#else
+    (void)device;
+#endif
 }
 
 bool Engine::listen(int start, int begin, int end, bool loop, double volume, const std::string& device) {
@@ -1737,21 +1780,27 @@ bool Engine::setupListening(int start, int begin, int end, bool loop, bool prime
 
 bool Engine::startListening(double volume, const std::string& device) {
     auto* s=static_cast<MonitorStream*>(listener_);
-    if (!s || s->device || SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
+    if (!s || s->device) return false;
+    const auto before=s->trace ? PlaybackTrace::now() : 0;
+    std::unique_lock lock(audioLifecycle);
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
+    const auto initialized=s->trace ? PlaybackTrace::now() : 0;
     s->gain = float(std::clamp(volume,0.,1.));
-    SDL_AudioSpec spec{};
-    spec.freq = 48000;
-    spec.channels = 2;
-    spec.samples = 512;
-    spec.format = AUDIO_F32SYS;
+    auto spec=monitorFormat();
     spec.callback = MonitorStream::consume;
     spec.userdata = s;
     s->device = SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
+    if (s->trace) {
+        const auto opened=PlaybackTrace::now();
+        s->trace->closes.put({before,"audioInit",0,0,initialized-before,0,0});
+        s->trace->closes.put({initialized,"audioOpen",0,0,opened-initialized,s->device!=0,0});
+    }
     if (!s->device) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return false;
     }
     auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
+    lock.unlock();
     s->decoder = std::thread(&MonitorStream::fill,s,producer,false);
     SDL_PauseAudioDevice(s->device,0);
     return true;

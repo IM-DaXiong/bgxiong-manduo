@@ -1347,6 +1347,14 @@ void Backend::prepareMonitorAudio(bool play) {
         discardAudioPreparation(true);
         job=nullptr;
     }
+    if (!outputDriverPrepared_) {
+        outputDriverPrepared_=true;
+        if (!play) {
+            (void)QtConcurrent::run(&listeningPool_,[device=outputDevice_.toStdString()] {
+                manduo::media::Engine::prepareOutputDriver(device);
+            });
+        }
+    }
     if (!job) {
         job=audioPreparation_=new AudioPreparation(this);
         job->key=key;
@@ -1385,6 +1393,11 @@ void Backend::prepareMonitorAudio(bool play) {
     job->elapsed.start();
     thumbnails_->setPlaying(true);
     job->start(8);
+    // Use the next event-loop turn when already prepared. Keep the periodic
+    // check for real work in flight, and let a synchronous pause win.
+    if (play) QTimer::singleShot(0,job,[this,job] {
+        if (audioPreparation_==job) pollMonitorAudio(job);
+    });
 }
 
 void Backend::pollMonitorAudio(AudioPreparation* job) {

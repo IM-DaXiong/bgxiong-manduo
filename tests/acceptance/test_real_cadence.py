@@ -72,6 +72,7 @@ def inspect(rows, expected, target):
     returned = first(segment, "returned")
     checks = {
         "motionStartup": motion is not None and 0 <= motion <= 200000,
+        "motionWithin100ms": motion is not None and 0 <= motion <= 100000,
         "responsive": play.us <= returned.us <= play.us + 100000,
         "actual50": play.frame == expected and start.frame == 0 and abs(duration * 50 / expected - 1) <= .02,
         "coverage": valid >= .98 * expected,
@@ -189,6 +190,9 @@ def report(root, targets):
     if list(targets) != inputs["targets"]:
         raise ValueError("report targets must match the recorded run")
     data = dict(refreshHz=screen.frame/1000, revision=screen.detail, appSha256=inputs["sha256"], cases={})
+    probes = [m for m in metrics if m.kind == "pausedOpen"]
+    data["outputChecks"] = [dict(us=p.us, openMs=p.duration/1000, paused=bool(p.value),
+                                 queuedBytes=p.extra) for p in probes]
     marks = [i for i, r in enumerate(rows) if r.key == "case"] + [len(rows)]
     for n, (a, b) in enumerate(zip(marks, marks[1:])):
         part = rows[a:b]
@@ -199,6 +203,20 @@ def report(root, targets):
         section = inspect(part, (336, 712, 712)[n], targets[n])
         expected = section["playback"]["expected"] * 960
         audio = section["device"] = audio_report(metrics, part, expected)
+        play = first(part, "play").us
+        stop = first(part[part.index(first(part, "play")):], "stop").us
+        for kind in ("audioInit", "audioOpen", "deviceOpen"):
+            audio[kind+"Ms"] = next((m.duration/1000 for m in metrics
+                                    if m.kind == kind and play <= m.us < stop), None)
+        # Include project opening before the first case, plus the final
+        # cancelled request after the last stop. No pre-roll may consume PCM.
+        lo = part[0].us if n else -math.inf
+        hi = rows[b].us if b < len(rows) else math.inf
+        section["checks"]["idleSilent"] = not any(
+            m.kind == "callback" and lo <= m.us < hi and not play <= m.us < stop for m in metrics)
+        if n == 0:
+            section["checks"]["pausedProbe"] = (len(probes) <= 1 and
+                all(p.value == 1 and p.extra == 0 and p.us < play for p in probes))
         section["checks"]["audioStartup"] = (audio["firstBlockMs"] is not None and
                                               0 <= audio["firstBlockMs"] <= 200)
         section["checks"]["supply"] = audio["shortSamples"] == 0 and audio["consumed"] == expected

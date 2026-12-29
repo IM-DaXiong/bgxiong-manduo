@@ -806,6 +806,7 @@ private:
     struct AudioPreparation;
     AudioPreparation* audioPreparation_=nullptr;
     QThreadPool listeningPool_;
+    bool outputDriverPrepared_=false;
     QTimer prepareTimer_;
     void discardAudioPreparation(bool replacing=false);
     void prepareMonitorAudio(bool play);

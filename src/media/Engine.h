@@ -112,6 +112,8 @@ public:
     static int readInput(unsigned device, char* bytes, unsigned size);
     static void stopInput(unsigned device);
     static std::vector<std::string> outputDevices();
+    // One short, paused check on the interactive monitor's preparation worker.
+    static void prepareOutputDriver(const std::string& device);
     static std::vector<std::string> deliveryCodecs();
     bool listen(int start, int begin, int end, bool loop, double volume, const std::string& device = {});
     void setListenVolume(double volume);

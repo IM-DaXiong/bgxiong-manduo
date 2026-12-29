@@ -140,3 +140,9 @@
 ## 0.1.8 独立更新
 
 2026-12-30。以已验收主线 5b54987 为基线，包括智能体读取提示、连续画面复核和返修。同步 CMakeLists.txt、scripts/build-installer.ps1、tests/acceptance/isolated-installer.ps1。使用 MSVC Release、独立 NSIS 及生产签名，验证原生回归、隔离升级、正式包解包和签名。按 manduo 目录先上传安装器与配套文件，最后切换目录索引，重新下载并核对更新发现。保留 0.1.7 和并行开发成果。
+
+已发布 [Windows x64 安装器 0.1.8](https://r.bgxiong.com/client/ai-story/bgxiong-manduo/bgxiong-manduo_0.1.8_x64-setup.exe)。正式构建取自干净提交 7166c7a14826f10768b38d5516a43af3b07fc4ec。共 56845142 字节，SHA-256 为 e31e809161da301c9de01242b1dbd00481efbc4069cb65cfe8c91416d13bf7b1。回执 e17deccfbf5f432fa0ea521e7b126558，completed / public_verify。
+
+本机 build/release018 下记录了 MSVC Release、stage3.log、domain.log 和五组原生回归。首次暂存用相对路径找错资源，改绝对路径后一次过早指定 offscreen，Qt 尚未暂存该平台插件。以 Windows 原生启动通过后再跑离屏编辑验收。领域、MCP 更新状态、导演输入保护、20 项读取和编辑反馈、独立工程入轨、手动接管及重开通过。正式包解出 1718 个暂存文件逐字节一致，118 项运行必需文件和三程序摘要通过。隔离安装夹具验收拒绝无关目录、0.1.7 到 0.1.8 静默升级、注册、快捷方式、MCP、启动、卸载及保留用户文件。未覆盖用户实际安装，未重做历史实片生成。
+
+归集版发布工具只有历史渠道，使用已同步的新品牌发布器支持脚本 bd0eb84，和宿主发布脚本的五项预检完全一致。首轮安装器落源后即时 HTTPS 回读返回 404，索引仍为 0.1.7。核实文件可访问后按原回执续传，跳过相同字节的安装器，补齐配套文件，最后切换签名索引。独立回读前后两版各五项，线上内容与本地逐字节一致，复核两份签名。以宿主源码的签名校验、发行解析和升级判断函数独立编译验收公网文件，0.1.6 和 0.1.7 可发现 0.1.8，同版及模拟更高版本不提示更新。证据见 public018.log、discovery-public.log、resume.log、iso.log 和 checkfiles.log。未重启正式宿主进行 GUI 升级。

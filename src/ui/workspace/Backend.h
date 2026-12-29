@@ -758,7 +758,9 @@ private:
     QString sourceUrl_;
     quint64 monitorFrameRevision_{0};
     QTimer playTimer_, auditionTimer_;
-    QElapsedTimer clock_;
+    QElapsedTimer clock_, levelClock_;
+    QMetaObject::Connection monitorSync_, monitorLatch_;
+    qint64 videoSamples_=0, sampleAt_=0, lastSync_=0;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;
     QVariantMap mixLevels_;
@@ -826,6 +828,7 @@ private:
     quint64 scrubContext_{0};
     quint64 programScrubSerial_{0};
     bool asyncMonitor(bool program) const;
+    void primeMonitor(bool program,int frame,bool forward);
     void requestPicture(bool program,bool draft);
     bool draftPicture_[2]{};
     bool sourceDragging_{false};

@@ -1,5 +1,6 @@
 // Default: 4k.mp4 from test_scrub_latency.py. With --hd: 1920x1080 24 fps counter.
 #include "media/MonitorReader.h"
+#include "ui/workspace/MonitorPictures.h"
 #include <cmath>
 #include <iostream>
 #include <string_view>
@@ -28,6 +29,33 @@ int main(int argc,char** argv) {
         std::cout<<"Portrait full-range draft, full size and cached draft OK\n";
         return 0;
     }
+    // Repeated playback reads must never evict a not-yet-shown picture.
+    MonitorPictures window;
+    QImage tile(960,540,QImage::Format_RGB888);
+    tile.fill(Qt::black);
+    for (int i=0;i<window.lead();++i) window.insert(i,tile);
+    for (int i=0;i<712;++i) {
+        if (window.lookup(i).isNull() || !window.lookup(i-128).isNull()) return 23;
+        window.insert(i+window.lead(),tile);
+    }
+    MonitorPictures packed;
+    QImage pixels=tile.convertToFormat(QImage::Format_RGB32);
+    for(int i=0;i<96;++i) packed.insert(i,pixels);
+    for(int i=0;i<712;++i) {
+        if (packed.lookup(i).isNull()) return 24;
+        packed.insert(i+64,pixels);
+    }
+    // With replay reservation only the opening frames survive a full
+    // traversal. Check the boundary and the moving window independently.
+    MonitorPictures replay(true);
+    for(int i=0;i<64;++i) replay.insert(i,pixels);
+    for(int i=0;i<712;++i) {
+        if (replay.lookup(i).isNull() || replay.lead()<64) return 25;
+        if (i>=148 && !replay.lookup(i-128).isNull()) return 26;
+        replay.insert(i+64,pixels);
+    }
+    for(int i=0;i<20;++i) if (replay.lookup(i).isNull()) return 27;
+    if (!replay.lookup(20).isNull()) return 28;
     auto number=[](const QImage& image) {
         if (image.isNull()) return -1;
         int value=0;
@@ -59,7 +87,23 @@ int main(int argc,char** argv) {
     media::MediaInputs paths{{"id",{path,"video"}}};
     auto get=[&](int n){return reader.program(seq,paths,n,960,live);};
     if (number(get(16))!=16 || number(get(23))!=71 || number(get(24))!=72) return 7;
+    media::MonitorReader playback(media::MonitorReader::Mode::Playback);
+    if (!playback.source(path,{24,1},0,0,live).isNull()) return 20;
+    for(int n=0;n<120;++n) {
+        const auto draft=playback.source(path,{24,1},n,960,live,native);
+        if(draft.width()!=960 || number(draft)!=n) return 21;
+    }
+    for(int n:{75,44,71,31,60,119,2}) {
+        auto draft=playback.source(path,{24,1},n,384,live);
+        if (draft.width()!=384 || number(draft)!=n) return 22;
+    }
     if (!get(48).isNull()) return 8;
+    media::MonitorReader ahead(media::MonitorReader::Mode::ReadAhead);
+    for (int i=0;i<48;++i) {
+        auto image=ahead.program(seq,paths,i,960,live);
+        if (image.size()!=QSize(960,540) || image!=get(i)) return 18;
+    }
+    if (!ahead.program(seq,paths,0,960,[]{return true;}).isNull()) return 19;
     // Cached source pictures must not include any previous program dissolve.
     if (number(reader.source(path,{24,1},23,960,live))!=23) return 14;
     if (reader.source(path,{24,1},23,640,live).width()!=640) return 15;

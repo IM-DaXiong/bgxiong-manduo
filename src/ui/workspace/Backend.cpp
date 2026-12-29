@@ -21,6 +21,7 @@
 #include "media/ProxyFrame.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "media/MonitorReader.h"
+#include "MonitorBuffer.h"
 #include <atomic>
 #endif
 #include <QThreadPool>
@@ -198,7 +199,17 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
     auditionTimer_.setSingleShot(true);
     connect(&auditionTimer_, &QTimer::timeout, this, &Backend::pause);
     playTimer_.setTimerType(Qt::PreciseTimer);
-    connect(&playTimer_, &QTimer::timeout, this, &Backend::tickPlayback);
+    connect(&playTimer_, &QTimer::timeout, this, [this] {
+        if (!monitorSync_ || !workspaceWindow_ || !workspaceWindow_->isExposed()) {
+            tickPlayback();
+            return;
+        }
+        // An update issued during animation can be coalesced with the
+        // current sync. Re-arm it from the event loop if a refresh is late.
+        const auto elapsed=clock_.nsecsElapsed()-lastSync_;
+        if (elapsed>16000000) workspaceWindow_->update();
+        if (elapsed>120000000) tickPlayback();
+    });
     loadActionCatalog();
     loadSkinFromStores();
     if (!preparingTrailer_) loadRecentProjects();
@@ -478,6 +489,7 @@ void Backend::refresh(const QString& status) {
 #ifdef MANDUO_HAS_MEDIA
 struct Backend::ScrubGraph {
     manduo::media::MonitorReader reader;
+    MonitorBuffer buffer[2];
     std::atomic<quint64> generation[2]{};
     manduo::Sequence sequence;
     manduo::media::MediaInputs paths,originals;
@@ -1195,6 +1207,9 @@ void Backend::clearMarks() {
 void Backend::applyShuttleTimer() {
     auditionTimer_.stop();
     playTimer_.stop();
+    disconnect(monitorLatch_);
+    disconnect(monitorSync_);
+    monitorSync_={};
 #ifdef MANDUO_HAS_MEDIA
     const bool wasPlaying=playing_;
     if (media_) media_->stopPreview();
@@ -1243,6 +1258,11 @@ void Backend::applyShuttleTimer() {
     clockStart_ = pos;
     playedSamples_ = 0;
 #ifdef MANDUO_HAS_MEDIA
+    if (shuttleRate_==1 && asyncMonitor(program)) {
+        scrubGraph_->buffer[!program].suspend();
+        if (!program) scrubGraph_->buffer[false].select(sourceMedia_,sourceRate_);
+        primeMonitor(program,pos,true);
+    }
     if (shuttleRate_ == 1 && scrubGraph_ && (program || (!sourceMedia_.empty() && selectedMediaKind()!="image"))) {
         if (program && !asyncMonitor(true) && !scrubGraph_->videoRanges.empty()) {
             ensureProgramGraph();
@@ -1294,8 +1314,26 @@ void Backend::applyShuttleTimer() {
     playing_ = true;
 #ifdef MANDUO_HAS_MEDIA
     if (asyncMonitor(program)) requestPicture(program,true);
+    if (shuttleRate_==1 && clockFps_>=48 && asyncMonitor(program) && workspaceWindow_) {
+        videoSamples_=sampleAt_=lastSync_=0;
+        // Sample the device just before Qt synchronizes the scene. Keep a
+        // timer for minimized/occluded windows where animation may stop.
+        auto pending=std::make_shared<std::atomic_bool>(true);
+        monitorLatch_=connect(workspaceWindow_,&QQuickWindow::beforeSynchronizing,this,[pending] {
+            pending->store(false);
+        },Qt::DirectConnection);
+        monitorSync_=connect(workspaceWindow_,&QQuickWindow::afterAnimating,this,[this,pending] {
+            lastSync_=clock_.nsecsElapsed();
+            // More than one animation callback may precede a scene sync.
+            // Don't overwrite the image waiting to be sampled by Qt.
+            if (!pending->exchange(true)) tickPlayback();
+            if (playing_ && workspaceWindow_ && workspaceWindow_->isExposed())
+                workspaceWindow_->update();
+        });
+        workspaceWindow_->update();
+    }
 #endif
-    playTimer_.start(4);
+    playTimer_.start(monitorSync_?8:4);
     emit playingChanged();
 }
 
@@ -1322,11 +1360,22 @@ void Backend::tickPlayback() {
     if (listener_) {
         const auto samples = listener_->listenSamples();
         if (samples >= 0) {
+            auto visible=samples;
+            if (monitorSync_) {
+                // Smooth the 512-sample device callbacks. Follow actual
+                // consumption, never advance through a starved audio buffer.
+                const auto now=clock_.nsecsElapsed();
+                const auto elapsed=std::llround((now-sampleAt_)*48000./1.e9);
+                sampleAt_=now;
+                videoSamples_=std::clamp<qint64>(videoSamples_+elapsed,
+                    std::max<qint64>(0,samples-1024),samples);
+                visible=videoSamples_;
+            }
             playedSamples_ = samples;
             // A callback ending exactly on a boundary has not read the next frame yet.
             const auto span = std::llround((clockEnd_-clockStart_) * 48000. / clockFps_);
             next = !monitor_[program].loop && samples>=span ? clockEnd_ :
-                clockStart_ + qint64(std::max<qint64>(0,samples-1) * clockFps_ / 48000.);
+                clockStart_ + qint64(std::max<qint64>(0,visible-1) * clockFps_ / 48000.);
             busPeak_=listener_->busPeak();busLufs_=listener_->momentaryLufs();
             if (program && (!meterClock_.isValid() || meterClock_.elapsed()>=40)) {
                 meterClock_.start();
@@ -1338,8 +1387,11 @@ void Backend::tickPlayback() {
                 }
                 emit mixLevelsChanged();
             }
-            for (int i=0;i<2;++i) peaks_[i] = listener_->listenPeak(i);
-            emit levelsChanged();
+            if (clockFps_<48 || !levelClock_.isValid() || levelClock_.elapsed()>=20) {
+                levelClock_.restart();
+                for (int i=0;i<2;++i) peaks_[i] = listener_->listenPeak(i);
+                emit levelsChanged();
+            }
         } else {
             listener_.reset();
             refresh(QStringLiteral("监听已中断，请在「更多播放选项 → 音频输出」中重选设备"));
@@ -1356,6 +1408,15 @@ void Backend::tickPlayback() {
     const qint64 length = clockEnd_ - clockBegin_;
     if (monitor_[program].loop && length > 0)
         next = clockBegin_ + ((next - clockBegin_) % length + length) % length;
+    // Present consecutive frames while a faster display can catch up.
+    // Opening the audio device and switching to live textures can take
+    // several refreshes at startup. Do not skip the opening pictures for
+    // that transient delay. Never let the queue grow after a real stall.
+    if (monitorSync_ && !monitor_[program].loop && pos<clockEnd_-1 && next>pos+1) {
+        const bool starting=pos>=clockStart_ && pos-clockStart_<clockFps_*.5;
+        const double budget=starting ? .120 : .060;
+        if (next-pos-1<=clockFps_*budget) next=pos+1;
+    }
     const bool done = next >= clockEnd_ || next < clockBegin_;
     const int target = int(std::clamp<qint64>(next, clockBegin_, clockEnd_-1));
     if (pos != target) {
@@ -1486,6 +1547,22 @@ bool Backend::asyncMonitor(bool program) const {
         largeCfr_ && !sourceMedia_.empty() && proxyFile_.isEmpty();
 }
 
+void Backend::primeMonitor(bool program,int frame,bool forward) {
+    auto& buffer=scrubGraph_->buffer[program];
+    if (program) {
+        buffer.prime(frame,programLength_,forward,
+            [weak=std::weak_ptr(scrubGraph_)](auto& reader,int n,int limit,const auto& obsolete) {
+                auto graph=weak.lock();
+                return graph ? reader.program(graph->sequence,graph->paths,n,limit,obsolete) : QImage{};
+            });
+    } else {
+        buffer.prime(frame,sourceLength_,forward,
+            [file=sourceMedia_,rate=sourceRate_](auto& reader,int n,int limit,const auto& obsolete) {
+                return reader.source(file,rate,n,limit,obsolete);
+            });
+    }
+}
+
 void Backend::requestPicture(bool program,bool draft) {
     if (!scrubGraph_) return;
     if (!draft || !draftPicture_[program]) ++scrubGraph_->generation[program];
@@ -1500,7 +1577,26 @@ void Backend::requestPicture(bool program,bool draft) {
         }
         return;
     }
-    (program ? pendingProgramScrub_ : pendingSourceScrub_) = true;
+    auto& pending=program ? pendingProgramScrub_ : pendingSourceScrub_;
+    if (asyncMonitor(program)) {
+        const int frame=program ? playhead_ : sourcePlayhead_;
+        auto& buffer=scrubGraph_->buffer[program];
+        if (!program) buffer.select(sourceMedia_,sourceRate_);
+        const bool forward=playing_ && shuttleRate_==1;
+        if (forward) primeMonitor(program,frame,true);
+        else if (!draft) buffer.suspend();
+        auto image=buffer.lookup(frame,!playing_);
+        if (!image.isNull()) {
+            // An older in-flight draft must not paint over this cache hit.
+            ++scrubGraph_->generation[program];
+            pending=false;
+            publishMonitorFrame(program,std::move(image));
+            if (program) { programBlank_=false; framesReady_=true; }
+            emit framesChanged();
+            if (draft) return;
+        }
+    }
+    pending=true;
     renderPendingScrub();
 }
 
@@ -1526,6 +1622,15 @@ void Backend::renderPendingScrub() {
         const bool valid=context==scrubContext_ && scrubGraph_ &&
             epoch==scrubGraph_->generation[program];
         if (valid && (latest || (draft && !image.isNull()))) {
+            if (!draft && !playing_ && !image.isNull() && asyncMonitor(program)) {
+                // Start only after exact presentation. Racing a second reader
+                // through the same GOP makes a long seek dramatically slower.
+                QTimer::singleShot(90,this,[this,program,serial,context,frame] {
+                    if (!playing_ && context==scrubContext_ && asyncMonitor(program) &&
+                        serial==(program ? programScrubSerial_ : sourceScrubSerial_))
+                        primeMonitor(program,frame,false);
+                });
+            }
             publishMonitorFrame(program, image);
             if (program) {
                 programBlank_ = false;

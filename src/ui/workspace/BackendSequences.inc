@@ -1,0 +1,58 @@
+static QString sequencePreference(const QString& dir) {
+    return "sequences/"+QString::fromLatin1(QCryptographicHash::hash(QDir(dir).absolutePath().toUtf8(),QCryptographicHash::Sha256).toHex());
+}
+
+QVariantList Backend::sequences() const {
+    if (!session_) return {};
+    const auto rows=session_->store().manageSequence({{"action","list"}}).at("sequences");
+    return QJsonDocument::fromJson(QByteArray::fromStdString(rows.dump())).array().toVariantList();
+}
+
+bool Backend::sequenceAction(const QString& action,const QVariantMap& params) {
+    if (!session_ || agentMonitor_.active()) {refresh("请等待当前剪辑任务结束");return false;}
+    auto& store=session_->store();
+    try {
+        auto req=nlohmann::json::parse(QJsonDocument::fromVariant(params).toJson().toStdString());
+        const auto current=store.resolveSequence();
+        auto target=current;
+        if (action=="switch" || action=="enter" || action=="back") {
+            if (action=="back" && sequenceParents_.isEmpty()) return false;
+            const auto id=action=="back"?sequenceParents_.last():params.value("childId").toString();
+            if (id.isEmpty()) {refresh("请选择序列");return false;}
+            target=store.resolveSequence(id.toStdString());
+            if (action=="enter") sequenceParents_.append(QString::fromStdString(current));
+            else if (action=="back") sequenceParents_.removeLast();
+            else sequenceParents_.clear();
+        } else {
+            req["requestId"]=newClipId("ui-sequence");
+            req["action"]=action.toStdString();
+            req["sequenceId"]=current;
+            if (!req.contains("expectedRevision")) req["expectedRevision"]=revision();
+            if (action=="compound") {
+                req["clipIds"]=nlohmann::json::array();
+                for (const auto& item:selectedClips_) req["clipIds"].push_back(item.toStdString());
+            }
+            const auto out=store.manageSequence(req);
+            if (action=="copy" || action=="new") {target=out.at("sequenceId").get<manduo::Id>();sequenceParents_.clear();}
+        }
+        focusSequence(target);
+        return true;
+    } catch (const std::exception& e) {
+        refresh(QString::fromUtf8(e.what()));
+        return false;
+    }
+}
+
+void Backend::focusSequence(const manduo::Id& id) {
+    pause();endTimelineGesture();cancelRangeEdit();cancelGainMarquee();
+    endThumbBatch();cancelRecognition();clearCaptionRetry();cancelMixerEdit();cancelDuck();
+    session_->store().preferSequence(id);
+    appSettings().setValue(sequencePreference(projectPath()),QString::fromStdString(id));
+    stripRevision_=-1; stripClips_.clear();
+    selectedClipId_.clear();selectedClips_.clear();invalidateNames();
+    playhead_=0;programIn_=programOut_=monitor_[1].loop=0;
+    agentMonitor_.setSession(session_);
+    emit marksChanged();
+    rebuildEngine();
+    refresh("当前序列 · "+QString::fromStdString(viewSequence().name));
+}

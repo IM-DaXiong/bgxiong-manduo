@@ -213,6 +213,11 @@ struct Adjustment {
     Transform transform;
     bool operator==(const Adjustment&) const=default;
 };
+struct NestedRef {
+    Id id,childId;
+    int64_t begin{},end{};
+    bool operator==(const NestedRef&) const=default;
+};
 struct Sequence {
     Id sequenceId;
     Rational frameRate{24, 1};
@@ -228,6 +233,8 @@ struct Sequence {
     std::vector<Cue> captions;
     std::vector<Adjustment> adjustments;
     std::vector<Marker> markers;
+    std::string name;
+    std::vector<NestedRef> nested;
 };
 
 struct TimelineSnapshot {

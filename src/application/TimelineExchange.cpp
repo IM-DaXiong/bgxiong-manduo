@@ -1,5 +1,7 @@
 #include "TimelineExchange.h"
 #include "ClipProcess.h"
+#include "DeliveryCheck.h"
+#include "media/Engine.h"
 #include "common/PathUtf8.h"
 #include "project/SourceIdentity.h"
 #include "project/Sha256.h"
@@ -33,7 +35,15 @@ struct Source {
 };
 struct Snapshot {
     Sequence seq;
+    Sequence original;
     std::map<Id,Source> sources;
+    std::vector<HalfOpenRange> windows;
+    J inventory=J::array(),renders=J::array();
+    bool strictBlocked{};
+    void feature(const Id& id,std::string feature,HalfOpenRange range,const char* status) {
+        inventory.push_back({{"objectId",id},{"feature",feature},{"begin",range.begin},{"end",range.end},{"status",status}});
+        if (std::string_view(status)=="render" && !range.empty()) windows.push_back(range);
+    }
     J warnings=J::array();
     int64_t duration{};
     size_t count{};
@@ -171,7 +181,9 @@ Snapshot freeze(project::ProjectStore& store,const J& args,const std::atomic<boo
     const auto expected=args.at("expectedRevision").get<int64_t>();
     checkRevision(store,expected);
     Snapshot s;
-    s.seq=store.loadSequence(args.at("sequenceId").get<Id>());
+    s.original=store.loadSequence(args.at("sequenceId").get<Id>());
+    s.seq=store.renderSequence(s.original.sequenceId);
+    const bool bake=args.value("preRender",false);
     if (s.seq.revision!=expected) throw Failure{"revision_conflict","请刷新当前序列。",{}};
     s.name=s.seq.sequenceId+"-r"+std::to_string(s.seq.revision);
     const auto rate=s.seq.frameRate;
@@ -190,21 +202,38 @@ Snapshot freeze(project::ProjectStore& store,const J& args,const std::atomic<boo
                 const auto& src=s.sources.at(c.assetVersionId);
                 if ((video(track) && !src.probe.video && !src.probe.still) || (!video(track) && !src.probe.audio))
                     throw Failure{"source_stream_missing","原片缺少片段要求的视频流或音频流。",c.clipId};
-                if (c.speed && !c.speed->keys.empty())
-                    throw Failure{"speed_not_representable","当前格式无法确保此变速或定格片段的剪点精度。",c.clipId};
-                if (!src.probe.still) {
+                const bool speed=c.speed && !c.speed->keys.empty();
+                if (speed) {
+                    if (!bake) throw Failure{"speed_not_representable","当前格式无法确保此变速或定格片段的剪点精度。",c.clipId};
+                    s.strictBlocked=true;
+                    s.feature(c.clipId,std::any_of(c.speed->keys.begin(),c.speed->keys.end(),[](auto& k) {
+                        return k.holdFrames>0;
+                    })?"变速与定格":"变速",c.timeline,"render");
+                }
+                if (!src.probe.still && !speed) {
                     if (!exact(c.sourceStart,src.rate) || !exact(c.sourceEnd,src.rate) ||
                         frame(c.sourceEnd,rate)-frame(c.sourceStart,rate)!=c.timeline.duration())
                         throw Failure{"inexact_edit","源入出点无法精确映射到目标帧率。",c.clipId};
                     if (frame(c.sourceEnd,src.rate)>src.probe.frames)
                         throw Failure{"source_out_of_range","剪点超出原片时长。",c.clipId};
                 }
-                if (args["format"]=="xmeml" && src.probe.video && src.rate!=rate) {
+                if (!speed && args["format"]=="xmeml" && src.probe.video && src.rate!=rate) {
                     if (!exact(c.sourceStart,rate) || !exact(c.sourceEnd,rate))
                         throw Failure{"inexact_edit","FCP 7 XML 无法精确表示混帧率剪点。",c.clipId};
                     s.warn("verify_mixed_rate_xml",c.clipId);
                 }
                 if (args["format"]=="fcpxml" && c.linkGroupId) s.warn("av_link_in_manifest_only",c.clipId);
+                auto visual=c.transform;
+                if (!visual.transition.id.empty()) {
+                    s.feature(visual.transition.id,"转场",{c.timeline.end-visual.transition.frames,c.timeline.end},"render");
+                    visual.transition={};
+                }
+                if (visual!=Transform{}) s.feature(c.clipId,"变换或画面效果",c.timeline,"render");
+                if (carriesAudio(track,c,src) && (c.audio!=AudioParams{} || track.gainDb || track.pan || track.solo ||
+                        track.muted || s.seq.masterGainDb || muted(track,c,s.seq)))
+                    s.feature(c.clipId,"混音",c.timeline,"render");
+                if (!speed) s.feature(c.clipId,"原片剪点",c.timeline,"editable");
+                if (args["format"]=="fcpxml" && c.linkGroupId) s.feature(c.clipId,"音画链接",c.timeline,"manifest");
                 if (c.transform!=Transform{}) s.warn("visual_effects_in_manifest_only",c.clipId);
                 if (c.audio.fadeInFrames || c.audio.fadeOutFrames || c.audio.pan!=0 || track.pan!=0)
                     s.warn("audio_envelope_in_manifest_only",c.clipId);
@@ -218,7 +247,32 @@ Snapshot freeze(project::ProjectStore& store,const J& args,const std::atomic<boo
     }
     if (args["format"]=="fcpxml" && !s.seq.markers.empty()) s.warn("verify_fcpxml_markers",s.seq.sequenceId);
     if (!s.count) throw Failure{"empty_sequence","请先添加片段。",{}};
-    for (const auto& cue:s.seq.captions) if (cue.title && cue.visible) s.warn("title_in_manifest_only",s.seq.sequenceId);
+    for (const auto& cue:s.seq.captions) if (cue.visible && !cue.text.empty()) {
+        if (cue.isSubtitle()) s.feature(cue.id,"字幕侧车",{cue.begin,cue.end},"editable");
+        else {
+            s.warn("title_in_manifest_only",s.seq.sequenceId);
+            s.feature(cue.id,"标题与图文",{cue.begin,cue.end},"render");
+        }
+    }
+    for (const auto& a:s.seq.adjustments) if (a.enabled) s.feature(a.id,"调整图层",{a.begin,a.end},"render");
+    for (const auto& n:s.original.nested) s.feature(n.id,"嵌套序列",{n.begin,n.end},"render");
+    if (!s.seq.markers.empty() && args["format"]=="fcpxml") s.feature(s.seq.sequenceId,"标记",{0,s.duration},"manifest");
+    std::sort(s.windows.begin(),s.windows.end(),[](auto x,auto y){return x.begin<y.begin;});
+    std::vector<HalfOpenRange> merged;
+    for (auto range:s.windows) {
+        range.begin=std::max<int64_t>(0,range.begin);
+        range.end=std::min(s.duration,range.end);
+        if (range.empty()) continue;
+        if (merged.empty() || merged.back().end<range.begin) merged.push_back(range);
+        else merged.back().end=std::max(merged.back().end,range.end);
+    }
+    s.windows=std::move(merged);
+    if (bake) {
+        std::erase_if(s.warnings.get_ref<J::array_t&>(),[](const auto& w) {
+            return w["code"]=="title_in_manifest_only" || w["code"]=="visual_effects_in_manifest_only" ||
+                   w["code"]=="audio_levels_in_metadata" || w["code"]=="audio_envelope_in_manifest_only";
+        });
+    }
     checkRevision(store,expected);
     return s;
 }
@@ -389,10 +443,15 @@ std::string makeXmeml(const Snapshot& s) {
                 x<<"<file id=\"file-"<<m.number<<"\"";
                 if (seen.insert(c.assetVersionId).second) {
                     x<<"><name>"<<xml(m.name)<<"</name><pathurl>"<<xml(m.url)<<"</pathurl>"<<sourceRate<<"<duration>"<<dur<<"</duration>";
-                    if (p.timecodeFrame>=0 || !p.reel.empty()) {
+                    // Resolve's FCP7 reader rejects a video file with neither a
+                    // <timecode> element nor a reel. Serialize the already disclosed
+                    // file-relative origin. Keep the original unknown TC in identity.
+                    if (p.video || p.timecodeFrame>=0 || !p.reel.empty()) {
                         x<<"<timecode>"<<sourceRate;
                         if (p.timecodeFrame>=0) x<<"<string>"<<xml(p.timecode)<<"</string><frame>"<<m.tc()<<"</frame><displayformat>"
                                                   <<(m.drop()?"DF":"NDF")<<"</displayformat>";
+                        else if (p.reel.empty() && p.video)
+                            x<<"<string>00:00:00:00</string><frame>0</frame><displayformat>NDF</displayformat>";
                         if (!p.reel.empty()) x<<"<reel><name>"<<xml(p.reel)<<"</name></reel>";
                         x<<"</timecode>";
                     }
@@ -461,15 +520,152 @@ void writeChecked(const fs::path& file,const std::string& data) {
 }
 struct Stage {
     fs::path path;
+    std::vector<fs::path> generated;
     ~Stage() {
         if (!path.empty()) {
             std::error_code ec;
+            for (const auto& file:generated) fs::remove(file,ec);
             for (const char* file:{"timeline.otio","timeline.fcpxml","timeline.xml","manifest.json","captions.srt"})
                 fs::remove(path/file,ec);
             fs::remove(path,ec);
         }
     }
 };
+
+// Cut an ordinary source only at exact source-frame boundaries. A baked range
+// replaces every overlapping stream once, including audio carried by a video clip.
+void cutWindows(Snapshot& s) {
+    const auto rate=s.seq.frameRate;
+    for (auto* group:{&s.seq.videoTracks,&s.seq.audioTracks}) for (auto& track:*group) {
+        std::vector<Clip> kept;
+        for (const auto& c:track.clips) {
+            auto copy=[&](int64_t begin,int64_t end) {
+                if (begin>=end) return;
+                Clip part=c;
+                if (begin!=c.timeline.begin || end!=c.timeline.end) {
+                    const auto& src=s.sources.at(c.assetVersionId);
+                    const auto stamp=[&](int64_t pos) {
+                        const auto index=frame(c.sourceStart,src.rate);
+                        const auto delta=pos-c.timeline.begin;
+                        const auto offset=mulDivRound(delta,src.rate.num*rate.den,src.rate.den*rate.num);
+                        if (!src.probe.still && Rational::reduced(offset*src.rate.den,src.rate.num)!=
+                               Rational::reduced(delta*rate.den,rate.num))
+                            throw Failure{"inexact_edit","预渲染边界无法精确对应原片帧。",c.clipId};
+                        return SourceTime{index+offset,{src.rate.den,src.rate.num}};
+                    };
+                    part.sourceStart=stamp(begin);
+                    part.sourceEnd=stamp(end);
+                    part.timeline={begin,end};
+                    const auto suffix="-"+std::to_string(begin)+"-"+std::to_string(end);
+                    part.clipId+=suffix;
+                    while (findClip(s.seq,part.clipId)) part.clipId+="-part";
+                    if (part.linkGroupId) *part.linkGroupId+=suffix;
+                }
+                part.transform.transition={};
+                kept.push_back(std::move(part));
+            };
+            auto start=c.timeline.begin;
+            for (const auto& window:s.windows) {
+                if (window.end<=start || window.begin>=c.timeline.end) continue;
+                copy(start,window.begin);
+                start=window.end;
+            }
+            copy(start,c.timeline.end);
+        }
+        track.clips=std::move(kept);
+    }
+    s.seq.masterGainDb=0;
+    s.seq.adjustments.clear();
+    std::erase_if(s.seq.captions,[](auto& c){return !c.isSubtitle();});
+}
+
+void preRender(Snapshot& s,Stage& stage,const fs::path& output,const std::atomic<bool>* cancel) {
+    if (s.windows.empty()) return;
+    auto original=s.seq;
+    std::erase_if(original.captions,[](auto& c){return c.isSubtitle();}); // subtitles remain an editable sidecar
+    cutWindows(s);
+    media::MediaInputs inputs;
+    for (const auto& [id,src]:s.sources)
+        inputs[id]={src.file,src.probe.still?"image":src.probe.video?"video":"audio",src.probe.audio};
+    const auto rate=s.seq.frameRate;
+    media::Engine engine;
+    engine.setMediaInputs(std::move(inputs));
+    if (!engine.ok() || !engine.buildGraph(original))
+        throw Failure{"render_graph_failed","请检查原片和效果。"+engine.error(),{}};
+    media::EncodeSettings enc;
+    enc.codec="prores";
+    enc.rate=s.seq.audioSampleRate;
+    enc.channels=s.seq.audioChannels;
+    enc.progress=[&](int){checkCancelled(cancel);};
+    for (const auto& span:s.windows) {
+        checkCancelled(cancel);
+        auto id="render-"+std::to_string(span.begin)+"-"+std::to_string(span.end);
+        while (s.sources.contains(id) || findClip(s.seq,id+"-V") || findClip(s.seq,id+"-A")) id+="-render";
+        const auto file=id+".mov";
+        const auto staged=stage.path/file;
+        stage.generated.push_back(staged);
+        auto report=engine.exportRange(staged,span.begin,span.end,int(std::ceil(rate.toDouble())),enc);
+        checkCancelled(cancel);
+        if (report.frameCount!=span.duration())
+            throw Failure{"render_failed","预渲染失败。"+report.notes,id};
+        DeliveryExpectation expect;
+        expect.expectedHeight=s.seq.height;expect.expectedWidth=s.seq.width;
+        expect.expectedFrames=span.duration();expect.expectedFps=rate;
+        expect.expectedSampleRate=enc.rate;expect.expectedChannels=enc.channels;
+        expect.videoCodec="prores";expect.audioCodec="pcm_s16le";
+        auto check=verifyDeliveredFile(staged,expect);
+        if (!check.ok) throw Failure{"render_validation_failed","预渲染文件解码或校验失败。",id};
+        Source media;
+        media.file=output/file;
+        media.url=fileUri(media.file);
+        media.name=file;
+        media.number=std::to_string(s.sources.size()+1);
+        media.sha=check.sha256;
+        media.probe=manduo::media::probeLocal(staged,rate);
+        media.rate=rate;
+        if (!media.probe.audio || !media.probe.video || media.probe.frames!=span.duration())
+            throw Failure{"render_validation_failed","请核对预渲染文件的帧数及音轨。",id};
+        media.identity=project::sourceIdentity(media.probe,media.file);
+        s.sources.emplace(id,std::move(media));
+        J refs=J::array();
+        for (const auto* tracks:{&original.videoTracks,&original.audioTracks})
+            for (const auto& t:*tracks) for (const auto& c:t.clips) {
+                if (!c.enabled || c.timeline.end<=span.begin || c.timeline.begin>=span.end) continue;
+                refs.push_back({{"clipId",c.clipId},{"assetVersionId",c.assetVersionId},{"sha256",s.sources.at(c.assetVersionId).sha},
+                    {"sourceStart",toJson(c.sourceStart)},{"sourceEnd",toJson(c.sourceEnd)},
+                    {"begin",std::max(c.timeline.begin,span.begin)},{"end",std::min(c.timeline.end,span.end)}});
+            }
+        s.renders.push_back({{"assetVersionId",id},{"revision",s.seq.revision},{"begin",span.begin},{"end",span.end},
+            {"file",file},{"sha256",check.sha256},{"originals",std::move(refs)}});
+        for (auto* tracks:{&s.seq.videoTracks,&s.seq.audioTracks}) {
+            const bool picture=tracks==&s.seq.videoTracks;
+            auto it=std::find_if(tracks->begin(),tracks->end(),[&](const auto& t){
+                return picture?!t.hidden:!t.muted && !t.pan && !t.gainDb;
+            });
+            if (it==tracks->end()) {
+                Track track;
+                track.trackId=picture?"render-V":"render-A";
+                while (findTrack(s.seq,track.trackId)) track.trackId+="-new";
+                track.kind=picture?TrackKind::Video:TrackKind::Audio;
+                track.index=int(tracks->size());
+                tracks->push_back(std::move(track));
+                it=tracks->end()-1;
+            }
+            Clip clip;
+            clip.clipId=id+(picture?"-V":"-A");
+            clip.trackId=it->trackId;clip.assetVersionId=id;
+            clip.linkGroupId=id;
+            clip.timeline=span;
+            clip.sourceStart={0,{rate.den,rate.num}};
+            clip.sourceEnd={span.duration(),clip.sourceStart.timeBase};
+            it->clips.push_back(std::move(clip));
+        }
+    }
+    for (auto* tracks:{&s.seq.videoTracks,&s.seq.audioTracks}) for (auto& track:*tracks) {
+        track.solo=false;
+        std::sort(track.clips.begin(),track.clips.end(),[](const auto& a,const auto& b){return a.timeline.begin<b.timeline.begin;});
+    }
+}
 } // namespace
 
 J timelineExchangeSchema() {
@@ -480,6 +676,7 @@ J timelineExchangeSchema() {
             {"expectedRevision",{{"type","integer"},{"minimum",0}}},
             {"format",{{"type","string"},{"enum",J::array({"otio","fcpxml","xmeml"})}}},
             {"preview",{{"type","boolean"},{"default",false},{"description","Preflight without writing output."}}},
+            {"preRender",{{"type","boolean"},{"default",false},{"description","Preview the affected ranges, or explicitly replace them with checked ProRes 422 + PCM media when writing."}}},
             {"outputDir",{{"type","string"},{"minLength",1},{"description","Absolute path to a new directory, required unless preview=true."}}}
         }},
         {"anyOf",J::array({J{{"required",J::array({"outputDir"})}},J{{"required",J::array({"preview"})},{"properties",{{"preview",{{"const",true}}}}}}})}};
@@ -493,6 +690,7 @@ J timelineExchange(project::ProjectStore& store,const J& args,const std::atomic<
             args.at("sequenceId")=="" || !args.contains("expectedRevision") || !args.at("expectedRevision").is_number_integer() ||
             args.at("expectedRevision").get<int64_t>()<0 || !args.contains("format") || !args.at("format").is_string() ||
             (args.contains("preview") && !args.at("preview").is_boolean()) ||
+            (args.contains("preRender") && !args.at("preRender").is_boolean()) ||
             (args.contains("outputDir") && (!args.at("outputDir").is_string() || args.at("outputDir")=="")))
             throw Failure{"invalid_arguments","请指定序列、当前修订和目标格式。",{}};
         for (const auto& [key,value]:args.items())
@@ -515,7 +713,27 @@ J timelineExchange(project::ProjectStore& store,const J& args,const std::atomic<
         J manifest={{"version",1},{"projectId",store.projectId()},{"sequence",toJson(seq)},{"sources",J::object()}};
         result={{"ok",false},{"revision",seq.revision},{"format",format},{"preview",preview},{"clipCount",s.count},
                 {"trackCount",seq.videoTracks.size()+seq.audioTracks.size()}};
+        result["features"]=s.inventory;
+        result["strictBlocked"]=s.strictBlocked;
+        result["ranges"]=J::array();
+        for (auto span:s.windows) result["ranges"].push_back(toJson(span));
+        manifest["features"]=s.inventory;
+        manifest["originalSequence"]=toJson(s.original);
+        Stage stage;
+        if (!preview) {
+            fs::create_directories(output.parent_path());
+            const auto folder=output.parent_path()/(".manduo-exchange-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            if (!fs::create_directory(folder)) throw Failure{"stage_failed","无法创建交接暂存目录。",{}};
+            stage.path=folder;
+            if (args.value("preRender",false)) preRender(s,stage,output,cancel);
+        }
         if (format!="fcpxml") splitEmbeddedSound(s);
+        if (!s.renders.empty()) {
+            manifest["flattenedSequence"]=manifest["sequence"];
+            manifest["sequence"]=toJson(s.seq);
+            manifest["renders"]=s.renders;
+            result["renders"]=s.renders;
+        }
         const std::string file="timeline."+(format=="xmeml"?std::string("xml"):format);
         const auto document=format=="otio"?makeOtio(s):format=="fcpxml"?makeFcpxml(s):makeXmeml(s);
         result["warnings"]=s.warnings;
@@ -544,29 +762,29 @@ J timelineExchange(project::ProjectStore& store,const J& args,const std::atomic<
                                                 {"clips",std::move(clips)}});
                 }
             }
-            fs::create_directories(output.parent_path());
-            const auto folder=output.parent_path()/(".manduo-exchange-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-            if (!fs::create_directory(folder)) throw Failure{"stage_failed","无法创建交接暂存目录。",{}};
-            Stage stage{folder};
+            const auto& folder=stage.path;
             writeChecked(folder/file,document);
             manifest["timeline"]={{"file",file},{"sha256",project::sha256Bytes(document)}};
             manifest["warnings"]=s.warnings;
             manifest["format"]=format;
             if (std::any_of(seq.captions.begin(),seq.captions.end(),[](const Cue& c){
-                    return c.visible && !c.title && !c.text.empty() && c.end>c.begin;
+                    return c.visible && c.isSubtitle() && !c.text.empty() && c.end>c.begin;
                 })) {
                 const auto dest=folder/"captions.srt";
-                const auto r=exportCaptionsSidecar(store,{seq.sequenceId,"srt",pathToUtf8(dest)});
+                auto sidecar=seq;
+                std::erase_if(sidecar.captions,[](auto& c){return !c.visible;});
+                const auto r=exportCaptionsSidecar(sidecar,{seq.sequenceId,"srt",pathToUtf8(dest)});
                 if (!r.value("ok",false) || fs::file_size(dest)!=r.at("bytes").get<uintmax_t>())
                     throw Failure{"caption_write_failed","无法写入交接字幕。",{}};
                 manifest["captions"]={{"file","captions.srt"},{"sha256",project::sha256File(dest)}};
             }
             for (const auto& [id,m]:s.sources) {
                 checkCancelled(cancel);
-                const auto current=store.getAsset(id);
-                const auto digest=project::sha256File(m.file,cancel);
+                const bool generated=std::any_of(s.renders.begin(),s.renders.end(),[&](const auto& r){return r["assetVersionId"]==id;});
+                const auto current=generated?std::nullopt:store.getAsset(id);
+                const auto digest=project::sha256File(generated?folder/m.name:m.file,cancel);
                 checkCancelled(cancel);
-                if (!current || !current->sha256 || *current->sha256!=m.sha || digest!=m.sha)
+                if ((!generated && (!current || !current->sha256 || *current->sha256!=m.sha)) || digest!=m.sha)
                     throw Failure{"media_changed","交接过程中原片已改变。",id};
                 manifest["sources"][id]={{"uri",m.url},{"sha256",m.sha},{"identity",m.identity}};
             }

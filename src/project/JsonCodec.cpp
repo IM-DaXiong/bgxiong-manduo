@@ -8,6 +8,8 @@ Sequence sequenceFromJson(const nlohmann::json& document)
 {
     Sequence seq;
     seq.sequenceId = document.at("sequenceId").get<std::string>();
+    seq.name=document.value("name","");
+    seq.nested=document.value("nested",std::vector<NestedRef>{});
     seq.frameRate = rationalFromJson(document.at("frameRate"));
     seq.width = document.at("width");
     seq.height = document.at("height");

@@ -78,7 +78,7 @@ J place(ProjectStore& store,const J& args,const std::atomic<bool>& cancel) {
     auto downloaded=readArtifact(args,temp,cancel);
     if(!downloaded.value("ok",false)) return downloaded;
     const auto src=pathFromUtf8(temp.fileName().toStdString());
-    const auto seq=store.loadSequence(args.value("sequenceId","seq-1"));
+    const auto seq=store.loadSequence(store.resolveSequence(args.value("sequenceId","")));
     auto info=media::probeLocal(src,seq.frameRate);
     if(!info.audio || info.video || info.duration<=0 || info.sampleRate<=0) return fail("invalid_speech_media");
     static const std::map<std::string,std::string> formats={{"audio/wav","wav"},{"audio/x-wav","wav"},

@@ -550,6 +550,10 @@ void Backend::rebuildEngine(bool deferProgram) {
         return;
     }
     auto seq = viewSequence();
+    if (!seq.nested.empty()) {
+        try {seq=store.expandSequence(seq);}
+        catch (const std::exception& e) {refresh(QString::fromUtf8(e.what()));emit framesChanged();return;}
+    }
     manduo::media::MediaInputs map;
     auto add = [&](const manduo::Track& track) {
         for (const auto& clip : track.clips) {
@@ -787,8 +791,15 @@ void Backend::pullFrames(bool playback) {
         const auto url=audio?cachedThumbUrl(*audio):QString{};
         sourceFrame_=url.isEmpty()?QImage{}:QImage(QUrl(url).toLocalFile());
     } else if (!proxyFile_.isEmpty()) {
-        sourceFrame_=proxyFrame(proxyFile_,sourcePlayhead_);
-        if (sourceFrame_.isNull()) refresh("代理帧损坏，请重建代理或切回原片");
+        sourceFrame_=proxyFrame(proxyFile_,sourcePlayhead_,sourceLength_);
+        if (sourceFrame_.isNull()) {
+            proxyFile_.clear();
+            programProxies_.erase(selectedAssetId_.toStdString());
+            if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb, 0, 0, sourceRate_))
+                sourceFrame_=rgbToImage(w,h,rgb);
+            emit proxyChanged();
+            refresh("代理帧损坏，已切回原片，请重建代理");
+        }
     } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb, 0, 0, sourceRate_)) {
         sourceFrame_ = rgbToImage(w, h, rgb);
     } else {
@@ -834,6 +845,8 @@ static bool isCanvasProjectId(const QString& id) {
     return validId.match(id).hasMatch();
 }
 
+#include "BackendSequences.inc"
+
 void Backend::activateProject(std::shared_ptr<manduo::application::Session> next, std::shared_ptr<QLockFile> lease) {
     const auto incoming = QString::fromStdString(manduo::pathToUtf8(next->root()));
     const auto key = manduo::library::managedKey(incoming);
@@ -854,7 +867,13 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     cancelProcessing();
     QString clipId;
     QString assetId;
-    const auto ids = next->store().sequenceIds();
+    sequenceParents_.clear();
+    const auto prior=appSettings().value(sequencePreference(incoming)).toString().toStdString();
+    auto ids = next->store().sequenceIds();
+    if (!ids.empty()) {
+        next->store().preferSequence(std::find(ids.begin(),ids.end(),prior)!=ids.end()?prior:ids.front());
+        ids=next->store().sequenceIds();
+    }
     if (!ids.empty()) {
         const auto seq = next->store().loadSequence(ids.front());
         for (const auto& track : seq.videoTracks) {
@@ -885,6 +904,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     indexedSource_.clear();
     ++indexRequest_;
     for(const auto& token : std::as_const(toolTokens_)) token->store(true);
+    proxyQueue_.close();
     session_ = std::move(next);
     libraryLease_ = std::move(lease);
     lastRecoveryRevision_=-1;
@@ -912,6 +932,9 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     clearProxySelection();
 #ifdef MANDUO_HAS_MEDIA
     programProxies_.clear();
+    proxyQueue_.open(projectPath(),[this](const QString& id){return proxyRequest(id);},
+        [this](const auto& request,const auto& result){proxyFinished(request,result);},
+        [this]{emit proxyChanged();});
 #endif
     sourceLength_ = programLength_ = 0;
     programIn_=programOut_=monitor_[1].loop=0;
@@ -976,6 +999,7 @@ bool Backend::openProject(const QString& path) {
         return true;
     } catch (const std::exception& ex) {
         refresh(mapProjectError(QString::fromUtf8(ex.what())));
+        if (QFileInfo(QDir(path).filePath(".recovery")).isDir()) inspectBackups(path);
         return false;
     }
 }
@@ -1010,6 +1034,12 @@ bool Backend::undo() {
         return false;
     }
     invalidateNames();
+    if (result.ok && !stripSequence_.sequenceId.empty() && stripSequence_.sequenceId!=session_->store().resolveSequence()) {
+        sequenceParents_.clear();
+        focusSequence(session_->store().resolveSequence());
+        refresh("已撤销 · "+QString::fromStdString(viewSequence().name));
+        return true;
+    }
     refresh(result.ok ? QStringLiteral("已撤销") : QStringLiteral("没有可撤销的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -1025,6 +1055,12 @@ bool Backend::redo() {
         return false;
     }
     invalidateNames();
+    if (result.ok && !stripSequence_.sequenceId.empty() && stripSequence_.sequenceId!=session_->store().resolveSequence()) {
+        sequenceParents_.clear();
+        focusSequence(session_->store().resolveSequence());
+        refresh("已重做 · "+QString::fromStdString(viewSequence().name));
+        return true;
+    }
     refresh(result.ok ? QStringLiteral("已重做") : QStringLiteral("没有可重做的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -1603,141 +1639,112 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
 }
 
 QString Backend::proxyState() const {
-    if (proxyTask_) return proxyTask_->load()==1?"paused":"building";
+    const auto state=proxyQueue_.state(proxyKey_);
+    if (state=="building" || state=="queued") return "building";
+    if (state=="paused") return "paused";
     return proxyFile_.isEmpty()?"original":"proxy";
 }
 
 void Backend::clearProxySelection() {
-    if (proxyTask_) proxyTask_->store(-1);
-    proxyTask_.reset();
     proxyFile_.clear();
     proxyKey_.clear();
     proxyCache_.clear();
     emit proxyChanged();
 }
 
+ProxyQueue::Request Backend::proxyRequest(const QString& id) const {
+    ProxyQueue::Request request;
+    if (!session_ || id.isEmpty()) return request;
+    const auto rec=session_->store().getAsset(id.toStdString());
+    if (!rec || (rec->kind && rec->kindName()!="video")) return request;
+    request.id=id;
+    request.label=QString::fromStdString(rec->alias);
+    request.file=QString::fromStdString(rec->originalPath.value_or(""));
+    request.hash=QString::fromStdString(rec->sha256.value_or(""));
+    request.width=rec->width.value_or(0);
+    request.height=rec->height.value_or(0);
+    request.projectRate={session_->store().frameRateNum(),session_->store().frameRateDen()};
+    const auto route=sourceRoute(id.toStdString());
+    request.audio=route.audioStreamIndex;
+    request.channel=QString::fromStdString(route.channel);
+    return request;
+}
+
+void Backend::enqueueProxies(const QStringList& ids) {
+#ifdef MANDUO_HAS_MEDIA
+    int skipped=0;
+    for (const auto& id:ids) {
+        const auto request=proxyRequest(id);
+        if (request.id.isEmpty()) {++skipped;continue;}
+        proxyQueue_.enqueue(request,"auto");
+    }
+    if (skipped) refresh(tr("已跳过 %1 项非视频素材").arg(skipped));
+#endif
+}
+
+bool Backend::proxyJobAction(const QString& key,const QString& action) {
+#ifdef MANDUO_HAS_MEDIA
+    if (action=="clear") {
+        if (key==proxyKey_) {proxyAction("clear");return true;}
+        for (const auto& row:proxyJobs()) {
+            const auto item=row.toMap();
+            if (item["key"].toString()!=key) continue;
+            const auto id=item["id"].toString();
+            if (proxyRequest(id).key()==key && programProxies_.erase(id.toStdString())) rebuildEngine();
+        }
+    }
+    if (proxyQueue_.action(key,action)) return true;
+    refresh(tr("任务或缓存已变更，请检查原片和代理目录"));
+#endif
+    return false;
+}
+
+void Backend::proxyFinished(const ProxyQueue::Request& request,const ProxyQueue::Result& result) {
+#ifdef MANDUO_HAS_MEDIA
+    const auto version=request.id.toStdString();
+    if (proxyRequest(request.id).key()!=request.key()) return;
+    const bool current=request.key()==proxyKey_;
+    if (!result.error.isEmpty()) {
+        if (current) {
+            proxyFile_.clear();
+            refresh(result.error);
+        }
+        const bool active=programProxies_.erase(version)>0;
+        if (active && !playing_) rebuildEngine();
+    } else {
+        programProxies_[version]={manduo::pathFromUtf8(result.target.toStdString()),request.hash.toStdString(),
+                                  result.rate,result.count};
+        if (current) proxyFile_=result.target;
+        // Do not stop playback or reload a different selected source. The
+        // next timeline edit uses the map even if selection changed mid-job.
+        if (current && !playing_) rebuildEngine();
+    }
+    emit proxyChanged();
+#endif
+}
+
 void Backend::proxyAction(const QString& action) {
 #ifdef MANDUO_HAS_MEDIA
-    if (!session_ || sourceMedia_.empty() || selectedMediaKind()!="video" || sourceLength_<=0) return;
-    if (action=="pause" || action=="resume") {
-        if (proxyTask_) proxyTask_->store(action=="pause"?1:0);
-        emit proxyChanged();
+    if (!session_ || selectedAssetId_.isEmpty() || proxyKey_.isEmpty()) return;
+    if (action=="pause" || action=="resume" || action=="cancel") {
+        proxyQueue_.action(proxyKey_,action);
         return;
     }
-    if (proxyTask_) {
-        if (action!="cancel") return;
-        proxyTask_->store(-1);
-        proxyTask_.reset();
-        emit proxyChanged();
-        return;
-    }
-    const auto version=selectedAssetId_.toStdString();
-    const auto metadata=proxyCache_+".json";
     if (action=="original" || action=="clear") {
         proxyFile_.clear();
-        const bool rebuild=programProxies_.erase(version)>0;
+        const bool rebuild=programProxies_.erase(selectedAssetId_.toStdString())>0;
         if (rebuild) rebuildEngine();
         else pullFrames();
-        if (action=="clear" && ((QFileInfo::exists(proxyCache_) && !QFile::remove(proxyCache_)) ||
-            (QFileInfo::exists(metadata) && !QFile::remove(metadata))))
-            refresh("代理文件使用中，请稍后再清理");
+        if (action=="clear") {
+            proxyQueue_.action(proxyKey_,"cancel");
+            for (const QString& path:{proxyCache_,proxyCache_+".json"})
+                if (!path.isEmpty() && QFileInfo::exists(path) && !QFile::remove(path))
+                    refresh(tr("代理文件使用中，请稍后再清理"));
+        }
         emit proxyChanged();
         return;
     }
-    if (action!="build" && action!="use") return;
-    auto token=std::make_shared<std::atomic<int>>(0);
-    proxyTask_=token;
-    emit proxyChanged();
-    const auto file=sourceMedia_;
-    const auto key=proxyKey_;
-    const auto target=proxyCache_;
-    const int limit=key.endsWith("|1920-v1")?1920:960;
-    const auto count=sourceLength_;
-    const auto rate=sourceRate_;
-    auto* worker=new QFutureWatcher<QString>(this);
-    connect(worker,&QFutureWatcher<QString>::finished,this,[=,this] {
-        const auto err=worker->result();
-        worker->deleteLater();
-        if (token!=proxyTask_ || key!=proxyKey_) return;
-        proxyTask_.reset();
-        if (!err.isEmpty()) {
-            proxyFile_.clear();
-            if (programProxies_.erase(version)) rebuildEngine();
-            refresh(err);
-        } else {
-            proxyFile_=target;
-            programProxies_[version]={manduo::pathFromUtf8(target.toStdString()),key.section("|",-4,-4).toStdString(),rate,count};
-            rebuildEngine();
-        }
-        emit proxyChanged();
-    });
-    worker->setFuture(QtConcurrent::run([=]()->QString {
-        try {
-            if (target.isEmpty() || count>10000000 || !QDir().mkpath(QFileInfo(target).absolutePath()))
-                return "代理目录不可写或素材过长";
-            const auto sha=manduo::project::sha256File(file);
-            if (key.section("|",-4,-4)!=QString::fromStdString(sha)) return "素材内容已变更，请重新导入";
-            manduo::media::Engine engine;
-            const auto info=engine.probeMedia(file);
-            auto identity=manduo::project::sourceIdentity(info,file);
-            identity["version"]=version;
-            identity["sourceHash"]=sha;
-            identity["profile"]=key.section("|",-1).toStdString();
-            identity["slotCount"]=count;
-            // MDP1 slots use the original monitor's nominal display grid. Bind
-            // the actual presentation boundaries as well for irregular streams.
-            if (info.variable) {
-                auto pts=manduo::media::presentationTimes(file,info);
-                if (pts.size()<2) return "无法确认原片显示时间，请检查原片";
-                identity["presentationTimes"]=std::move(pts);
-            }
-            const auto cache=manduo::pathFromUtf8(target.toStdString());
-            if (action=="use") {
-                QFile sidecar(metadata);
-                if (!sidecar.open(QIODevice::ReadOnly) || !QFileInfo(target).isFile())
-                    return "代理或原片对应表缺失，请重建代理";
-                identity["cacheHash"]=manduo::project::sha256File(cache);
-                if (nlohmann::json::parse(sidecar.readAll().toStdString(),nullptr,false)!=identity ||
-                    proxyFrame(target,0).isNull() || proxyFrame(target,count-1).isNull())
-                    return "代理损坏或原片不匹配，请重建代理";
-                return {};
-            }
-            QSaveFile out(target);
-            if (!out.open(QIODevice::WriteOnly) || out.write("MDP1",4)!=4) return "无法创建代理，请检查缓存目录";
-            QDataStream stream(&out);
-            stream<<qint32(count);
-            QVector<qint64> offsets(count+1);
-            if (!out.seek(8+8LL*(count+1))) return "无法写入代理索引";
-            auto size=QSize(info.width,info.height);
-            if (std::abs(info.rotation)%180==90) size.transpose();
-            if (std::max(size.width(),size.height())>limit) size.scale(limit,limit,Qt::KeepAspectRatio);
-            std::vector<uint8_t> rgb;
-            int w=0,h=0;
-            for (int i=0;i<count;++i) {
-                while (token->load()==1) QThread::msleep(60);
-                if (token->load()<0) return "已取消代理";
-                if (!engine.getMediaFrameRgb(file,i,w,h,rgb,size.width(),size.height(),rate)) return QString("原片第 %1 帧不可读").arg(i);
-                auto image=rgbToImage(w,h,rgb);
-                if (std::max(w,h)>limit) image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::SmoothTransformation);
-                offsets[i]=out.pos();
-                QByteArray bytes;
-                QBuffer buffer(&bytes);
-                buffer.open(QIODevice::WriteOnly);
-                if (!image.save(&buffer,"JPEG",86) || out.write(bytes)!=bytes.size()) return "代理写入失败，请检查磁盘空间";
-            }
-            offsets[count]=out.pos();
-            if (!out.seek(8)) return "无法写入代理索引";
-            for (auto offset:offsets) stream<<offset;
-            if (stream.status()!=QDataStream::Ok || token->load()<0 || manduo::project::sha256File(file)!=sha ||
-                token->load()<0 || !out.commit()) return "代理未完成，请检查原片和缓存空间";
-            identity["cacheHash"]=manduo::project::sha256File(cache);
-            const auto data=QByteArray::fromStdString(identity.dump());
-            QSaveFile sidecar(metadata);
-            if (!sidecar.open(QIODevice::WriteOnly) || sidecar.write(data)!=data.size() ||
-                token->load()<0 || !sidecar.commit()) return "代理对应表写入失败，请重建代理";
-            return {};
-        } catch (...) {return "代理生成失败，请检查原片是否可读";}
-    }));
+    if (action=="build" || action=="use") proxyQueue_.enqueue(proxyRequest(selectedAssetId_),action);
 #else
     Q_UNUSED(action);
 #endif
@@ -1863,19 +1870,16 @@ void Backend::updateSourceLength() {
         const auto info = media_->probeMedia(sourceMedia_);
         sourceRate_ = info.fps;
         const auto hash=rec && rec->sha256?QString::fromStdString(*rec->sha256):QString{};
-        const auto route=sourceRoute(selectedAssetId_.toStdString());
-        const auto routing=route.audioStreamIndex || route.channel!="stereo" ?
-            "|audio-"+QString::number(route.audioStreamIndex)+"-"+QString::fromStdString(route.channel):QString{};
-        const auto identity=selectedAssetId_+routing+"|"+hash+"|"+QString::number(info.fps.num)+"/"+QString::number(info.fps.den)
-            +"|"+QString::number(info.width)+"x"+QString::number(info.height)+(std::max(info.width,info.height)>1920?"|1920-v1":"|960-v1");
+        const auto request=proxyRequest(selectedAssetId_);
+        const auto identity=request.key();
         if (identity!=proxyKey_) {
             clearProxySelection();
             proxyKey_=identity;
-            const auto digest=QCryptographicHash::hash(identity.toUtf8(),QCryptographicHash::Sha256).toHex();
-            proxyCache_=QDir(projectPath()).filePath("cache/proxy/"+QString::fromLatin1(digest)+".mdp");
+            proxyCache_=ProxyQueue::cache(projectPath(),request,info.fps,info.width,info.height);
             const auto active=programProxies_.find(selectedAssetId_.toStdString());
             if (active!=programProxies_.end() && active->second.sourceHash==hash.toStdString() &&
                 active->second.file==manduo::pathFromUtf8(proxyCache_.toStdString())) proxyFile_=proxyCache_;
+            emit proxyChanged();
         }
         sourceTimeBase_ = info.timeBase;
         variable_ = info.variable;
@@ -3116,7 +3120,7 @@ bool Backend::setSpeedCurve(const QString& clipId, const QString& curveJson, boo
             if (media_) {
                 if (playing_) pause();
                 ensureProgramGraph();
-                if (media_->buildGraph(applied.sequence)) pullFrames();
+                if (media_->buildGraph(store.expandSequence(applied.sequence))) pullFrames();
             }
 #endif
             return true;
@@ -4136,6 +4140,8 @@ bool Backend::isInternalManagedPath(const QString& path) const {
 
 QString Backend::mapProjectError(const QString& detail) const {
     const auto d = detail.toLower();
+    if (d.contains("disk is full") || d.contains("no space left") || d.contains("database or disk is full"))
+        return QStringLiteral("目标磁盘空间不足，请清理空间或另选目录。");
     if (d.startsWith("package missing media") || d.startsWith("package changed media"))
         return QStringLiteral("工程包未生成，请重新链接缺失或已变化的素材后再试。%1").arg(detail.section(": ",1));
     if (d.contains("missing project.manduo"))
@@ -4465,6 +4471,8 @@ bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& dir
     if (!preflightDirectory(purpose, path, &err)) {
         clearPendingSwitch();
         refresh(err);
+        if (purpose==SwitchPurpose::OpenDir && QFileInfo(QDir(path).filePath(".recovery")).isDir())
+            inspectBackups(path);
         return false;
     }
     if (purpose == SwitchPurpose::OpenDir && session_ && sameProjectDir(path, projectPath())) {
@@ -4759,7 +4767,7 @@ bool Backend::endVoice(bool keep) {
         if (seq.revision!=voiceRevision_) {refresh("工程已变更，录音已放入素材箱");return true;}
         int n=int(seq.audioTracks.size());
         std::string id;
-        do {id="A"+std::to_string(++n);} while (manduo::findTrack(seq,id));
+        do {id=(seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"A"+std::to_string(++n);} while (manduo::findTrack(seq,id));
         std::vector<manduo::Command> ops;
         if (retake_) for (const auto& track:seq.audioTracks) {
             if (!track.locked && track.clips.size()==1 && track.clips.front().assetVersionId==priorVoice_ &&
@@ -5579,8 +5587,31 @@ QString Backend::ensureBinThumbs() {
     return QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
 }
 
+QStringList Backend::binDirectories() const {
+    QStringList paths;
+    if (session_) for (const auto& path:session_->store().binDirectories()) paths<<QString::fromStdString(path);
+    return paths;
+}
+
+static QString selectionKey(const QString& path) {
+    return "binSelection/"+QString::fromLatin1(QCryptographicHash::hash(path.toUtf8(),QCryptographicHash::Sha256).toHex());
+}
+
+QStringList Backend::binSelection() const {
+    QStringList ids;
+    if (session_) {
+        const auto saved=layoutValue(selectionKey(projectPath()),QStringList{}).toStringList();
+        for (const auto& id:saved) if (session_->store().getAsset(id.toStdString())) ids<<id;
+    }
+    return ids;
+}
+
+void Backend::saveBinSelection(const QStringList& ids) {
+    if (session_) setLayoutValue(selectionKey(projectPath()),ids);
+}
+
 bool Backend::editBin(const QStringList& ids,const QString& action,const QString& value) {
-    if (!session_ || ids.empty()) return false;
+    if (!session_ || (ids.empty() && action!="mkdir" && action!="moveDirectory" && action!="rmdir")) return false;
     try {
         auto& store=session_->store();
         if (action=="locate") {
@@ -5593,17 +5624,22 @@ bool Backend::editBin(const QStringList& ids,const QString& action,const QString
             return false;
         }
         if (action=="refs") {
-            auto seq=store.loadSequence(store.sequenceIds().front());
             QStringList refs;
+            const auto current=viewSequence().sequenceId;
+            bool located=false;
+            for (const auto& id:store.sequenceIds()) {
+            auto seq=store.loadSequence(id);
             for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks})
                 for (const auto& track:*tracks) for (const auto& c:track.clips) {
                     if (!ids.contains(QString::fromStdString(c.assetVersionId))) continue;
-                    if (refs.empty()) {
+                    if (!located && id==current) {
+                        located=true;
                         setPlayhead(int(c.timeline.begin));
                         selectClip(QString::fromStdString(c.clipId));
                     }
-                    refs << QString::fromStdString(track.trackId)+"@"+QString::number(c.timeline.begin);
+                    refs << QString::fromStdString((seq.name.empty()?id:seq.name)+"/"+track.trackId)+"@"+QString::number(c.timeline.begin);
                 }
+            }
             refresh(refs.empty()?QStringLiteral("未在时间线使用"):refs.join("  "));
             return !refs.empty();
         }
@@ -5720,6 +5756,10 @@ QString Backend::binJson(const QString& scope, const QString& text,int limit,int
         insertAssetNames(item,o);
         o.insert("favorite",item.favorite);
         o.insert("folder",QString::fromStdString(item.folder));
+        o.insert("directory",QString::fromStdString(item.directory));
+        QJsonArray tags;
+        for (const auto& t:item.tags) tags.append(QString::fromStdString(t));
+        o.insert("tags",tags);
         o.insert("references",item.refs);
         o.insert("hasPrompt", rec->hasPrompt);
         o.insert("hasDialogue", rec->hasDialogue);
@@ -5861,7 +5901,7 @@ bool Backend::addVideoTrack() {
     std::string id;
     do {
         ++n;
-        id = "V" + std::to_string(n);
+        id = (seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"V"+std::to_string(n);
     } while (manduo::findTrack(seq, id));
     return commitOps({manduo::AddTrack{id, manduo::TrackKind::Video, -1}}, "Add video track");
 }
@@ -5873,7 +5913,7 @@ bool Backend::addAudioTrack() {
     std::string id;
     do {
         ++n;
-        id = "A" + std::to_string(n);
+        id = (seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"A"+std::to_string(n);
     } while (manduo::findTrack(seq, id));
     return commitOps({manduo::AddTrack{id, manduo::TrackKind::Audio, -1}}, "Add audio track");
 }
@@ -6724,34 +6764,7 @@ void Backend::saveRecoveryPoint(bool automatic) {
     }));
 }
 
-void Backend::recoverCopy(const QString& id, QString destination) {
-    if (!session_ || canvasBusy() || recoveryBusy_ || !recoveryPoints().contains(id)) return;
-    if (destination.isEmpty()) destination=nativePickFolder(L"将恢复点还原到新目录");
-    if (destination.isEmpty()) return;
-    const auto path = normalizeProjectDir(destination);
-    QString err;
-    if (!preflightDirectory(SwitchPurpose::CreateDir,path,&err)) { refresh(err); return; }
-    const auto source=QDir(projectPath()).filePath(".recovery/"+id+"/project.manduo");
-    auto* job = new QFutureWatcher<QString>(this);
-    const auto target=session_;
-    recoveryBusy_=true;
-    refresh(QStringLiteral("正在恢复到新工程"));
-    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
-        auto error=job->result();
-        job->deleteLater();
-        recoveryBusy_=false;
-        if (session_!=target) return;
-        if (!error.isEmpty()) { refresh(mapProjectError(error)); return; }
-        openProjectPrompt(path);
-    });
-    job->setFuture(QtConcurrent::run([target,source,path]() -> QString {
-        try {
-            target->store().restoreRecovery(manduo::pathFromUtf8(source.toStdString()),
-                                            manduo::pathFromUtf8(path.toStdString()));
-            return {};
-        } catch (const std::exception& e) { return QString::fromUtf8(e.what()); }
-    }));
-}
+#include "BackendPortable.inc"
 
 void Backend::relinkPrompt() {
     if (!session_ || canvasBusy()) return;
@@ -6840,15 +6853,16 @@ bool Backend::copyRate(int num,int den,int rev) {
 
 void Backend::saveCopyPrompt(bool portable) {
     if (!session_ || canvasBusy()) return;
-    const auto path = nativePickFolder(portable ? L"选择存放工程包的上级目录" : L"另存工程副本");
+    if (portable) {inspectPackage(false); return;}
+    const auto path = nativePickFolder(L"另存工程副本");
     if (path.isEmpty()) return;
     const auto norm = normalizeProjectDir(path);
     QString error;
     if (!preflightDirectory(SwitchPurpose::CreateDir,norm,&error)) { refresh(error); return; }
-    saveCopyAsync(portable ? QDir(norm).filePath("Manduo-"+QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss")) : norm,false,portable);
+    saveCopyAsync(norm,false);
 }
 
-void Backend::saveCopyAsync(const QString& norm, bool leaving, bool portable) {
+void Backend::saveCopyAsync(const QString& norm, bool leaving) {
     if (!session_ || canvasBusy()) return;
     const auto target = session_;
     const auto rev = revision();
@@ -6878,10 +6892,9 @@ void Backend::saveCopyAsync(const QString& norm, bool leaving, bool portable) {
         savedCanvasMediaEdits_=edits;
         finishCanvasChange();
     });
-    job->setFuture(QtConcurrent::run([target,norm,leaving,portable]() -> QString {
+    job->setFuture(QtConcurrent::run([target,norm,leaving]() -> QString {
         try {
             auto path = manduo::pathFromUtf8(norm.toStdString());
-            if (portable) { target->store().package(path); return {}; }
             target->store().saveAs(path);
             if (leaving) {
                 auto saved = manduo::project::ProjectStore::open(path);
@@ -7076,11 +7089,11 @@ static QString nativeExportPath(bool video,const QString& format={})
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrFilter = format=="srt"?L"SRT\0*.srt\0":format=="vtt"?L"WebVTT\0*.vtt\0":format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
+    ofn.lpstrFilter = format=="mov"?L"ProRes (*.mov)\0*.mov\0":format=="srt"?L"SRT\0*.srt\0":format=="vtt"?L"WebVTT\0*.vtt\0":format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"\u5bfc\u51fa\u5de5\u7a0b";
-    ofn.lpstrDefExt = format=="srt"?L"srt":format=="vtt"?L"vtt":format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
+    ofn.lpstrDefExt = format=="mov"?L"mov":format=="srt"?L"srt":format=="vtt"?L"vtt":format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
     if (!GetSaveFileNameW(&ofn)) return {};
     return QString::fromWCharArray(buf.c_str());
 }
@@ -7298,10 +7311,46 @@ bool Backend::exportProjectPrompt()
     return exportProjectFile(path);
 }
 
+void Backend::probeDeliveryCodecs() {
+#ifdef MANDUO_HAS_MEDIA
+    auto* task=new QFutureWatcher<QStringList>(this);
+    connect(task,&QFutureWatcher<QStringList>::finished,this,[this,task]{
+        task->deleteLater();
+        emit deliveryCodecsReady(task->result());
+    });
+    task->setFuture(QtConcurrent::run([] {
+        QStringList available;
+        for (const auto& codec:manduo::media::Engine::deliveryCodecs()) available<<QString::fromStdString(codec);
+        return available;
+    }));
+#else
+    emit deliveryCodecsReady({});
+#endif
+}
+
+QVariantMap Backend::deliveryPresets() const {
+    return appSettings().value("delivery/presets").toMap();
+}
+
+bool Backend::setDeliveryPreset(const QString& name,const QVariantMap& value) {
+    const auto key=name.trimmed();
+    if (key.isEmpty() || key.size()>48) return false;
+    auto all=deliveryPresets();
+    if (value.isEmpty()) all.remove(key); else all.insert(key,value);
+    auto settings=appSettings();
+    settings.setValue("delivery/presets",all);
+    settings.sync();
+    if (settings.status()!=QSettings::NoError) { refresh("保存导出预设失败");return false; }
+    refresh(value.isEmpty()?"已移除预设":"已保存预设");
+    return true;
+}
+
 QString Backend::renderWarnings() const {
     if (!session_) return "请先打开工程";
     auto& store=session_->store();
-    auto seq=store.loadSequence(store.sequenceIds().front());
+    manduo::Sequence seq;
+    try { seq=store.renderSequence(store.resolveSequence()); }
+    catch (const std::exception& e) {return QString::fromUtf8(e.what());}
     QStringList empty,muted,missing,fonts;
     for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*tracks) {
         const auto name=QString::fromStdString(track.name.empty()?track.trackId:track.name);
@@ -7333,7 +7382,7 @@ QString Backend::renderWarnings() const {
 bool Backend::exportMediaPrompt(const QString& format,bool range,const QVariantMap& settings)
 {
 #ifdef MANDUO_HAS_MEDIA
-    if (format!="mp4" && format!="wav" && format!="png") return false;
+    if (format!="mp4" && format!="mov" && format!="wav" && format!="png") return false;
     if (!session_ || session_->store().sequenceIds().empty()) {
         refresh(QStringLiteral("请先打开工程"));
         return false;
@@ -7395,13 +7444,15 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
     if (path.isEmpty()) return false;
     auto& store = session_->store();
     const auto revision = store.currentRevision();
-    const auto sequence = store.loadSequence(store.sequenceIds().front());
+    manduo::Sequence sequence;
+    try { sequence=store.renderSequence(store.resolveSequence()); }
+    catch (const std::exception& e) {refresh(QString::fromUtf8(e.what()));return false;}
     const auto format=QFileInfo(path).suffix().toLower();
     const bool still=format=="png";
     const int first=still?playhead_:range?programIn_:0;
     const int last=still?playhead_+1:range?programOut_:programLength_;
     if (first<0 || last<=first || last>programLength_) {refresh(QStringLiteral("请先选择有效的时间线范围"));return false;}
-    if (format!="png" && format!="mp4" && format!="wav") return false;
+    if (format!="png" && format!="mp4" && format!="mov" && format!="wav") return false;
     for (const auto& job:renders_) if ((job.status=="queued" || job.status=="running")
         && QFileInfo(job.path).absoluteFilePath().compare(QFileInfo(path).absoluteFilePath(),Qt::CaseInsensitive)==0) {
         refresh(QStringLiteral("该文件已在队列中，请选择其他文件名"));return false;
@@ -7445,10 +7496,12 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
     }
     auto options=QJsonObject::fromVariantMap(settings);
     options.insert("progress",true);
-    const auto rate=options.value("rate").toInt(48000),ch=options.value("channels").toInt(2);
+    const auto rate=options.value("rate").toInt(sequence.audioSampleRate),ch=options.value("channels").toInt(sequence.audioChannels);
     const auto duration=(last-first)/sequence.frameRate.toDouble();
     const auto kbps=options.value("kbps").toInt();
-    const qint64 need=still?0:qint64(duration*(format=="wav"?rate*ch*2.:(kbps?kbps+128:128)*125.));
+    const double proresRate=options.value("width").toDouble(sequence.width)*options.value("height").toDouble(sequence.height)*
+        (options.value("fps").toDouble()>0 ? options.value("fps").toDouble()/std::max(1,options.value("fpsDen").toInt(1)) : sequence.frameRate.toDouble())*.25;
+    const qint64 need=still?0:qint64(duration*(format=="wav"?rate*ch*2.:format=="mov"?proresRate+rate*ch*2.:(kbps+128)*125.));
     const QStorageInfo disk(destination.absolutePath());
     if (disk.isValid() && disk.bytesAvailable()>=0 && disk.bytesAvailable()<need) {
         refresh("保存空间不足，请更换磁盘");return false;
@@ -7571,7 +7624,9 @@ void Backend::startRender() {
             qWarning().noquote()<<message;
             for (auto& j:renders_) if (j.id==runningRender_ && !j.canceled && j.error.isEmpty())
                 j.error=message.contains("media_changed")?"原件已变更":message.contains("short_")?"请提高帧率":
-                    message.contains("media_graph")?"检查素材和效果":code==0?"请关闭目标文件":"检查参数及空间";
+                    message.contains("media_graph")?"检查素材和效果":message.contains("disk space")?"保存空间不足":
+                    message.contains("encoder unavailable") || message.contains("hevc_") || message.contains("prores_")?
+                        "编码不可用，请更换编码或检查驱动":code==0?"请关闭目标文件":"检查参数及空间";
         }
         endRender(promoted);
     });
@@ -7585,7 +7640,7 @@ bool Backend::previewClipTransform(double scale, double rotationDeg, double x, d
 #ifdef MANDUO_HAS_MEDIA
     if (!session_ || !media_ || session_->store().sequenceIds().empty()) return false;
     ensureProgramGraph();
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
+    auto seq = session_->store().renderSequence(session_->store().resolveSequence());
     auto* clip = manduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;
     auto& t=clip->transform;
@@ -7604,7 +7659,7 @@ bool Backend::previewClipGain(double gainDb)
 #ifdef MANDUO_HAS_MEDIA
     if (!session_ || !media_ || session_->store().sequenceIds().empty()) return false;
     ensureProgramGraph();
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
+    auto seq = session_->store().renderSequence(session_->store().resolveSequence());
     auto* clip = manduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;
     clip->audio.gainDb = gainDb;

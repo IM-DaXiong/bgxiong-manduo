@@ -21,6 +21,10 @@ inline void convertRate(Sequence& seq,Rational rate,int64_t* begin=nullptr,int64
         if (result<0 || result>INT32_MAX) throw RateError("invalid_range","换算后超过工程帧数限制");
         return result;
     };
+    for (auto& ref:seq.nested) {
+        ref.begin=convert(ref.begin);ref.end=convert(ref.end);
+        if (ref.end<=ref.begin) throw RateError("short_nested","复合片段换算后不足一帧");
+    }
     auto remapVisualKeys=[&](auto& keys,int64_t origin=0) {
         int64_t previous=-1;
         for (auto& key:keys) {

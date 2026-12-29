@@ -109,6 +109,8 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
         r.errors.push_back("no video stream found in delivered file");
     } else {
         AVStream* vst = fmt->streams[vIdx];
+        r.videoCodec=avcodec_get_name(vst->codecpar->codec_id);
+        r.frames=vst->nb_frames;
         r.width = vst->codecpar->width;
         r.height = vst->codecpar->height;
         AVRational fr = vst->avg_frame_rate.num > 0 ? vst->avg_frame_rate : vst->r_frame_rate;
@@ -156,6 +158,7 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
         AVStream* ast = fmt->streams[aIdx];
         r.sampleRate = ast->codecpar->sample_rate;
         r.channels = ast->codecpar->ch_layout.nb_channels;
+        r.audioCodec=avcodec_get_name(ast->codecpar->codec_id);
         const AVCodec* acodec = avcodec_find_decoder(ast->codecpar->codec_id);
         if (acodec) {
             AVCodecContext* adec = avcodec_alloc_context3(acodec);
@@ -231,6 +234,8 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
                            " expected " + std::to_string(expect.expectedHeight));
     }
     if (expect.expectedFrames > 0 && expect.expectedFps.num > 0) {
+        if (r.frames!=expect.expectedFrames) r.errors.push_back("video frame count mismatch");
+        if (r.fps!=expect.expectedFps) r.errors.push_back("video frame rate mismatch");
         const double expectDur = static_cast<double>(expect.expectedFrames) *
                                  static_cast<double>(expect.expectedFps.den) /
                                  static_cast<double>(expect.expectedFps.num);
@@ -245,6 +250,10 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
                            " expected " + std::to_string(expect.expectedSampleRate));
     }
 
+    if (expect.expectedChannels && expect.expectedChannels!=r.channels) r.errors.push_back("channel count mismatch");
+    if (!expect.videoCodec.empty() && expect.videoCodec!=r.videoCodec) r.errors.push_back("video codec mismatch");
+    if (!expect.audioCodec.empty() && expect.audioCodec!=r.audioCodec) r.errors.push_back("audio codec mismatch");
+    if (expect.expectAudio && !r.audioDecoded) r.errors.push_back("audio could not be decoded");
     r.ok = r.errors.empty();
     return r;
 }
@@ -306,6 +315,7 @@ nlohmann::json toJson(const DeliveryCheckResult& r) {
         {"audioStreams", r.audioStreams},
         {"sampleRate", r.sampleRate},
         {"channels", r.channels},
+        {"videoCodec",r.videoCodec},{"audioCodec",r.audioCodec},{"frames",r.frames},
         {"decodedCheckFrames", r.decodedCheckFrames},
         {"firstFrameDecoded", r.firstFrameDecoded},
         {"midFrameDecoded", r.midFrameDecoded},

@@ -43,6 +43,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VisualEffects,shape,local,points
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
     cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,
     fadeIn,fadeOut,background,keys,transition,effects)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(NestedRef,id,childId,begin,end)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Adjustment,id,trackId,begin,end,enabled,transform)
 inline nlohmann::json toJson(const Transform& t) {return nlohmann::json(t);}
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DuckPoint,frame,db)
@@ -110,7 +111,7 @@ inline nlohmann::json toJson(const Sequence& s) {
             {"colorSpace", s.colorSpace},
             {"revision", s.revision},
             {"adjustments",s.adjustments},
-            {"captions",s.captions},{"markers",s.markers},
+            {"name",s.name},{"nested",s.nested},{"captions",s.captions},{"markers",s.markers},
             {"videoTracks", video},
             {"audioTracks", audio}};
 }

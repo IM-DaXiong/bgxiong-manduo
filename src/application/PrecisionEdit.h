@@ -6,7 +6,7 @@
 namespace manduo::application {
 
 struct PrecisionEditRequest {
-    std::string sequenceId{"seq-1"};
+    std::string sequenceId{};
     std::string clipId;
     std::string mode;         // "roll" | "slip" | "slide" | "ripple" | "lj_cut"
     int64_t deltaFrames{0};   // signed frame delta (for lj_cut: negative = J-cut audio leads, positive = L-cut audio trails)

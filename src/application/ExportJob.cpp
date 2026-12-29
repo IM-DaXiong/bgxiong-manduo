@@ -1,5 +1,6 @@
 #include <cmath>
 #include "ExportJob.h"
+#include "domain/RateMap.h"
 #include "common/PathUtf8.h"
 #include "project/Sha256.h"
 #include <algorithm>
@@ -39,6 +40,24 @@ void removeTempQuiet(const std::filesystem::path& p) {
 
 } // namespace
 
+void configureDelivery(Sequence& sequence,int64_t& begin,int64_t& end,int width,int height,int fps,int fpsDen) {
+    if (!width) width=sequence.width;
+    if (!height) height=sequence.height;
+    if (width<16 || width>8192 || height<16 || height>8192 || width%2 || height%2 ||
+        fpsDen<1 || fpsDen>100000 || (fps && (fps<fpsDen || fps>120*fpsDen)))
+        throw RateError("output_format","请使用 16–8192 之间的偶数尺寸及 1–120 之间的帧率");
+    if (fps) convertRate(sequence,Rational::reduced(fps,fpsDen),&begin,&end);
+    if (width==sequence.width && height==sequence.height) return;
+    auto scale=[&](auto& p){p.x*=double(width)/sequence.width;p.y*=double(height)/sequence.height;};
+    for (auto* tracks:{&sequence.videoTracks,&sequence.audioTracks})
+        for (auto& t:*tracks) for (auto& c:t.clips) {
+            scale(c.transform);
+            for (auto& k:c.transform.keys) scale(k);
+        }
+    sequence.width=width;
+    sequence.height=height;
+}
+
 FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
                                           const ExportJobRequest& req) {
     FrozenExportSnapshot snap;
@@ -46,7 +65,7 @@ FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
     sqlite3_randomness(sizeof(salt),salt);
     const auto unique=project::sha256Bytes(std::string(reinterpret_cast<const char*>(salt),sizeof(salt))).substr(0,24);
     snap.jobId=req.jobId.empty()?"exp-"+unique:req.jobId;
-    snap.sequence = store.loadSequence(req.sequenceId);
+    snap.sequence = store.renderSequence(req.sequenceId);
     if (!req.captions) snap.sequence.captions.clear();
     snap.revision = snap.sequence.revision;
     project::SearchQuery q;
@@ -81,11 +100,19 @@ FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
         }
     }
     const int64_t total = sequenceEndFrame(snap.sequence);
-    snap.startFrame = std::max<int64_t>(0, req.rangeStart);
-    snap.endFrame = (req.rangeEnd > snap.startFrame) ? std::min(total, req.rangeEnd) : total;
+    snap.startFrame = req.rangeStart;
+    snap.endFrame = req.rangeEnd?req.rangeEnd:total;
+    if (snap.startFrame<0 || snap.endFrame>total || snap.endFrame<=snap.startFrame)
+        throw RateError("invalid_range","请检查导出的入出点");
+    configureDelivery(snap.sequence,snap.startFrame,snap.endFrame,req.width,req.height,req.fps,req.fpsDen);
+    snap.encoding.codec=req.codec;
+    snap.encoding.rate=req.sampleRate?req.sampleRate:snap.sequence.audioSampleRate;
+    snap.encoding.channels=req.channels?req.channels:snap.sequence.audioChannels;
+    snap.encoding.kbps=req.kbps;
+    snap.encoding.hwAccel=req.hwAccel;
     snap.finalPath = req.outputPath;
     auto tempName = snap.finalPath.filename().wstring() + L".part-" +
-                    pathFromUtf8(unique).wstring() + L".mp4";
+                    pathFromUtf8(unique).wstring() + snap.finalPath.extension().wstring();
     snap.tempPath = snap.finalPath.parent_path() / tempName;
     return snap;
 }
@@ -155,7 +182,7 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         if (ec) return fail("io_error", "cannot create output directory: " + ec.message());
     }
 
-    out.hwAccelRequested = req.hwAccel.empty() ? "off" : req.hwAccel;
+    out.hwAccelRequested = snap.encoding.hwAccel;
     try {
         media::Engine engine;
         if (out.hwAccelRequested == "auto" || out.hwAccelRequested == "nvenc" || out.hwAccelRequested == "qsv") {
@@ -163,11 +190,7 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         } else {
             engine.setHwAccel("");
         }
-        media::EncodeSettings enc;
-        enc.rate = req.sampleRate > 0 ? req.sampleRate : 48000;
-        enc.channels = req.channels > 0 ? req.channels : 2;
-        enc.kbps = req.kbps;
-        enc.hwAccel = out.hwAccelRequested;
+        auto enc=snap.encoding;
         const int64_t totalFrames = std::max<int64_t>(1, snap.endFrame - snap.startFrame);
         if (cancelFlag || req.progressCallback) {
             enc.progress = [cancelFlag, &req, totalFrames](int percent) {
@@ -210,7 +233,10 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     expect.expectedFrames = snap.endFrame - snap.startFrame;
     expect.expectedFps = snap.sequence.frameRate;
     expect.expectAudio = true;
-    expect.expectedSampleRate = req.sampleRate > 0 ? req.sampleRate : 48000;
+    expect.expectedSampleRate = snap.encoding.rate;
+    expect.expectedChannels = snap.encoding.channels;
+    expect.videoCodec = snap.encoding.codec;
+    expect.audioCodec = snap.encoding.codec=="prores"?"pcm_s16le":"aac";
     out.tempCheck = verifyDeliveredFile(snap.tempPath, expect);
     if (!out.tempCheck.ok) {
         return fail("temp_verification_failed",
@@ -286,6 +312,8 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     out.reusedTempVerification = true;
 
     out.manifest = buildDeliveryManifest(req.projectDir, snap.sequence, snap.assets, out.finalCheck);
+    out.manifest["encoding"]={{"encoder",out.videoCodecUsed},{"targetKbps",snap.encoding.kbps},
+        {"startFrame",snap.startFrame},{"endFrame",snap.endFrame}};
     out.ok = true;
     out.state = "completed";
     return out;

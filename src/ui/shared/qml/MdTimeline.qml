@@ -914,7 +914,7 @@ Rectangle {
     readonly property var audioTracks: seq.audioTracks || []
     MdLayerEditor {id: adjustmentEditor}
     property string selectedAdjustment: ""
-    readonly property int layerExtent:(seq.adjustments || []).reduce((n,a)=>Math.max(n,a.end),0)
+    readonly property int layerExtent:[...(seq.adjustments || []),...(seq.nested || [])].reduce((n,a)=>Math.max(n,a.end),0)
     readonly property real frameRate: seq.frameRate ? seq.frameRate.num / seq.frameRate.den : 24
     readonly property int lastFrame: videoTracks.concat(audioTracks).reduce((end, track) =>
         (track.clips || []).reduce((trackEnd, clip) => clip.enabled === false ? trackEnd : Math.max(trackEnd, clip.timeline.end), end), 0)
@@ -2206,6 +2206,35 @@ Rectangle {
                             x: -root.scrollX
                             width: parent.width + root.scrollX
                             height: parent.height
+                            Repeater {
+                                model:pane.video && trackRow.modelData.trackId===root.seq.videoTracks?.[0]?.trackId ? (root.seq.nested || []) : []
+                                delegate: Rectangle {
+                                    id:nestedBlock
+                                    required property var modelData
+                                    objectName:"nested."+modelData.id
+                                    x:modelData.begin*root.pixelsPerFrame
+                                    y:2
+                                    width:Math.max(4,(modelData.end-modelData.begin)*root.pixelsPerFrame)
+                                    height:Math.max(10,Math.min(22,trackRow.mediaHeight-4))
+                                    z:6
+                                    color:backend.displaySkin.bgRaised
+                                    border.color:backend.displaySkin.accent
+                                    radius:3
+                                    Text {
+                                        anchors.fill:parent
+                                        anchors.leftMargin:6
+                                        color:backend.displaySkin.text
+                                        verticalAlignment:Text.AlignVCenter
+                                        elide:Text.ElideRight
+                                        text:"复合 · "+nestedBlock.modelData.childId
+                                    }
+                                    MouseArea {
+                                        anchors.fill:parent
+                                        onClicked:backend.setPlayhead(nestedBlock.modelData.begin)
+                                        onDoubleClicked:backend.sequenceAction("enter",{childId:nestedBlock.modelData.childId})
+                                    }
+                                }
+                            }
                             Repeater {
                                 model:pane.video ? (root.seq.adjustments || []).filter(a=>a.trackId===trackRow.modelData.trackId):[]
                                 delegate: Rectangle {

@@ -2,6 +2,7 @@
 #include "MediaProbe.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 }
 #include "domain/SpeedMap.h"
@@ -498,7 +499,7 @@ mlt_producer pictureProducer(mlt_profile profile,const std::filesystem::path& pa
         if (const auto& proxy=state->proxy) {
             const auto position=mlt_producer_frame(self);
             const auto slot=std::clamp<int64_t>(ticksToProjectFrame(position,state->tick,proxy->rate),0,proxy->count-1);
-            decoded=fitImage(proxyFrame(QString::fromStdString(pathToUtf8(proxy->file)),int(slot)),state->size);
+            decoded=fitImage(proxyFrame(QString::fromStdString(pathToUtf8(proxy->file)),int(slot),proxy->count),state->size);
             if (decoded.isNull()) return 1;
             if (qEnvironmentVariableIsSet("MANDUO_TRACE_PROXY"))
                 std::fprintf(stderr,"[program-proxy] %.12s frame=%lld slot=%lld\n",proxy->sourceHash.c_str(),
@@ -1677,6 +1678,7 @@ Engine::~Engine() {
 
 bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesystem::path>& extraAudio,
                         bool liveClipGains) {
+    if (!original.nested.empty()) {error_="复合片段需要先从原工程冻结，请重新导出";return false;}
     if (!ok_) return false;
     stopPreview();
     stopListening();
@@ -2292,6 +2294,34 @@ PlayReport Engine::measurePlayback(const std::string& label, double seconds, int
     return report;
 }
 
+std::vector<std::string> Engine::deliveryCodecs() {
+    std::vector<std::string> supported;
+    const auto usable=[](const char* name,AVPixelFormat format) {
+        auto codec=avcodec_find_encoder_by_name(name);
+        if (!codec) return false;
+        auto context=avcodec_alloc_context3(codec);
+        if (!context) return false;
+        context->width=640;context->height=360;
+        context->time_base={1,25};context->framerate={25,1};
+        context->pix_fmt=format;context->thread_count=1;
+        AVDictionary* opts=nullptr;
+        if (std::string_view(name)=="hevc_mf") av_dict_set(&opts,"hw_encoding","1",0);
+        const bool result=avcodec_open2(context,codec,&opts)>=0;
+        av_dict_free(&opts);
+        avcodec_free_context(&context);
+        return result;
+    };
+    if (avcodec_find_encoder_by_name("aac")) {
+        if (usable("libx264",AV_PIX_FMT_YUV420P)) supported.emplace_back("h264");
+        if (usable("hevc_nvenc",AV_PIX_FMT_YUV420P) || usable("hevc_qsv",AV_PIX_FMT_NV12) ||
+            usable("hevc_mf",AV_PIX_FMT_NV12) || usable("libx265",AV_PIX_FMT_YUV420P))
+            supported.emplace_back("hevc");
+    }
+    if (avcodec_find_encoder_by_name("pcm_s16le") && usable("prores_ks",AV_PIX_FMT_YUV422P10LE))
+        supported.emplace_back("prores");
+    return supported;
+}
+
 ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps,const EncodeSettings& settings) {
     ExportReport report;
     const auto hz=settings.rate;
@@ -2340,7 +2370,28 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         }
     } staged{stage / output.filename()};
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
-    const auto ext=output.extension().string();
+    auto ext=output.extension().string();
+    for (char& c:ext) if (c>='A' && c<='Z') c+='a'-'A';
+    const bool prores=settings.codec=="prores",hevc=settings.codec=="hevc";
+    if ((prores && (ext!=".mov" || settings.kbps)) ||
+        (!prores && ext!=".mp4" && ext!=".png" && ext!=".wav") ||
+        (hevc && ext!=".mp4") || (!hevc && !prores && settings.codec!="h264")) {
+        report.notes="unsupported codec or container for requested settings";return report;
+    }
+    int kbps=settings.kbps;
+    if (!kbps && !prores && ext==".mp4" && media_.size()==1) {
+        const auto src=probeLocal(media_.begin()->second.path,{profile->frame_rate_num,profile->frame_rate_den});
+        if (src.video && src.width==profile->width && src.height==profile->height &&
+            src.fps==Rational{profile->frame_rate_num,profile->frame_rate_den} && src.streamBitRate>0)
+            kbps=int(std::clamp<int64_t>((src.streamBitRate+500)/1000,1,200000));
+    }
+    std::error_code diskError;
+    const auto space=std::filesystem::space(parent,diskError);
+    const double seconds=double(endFrame-beginFrame)*profile->frame_rate_den/profile->frame_rate_num;
+    const double bytes=ext==".png"?0:seconds*(ext==".wav"?hz*ch*2.0:prores?
+        profile->width*double(profile->height)*profile->frame_rate_num/profile->frame_rate_den*0.25+hz*ch*2:
+        (kbps+128)*125.);
+    if (!diskError && space.available<bytes) {report.notes="insufficient disk space";return report;}
     if (ext==".wav" || ext==".png") {
         std::error_code ec;
         if (ext==".png") {
@@ -2399,7 +2450,14 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
     const int renderThreads = std::clamp(hwThreads > 0 ? hwThreads / 2 : 2, 2, 4);
     std::vector<std::string> rawCandidates;
-    if (settings.hwAccel == "auto") {
+    if (prores) {
+        rawCandidates={"prores_ks"};
+    } else if (hevc) {
+        if (settings.hwAccel=="auto") rawCandidates={"hevc_nvenc","hevc_qsv","hevc_mf","libx265"};
+        else if (settings.hwAccel=="off") rawCandidates={"libx265"};
+        else if (settings.hwAccel=="nvenc" || settings.hwAccel=="qsv" || settings.hwAccel=="mf")
+            rawCandidates={"hevc_"+settings.hwAccel};
+    } else if (settings.hwAccel == "auto") {
         rawCandidates = {"h264_nvenc", "h264_qsv", "h264_mf", "libx264"};
     } else if (settings.hwAccel == "nvenc") {
         rawCandidates = {"h264_nvenc", "libx264"};
@@ -2412,11 +2470,14 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     }
     std::vector<std::string> codecCandidates;
     for (const auto& c : rawCandidates) {
-        if (c == "libx264" || avcodec_find_encoder_by_name(c.c_str()) != nullptr) {
+        if (avcodec_find_encoder_by_name(c.c_str()) != nullptr) {
             codecCandidates.push_back(c);
         }
     }
-    if (codecCandidates.empty()) codecCandidates.push_back("libx264");
+    const char* audioCodec=prores?"pcm_s16le":"aac";
+    if (codecCandidates.empty() || !avcodec_find_encoder_by_name(audioCodec)) {
+        report.notes="encoder unavailable: "+settings.codec+" / "+audioCodec;return report;
+    }
     auto* baseProducer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
     std::string usedCodec;
     std::string lastFailure;
@@ -2433,19 +2494,22 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         }
         mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
         mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", vcodec.c_str());
-        if (vcodec == "h264_nvenc") {
+        if (prores) {
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "yuv422p10le");
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vprofile", "2");
+        } else if (vcodec == "h264_nvenc" || vcodec=="hevc_nvenc") {
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "preset", "p4");
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "bf", "0");
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "yuv420p");
-        } else if (vcodec == "h264_qsv") {
+        } else if (vcodec == "h264_qsv" || vcodec=="hevc_qsv") {
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "nv12");
-        } else if (vcodec == "h264_mf") {
+        } else if (vcodec == "h264_mf" || vcodec=="hevc_mf") {
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "hw_encoding", "1");
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "nv12");
         }
-        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
-        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "mlt_audio_format", "f32le");
-        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "sample_fmt", "fltp");
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", audioCodec);
+        if (!prores) mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "mlt_audio_format", "f32le");
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "sample_fmt", prores?"s16":"fltp");
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "real_time", 0);
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "threads", renderThreads);
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
@@ -2453,8 +2517,8 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "height", profile->height);
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", hz);
         mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", ch);
-        if (settings.kbps > 0) {
-            auto kb = std::to_string(settings.kbps) + "k";
+        if (kbps > 0) {
+            auto kb = std::to_string(kbps) + "k";
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vb", kb.c_str());
         }
         // A cut has a zero-based consumer clock. Applying the source offset a
@@ -2463,8 +2527,9 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         if (!cut) { mlt_consumer_close(consumer); report.notes = "cannot prepare range"; return report; }
         struct CutGuard { mlt_producer p; ~CutGuard() { mlt_producer_close(p); } } cutGuard{cut};
         auto* producer = cut;
-        auto padding = mlt_filter_new();
-        if (!padding) { mlt_consumer_close(consumer); report.notes = "AAC padding unavailable"; return report; }
+        auto padding = prores?nullptr:mlt_filter_new();
+        if (!prores && !padding) { mlt_consumer_close(consumer); report.notes = "AAC padding unavailable"; return report; }
+        if (padding) {
         mlt_properties_set_int(MLT_FILTER_PROPERTIES(padding), "remaining", int(endFrame - beginFrame));
         padding->process = [](mlt_filter filter, mlt_frame frame) {
             mlt_frame_push_audio(frame, filter);
@@ -2477,10 +2542,11 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
             report.notes = "cannot attach AAC padding";
             return report;
         }
+        }
         struct PaddingGuard {
             mlt_producer producer;
             mlt_filter filter;
-            ~PaddingGuard() { mlt_producer_detach(producer, filter); mlt_filter_close(filter); }
+            ~PaddingGuard() { if (filter) { mlt_producer_detach(producer, filter); mlt_filter_close(filter); } }
         } paddingGuard{producer, padding};
         mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", "pause");
         mlt_producer_seek(producer, 0);
@@ -2540,6 +2606,31 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
             if (isLast) { report.notes = lastFailure; return report; }
             continue;
         }
+        // avformat can substitute its container defaults when the selected encoder fails.
+        // Reject a substitution before either the queued or the direct export is published.
+        AVFormatContext* fmt=nullptr;
+        bool gotVideo=false,gotAudio=false;
+        if (avformat_open_input(&fmt,target.c_str(),nullptr,nullptr)>=0 && avformat_find_stream_info(fmt,nullptr)>=0) {
+            for (unsigned j=0;j<fmt->nb_streams;++j) {
+                const auto st=fmt->streams[j];
+                const auto par=st->codecpar;
+                if (par->codec_type==AVMEDIA_TYPE_VIDEO)
+                    gotVideo=par->codec_id==(prores?AV_CODEC_ID_PRORES:hevc?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264)
+                        && par->width==profile->width && par->height==profile->height
+                        && st->nb_frames==endFrame-beginFrame
+                        && int64_t(st->avg_frame_rate.num)*profile->frame_rate_den==int64_t(st->avg_frame_rate.den)*profile->frame_rate_num
+                        && (!prores || (par->format==AV_PIX_FMT_YUV422P10LE && par->profile==AV_PROFILE_PRORES_STANDARD));
+                if (par->codec_type==AVMEDIA_TYPE_AUDIO)
+                    gotAudio=par->codec_id==(prores?AV_CODEC_ID_PCM_S16LE:AV_CODEC_ID_AAC)
+                        && par->sample_rate==hz && par->ch_layout.nb_channels==ch;
+            }
+        }
+        avformat_close_input(&fmt);
+        if (!gotVideo || !gotAudio) {
+            lastFailure="encoded streams do not match requested codec, clock or channels ("+vcodec+")";
+            if (isLast) { report.notes=lastFailure; return report; }
+            continue;
+        }
         // AAC padding can extend the container by a fraction of one frame.
         auto* check = mlt_factory_producer(profile, "avformat", target.c_str());
         if (!check) {
@@ -2576,7 +2667,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     }
     harvestHwFlag();
     report.videoCodecUsed = usedCodec;
-    report.usedHardwareEncode = (usedCodec != "libx264" && !usedCodec.empty());
+    report.usedHardwareEncode = usedCodec.starts_with("h264_") || usedCodec.starts_with("hevc_");
     report.usedHardwareDecode = usedHardwareDecode_;
     const auto expected = endFrame - beginFrame;
     std::error_code fileError;

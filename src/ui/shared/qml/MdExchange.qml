@@ -8,15 +8,22 @@ MdDialog {
     objectName: "exchangeDialog"
     heading: "导出时间线"
     width: Math.min(640, Overlay.overlay.width - 32)
-    height: Math.min(400, Overlay.overlay.height - 32)
+    height: Math.min(510, Overlay.overlay.height - 32)
     property string format: "otio"
     property bool busy: false
     property string project: ""
+    property string sequence: ""
+    property bool preRender: false
     property var report: null
     function start(preview) {
         if (busy || backend.projectPath !== project) return
-        let args = {sequenceId:"seq-1", expectedRevision:preview ? backend.revision : report.revision,
-                    format:format, preview:preview}
+        if (preview) {
+            sequence=JSON.parse(backend.sequenceJson).sequenceId
+            preRender=false
+        }
+        if (sequence!==JSON.parse(backend.sequenceJson).sequenceId) {report=null;return}
+        let args = {sequenceId:sequence, expectedRevision:preview ? backend.revision : report.revision,
+                    format:format, preview:preview, preRender:preview || preRender}
         if (!preview) {
             args.outputDir = backend.exchangeDirectory()
             if (!args.outputDir || project !== backend.projectPath) return
@@ -24,7 +31,7 @@ MdDialog {
         busy = backend.runWorkspaceTool("exchange",JSON.stringify(args))
         if (!busy) report = {ok:false,message:"请稍后重试"}
     }
-    onOpened: { project = backend.projectPath; report = null; checkButton.forceActiveFocus() }
+    onOpened: { project = backend.projectPath; report = null; preRender=false; checkButton.forceActiveFocus() }
     onClosed: if (busy) backend.cancelWorkspaceTool("exchange")
     Connections {
         target: backend
@@ -33,7 +40,10 @@ MdDialog {
             if (tool !== "exchange") return
             root.busy = false
             root.report = JSON.parse(output)
-            if (root.report.ok && root.report.preview) save.forceActiveFocus()
+            if (root.report.ok && root.report.preview) {
+                if (root.report.strictBlocked) renderChoice.forceActiveFocus()
+                else save.forceActiveFocus()
+            }
         }
     }
     contentItem: ColumnLayout {
@@ -55,7 +65,7 @@ MdDialog {
             color: backend.displaySkin.text
             wrapMode: Text.WrapAnywhere
             textFormat: Text.PlainText
-            text: root.busy ? "正在核对原片与时间线…" : !root.report ? "" : !root.report.ok ?
+            text: root.busy ? (root.preRender?"正在预渲染并校验交接文件…":"正在核对原片与时间线…") : !root.report ? "" : !root.report.ok ?
                   "未完成  " + (root.report.message || root.report.errorCode || root.report.code) :
                   "修订 " + root.report.revision + "    " + root.report.trackCount + " 条轨道    " +
                   root.report.clipCount + " 个片段    " + (root.report.timelinePath || "")
@@ -66,21 +76,38 @@ MdDialog {
             Layout.fillWidth: true
             clip: true
             ScrollBar.vertical: ScrollBar {}
-            model: root.report?.warnings || []
+            model: (root.report?.features || []).concat(root.report?.warnings || [])
             delegate: Text {
                 required property var modelData
                 width: warnings.width - 12
                 textFormat: Text.PlainText
                 wrapMode: Text.WrapAnywhere
                 color: backend.displaySkin.text
-                text: (modelData.message || modelData.code) + "  " + modelData.objectId
+                text: modelData.feature ?
+                    (({render:root.preRender?"预渲染":root.report.strictBlocked && modelData.feature.startsWith("变速")?"需预渲染":"仅清单",
+                       manifest:"仅清单",editable:"可编辑"})[modelData.status]+"  "+modelData.feature+"   "+modelData.objectId+
+                         "   "+modelData.begin+" – "+(modelData.end-1)+" 帧") :
+                    (modelData.message || modelData.code) + "  " + modelData.objectId
             }
+        }
+        RowLayout {
+            visible:!!root.report?.preview && !!root.report?.ranges?.length
+            enabled:!root.busy
+            MdButton {
+                id:renderChoice
+                text:(root.preRender?"✓ ":"")+"预渲染 "+(root.report?.ranges?.length||0)+" 个区间"
+                flat:!root.preRender
+                onClicked:root.preRender=!root.preRender
+            }
+            Text { Layout.fillWidth:true;color:backend.displaySkin.text;wrapMode:Text.Wrap
+                text:root.preRender?"合成区间的音画将替换为 ProRes，字幕另存 SRT":
+                    root.report?.strictBlocked?"变速与定格需要预渲染":"仅清单项需在目标软件重设" }
         }
         RowLayout {
             MdButton { visible:root.busy; text:"取消"; onClicked:backend.cancelWorkspaceTool("exchange") }
             Item { Layout.fillWidth:true }
             MdButton { id:checkButton; enabled:!root.busy; text:"检查原片"; onClicked:root.start(true) }
-            MdButton { id:save; primary:true; text:"选择目录并导出"; enabled:!root.busy && !!root.report?.ok && !!root.report?.preview; onClicked:root.start(false) }
+            MdButton { id:save; primary:true; text:"选择目录并导出"; enabled:!root.busy && !!root.report?.ok && !!root.report?.preview && (root.preRender || !root.report?.strictBlocked); onClicked:root.start(false) }
         }
     }
 }

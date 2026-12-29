@@ -107,10 +107,17 @@ Rectangle {
     signal assetDragFinished(point scenePosition, string assetId, string alias, int duration, var info)
     signal assetDragCanceled()
     signal openEpisodeContext()
+    function openProxies() { queue.open() }
+    Connections { target: backend; function onShowProxyQueue() { root.openProxies() } }
 
     property int page: 0
     property bool hasNext: false
     property var selected: []
+    property string selectedProject: ""
+    readonly property int hiddenSelection: selected.filter(id => !hits.some(h=>h.assetVersionId===id)).length
+    readonly property string selectionLabel: "已选 " + selected.length + (hiddenSelection ? " · 隐藏 " + hiddenSelection : "")
+    onSelectedChanged: if (selectedProject && selectedProject === backend.projectPath)
+                           backend.saveBinSelection(selected)
     property var filters: ({})
     readonly property bool showBatch: presentation.inPool
     property var savedFilterView: null
@@ -136,14 +143,33 @@ Rectangle {
             savedFilterView = null
         }
     }
+    function resetFilters() {
+        fav.checked = used.checked = offline.checked = removed.checked = false
+        folder.text = tag.text = shot.text = minSec.text = maxSec.text = query.text = ""
+        mediaFilter = ""
+        filters = {}
+        searchDelay.stop()
+    }
     function refreshHits(target = 0) {
+        if (selectedProject !== backend.projectPath) {
+            if (selectedProject) {
+                resetFilters()
+                savedFilterView = null
+                stopFollowing()
+                target = 0
+            }
+            selectedProject = backend.projectPath
+            selected = Array.from(backend.binSelection())
+            if (tree.visible) tree.close()
+            if (manage.visible) manage.close()
+            if (queue.visible) queue.close()
+        }
         const opts = showBatch ? {} : Object.assign({}, filters, {kind: mediaFilter})
         const rows = JSON.parse(backend.binJson(showBatch ? "current" : scope, showBatch ? "" : query.text, 61, target*60, JSON.stringify(opts)))
         if (!rows.length && target > 0) { refreshHits(target-1); return }
         page = target
         hasNext = rows.length > 60
         hits = rows.slice(0,60)
-        selected = selected.filter(id => hits.some(item => item.assetVersionId === id))
         if (landedAssetId) {
             followScroll.stop()
             restoreLanding()
@@ -156,7 +182,8 @@ Rectangle {
         if ((modifiers & Qt.ShiftModifier) && ids.length) {
             let a = hits.findIndex(r => r.assetVersionId === ids[0])
             let b = hits.findIndex(r => r.assetVersionId === id)
-            ids = hits.slice(Math.min(a,b),Math.max(a,b)+1).map(r => r.assetVersionId)
+            const range = hits.slice(a < 0 ? 0 : Math.min(a,b),Math.max(a,b)+1).map(r => r.assetVersionId)
+            ids = ids.filter(k=>!hits.some(r=>r.assetVersionId===k)).concat(range)
         } else if (modifiers & Qt.ControlModifier) {
             ids = ids.includes(id) ? ids.filter(k => k !== id) : ids.concat([id])
         } else ids = [id]
@@ -172,7 +199,10 @@ Rectangle {
             backend.invokeAction("play.toggle")
     }
     function act(action, value = "") {
-        if (backend.editBin(selected, action, value)) manage.close()
+        if (backend.editBin(selected, action, value)) {
+            if (action==="remove" || action==="restore") selected = []
+            manage.close()
+        }
     }
     Timer { id: searchDelay; interval: 160; onTriggered: root.refreshHits() }
     component BinField: TextField {
@@ -182,13 +212,189 @@ Rectangle {
         background: Rectangle { radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border }
     }
     MdDialog {
+        id: queue
+        objectName: "proxyQueue"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        implicitWidth: Math.min(730,parent.width-20)
+        heading: "代理队列 · " + root.selectionLabel
+        function jobLabel(job) {
+            const title = job.label && job.label !== job.id ? job.label + " · " + job.id : job.id
+            return title + job.route
+        }
+        onOpened: addProxy.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 8
+            RowLayout {
+                MdButton {
+                    id: addProxy
+                    text: "将已选视频加入队列"
+                    enabled: !!root.selected.length
+                    onClicked: backend.enqueueProxies(root.selected)
+                }
+                Text { text: backend.proxyJobs.length + " 项"; color: backend.displaySkin.textMuted }
+            }
+            ListView {
+                id: jobs
+                clip: true
+                Layout.fillWidth: true
+                Layout.preferredHeight: 285
+                model: backend.proxyJobs
+                ScrollBar.vertical: BinScroll {}
+                delegate: RowLayout {
+                    required property var modelData
+                    readonly property string stateName: modelData.status
+                    readonly property bool busy: ["building","paused","queued"].includes(stateName)
+                    width: jobs.width-15
+                    height: 52
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            Layout.fillWidth: true
+                            text: queue.jobLabel(modelData)
+                            color: backend.displaySkin.text
+                            elide: Text.ElideMiddle
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.error || ({"queued":"等待中","building":"生成中 " + modelData.progress + "%",
+                                "paused":"已暂停","ready":"已完成","cached":"待校验","failed":"失败"})[stateName] || ""
+                            color: backend.displaySkin.textMuted
+                            elide: Text.ElideRight
+                        }
+                    }
+                    MdButton {
+                        text: stateName==="paused" ? "继续" : busy ? "暂停" : stateName==="failed" ? "重试" : "使用"
+                        onClicked: backend.proxyJobAction(modelData.key,stateName==="paused" ? "resume" : busy ? "pause" : stateName==="failed" ? "retry" : "use")
+                    }
+                    MdButton {
+                        text: busy ? "取消" : stateName==="cached" ? "移出队列" : "清理"
+                        onClicked: backend.proxyJobAction(modelData.key,busy || stateName==="cached" ? "cancel":"clear")
+                    }
+                }
+            }
+        }
+    }
+    MdDialog {
+        id: tree
+        objectName: "binDirectories"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        implicitWidth: 520
+        heading: "素材目录 · " + root.selectionLabel
+        property string dir: ""
+        property string moving: ""
+        property var paths: []
+        function reload() {
+            paths = [""].concat(Array.from(backend.binDirectories()))
+            if (!paths.includes(dir)) dir = ""
+        }
+        function path(name) { return (dir ? dir + "/" : "") + name }
+        function change(action,value,next) {
+            if (!backend.editBin([],action,value)) return
+            if (action !== "mkdir" && root.filters.directory !== undefined) {
+                const opts = Object.assign({},root.filters)
+                delete opts.directory
+                root.filters = opts
+                root.refreshHits()
+            }
+            dir = next
+            moving = ""
+            leaf.text = ""
+            reload()
+        }
+        onOpened: {
+            moving = ""
+            dir = root.filters.directory || ""
+            reload()
+            openDirectory.forceActiveFocus()
+        }
+        contentItem: ColumnLayout {
+            spacing: 8
+            ListView {
+                id: directories
+                clip: true
+                Layout.fillWidth: true
+                Layout.preferredHeight: 226
+                model: tree.paths
+                ScrollBar.vertical: BinScroll {}
+                delegate: MdButton {
+                    required property string modelData
+                    width: directories.width-14
+                    height: 32
+                    text: modelData || "根目录"
+                    flat: modelData !== tree.dir
+                    contentItem: Text {
+                        leftPadding: Math.min(width/2,(modelData ? modelData.split("/").length : 0)*16)
+                        text: modelData ? "└  " + modelData.split("/").pop() : "根目录"
+                        color: modelData === tree.dir ? backend.displaySkin.accentInk : backend.displaySkin.text
+                        elide: Text.ElideMiddle
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    onClicked: tree.dir = modelData
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                color: backend.displaySkin.text
+                text: (tree.moving ? tree.moving + " → " : "") + "/" + tree.dir
+                elide: Text.ElideMiddle
+            }
+            RowLayout {
+                BinField { id: leaf; placeholderText: "目录名称"; validator: RegularExpressionValidator { regularExpression: /[^\/\\]+/ } }
+                MdButton { text: "新建子目录"; enabled: !!leaf.text.trim(); onClicked: tree.change("mkdir",tree.path(leaf.text.trim()),tree.path(leaf.text.trim())) }
+                MdButton { text: "删空目录"; enabled: !!tree.dir && !tree.moving; onClicked: tree.change("rmdir",tree.dir,"") }
+            }
+            RowLayout {
+                MdButton { text: tree.moving ? "取消移动" : "移动目录"; enabled: !!tree.moving || !!tree.dir; onClicked: tree.moving = tree.moving ? "" : tree.dir }
+                MdButton {
+                    text: "移到这里"
+                    visible: !!tree.moving
+                    onClicked: {
+                        const to = tree.path(tree.moving.split("/").pop())
+                        tree.change("moveDirectory",JSON.stringify({from:tree.moving,to:to}),to)
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                MdButton {
+                    visible: !tree.moving
+                    text: "移入已选素材"
+                    enabled: root.selected.length>0
+                    onClicked: if (backend.editBin(root.selected,"directory",tree.dir)) tree.close()
+                }
+                MdButton {
+                    id: openDirectory
+                    text: "查看此目录"
+                    onClicked: {
+                        root.filters = Object.assign({},root.filters,{directory:tree.dir})
+                        root.refreshHits()
+                        tree.close()
+                    }
+                }
+            }
+        }
+    }
+    MdDialog {
         id: manage
         parent: Overlay.overlay
         anchors.centerIn: parent
-        heading: "素材管理 · 已选 " + root.selected.length
-        onOpened: apply.forceActiveFocus()
+        implicitWidth: 525
+        heading: "素材管理 · " + root.selectionLabel
+        onOpened: { tags.text = ""; apply.forceActiveFocus() }
         contentItem: ColumnLayout {
             spacing: 8
+            RowLayout {
+                MdButton { text: "素材目录"; onClicked: { manage.close(); tree.open() } }
+                MdButton { text: "代理队列"; onClicked: { manage.close(); queue.open() } }
+                MdButton {
+                    text: ({"short":"时长从短到长","long":"时长从长到短"})[root.filters.sort] || "默认排序"
+                    onClicked: {
+                        root.filters = Object.assign({},root.filters,{sort:root.filters.sort==="short" ? "long" : root.filters.sort==="long" ? "" : "short"})
+                        root.refreshHits()
+                    }
+                }
+                MdButton { text: "清空选集"; enabled: !!root.selected.length; onClicked: root.selected=[] }
+            }
             RowLayout {
                 MdButton { id: fav; text: "仅收藏"; checkable: true; flat: !checked }
                 MdButton { id: used; text: "已用"; checkable: true; flat: !checked }
@@ -207,8 +413,8 @@ Rectangle {
                     id: apply
                     text: "应用筛选"
                     onClicked: {
-                        root.filters = { favorite:fav.checked, used:used.checked, offline:offline.checked, removed:removed.checked,
-                            folder:folder.text.trim(), shot:shot.text, tag:tag.text.trim(), min:minSec.text, max:maxSec.text }
+                        root.filters = Object.assign({},root.filters,{ favorite:fav.checked, used:used.checked, offline:offline.checked, removed:removed.checked,
+                            folder:folder.text.trim(), shot:shot.text, tag:tag.text.trim(), min:minSec.text, max:maxSec.text })
                         root.refreshHits()
                         manage.close()
                     }
@@ -219,6 +425,17 @@ Rectangle {
                 BinField { id: batchName; placeholderText: "别名或分组名称" }
                 MdButton { text: "改别名"; enabled: batchName.text.trim().length>0; onClicked: root.act("rename",batchName.text) }
                 MdButton { text: "设分组"; onClicked: root.act("folder",batchName.text) }
+            }
+            RowLayout {
+                visible: root.selected.length > 0
+                BinField {
+                    id: tags
+                    placeholderText: "自定义标签，以逗号分隔"
+                    readonly property var items: text.split(/[,，、]/).map(t=>t.trim()).filter(t=>!!t)
+                }
+                MdButton { text: "添加"; enabled: !!tags.items.length; onClicked: root.act("addTags",JSON.stringify(tags.items)) }
+                MdButton { text: "移除"; enabled: !!tags.items.length; onClicked: root.act("removeTags",JSON.stringify(tags.items)) }
+                MdButton { text: "替换标签"; enabled: !!tags.items.length; onClicked: root.act("tags",JSON.stringify(tags.items)) }
             }
             RowLayout {
                 visible: root.selected.length > 0
@@ -237,10 +454,7 @@ Rectangle {
                 MdButton {
                     text: "清除筛选"
                     onClicked: {
-                        fav.checked = used.checked = offline.checked = removed.checked = false
-                        folder.text = tag.text = shot.text = minSec.text = maxSec.text = query.text = ""
-                        root.mediaFilter = ""
-                        root.filters = {}
+                        root.resetFilters()
                         root.refreshHits()
                         manage.close()
                     }
@@ -258,7 +472,7 @@ Rectangle {
         Action {
             text: assetMenu.restoring ? qsTr("恢复到素材箱") : qsTr("移出素材箱")
             enabled: assetMenu.project === backend.projectPath && assetMenu.targets.length > 0
-            onTriggered: backend.editBin(assetMenu.targets, assetMenu.restoring ? "restore" : "remove", "")
+            onTriggered: if (backend.editBin(assetMenu.targets, assetMenu.restoring ? "restore" : "remove", "")) root.selected=[]
         }
     }
     component BinScroll: ScrollBar {
@@ -456,7 +670,7 @@ Rectangle {
             placeholderTextColor: backend.displaySkin.textMuted
             color: backend.displaySkin.text
             font.pixelSize: 13
-            onTextChanged: { root.takeOver(); searchDelay.restart() }
+            onTextChanged: if (root.selectedProject === backend.projectPath) { root.takeOver(); searchDelay.restart() }
             background: Rectangle {
                 color: backend.displaySkin.bgSunken
                 radius: 5
@@ -501,6 +715,17 @@ Rectangle {
             }
         }
 
+        RowLayout {
+            visible: !!root.hiddenSelection || root.filters.directory !== undefined
+            Layout.fillWidth: true
+            Text {
+                Layout.fillWidth: true
+                text: (root.filters.directory !== undefined ? "/" + root.filters.directory + "  " : "") + root.selectionLabel
+                elide: Text.ElideLeft
+                color: backend.displaySkin.text
+            }
+            MdButton { text: "清空选集"; flat: true; visible: !!root.selected.length; onClicked: root.selected=[] }
+        }
         // List view
         ListView {
             id: listView
@@ -526,7 +751,7 @@ Rectangle {
                 property string assetId: modelData.assetVersionId || ""
                 HoverHandler { id: nameHover }
                 property string probedDetails: ""
-                readonly property string description: [modelData.versionLabel, probedDetails || modelData.mediaDetails, modelData.mood]
+                readonly property string description: [modelData.versionLabel, (modelData.tags || []).join("、"), probedDetails || modelData.mediaDetails, modelData.mood]
                     .filter(value => !!value).join(" · ")
                 MdToolTip { anchorItem: parent; text: (modelData.displayName || "") + "\n" + row.description; interested: nameHover.hovered && !ghost.visible; pressed: false }
                 width: Math.max(0, ListView.view.width - 16)

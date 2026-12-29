@@ -1,4 +1,4 @@
-"""Open 50 edits from the previous runtime and undo across the v7 migration."""
+"""Open 50 edits from the previous runtime and undo across the v8 migration."""
 
 import sqlite3
 import sys
@@ -32,14 +32,14 @@ def check(path, version):
 check(db, 6)
 t.cli = current
 assert len(t.read()["markers"]) == 50
-check(db, 7)
-(backup,) = list(t.project.glob("pre-v7-*.manduo"))
+check(db, 8)
+(backup,) = list(t.project.glob("pre-v8-*.manduo"))
 check(backup, 6)
 for i, token in reversed(list(enumerate(tokens))):
     r = t.invoke("undo", t.project, token, "rollback-" + str(i))
     assert r["ok"], r
     assert len(t.read()["markers"]) == i
-check(db, 7)
+check(db, 8)
 assert not t.read()["markers"]
-assert len(list(t.project.glob("pre-v7-*.manduo"))) == 1
-print("PASS v6 -> v7, foreign keys, 50 undo steps, original linked pair and backup")
+assert len(list(t.project.glob("pre-v8-*.manduo"))) == 1
+print("PASS v6 -> v8, foreign keys, 50 undo steps, original linked pair and backup")

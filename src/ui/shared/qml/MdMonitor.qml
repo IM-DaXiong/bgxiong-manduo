@@ -579,6 +579,7 @@ Item {
                         MenuItem { text:"显示原片"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("original") }
                         MenuItem { text:"使用代理"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("use") }
                         MenuItem { text:"重建代理"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("build") }
+                        MenuItem { text:"代理队列";onTriggered:backend.openProxyQueue() }
                         MenuItem { text:backend.proxyState==="paused"?"继续生成":"暂停生成";enabled:proxyMenu.busy;onTriggered:backend.proxyAction(backend.proxyState==="paused"?"resume":"pause") }
                         MenuItem { text:"取消生成";enabled:proxyMenu.busy;onTriggered:backend.proxyAction("cancel") }
                         MenuItem { text:"清理本版本代理";enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("clear") }

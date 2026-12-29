@@ -23,6 +23,7 @@ struct EncodeSettings {
     int rate{48000},channels{2},kbps{};
     std::string hwAccel{"off"};  // "off" | "auto" | "nvenc" | "qsv"
     std::function<void(int)> progress;
+    std::string codec{"h264"};
 };
 
 // Supplied only by preview graphs. Audio and delivery always use MediaInput::path.
@@ -111,6 +112,7 @@ public:
     static int readInput(unsigned device, char* bytes, unsigned size);
     static void stopInput(unsigned device);
     static std::vector<std::string> outputDevices();
+    static std::vector<std::string> deliveryCodecs();
     bool listen(int start, int begin, int end, bool loop, double volume, const std::string& device = {});
     void setListenVolume(double volume);
     bool setListenClipGain(const std::string& clipId, double db);

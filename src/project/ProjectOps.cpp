@@ -13,6 +13,7 @@
 #include <fstream>
 #include <chrono>
 #include <sstream>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,7 +63,7 @@ void ProjectStore::checkpoint() {
 }
 
 static void copySnapshot(const std::filesystem::path& root_, const std::filesystem::path& source,
-                         const std::filesystem::path& destination, bool media) {
+                         const std::filesystem::path& destination, bool media, const std::atomic_bool* cancel=nullptr) {
     const auto dest = std::filesystem::absolute(destination);
     if (std::filesystem::exists(dest) && std::filesystem::exists(root_) &&
         std::filesystem::equivalent(dest, root_)) {
@@ -106,8 +107,9 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
         auto* backup = sqlite3_backup_init(output.get(),"main",reader.get(),"main");
         if (!backup) throw std::runtime_error(sqlite3_errmsg(output.get()));
         int rc;
-        do { rc = sqlite3_backup_step(backup,256); } while (rc==SQLITE_OK);
+        do { rc = sqlite3_backup_step(backup,256); } while (rc==SQLITE_OK && !(cancel && *cancel));
         const int finished = sqlite3_backup_finish(backup);
+        if (cancel && *cancel) throw std::runtime_error("已取消复制");
         check(rc,output.get(),"copy project snapshot");
         check(finished,output.get(),"finish project snapshot");
         reader.reset();
@@ -153,79 +155,7 @@ void ProjectStore::saveRecovery(const std::filesystem::path& destination) {
     copySnapshot(root_,root_/"project.manduo",destination,false);
 }
 
-void ProjectStore::restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination) {
-    if (!std::filesystem::equivalent(source.parent_path().parent_path(),root_/".recovery") ||
-        source.filename()!="project.manduo" || std::filesystem::is_symlink(source))
-        throw std::runtime_error("Invalid recovery point");
-    copySnapshot(root_,source,destination,true);
-}
-
-int ProjectStore::package(const std::filesystem::path& destination) {
-    namespace fs = std::filesystem;
-    const auto dest = fs::absolute(destination);
-    if (fs::exists(dest)) throw std::runtime_error("Refusing to overwrite package");
-    fs::create_directories(dest.parent_path());
-    auto stage = dest.parent_path() / (".manduo-packing-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    if (!fs::create_directory(stage)) throw std::runtime_error("Package already in progress");
-    try {
-        copySnapshot(root_,root_/"project.manduo",stage,false);
-        fs::create_directory(stage/"media");
-        fs::create_directory(stage/"exports");
-        std::unordered_map<std::string,std::string> paths;
-        nlohmann::json entries = nlohmann::json::array();
-        {
-            auto db = openDb(pathToUtf8(stage/"project.manduo"));
-            Transaction tx(db.get());
-            auto rows = prepare(db.get(),"SELECT media_object_id,relative_path,original_path,sha256 FROM media_object ORDER BY media_object_id");
-            int rc;
-            while ((rc=sqlite3_step(rows.get()))==SQLITE_ROW) {
-                const auto id = columnText(rows.get(),0);
-                const auto rel = pathFromUtf8(columnText(rows.get(),1));
-                auto source = pathFromUtf8(columnText(rows.get(),2));
-                const auto expected = columnText(rows.get(),3);
-                if (!rel.empty() && !rel.has_root_path() && *rel.lexically_normal().begin()!=".." &&
-                    fs::is_regular_file(root_/rel)) source=root_/rel;
-                if (!fs::is_regular_file(source)) throw std::runtime_error("Package missing media: "+id);
-                const auto hash = sha256File(source);
-                if (expected.size()==64 && hash!=expected) throw std::runtime_error("Package changed media: "+id);
-                auto [entry,added] = paths.emplace(hash,"media/"+hash+pathToUtf8(source.extension()));
-                const auto& name = entry->second;
-                const auto target = stage/pathFromUtf8(name);
-                if (added) {
-                    fs::copy_file(source,target);
-                    if (sha256File(target)!=hash) throw std::runtime_error("Package changed media: "+id);
-                }
-                const auto bytes = static_cast<int64_t>(fs::file_size(target));
-                entries.push_back({{"id",id},{"path",name},{"sha256",hash},{"bytes",bytes}});
-            }
-            check(rc,db.get(),"read package media");
-            rows.reset();
-            for (const auto& row : entries) {
-                auto update=prepare(db.get(),"UPDATE media_object SET relative_path=?,original_path=NULL,sha256=?,byte_size=?,collected=1,available=1 WHERE media_object_id=?");
-                bindText(update.get(),1,row.at("path").get<std::string>());
-                bindText(update.get(),2,row.at("sha256").get<std::string>());
-                bindInt64(update.get(),3,row.at("bytes").get<int64_t>());
-                bindText(update.get(),4,row.at("id").get<std::string>());
-                check(sqlite3_step(update.get()),db.get(),"package media");
-            }
-            tx.commit();
-        }
-        std::ofstream out;
-        out.exceptions(std::ios::badbit | std::ios::failbit);
-        out.open(stage/"manifest.json",std::ios::binary);
-        out << nlohmann::json{{"format","manduo-package-1"},{"media",entries},
-            {"projectSha256",sha256File(stage/"project.manduo")}}.dump(2);
-        out.close();
-        if (fs::exists(dest)) throw std::runtime_error("Refusing to overwrite package");
-        fs::rename(stage,dest);
-        return static_cast<int>(paths.size());
-    } catch (...) {
-        std::error_code ec;
-        fs::remove_all(stage,ec);
-        throw;
-    }
-}
+#include "PortableProject.inc"
 
 int ProjectStore::collectMedia() {
     std::lock_guard lock(*mutex_);

@@ -405,13 +405,16 @@ nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioD
 }
 
 nlohmann::json exportCaptionsSidecar(const project::ProjectStore& store, const CaptionExportRequest& req) {
+    return exportCaptionsSidecar(store.renderSequence(req.sequenceId),req);
+}
+
+nlohmann::json exportCaptionsSidecar(const Sequence& seq, const CaptionExportRequest& req) {
     if (req.format != "srt" && req.format != "vtt") {
         return {{"ok", false}, {"code", "invalid_format"}, {"message", "format must be srt or vtt"}};
     }
     if (req.outputPath.empty()) {
         return {{"ok", false}, {"code", "missing_output_path"}, {"message", "outputPath is required"}};
     }
-    const auto seq = store.loadSequence(req.sequenceId);
     auto cues = seq.captions;
     std::stable_sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.begin < b.begin; });
 

@@ -301,7 +301,7 @@ nlohmann::json applyPersistedCuts(project::ProjectStore& store, const ApplyCutsO
     }
 
     const auto clock = buildClockFromPayloadOrFile(store, row->assetVersionId, payload, row->timeBase);
-    auto seq = store.loadSequence(opts.sequenceId.empty() ? "seq-1" : opts.sequenceId);
+    auto seq = store.loadSequence(store.resolveSequence(opts.sequenceId));
     const Rational projectRate = (seq.frameRate.num > 0 && seq.frameRate.den > 0) ? seq.frameRate : Rational{25, 1};
 
     // Sort candidates ascending by sourceFrame and deduplicate by sourceFrame

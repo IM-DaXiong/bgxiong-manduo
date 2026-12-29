@@ -34,6 +34,7 @@
 #ifdef MANDUO_CAPTIONS
 #include "agent/WorkspaceClient.h"
 #include <QGuiApplication>
+#include <QFontDatabase>
 #include <QLockFile>
 #include <cstdlib>
 #endif
@@ -685,27 +686,15 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
     auto begin=snapshot.value("beginFrame",int64_t{0});
     auto end=snapshot.value("endFrame",int64_t{frames});
     if (begin<0 || end<=begin || end>frames) return fail("invalid_range","expected [beginFrame,endFrame) in project frames");
-    const auto width=options.value("width",sequence.width),height=options.value("height",sequence.height);
-    const auto fps=options.value("fps",0);
-    if (width<16 || width>8192 || height<16 || height>8192 || width%2 || height%2 || (fps && (fps<1 || fps>120)))
-        return fail("output_format","Use even frame sizes and valid output rate");
-    if (fps) {
-        try { convertRate(sequence,{fps,1},&begin,&end); }
-        catch (const manduo::RateError& e) { return fail(e.code,e.what()); }
-    }
-    if (width!=sequence.width || height!=sequence.height) {
-        auto scale=[&](auto& p){p.x*=double(width)/sequence.width;p.y*=double(height)/sequence.height;};
-        for (auto* tracks:{&sequence.videoTracks,&sequence.audioTracks})
-            for (auto& t:*tracks) for (auto& c:t.clips) {
-                scale(c.transform);
-                for (auto& k:c.transform.keys) scale(k);
-            }
-        sequence.width=width;
-        sequence.height=height;
-    }
+    if (!sequence.nested.empty()) return fail("nested_snapshot","Freeze nested sequences before export");
+    try { manduo::application::configureDelivery(sequence,begin,end,options.value("width",0),
+              options.value("height",0),options.value("fps",0),options.value("fpsDen",1)); }
+    catch (const manduo::RateError& e) { return fail(e.code,e.what()); }
     manduo::media::EncodeSettings settings;
-    settings.rate=options.value("rate",48000);
-    settings.channels=options.value("channels",2);
+    settings.rate=options.value("rate",sequence.audioSampleRate);
+    settings.channels=options.value("channels",sequence.audioChannels);
+    settings.codec=options.value("codec","h264");
+    settings.hwAccel=options.value("hwAccel",settings.codec=="hevc"?"auto":"off");
     settings.kbps=options.value("kbps",0);
     if (options.value("progress",false))
         settings.progress=[](int p){std::cerr<<"MD_PROGRESS "<<p<<std::endl;};
@@ -804,6 +793,8 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"undoToken", "requestId"})},
              {"additionalProperties", false}},
             false);
+        add("manduo_sequence","Manage project sequences. Select sequenceId explicitly. Writes need requestId and expectedRevision.",
+            Json::parse(R"({"type":"object","properties":{"action":{"enum":["list","new","copy","rename","configure","delete","compound","insert","dissolve","remove","move"]},"sequenceId":{"type":"string"},"name":{"type":"string"},"childId":{"type":"string"},"refId":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"fpsNum":{"type":"integer"},"fpsDen":{"type":"integer"},"begin":{"type":"integer"},"clipIds":{"type":"array","items":{"type":"string"}},"requestId":{"type":"string"},"expectedRevision":{"type":"integer"}},"required":["action"],"additionalProperties":false})"),false);
         add("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
             {{"type", "object"},
              {"properties",
@@ -1251,6 +1242,11 @@ Json handle(const Json& request, ServerState& state) {
                {"outputPath", {{"type", "string"}}},
                {"rangeStart", {{"type", "integer"}, {"minimum", 0}}},
                {"rangeEnd", {{"type", "integer"}, {"minimum", 0}}},
+               {"width",{{"type","integer"},{"minimum",16},{"maximum",8192},{"multipleOf",2}}},
+               {"height",{{"type","integer"},{"minimum",16},{"maximum",8192},{"multipleOf",2}}},
+               {"fps",{{"type","integer"},{"minimum",1},{"description","Output frame rate numerator (omitted follows sequence)"}}},
+               {"fpsDen",{{"type","integer"},{"minimum",1},{"maximum",100000}}},
+               {"codec",{{"type","string"},{"enum",Json::array({"h264","hevc","prores"})},{"description","h264 or hevc MP4 with AAC, prores 422 MOV with PCM and no kbps"}}},
                {"sampleRate", {{"type", "integer"}}},
                {"channels", {{"type", "integer"}}},
                {"kbps", {{"type", "integer"}}},
@@ -1261,7 +1257,7 @@ Json handle(const Json& request, ServerState& state) {
                {"jobId", {{"type", "string"}}}}},
              {"required", Json::array({"outputPath"})}},
             false);
-        add("manduo_verify_delivery", "Independently re-open and decode a delivered MP4 file (streams, geometry, fps, duration, first/mid/last frames, audio levels, sha256, and dependency manifest).",
+        add("manduo_verify_delivery", "Independently re-open and decode a delivered MP4 or MOV file (streams, geometry, fps, duration, first/mid/last frames, audio levels, sha256, and dependency manifest).",
             {{"type", "object"},
              {"properties",
               {{"filePath", {{"type", "string"}}},
@@ -1269,6 +1265,10 @@ Json handle(const Json& request, ServerState& state) {
                {"expectedWidth", {{"type", "integer"}}},
                {"expectedHeight", {{"type", "integer"}}},
                {"expectedFrames", {{"type", "integer"}}},
+               {"expectedFps",{{"type","integer"},{"minimum",1}}},
+               {"expectedFpsDen",{{"type","integer"},{"minimum",1}}},
+               {"expectedChannels",{{"type","integer"}}},
+               {"videoCodec",{{"type","string"}}},{"audioCodec",{{"type","string"}}},
                {"expectAudio", {{"type", "boolean"}}},
                {"expectedSampleRate", {{"type", "integer"}}}}},
              {"required", Json::array({"filePath"})}},
@@ -1510,7 +1510,15 @@ Json handle(const Json& request, ServerState& state) {
         pathSchema["required"]={"path"};
         add("manduo_edit_history","List committed changes, including zero-based steps and previous locations.",manduo::application::editHistorySchema(),true);
         add("manduo_revert_edit","Preview or commit compensation for a request, step or whole run without rolling back later edits.",manduo::application::revertEditSchema(),false);
-        add("manduo_package","Package the project with verified original media into a new directory.",pathSchema,false);
+        auto packageSchema=pathSchema;
+        packageSchema["properties"]["mode"]={{"enum",Json::array({"all","used"})}};
+        packageSchema["properties"]["sequenceId"]={{"type","string"},{"minLength",1}};
+        packageSchema["properties"]["checkOnly"]={{"type","boolean"}};
+        packageSchema["properties"]["expectedRevision"]={{"type","integer"},{"minimum",0}};
+        add("manduo_package","Package verified originals at a new path. Default all keeps every sequence and history. "
+            "Use mode=used and sequenceId to snapshot that sequence and its descendants without unused assets or undo history. "
+            "Set checkOnly=true first to review omittedAssets, missingFonts and issues. Pin expectedRevision when publishing.",
+            packageSchema,false);
         add("manduo_collect","Collect originals into this project.",emptyObjectSchema(),false);
         add("manduo_relink","Relink missing or changed original media by content hash under path.",pathSchema,false);
 #ifdef MANDUO_HAS_MEDIA
@@ -1546,7 +1554,18 @@ Json handle(const Json& request, ServerState& state) {
                 target=Runs(state.session->store()).workspaceId(*state.session->boundRunId());
             manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui,target);
 #endif
-            if(name=="manduo_edit_history" || name=="manduo_revert_edit") {
+            auto targetId=[&] {
+                auto session=requireSession(state);
+                const auto requested=arguments.value("sequenceId",session->boundSequenceId().value_or(""));
+                if (session->boundSequenceId() && requested!=*session->boundSequenceId())
+                    throw std::runtime_error("当前任务已绑定其他序列");
+                return session->store().resolveSequence(requested);
+            };
+            if (name=="manduo_sequence") {
+                auto session=requireSession(state);
+                if(session->boundRunId() && arguments.value("action","")!="list") result=managedBlock(*session,"","",false);
+                else result=okCall(session->store().manageSequence(arguments));
+            } else if(name=="manduo_edit_history" || name=="manduo_revert_edit") {
                 auto session=requireSession(state);
                 if(name=="manduo_edit_history") result=okCall(manduo::application::editHistory(session->store(),arguments));
                 else if(session->boundRunId()) result=managedBlock(*session,"","",false);
@@ -1557,22 +1576,47 @@ Json handle(const Json& request, ServerState& state) {
                 if (name=="manduo_collect") {
                     if(!arguments.empty()) return failure(id,-32602,"Expected empty arguments");
                     result=okCall({{"ok",true},{"collected",session->store().collectMedia()}});
+                } else if (name=="manduo_package") {
+                    for (const auto& [key,value]:arguments.items())
+                        if (key!="path" && key!="mode" && key!="sequenceId" && key!="checkOnly" && key!="expectedRevision")
+                            return failure(id,-32602,"Unknown package argument");
+                    const auto mode=arguments.value("mode","all");
+                    const auto selected=arguments.value("sequenceId","");
+                    if (arguments.value("path","").empty() || (mode!="all" && mode!="used") ||
+                        (mode=="used")!=!selected.empty() || (arguments.contains("expectedRevision") &&
+                        (!arguments["expectedRevision"].is_number_integer() || arguments["expectedRevision"]<0)))
+                        return failure(id,-32602,"Expected path, mode all or used, and sequenceId for used only");
+                    std::function<bool(const std::string&)> fontCheck;
+#ifdef MANDUO_CAPTIONS
+                    ensureGui();
+                    fontCheck=[names=QFontDatabase::families()](const std::string& font) {
+                        return names.contains(QString::fromStdString(font),Qt::CaseInsensitive);
+                    };
+#endif
+                    auto report=session->store().packageSnapshot(manduo::pathFromUtf8(arguments.at("path").get<std::string>()),
+                        selected,arguments.value("checkOnly",false),&state.cancelled,fontCheck,
+                        arguments.value("expectedRevision",int64_t{-1}));
+                    report.erase("media");
+                    result=okCall(report);
                 } else {
                     if(arguments.size()!=1 || !arguments.contains("path") || !arguments["path"].is_string() || arguments["path"]=="")
                         return failure(id,-32602,"Expected a path");
                     const auto path=manduo::pathFromUtf8(arguments.at("path").get<std::string>());
-                    result=name=="manduo_package" ? okCall({{"ok",true},{"uniqueFiles",session->store().package(path)}})
-                                                 : okCall({{"ok",true},{"relinked",session->store().relinkByHash(path)}});
+                    result=okCall({{"ok",true},{"relinked",session->store().relinkByHash(path)}});
                 }
 #ifdef MANDUO_HAS_MEDIA
             } else if (name=="manduo_timeline_exchange") {
                 auto session=requireSession(state);
                 if(session->boundRunId()) result=managedBlock(*session,"","",false);
-                else result=okCall(manduo::application::timelineExchange(session->store(),arguments,&state.cancelled));
+                else {
+                    if (arguments.value("preRender",false) && !arguments.value("preview",false))
+                        ensureGuiForCaptions(session->store().renderSequence(targetId()));
+                    result=okCall(manduo::application::timelineExchange(session->store(),arguments,&state.cancelled));
+                }
             } else if (name=="manduo_multicam") {
                 auto session=requireSession(state);
                 auto action=arguments.value("action","");
-                auto blocked=managedBlock(*session,arguments.value("runId",""),arguments.value("sequenceId","seq-1"),true);
+                auto blocked=managedBlock(*session,arguments.value("runId",""),targetId(),true);
                 if ((action=="commit" || action=="switch") && blocked.is_object()) result=blocked;
                 else result=okCall(manduo::application::multicam(session->store(),arguments,&state.cancelled));
             } else if (name=="manduo_export_snapshot") {
@@ -1913,7 +1957,7 @@ Json handle(const Json& request, ServerState& state) {
                 }
             } else if (name == "manduo_dump_sequence") {
                 auto& store = requireSession(state)->store();
-                auto seq = store.loadSequence(arguments.value("sequenceId", "seq-1"));
+                auto seq = store.loadSequence(targetId());
                 const auto review = manduo::application::pendingSfxReviews(store,seq);
                 const bool summaryOnly = arguments.value("summaryOnly", false);
                 std::unordered_set<std::string> filterTracks;
@@ -2017,7 +2061,7 @@ Json handle(const Json& request, ServerState& state) {
 #ifdef MANDUO_HAS_MEDIA
                     {
                         const auto p = std::filesystem::u8path(*rec.originalPath);
-                        const auto info = manduo::media::probeLocal(p, {session->store().frameRateNum(), session->store().frameRateDen()});
+                        const auto info = manduo::media::probeLocal(p, session->store().loadSequence(targetId()).frameRate);
                         if (info.video || info.audio || info.still) {
                             rec.sourceIdentity=manduo::project::sourceIdentity(info,p);
                             rec.timeBase = info.timeBase;
@@ -2057,7 +2101,7 @@ Json handle(const Json& request, ServerState& state) {
                         manduo::project::AssetVersionRecord rec;
                     };
                     std::vector<ImportTaskResult> results(n);
-                    const manduo::Rational projRate{session->store().frameRateNum(), session->store().frameRateDen()};
+                    const manduo::Rational projRate=session->store().loadSequence(targetId()).frameRate;
                     const int defaultThreads = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 2, 8);
                     const int maxConc = std::clamp(arguments.value("maxConcurrency", defaultThreads), 1, 8);
                     const size_t workerCount = std::min<size_t>(n, static_cast<size_t>(maxConc));
@@ -2352,7 +2396,7 @@ Json handle(const Json& request, ServerState& state) {
                     manduo::media::ApplyCutsOptions opts;
                     opts.analysisId = arguments.at("analysisId").get<std::string>();
                     opts.mode = mode;
-                    opts.sequenceId = arguments.value("sequenceId", "seq-1");
+                    opts.sequenceId = targetId();
                     opts.requestId = arguments.value("requestId", "");
                     opts.targetClipId = arguments.value("targetClipId", "");
                     opts.targetTrackId = arguments.value("targetTrackId", "");
@@ -2468,7 +2512,7 @@ Json handle(const Json& request, ServerState& state) {
                         std::error_code ec;
                         if (std::filesystem::is_regular_file(p, ec) && !ec) {
                             const auto info = manduo::media::probeLocal(
-                                p, {session->store().frameRateNum(), session->store().frameRateDen()});
+                                p, session->store().loadSequence(targetId()).frameRate);
                             if (info.audio) {
                                 if (info.sampleRate > 0) enriched["_probedSampleRate"] = info.sampleRate;
                                 if (info.channels > 0) enriched["_probedChannels"] = info.channels;
@@ -2597,7 +2641,7 @@ Json handle(const Json& request, ServerState& state) {
                     if (rec->keywords) out["keywords"] = *rec->keywords;
 #ifdef MANDUO_HAS_MEDIA
                     if (online) {
-                        const auto info = manduo::media::probeLocal(p, {store.frameRateNum(), store.frameRateDen()});
+                        const auto info = manduo::media::probeLocal(p, store.loadSequence(targetId()).frameRate);
                         out["probe"] = {
                             {"video", info.video}, {"audio", info.audio}, {"still", info.still},
                             {"variable", info.variable}, {"width", info.width}, {"height", info.height},
@@ -2702,7 +2746,7 @@ Json handle(const Json& request, ServerState& state) {
                 }
             } else if (name == "manduo_inspect_cut") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
+                const auto seqId = targetId();
                 const auto seq = store.loadSequence(seqId);
                 const std::string targetClipId = arguments.value("clipId", "");
                 const int64_t targetFrame = arguments.value("frame", -1);
@@ -2832,7 +2876,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_patch_captions") {
                 auto sess = requireSession(state);
                 auto& store = sess->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
+                const auto seqId = targetId();
                 const auto expRev = arguments.at("expectedRevision").get<int64_t>();
                 const auto reqId = arguments.at("requestId").get<std::string>();
                 auto seq = store.loadSequence(seqId);
@@ -2897,7 +2941,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_plan_decisions") {
                 auto sess = requireSession(state);
                 auto& store = sess->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
+                const auto seqId = targetId();
                 auto seq = store.loadSequence(seqId);
                 const auto trackId = arguments.value("trackId", "V1");
                 const auto reqId = arguments.at("requestId").get<std::string>();
@@ -3006,16 +3050,21 @@ Json handle(const Json& request, ServerState& state) {
                 manduo::application::ExportJobRequest req;
                 req.jobId = arguments.value("jobId", "");
                 req.projectDir = store.root();
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.outputPath = manduo::pathFromUtf8(arguments.at("outputPath").get<std::string>());
                 req.rangeStart = arguments.value("rangeStart", int64_t{0});
                 req.rangeEnd = arguments.value("rangeEnd", int64_t{0});
-                req.sampleRate = arguments.value("sampleRate", 48000);
-                req.channels = arguments.value("channels", 2);
+                req.sampleRate = arguments.value("sampleRate", 0);
+                req.channels = arguments.value("channels", 0);
+                req.width=arguments.value("width",0);
+                req.height=arguments.value("height",0);
+                req.fps=arguments.value("fps",0);
+                req.fpsDen=arguments.value("fpsDen",1);
+                req.codec=arguments.value("codec","h264");
                 req.kbps = arguments.value("kbps", 0);
                 req.captions = arguments.value("captions", true);
                 req.overwrite = arguments.value("overwrite", false);
-                req.hwAccel = arguments.value("hwAccel", "off");
+                req.hwAccel = arguments.value("hwAccel", req.codec=="hevc"?"auto":"off");
                 const bool isAsync = arguments.value("async", false);
                 if(state.cancelled.load()) return {{"jsonrpc","2.0"},{"id",id},{"result",okCall({{"ok",false},{"code","cancelled"}})}};
                 if(!req.jobId.empty()) {
@@ -3151,9 +3200,13 @@ Json handle(const Json& request, ServerState& state) {
                 exp.expectAudio = arguments.value("expectAudio", true);
                 exp.expectedSampleRate = arguments.value("expectedSampleRate", 48000);
                 const auto fpath = manduo::pathFromUtf8(arguments.at("filePath").get<std::string>());
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                auto seq = store.loadSequence(seqId);
-                exp.expectedFps = seq.frameRate;
+                const auto seqId = targetId();
+                auto seq = store.renderSequence(seqId);
+                exp.expectedFps = arguments.contains("expectedFps")?
+                    manduo::Rational::reduced(arguments.value("expectedFps",0),arguments.value("expectedFpsDen",1)):seq.frameRate;
+                exp.expectedChannels=arguments.value("expectedChannels",0);
+                exp.videoCodec=arguments.value("videoCodec","");
+                exp.audioCodec=arguments.value("audioCodec","");
                 auto check = manduo::application::verifyDeliveredFile(fpath, exp);
                 manduo::project::SearchQuery aq; aq.limit = 100000;
                 std::vector<manduo::project::AssetVersionRecord> assets;
@@ -3164,8 +3217,8 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(j);
             } else if (name == "manduo_quality_check") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                auto seq = store.loadSequence(seqId);
+                const auto seqId = targetId();
+                auto seq = store.renderSequence(seqId);
                 manduo::project::SearchQuery aq; aq.limit = 100000;
                 std::vector<manduo::project::AssetVersionRecord> assets;
                 for (const auto& item : store.binPage(aq, Json::object())) assets.push_back(item.asset);
@@ -3298,8 +3351,8 @@ Json handle(const Json& request, ServerState& state) {
                                  {"message", "frames must contain at least one program frame number."}});
             } else if (name == "manduo_review_program_frames") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                const auto seq = store.loadSequence(seqId);
+                const auto seqId = targetId();
+                const auto seq = store.renderSequence(seqId);
                 std::vector<int64_t> frames;
                 for (const auto& f : arguments.at("frames")) frames.push_back(f.get<int64_t>());
                 ensureGuiForCaptions(seq);
@@ -3337,8 +3390,8 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(res);
             } else if (name == "manduo_review_program_range") {
                 auto& store = requireSession(state)->store();
-                const auto seqId = arguments.value("sequenceId", "seq-1");
-                const auto seq = store.loadSequence(seqId);
+                const auto seqId = targetId();
+                const auto seq = store.renderSequence(seqId);
                 const int64_t beginFrame = arguments.at("beginFrame").get<int64_t>();
                 const int64_t endFrame = arguments.at("endFrame").get<int64_t>();
                 const auto outMp4 = store.root() / "cache" / "review" /
@@ -3433,7 +3486,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_precision_edit") {
                 auto& store = requireSession(state)->store();
                 manduo::application::PrecisionEditRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.clipId = arguments.at("clipId").get<std::string>();
                 req.mode = arguments.at("mode").get<std::string>();
                 req.deltaFrames = arguments.at("deltaFrames").get<int64_t>();
@@ -3446,7 +3499,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_process_clip") {
                 auto& store = requireSession(state)->store();
                 manduo::application::ClipProcessRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.clipId = arguments.at("clipId").get<std::string>();
                 req.action = arguments.at("action").get<std::string>();
                 req.parameter = arguments.value("parameter", 1.0);
@@ -3457,7 +3510,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_add_transition") {
                 auto& store = requireSession(state)->store();
                 manduo::application::TransitionRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.outgoingClipId = arguments.at("outgoingClipId").get<std::string>();
                 req.type=arguments.value("type","dissolve");
                 req.durationFrames = arguments.at("durationFrames").get<int64_t>();
@@ -3498,7 +3551,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_duck_audio") {
                 auto& store = requireSession(state)->store();
                 manduo::application::AudioDuckRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.dialogueTrackId = arguments.value("dialogueTrackId", "A1");
                 req.musicTrackId = arguments.value("musicTrackId", "A2");
                 req.duckGainDb = arguments.value("duckGainDb", -12.0);
@@ -3512,7 +3565,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_export_captions") {
                 auto& store = requireSession(state)->store();
                 manduo::application::CaptionExportRequest req;
-                req.sequenceId = arguments.value("sequenceId", "seq-1");
+                req.sequenceId = targetId();
                 req.format = arguments.at("format").get<std::string>();
                 req.outputPath = arguments.at("outputPath").get<std::string>();
                 req.rangeBeginFrame = arguments.value("rangeBeginFrame", int64_t{0});
@@ -3521,7 +3574,7 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(manduo::application::exportCaptionsSidecar(store, req));
             } else if (name == "manduo_set_speed_curve") {
                 auto& store = requireSession(state)->store();
-                const std::string seqId = arguments.value("sequenceId", store.sequenceIds().front());
+                const std::string seqId = targetId();
                 const auto seq = store.loadSequence(seqId);
                 const std::string clipId = arguments.at("clipId").get<std::string>();
                 const auto* clip = manduo::findClip(seq, clipId);
@@ -3586,7 +3639,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_inspect_visual") {
                 auto& store = requireSession(state)->store();
                 result = okCall(manduo::application::inspectVisualPackaging(
-                    store, arguments.value("sequenceId", "seq-1")));
+                    store, targetId()));
 #endif
             } else if (name == "manduo_update_status") {
                 auto query = arguments;

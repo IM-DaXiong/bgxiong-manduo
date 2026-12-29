@@ -18,6 +18,8 @@ struct DeliveryExpectation {
     bool expectAudio{true};
     int expectedSampleRate{48000};
     double durationToleranceSec{0.5};
+    int expectedChannels{};
+    std::string videoCodec,audioCodec;
 };
 
 struct DeliveryCheckResult {
@@ -33,6 +35,8 @@ struct DeliveryCheckResult {
     int audioStreams{0};
     int sampleRate{0};
     int channels{0};
+    std::string videoCodec,audioCodec;
+    int64_t frames{};
     int decodedCheckFrames{0};
     bool firstFrameDecoded{false};
     bool midFrameDecoded{false};

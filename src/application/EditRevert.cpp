@@ -282,7 +282,7 @@ J revertEditSchema() {
     return J::parse(R"({"type":"object","properties":{"sequenceId":{"type":"string"},"targetRequestId":{"type":"string","minLength":1},"targetRunId":{"type":"string","minLength":1},"step":{"type":"integer","minimum":0},"mode":{"enum":["preview","commit"]},"expectedRevision":{"type":"integer","minimum":0},"requestId":{"type":"string","minLength":1},"previewRef":{"type":"string"}},"required":["mode","expectedRevision","requestId"],"oneOf":[{"required":["targetRequestId"]},{"required":["targetRunId"],"not":{"required":["step"]}}],"if":{"properties":{"mode":{"const":"commit"}}},"then":{"required":["previewRef"]},"additionalProperties":false})");
 }
 J editHistory(ProjectStore& store,const J& args) {
-    auto seq=args.value("sequenceId","seq-1");
+    auto seq=store.resolveSequence(args.value("sequenceId",""));
     const int limit=args.value("limit",50), offset=args.value("offset",0);
     if(limit<1 || limit>100 || offset<0) throw std::runtime_error("invalid_page");
     J rows=J::array();
@@ -306,7 +306,7 @@ J revertEdit(ProjectStore& store,const J& args) {
     auto target=args.value("targetRequestId",""),run=args.value("targetRunId","");
     auto mode=args.at("mode").get<std::string>();
     EditBatch batch;
-    batch.projectId=store.projectId(); batch.sequenceId=args.value("sequenceId","seq-1");
+    batch.projectId=store.projectId(); batch.sequenceId=store.resolveSequence(args.value("sequenceId",""));
     batch.requestId=args.at("requestId").get<Id>();
     batch.expectedRevision=args.at("expectedRevision").get<int64_t>();
     if(target.empty()==run.empty() || batch.requestId.empty() || (mode!="preview" && mode!="commit") ||

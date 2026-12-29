@@ -4184,8 +4184,12 @@ int main(int argc, char* argv[]) {
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
 #include "MixSelfTest.inc"
+#include "SequencesSelfTest.inc"
+#include "BinProxySelfTest.inc"
 #include "CaptionsSelfTest.inc"
+#include "PortableSelfTest.inc"
 #include "VisualSelfTest.inc"
+#include "DeliverySelfTest.inc"
             if (arguments.contains("--self-test-cut4-audio")) {
                 if (!backend.openProject(QDir(layoutOut).filePath("gui"))) return 721;
                 backend.selectAsset("two");

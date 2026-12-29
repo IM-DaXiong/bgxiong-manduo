@@ -586,7 +586,7 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
     auto fail=[](const char* code,const std::string& message) -> J {
         return {{"ok",false},{"code",code},{"message",message},{"cues",J::array()}};
     };
-    const auto seq=store.loadSequence(request.value("sequenceId",std::string{"seq-1"}));
+    const auto seq=store.loadSequence(store.resolveSequence(request.value("sequenceId","")));
     const auto stale=[&]{return store.currentRevision()!=seq.revision ||
         request.at("expectedRevision").get<int64_t>()!=seq.revision;};
     const auto scope=request.at("scope").get<std::string>();

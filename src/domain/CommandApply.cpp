@@ -304,7 +304,7 @@ ApplyOutcome applyOverwrite(Sequence seq, const OverwriteClip& cmd, int index) {
     return result;
 }
 
-ApplyOutcome applyReplace(Sequence seq, const ReplaceClip& cmd, int index) {
+ApplyOutcome applyReplace(Sequence seq, const ReplaceClip& cmd, int index, const SoundProbe& hasSound={}) {
     ApplyOutcome o;
     o.sequence = std::move(seq);
     Track* track = nullptr;
@@ -316,7 +316,38 @@ ApplyOutcome applyReplace(Sequence seq, const ReplaceClip& cmd, int index) {
     const auto& mode=cmd.component;
     if (!mode.empty() && mode!="av" && mode!="video" && mode!="audio")
         return fail(std::move(o.sequence),{index,"invalid_component","请选择画面、声音或音画"});
-    bool hasVideo=false,hasAudio=false;
+    // Legacy video clips may still play their audio from the same producer.
+    // Resolve against this step's snapshot, even for a multi-operation edit.
+    const bool embedded=track->kind==TrackKind::Video && !clip->pictureOnly &&
+        !clip->linkGroupId && !mode.empty() && hasSound && hasSound(clip->assetVersionId);
+    if (embedded && mode=="av" && !hasSound(cmd.assetVersionId))
+        return fail(std::move(o.sequence),{index,"missing_component","新素材不含声音"});
+    if (embedded && mode!="av") {
+        auto& tracks=o.sequence.audioTracks;
+        const bool targeted=std::any_of(tracks.begin(),tracks.end(),[](const Track& t){return t.target;});
+        auto dest=std::find_if(tracks.begin(),tracks.end(),[&](const Track& t){
+            return (!targeted || t.target) && !t.locked && !t.muted && !hasCollision(t,clip->timeline);
+        });
+        if (dest==tracks.end())
+            return fail(std::move(o.sequence),{index,"source_audio_track_unavailable","请先为原声留出一条可用音轨"});
+        const Id id=clip->clipId+"-source-audio", link="source-"+clip->clipId;
+        if (findClip(o.sequence,id))
+            return fail(std::move(o.sequence),{index,"duplicate_clip",id});
+        for (const auto* lanes:{&o.sequence.videoTracks,&tracks}) for (const auto& t:*lanes)
+            for (const auto& other:t.clips) if (other.linkGroupId==link)
+                return fail(std::move(o.sequence),{index,"duplicate_group","请先检查原声关联"});
+        clip->linkGroupId=link;
+        Clip audio=*clip;
+        audio.clipId=id;
+        audio.trackId=dest->trackId;
+        audio.transform={};
+        dest->clips.push_back(audio);
+        sortClips(*dest);
+        o.newClipIds.push_back(id);
+        pushChange(o,"insertClip",id,std::nullopt,audio.timeline,dest->trackId);
+        pushChange(o,"setClipMembership",clip->clipId,clip->timeline,clip->timeline,track->trackId);
+    }
+    bool hasVideo=false,hasAudio=embedded && mode=="av";
     for (auto* lanes:{&o.sequence.videoTracks,&o.sequence.audioTracks}) for (auto& t:*lanes)
         for (auto& c:t.clips) {
             if (c.clipId!=cmd.clipId && (mode.empty() || !clip->linkGroupId || c.linkGroupId!=clip->linkGroupId)) continue;
@@ -956,7 +987,7 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
         command);
 }
 
-ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations,const StepObserver& observe) {
+ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations,const StepObserver& observe,const SoundProbe& hasSound) {
     ApplyOutcome all;
     all.ok = true;
     all.sequence = sequence;
@@ -975,7 +1006,8 @@ ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations
         cuts.resize(n);
     }
     for (int i = 0; i < static_cast<int>(operations.size()); ++i) {
-        auto step = applyCommand(all.sequence, operations[i], i);
+        const auto* replace=std::get_if<ReplaceClip>(&operations[i]);
+        auto step = replace ? applyReplace(all.sequence,*replace,i,hasSound) : applyCommand(all.sequence,operations[i],i);
         if (!step.ok) {
             step.changes.clear();
             step.newClipIds.clear();

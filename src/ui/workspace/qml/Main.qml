@@ -247,7 +247,7 @@ ApplicationWindow {
 
     readonly property bool shortcutOk: {
         var it = activeFocusItem
-        return !Qt.inputMethod.composing && !(it && (it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
+        return !(it && (it.inputMethodComposing || it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
     }
 
     function tc(frame) {
@@ -298,13 +298,19 @@ ApplicationWindow {
         }
     }
 
+    readonly property var actionBindings: {
+        const bindings = {}
+        for (const action of JSON.parse(backend.actionsJson).actions)
+            bindings[action.id] = action.sequences
+        return bindings
+    }
     Instantiator {
-        model: {
-            try { return JSON.parse(backend.actionsJson || "{}").actions || [] }
-            catch (e) { return [] }
-        }
+        // Keep one application shortcut alive for each command when bindings change.
+        model: []
+        Component.onCompleted: model = JSON.parse(backend.actionsJson).actions
         Shortcut {
             required property var modelData
+            objectName: "shortcut."+modelData.id
             context: Qt.ApplicationShortcut
             readonly property bool deletion: modelData.id==="edit.delete" || modelData.id==="edit.rippleDelete"
             enabled: (!deletion || (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
@@ -314,8 +320,9 @@ ApplicationWindow {
                      !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
             autoRepeat: !ripple && !deletion
-            sequences: modelData.sequences
+            sequences: root.actionBindings[modelData.id] || []
             onActivated: backend.invokeAction(modelData.id)
+            onActivatedAmbiguously: console.warn("快捷键冲突",modelData.id)
         }
     }
 

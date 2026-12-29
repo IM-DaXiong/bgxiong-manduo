@@ -44,10 +44,10 @@ Rectangle {
             edge=which
             owner=backend.selectedClipId
             base=backend.revision
-            offset.text=String(backend.soundOffset(which))
+            soundFrameOffset.text=String(backend.soundOffset(which))
             open()
-            offset.forceActiveFocus()
-            offset.selectAll()
+            soundFrameOffset.forceActiveFocus()
+            soundFrameOffset.selectAll()
         }
         function apply(n) {
             if (owner===backend.selectedClipId && backend.setSoundOffset(edge,n,base,true) &&
@@ -56,7 +56,7 @@ Rectangle {
         contentItem:RowLayout {
             Text { color:backend.displaySkin.text; text:"提前 − / 延后 +" }
             TextField {
-                id:offset
+                id:soundFrameOffset
                 Layout.preferredWidth:85
                 color:backend.displaySkin.text
                 validator:IntValidator {bottom:-100000;top:100000}
@@ -65,7 +65,7 @@ Rectangle {
             }
             Text { text:"帧"; color:backend.displaySkin.text }
             MdButton {text:"恢复同步";onClicked:soundEdit.apply(0)}
-            MdButton {text:"确定";enabled:offset.acceptableInput;onClicked:soundEdit.apply(Number(offset.text))}
+            MdButton {text:"确定";enabled:soundFrameOffset.acceptableInput;onClicked:soundEdit.apply(Number(soundFrameOffset.text))}
         }
     }
 
@@ -571,6 +571,7 @@ Rectangle {
     }
     MdDialog {
         id: dissolve
+        objectName: "transitionEditor"
         parent: Overlay.overlay
         anchors.centerIn:parent
         property int limit:0
@@ -607,6 +608,7 @@ Rectangle {
             Slider {
                 Layout.fillWidth:true
                 from:1
+                objectName:"transitionLength"
                 to:Math.max(1,dissolve.limit)
                 stepSize:1
                 value:Number(blendFrames.text)
@@ -617,6 +619,7 @@ Rectangle {
                     backend.transitionFrames(0,"remove",dissolve.expected)) dissolve.close()}
                 TextField {
                     id:blendFrames
+                    objectName:"transitionFrameCount"
                     Layout.preferredWidth:80
                     color:backend.displaySkin.text
                     validator:IntValidator {bottom:1;top:dissolve.limit}
@@ -624,7 +627,7 @@ Rectangle {
                 }
                 Text {text:"帧";color:backend.displaySkin.text}
                 MdButton {text:"取消";onClicked:dissolve.close()}
-                MdButton {text:"确定";enabled:dissolve.limit>0 && blendFrames.acceptableInput;onClicked:if (dissolve.owner===backend.selectedClipId && backend.transitionFrames(Number(blendFrames.text),dissolve.kind,dissolve.expected)) dissolve.close()}
+                MdButton {objectName:"transitionApply";text:"确定";enabled:dissolve.limit>0 && blendFrames.acceptableInput;onClicked:if (dissolve.owner===backend.selectedClipId && backend.transitionFrames(Number(blendFrames.text),dissolve.kind,dissolve.expected)) dissolve.close()}
             }
         }
     }
@@ -1828,15 +1831,22 @@ Rectangle {
             pressPoint = mapToItem(body, mouse.x, mouse.y)
             root.forceActiveFocus()
             pressClipId = gestureClip.clipId
-            gainCandidate = nearGain && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
-            waveCandidate = waveZone && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
+            // The previous hover may still be in the old row after selection
+            // reflows the toolbar. Hit-test the press in this clip's coordinates.
+            const audio = !!gainLine && !originRow.modelData.locked
+            const line = audio ? gainLine.yAt(gainLine.stored + gainLine.automationAt(mouse.x + x)) : 0
+            const distance = Math.abs(mouse.y - line)
+            gainCandidate = audio && distance <= Math.min(5, height / 4) &&
+                !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
+            waveCandidate = audio && mouse.y >= Math.min(12, height * .30) && distance > 1.5 &&
+                !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))
             if (waveCandidate) waveStart = (mouse.x + x) * gainLine.duration / gainLine.width
             gainSegment = gainCandidate ? gainLine.segmentAt(mouse.x + x) : null
             // Latch Alt on press. Releasing it while dragging cannot turn
             // a copy into a move. A click without a drag still adds one key.
             copyIntent = !!(mouse.modifiers & Qt.AltModifier)
             groupCandidate = (gainSegment?.group || gainSegment?.blocked || false) &&
-                             (copyIntent || Math.abs(mouse.y - gainLine.lineY) <= 2.5)
+                             (copyIntent || distance <= 2.5)
             if (groupCandidate) waveCandidate = false
             else if (waveCandidate && gainSegment?.batch) gainCandidate = false
             slidingGroup = false
@@ -2502,7 +2512,7 @@ Rectangle {
                         spacing: 4
                         y: editCluster.wrapped ? 0 : (editCluster.height - height) / 2
                         x: editCluster.wrapped ? (editCluster.width - width) / 2 : 0
-                        MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 Ctrl+Z"; onClicked: backend.invokeAction("edit.undo") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 "+root.actionKeys["edit.undo"]; onClicked: backend.invokeAction("edit.undo") }
                         MdButton { objectName: "mdButton"; actionId: "edit.redo"; flat: true; text: "重做"; pixelSize: 12; tooltipText: "重做 "+root.actionKeys["edit.redo"]; onClicked: backend.invokeAction("edit.redo") }
                         Rectangle { width: 1; height: 18; color: backend.displaySkin.border; anchors.verticalCenter: parent.verticalCenter }
                         MdButton {
@@ -2526,43 +2536,43 @@ Rectangle {
                                     title: "精剪与导航"
                                     MenuItem { text:"调整声音入点"; onTriggered:soundEdit.show("start") }
                                     MenuItem { text:"调整声音出点"; onTriggered:soundEdit.show("end") }
-                                    MenuItem {text:"编辑标记   M";onTriggered:marker.showAt(backend.playhead)}
-                                    MenuItem {text:"上一标记   PgUp";onTriggered:backend.invokeAction("edit.timeline.prevMark")}
-                                    MenuItem {text:"下一标记   PgDown";onTriggered:backend.invokeAction("edit.timeline.nextMark")}
-                                    MenuItem { text: "滚动修剪 −1   Shift+Left"; onTriggered: backend.invokeAction("edit.rollBack") }
-                                    MenuItem { text: "滚动修剪 +1   Shift+Right"; onTriggered: backend.invokeAction("edit.rollForward") }
-                                    MenuItem { text: "向前波纹剪辑   Ctrl+Shift+["; onTriggered: backend.invokeAction("edit.timeline.leftRipple") }
-                                    MenuItem { text: "向后波纹剪辑   Ctrl+Shift+]"; onTriggered: backend.invokeAction("edit.timeline.rightRipple") }
-                                    MenuItem { text: "波纹修剪 −1   Ctrl+Shift+Left"; onTriggered: backend.invokeAction("edit.rippleBack") }
-                                    MenuItem { text: "波纹修剪 +1   Ctrl+Shift+Right"; onTriggered: backend.invokeAction("edit.rippleForward") }
-                                    MenuItem { text: "上一剪点   Up"; onTriggered: backend.invokeAction("edit.timeline.previous") }
-                                    MenuItem { text: "下一剪点   Down"; onTriggered: backend.invokeAction("edit.timeline.next") }
-                                    MenuItem { text: "全览   Shift+Z"; onTriggered: backend.invokeAction("edit.timeline.fit") }
+                                    MenuItem {text:"编辑标记   "+root.actionKeys["edit.timeline.marker"];onTriggered:marker.showAt(backend.playhead)}
+                                    MenuItem {text:"上一标记   "+root.actionKeys["edit.timeline.prevMark"];onTriggered:backend.invokeAction("edit.timeline.prevMark")}
+                                    MenuItem {text:"下一标记   "+root.actionKeys["edit.timeline.nextMark"];onTriggered:backend.invokeAction("edit.timeline.nextMark")}
+                                    MenuItem { text: "滚动修剪 −1   "+root.actionKeys["edit.rollBack"]; onTriggered: backend.invokeAction("edit.rollBack") }
+                                    MenuItem { text: "滚动修剪 +1   "+root.actionKeys["edit.rollForward"]; onTriggered: backend.invokeAction("edit.rollForward") }
+                                    MenuItem { text: "向前波纹剪辑   "+root.actionKeys["edit.timeline.leftRipple"]; onTriggered: backend.invokeAction("edit.timeline.leftRipple") }
+                                    MenuItem { text: "向后波纹剪辑   "+root.actionKeys["edit.timeline.rightRipple"]; onTriggered: backend.invokeAction("edit.timeline.rightRipple") }
+                                    MenuItem { text: "波纹修剪 −1   "+root.actionKeys["edit.rippleBack"]; onTriggered: backend.invokeAction("edit.rippleBack") }
+                                    MenuItem { text: "波纹修剪 +1   "+root.actionKeys["edit.rippleForward"]; onTriggered: backend.invokeAction("edit.rippleForward") }
+                                    MenuItem { text: "上一剪点   "+root.actionKeys["edit.timeline.previous"]; onTriggered: backend.invokeAction("edit.timeline.previous") }
+                                    MenuItem { text: "下一剪点   "+root.actionKeys["edit.timeline.next"]; onTriggered: backend.invokeAction("edit.timeline.next") }
+                                    MenuItem { text: "全览   "+root.actionKeys["edit.timeline.fit"]; onTriggered: backend.invokeAction("edit.timeline.fit") }
                                     MenuItem { text: "选区缩放   "+root.actionKeys["edit.timeline.range"]; onTriggered: backend.invokeAction("edit.timeline.range") }
-                                    MenuItem { text: "播放跟随   Alt+F"; onTriggered: backend.invokeAction("edit.timeline.follow") }
-                                    MenuItem { text: "滑移 −1   Alt+Left"; onTriggered: backend.invokeAction("edit.slipBack") }
-                                    MenuItem { text: "滑移 +1   Alt+Right"; onTriggered: backend.invokeAction("edit.slipForward") }
-                                    MenuItem { text: "滑动 −1   Ctrl+Left"; onTriggered: backend.invokeAction("edit.slideBack") }
-                                    MenuItem { text: "滑动 +1   Ctrl+Right"; onTriggered: backend.invokeAction("edit.slideForward") }
+                                    MenuItem { text: "播放跟随   "+root.actionKeys["edit.timeline.follow"]; onTriggered: backend.invokeAction("edit.timeline.follow") }
+                                    MenuItem { text: "滑移 −1   "+root.actionKeys["edit.slipBack"]; onTriggered: backend.invokeAction("edit.slipBack") }
+                                    MenuItem { text: "滑移 +1   "+root.actionKeys["edit.slipForward"]; onTriggered: backend.invokeAction("edit.slipForward") }
+                                    MenuItem { text: "滑动 −1   "+root.actionKeys["edit.slideBack"]; onTriggered: backend.invokeAction("edit.slideBack") }
+                                    MenuItem { text: "滑动 +1   "+root.actionKeys["edit.slideForward"]; onTriggered: backend.invokeAction("edit.slideForward") }
                                 }
                                 MenuItem { text: "片段混音"; enabled: !!backend.selectedClipId; onTriggered: mix.load(JSON.parse(backend.selectedClipJson),false) }
-                                MenuItem { text: "全选   Ctrl+A"; onTriggered: backend.invokeAction("edit.selectAll") }
-                                MenuItem { text: "复制   Ctrl+C"; onTriggered: backend.invokeAction("edit.copy") }
-                                MenuItem { text: "剪切   Ctrl+X"; onTriggered: backend.invokeAction("edit.cut") }
-                                MenuItem { text: "粘贴到播放头   Ctrl+V"; onTriggered: backend.invokeAction("edit.paste") }
-                                MenuItem { text: "复制副本   Ctrl+D"; onTriggered: backend.invokeAction("edit.duplicate") }
-                                MenuItem { text: "编组   Ctrl+G"; onTriggered: backend.invokeAction("edit.group") }
-                                MenuItem { text: "解组   Ctrl+Shift+G"; onTriggered: backend.invokeAction("edit.ungroup") }
-                                MenuItem { text: "重新关联   Ctrl+Shift+U"; onTriggered: backend.invokeAction("edit.relink") }
+                                MenuItem { text: "全选   "+root.actionKeys["edit.selectAll"]; onTriggered: backend.invokeAction("edit.selectAll") }
+                                MenuItem { text: "复制   "+root.actionKeys["edit.copy"]; onTriggered: backend.invokeAction("edit.copy") }
+                                MenuItem { text: "剪切   "+root.actionKeys["edit.cut"]; onTriggered: backend.invokeAction("edit.cut") }
+                                MenuItem { text: "粘贴到播放头   "+root.actionKeys["edit.paste"]; onTriggered: backend.invokeAction("edit.paste") }
+                                MenuItem { text: "复制副本   "+root.actionKeys["edit.duplicate"]; onTriggered: backend.invokeAction("edit.duplicate") }
+                                MenuItem { text: "编组   "+root.actionKeys["edit.group"]; onTriggered: backend.invokeAction("edit.group") }
+                                MenuItem { text: "解组   "+root.actionKeys["edit.ungroup"]; onTriggered: backend.invokeAction("edit.ungroup") }
+                                MenuItem { text: "重新关联   "+root.actionKeys["edit.relink"]; onTriggered: backend.invokeAction("edit.relink") }
 
-                                MenuItem { text: "推移插入   Shift+E"; onTriggered: rangeDraft.present("push","推移插入") }
-                                MenuItem { text: "提取选区   Ctrl+Shift+X"; onTriggered: rangeDraft.present("extract","提取选区") }
-                                MenuItem { text: "删除空隙   Alt+G"; onTriggered: rangeDraft.present("gap","删除空隙") }
+                                MenuItem { text: "推移插入   "+root.actionKeys["edit.push"]; onTriggered: rangeDraft.present("push","推移插入") }
+                                MenuItem { text: "提取选区   "+root.actionKeys["edit.extract"]; onTriggered: rangeDraft.present("extract","提取选区") }
+                                MenuItem { text: "删除空隙   "+root.actionKeys["edit.closeGap"]; onTriggered: rangeDraft.present("gap","删除空隙") }
                             }
                         }
-                        MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
+                        MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
                         MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "速度 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
                         MdButton {
                             objectName: "timelineAddGainKey"

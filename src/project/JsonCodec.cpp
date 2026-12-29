@@ -104,6 +104,9 @@ Command commandFromJson(const nlohmann::json& j) {
                              optId(j, "linkGroupId"),j.value("pictureOnly",false)};
     }
     if (op == "replaceClip") {
+        if (j.contains("component") && j.at("component")!="video" &&
+            j.at("component")!="audio" && j.at("component")!="av")
+            throw std::invalid_argument("invalid_component");
         return ReplaceClip{j.at("clipId").get<std::string>(), j.at("assetVersionId").get<std::string>(), st(j, "sourceStart"),
                            st(j, "sourceEnd"),j.contains("component") ? j.at("component").get<std::string>() : std::string{}};
     }

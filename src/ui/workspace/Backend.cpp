@@ -3257,8 +3257,11 @@ void Backend::loadActionCatalog() {
                 }
             }
             catalog["actions"]=actions;
-            actionsJson_=QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact));
-            emit actionsChanged();
+            const auto next=QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact));
+            if (next!=actionsJson_) {
+                actionsJson_=next;
+                emit actionsChanged();
+            }
             return;
         }
     }

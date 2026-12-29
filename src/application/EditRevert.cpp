@@ -235,10 +235,16 @@ ApplyOutcome compensate(sqlite3* db,const Sequence& current,const EditBatch& bat
 
 ApplyOutcome applyForStore(sqlite3* db,const Sequence& seq,const EditBatch& batch,J* detail) {
     if(batch.revertTarget) return compensate(db,seq,batch,detail);
-    if(!detail) return applyBatch(seq,batch.operations);
+    const auto hasSound=[db](const Id& id) {
+        auto st=prepare(db,"SELECT has_audio FROM asset_media_info WHERE asset_version_id=?");
+        bindText(st.get(),1,id);
+        const int rc=sqlite3_step(st.get());
+        check(rc,db,"lookup embedded sound");
+        return rc==SQLITE_ROW && sqlite3_column_int(st.get(),0)!=0;
+    };
     return applyBatch(seq,batch.operations,[&](const Command& command,const Sequence& before,const Sequence& after) {
-        detail->push_back({{"op",commandToJson(command).at("op")},{"delta",operationDelta(before,after)}});
-    });
+        if(detail) detail->push_back({{"op",commandToJson(command).at("op")},{"delta",operationDelta(before,after)}});
+    },hasSound);
 }
 
 void recordEditDetail(sqlite3* db,const EditBatch& batch,int64_t rev,const J& detail) {

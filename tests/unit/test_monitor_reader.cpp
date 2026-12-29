@@ -5,7 +5,46 @@
 #include <string_view>
 using namespace manduo;
 
+// Use a 50 fps camera file with original sound. Exercise source offsets,
+// a silent picture lane, a cut and a live fader after pre-roll.
+static int monitorSound(const std::filesystem::path& camera) {
+    Sequence seq;
+    seq.width=3840; seq.height=2160; seq.frameRate={50,1};
+    Track pic,audio;
+    pic.trackId="V1"; pic.kind=TrackKind::Video;
+    audio.trackId="A1"; audio.kind=TrackKind::Audio;
+    pic.clips.push_back({"picture","id","V1",{0,80},{0,{1,50}},{80,{1,50}}});
+    pic.clips.front().pictureOnly=true;
+    audio.clips.push_back({"left","id","A1",{0,40},{0,{1,50}},{40,{1,50}}});
+    audio.clips.push_back({"right","id","A1",{40,80},{73,{1,50}},{113,{1,50}}});
+    audio.clips.back().audio.channel="right";
+    seq.audioTracks.push_back(audio);
+    seq.videoTracks.push_back(pic);
+    media::Engine reference,monitor;
+    for (auto* engine:{&reference,&monitor}) {
+        engine->setMinFrames(80);
+        engine->setMediaInputs({{"id",{camera,"video",true}}});
+        if (!engine->buildGraph(seq,{},true,engine==&reference?-1:0)) return 24;
+    }
+    int maxDiff=0,peak[2]{};
+    for (int n=0;n<80;++n) {
+        std::vector<int16_t> a,b;
+        int hz=0,ch=0;
+        if (n==36 && (!reference.setListenClipGain("right",-6) || !monitor.setListenClipGain("right",-6)))
+            return 25;
+        if (!reference.getAudioS16(n,hz,ch,a) || !monitor.getAudioS16(n,hz,ch,b) ||
+            hz!=48000 || ch!=2 || a.size()!=1920 || a.size()!=b.size()) return 26;
+        for (size_t i=0;i<a.size();++i) {
+            maxDiff=std::max(maxDiff,std::abs(int(a[i])-b[i]));
+            peak[n>=40]=std::max(peak[n>=40],std::abs(int(a[i])));
+        }
+    }
+    std::cout<<"50 fps reference vs monitor PCM: max delta "<<maxDiff<<" peaks "<<peak[0]<<"/"<<peak[1]<<"\n";
+    return maxDiff>1 || !peak[0] || !peak[1] ? 27 : 0;
+}
+
 int main(int argc,char** argv) {
+    if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
     const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
     if (argc!=2 && !hd && !portrait) return 2;
@@ -60,6 +99,39 @@ int main(int argc,char** argv) {
     auto get=[&](int n){return reader.program(seq,paths,n,960,live);};
     if (number(get(16))!=16 || number(get(23))!=71 || number(get(24))!=72) return 7;
     if (!get(48).isNull()) return 8;
+    media::MonitorReader ahead(media::MonitorReader::Mode::ReadAhead);
+    for (int i=0;i<48;++i) {
+        auto image=ahead.program(seq,paths,i,960,live);
+        if (image.size()!=QSize(960,540) || image!=get(i)) return 18;
+    }
+    if (!ahead.program(seq,paths,0,960,[]{return true;}).isNull()) return 19;
+    if (!hd) {
+        // Both 4k.mp4 and the long-GOP long.mp4 encode the same 120 counters.
+        // Compare full images as well as the independently encoded frame ID.
+        auto sameFrame=[&](int n,int limit) {
+            const auto image=ahead.source(path,{24,1},n,limit,live);
+            const auto reference=reader.source(path,{24,1},n,limit,live);
+            if (number(image)==n && image.width()==limit && image==reference) return true;
+            std::cerr<<"read-ahead wanted "<<n<<" at "<<limit<<" got "<<number(image)
+                     <<" reference "<<number(reference)<<"\n";
+            return false;
+        };
+        // Reuse both readers through draining, rewind, and a second full pass.
+        for (int pass=0;pass<2;++pass)
+            for (int n=0;n<120;++n)
+                if (!sameFrame(n,960)) return 20;
+        for (int n:{119,118,96,95,96,2,1,0}) {
+            if (!sameFrame(n,384) || !sameFrame(n,960)) return 21;
+        }
+        // Cancel an outstanding forward seek, then reuse the same decoder for
+        // both a different request and the previously abandoned target.
+        int polls=0;
+        if (!ahead.source(path,{24,1},107,960,[&]{return ++polls>=4;}).isNull() || polls<4)
+            return 22;
+        for (int n:{3,4,107,108,109,0,1})
+            if (!sameFrame(n,960)) return 23;
+        std::cout<<"4K read-ahead: two 120-frame passes, rewind, resize and cancelled seek recovery OK\n";
+    }
     // Cached source pictures must not include any previous program dissolve.
     if (number(reader.source(path,{24,1},23,960,live))!=23) return 14;
     if (reader.source(path,{24,1},23,640,live).width()!=640) return 15;

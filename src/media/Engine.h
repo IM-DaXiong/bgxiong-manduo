@@ -125,6 +125,9 @@ public:
     float busPeak() const;
     float momentaryLufs() const;
     float listenPeak(int channel) const;
+    // Optional worker-side pre-roll. No audio device is acquired until activation.
+    bool primeListening(int start, int begin, int end, bool loop);
+    bool startListening(double volume, const std::string& device);
     void stopListening();
     bool ok() const { return ok_; }
     const std::string& error() const { return error_; }
@@ -138,7 +141,7 @@ public:
     void startPreview(int first,int end,int maxDimension);
     void stopPreview();
     bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {},
-                    bool liveClipGains = false);
+                    bool liveClipGains = false, int monitorStart = -1);
     bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
     bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                      int maxDimension = 0);
@@ -161,6 +164,7 @@ public:
 
 private:
     friend struct TransformLayers;
+    bool setupListening(int start, int begin, int end, bool loop, bool prime);
     void* listener_{nullptr};
     std::unordered_map<std::string,std::unique_ptr<MonitorGain>> clipGains_;
     std::unique_ptr<MonitorGain> masterControl_;

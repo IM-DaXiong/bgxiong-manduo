@@ -179,6 +179,7 @@ public:
     Q_INVOKABLE QString reviseShotAnalysisJson(const QString& reqJson);
     Q_INVOKABLE QString exportShotFramesJson(const QString& reqJson);
     bool framesReady() const { return framesReady_; }
+    int monitorImageIndex(bool program) const { return monitorIndex_[program]; }
     QImage programFrame() const { return programFrame_; }
     QImage sourceFrame() const { return sourceFrame_; }
     QString programFrameUrl() const { return programUrl_; }
@@ -484,6 +485,7 @@ signals:
     void transformPreviewReady(int token,bool hasAbove);
     void projectChanged();
     void playingChanged();
+    void playbackStarted();
     void recoveryChanged();
     void recoveryInspected(QString original,QString points);
     void packageInspected(QString original,QString report);
@@ -566,7 +568,8 @@ private:
     void rebuildEngine(bool deferProgram = false);
     void pullFrames(bool playback = false);
     QImage blankProgramFrame();
-    void publishMonitorFrame(bool program, QImage frame);
+    int monitorIndex_[2]{-1,-1};
+    void publishMonitorFrame(bool program, QImage frame, int index=-1);
     QString thumbCacheDir() const;
     QString cachedThumbUrl(const manduo::project::AssetVersionRecord& rec) const;
     QHash<QString,int> thumbUsers_;
@@ -589,6 +592,8 @@ private:
     void nextThumb();
     bool writeAssetThumb(const manduo::project::AssetVersionRecord& rec);
     void applyShuttleTimer();
+    void startPlaybackClock();
+    void startAudition();
     bool placeDrop(const manduo::Sequence& seq, const QString& track, const QString& paired,
                    const std::string& asset, manduo::HalfOpenRange range, manduo::SourceTime start,
                    manduo::SourceTime end, bool audio, bool linked);
@@ -758,11 +763,14 @@ private:
     QString sourceUrl_;
     quint64 monitorFrameRevision_{0};
     QTimer playTimer_, auditionTimer_;
+    bool auditionPending_=false;
     QElapsedTimer clock_;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;
     QVariantMap mixLevels_;
-    QElapsedTimer meterClock_;
+    QElapsedTimer meterClock_,levelClock_,syncClock_;
+    QMetaObject::Connection monitorSync_;
+    qint64 visibleSamples_=0,sampleAt_=0;
     std::shared_ptr<std::atomic_bool> duckCancel_;
     std::vector<manduo::Command> duckOps_;
     QString duckClip_,duckProject_,duckSequence_;
@@ -791,6 +799,7 @@ private:
     void tickPlayback();
     void updateSourceLength();
 #ifdef MANDUO_HAS_MEDIA
+    QPointer<QObject> audioPreparation_;
     std::unique_ptr<manduo::media::Engine> listener_;
     // Committed gains since the immutable scrub/preview graph was built.
     std::unordered_map<manduo::Id, double> programGainEdits_;
@@ -826,6 +835,8 @@ private:
     quint64 scrubContext_{0};
     quint64 programScrubSerial_{0};
     bool asyncMonitor(bool program) const;
+    bool streamMonitor(bool program) const;
+    void primeMonitor(bool program,int frame,bool playing);
     void requestPicture(bool program,bool draft);
     bool draftPicture_[2]{};
     bool sourceDragging_{false};

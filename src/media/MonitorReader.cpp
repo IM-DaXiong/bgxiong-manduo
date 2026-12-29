@@ -50,13 +50,16 @@ struct MonitorReader::Reader {
     AVPacket* packet{};
     AVFrame* transfer{};
     SwsContext* scaler{};
+    QSize scaledSize;
+    AVPixelFormat scaledFormat=AV_PIX_FMT_NONE;
+    bool scaledFull=false;
     Rational rate{};
     // Reference the decoder's buffers. Keep the neighbouring pictures native
     // so release and small backwards steps do not require a second GOP seek.
     std::vector<AVFrame*> recent;
     size_t tail=0;
     int64_t last=-1;
-    bool draining=false;
+    bool draining=false,needsSeek=false;
     std::array<std::pair<int,QImage>,2> full;
     // Key by original source frame, before transitions or overlays. Never
     // return a draft for a full-resolution request. Costs are in KiB.
@@ -143,12 +146,17 @@ struct MonitorReader::Reader {
         const auto seekTo=pts(std::max(0,frame-2*codec->has_b_frames-2));
         const int index=av_index_search_timestamp(stream,seekTo,AVSEEK_FLAG_BACKWARD);
         const auto* key=index<0?nullptr:avformat_index_get_entry(stream,index);
-        if (target<=last || draining || (key ? key->timestamp>last+pts(6) : target>last+pts(60))) {
+        // Demux EOF can leave many frame-threaded pictures queued. Keep receiving them.
+        if (needsSeek || target<=last || (key ? key->timestamp>last+pts(6) : target>last+pts(60))) {
             if (av_seek_frame(input,stream->index,seekTo,AVSEEK_FLAG_BACKWARD)<0) return nullptr;
             avcodec_flush_buffers(codec);
             draining=false;
             last=-1;
         }
+        // A cancelled seek can leave packets queued ahead of last, including
+        // skipped non-reference pictures. Only a returned target establishes
+        // a contiguous decoder position for the next uncached request.
+        needsSeek=true;
         while (!obsolete()) {
             auto* f=recent[tail];
             int rc=avcodec_receive_frame(codec,f);
@@ -156,7 +164,7 @@ struct MonitorReader::Reader {
                 last=f->best_effort_timestamp;
                 tail=(tail+1)%recent.size();
                 if (last==AV_NOPTS_VALUE || last>target) return nullptr;
-                if (last==target) return f;
+                if (last==target) { needsSeek=false; return f; }
                 continue;
             }
             if (rc!=AVERROR(EAGAIN) || draining) return nullptr;
@@ -166,7 +174,14 @@ struct MonitorReader::Reader {
             } while (rc>=0 && packet->stream_index!=stream->index);
             draining=rc==AVERROR_EOF;
             if (rc<0 && !draining) return nullptr;
-            if (avcodec_send_packet(codec,draining?nullptr:packet)<0) return nullptr;
+            // Packet PTS (not decode order) decides what can be skipped.
+            // Keep the target, its neighbours and every reference picture.
+            const bool skip=!draining && !transfer && packet->pts!=AV_NOPTS_VALUE &&
+                            packet->pts<target-pts(int(recent.size()));
+            codec->skip_frame=skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+            const int sent=avcodec_send_packet(codec,draining?nullptr:packet);
+            codec->skip_frame=AVDISCARD_DEFAULT;
+            if (sent<0) return nullptr;
         }
         return nullptr;
     }
@@ -186,12 +201,18 @@ struct MonitorReader::Reader {
         // YUVJ420P has the same planes as YUV420P. Supply range separately
         // so swscale can reuse the context for full-range camera footage.
         const auto format=f->format==AV_PIX_FMT_YUVJ420P?AV_PIX_FMT_YUV420P:AVPixelFormat(f->format);
-        scaler=sws_getCachedContext(scaler,f->width,f->height,format,
-            size.width(),size.height(),AV_PIX_FMT_RGB24,SWS_BILINEAR,nullptr,nullptr,nullptr);
-        const int* matrix=sws_getCoefficients(SWS_CS_ITU709);
         const bool fullRange=f->color_range==AVCOL_RANGE_JPEG || f->format==AV_PIX_FMT_YUVJ420P;
-        if (!scaler || sws_setColorspaceDetails(scaler,matrix,fullRange,
-                         matrix,1,0,1<<16,1<<16)<0) return {};
+        if (!scaler || scaledSize!=size || scaledFormat!=format || scaledFull!=fullRange) {
+            scaledFormat=AV_PIX_FMT_NONE;
+            scaler=sws_getCachedContext(scaler,f->width,f->height,format,
+                size.width(),size.height(),AV_PIX_FMT_RGB24,SWS_BILINEAR,nullptr,nullptr,nullptr);
+            const int* matrix=sws_getCoefficients(SWS_CS_ITU709);
+            if (!scaler || sws_setColorspaceDetails(scaler,matrix,fullRange,
+                             matrix,1,0,1<<16,1<<16)<0) return {};
+            scaledSize=size;
+            scaledFormat=format;
+            scaledFull=fullRange;
+        }
         uint8_t* planes[4]={out.bits()};
         const int stride[4]={int(out.bytesPerLine())};
         if (sws_scale(scaler,f->data,f->linesize,0,f->height,planes,stride)!=out.height()) return {};
@@ -199,7 +220,8 @@ struct MonitorReader::Reader {
     }
 };
 
-MonitorReader::MonitorReader():device_(std::make_unique<Device>()) {}
+MonitorReader::MonitorReader(Mode mode)
+    :device_(mode==Mode::Interactive ? std::make_unique<Device>() : nullptr) {}
 MonitorReader::~MonitorReader()=default;
 QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int frame,int limit,
                              const std::function<bool()>& obsolete,QSize required) {
@@ -236,7 +258,7 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
         if (!current_->open(file,fps,nullptr)) {current_->stream=nullptr;return {};}
         image=current_->convert(current_->read(frame,obsolete),limit);
     }
-    if (limit>0 && !image.isNull())
+    if (device_ && limit>0 && !image.isNull())
         current_->drafts.insert(frame,new QImage(image),int((image.sizeInBytes()+1023)/1024));
     if (!limit && !image.isNull()) {
         current_->full[current_->writeSlot]={frame,image};

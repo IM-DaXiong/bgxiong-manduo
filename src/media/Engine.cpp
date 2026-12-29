@@ -1448,12 +1448,14 @@ struct MonitorStream {
     SDL_AudioDeviceID device = 0;
     std::thread decoder;
     double fps = 0;
-    int origin = 0;
+    int pos = 0, begin = 0, end = 0;
+    int64_t producedFrames = 0;
+    bool loop = false;
     ~MonitorStream() {
         stopping = true;
         if (device) SDL_CloseAudioDevice(device);
         if (decoder.joinable()) decoder.join();
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        if (device) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     static void SDLCALL consume(void* context, Uint8* bytes, int size) {
         auto& self = *static_cast<MonitorStream*>(context);
@@ -1486,10 +1488,8 @@ struct MonitorStream {
         if (first+count>=19200) self.lufs=float(-.691+10*std::log10(std::max(1.e-20,self.sum/19200)));
         self.read = first + count;
     }
-    void fill(mlt_producer producer, int begin, int end, bool loop) {
-        int pos = origin;
-        int64_t producedFrames = 0;
-        while (!stopping) {
+    void fill(mlt_producer producer, bool prime) {
+        while (!stopping && pos<end) {
             int n = mlt_audio_calculate_frame_samples(float(fps),48000,producedFrames++);
             if (n <= 0 || n > capacity) { failed = true; return; }
             const auto offset = written.load();
@@ -1532,6 +1532,9 @@ struct MonitorStream {
                 pos = begin;
                 mlt_producer_seek(producer,begin);
             }
+            // Prime at least two device blocks, never more pre-mixed sound
+            // than normal playback. A one-frame range exits above.
+            if (prime && (offset+n>=1024 || offset+n>ahead)) return;
         }
     }
 };
@@ -1671,13 +1674,37 @@ std::vector<std::string> Engine::outputDevices() {
 }
 
 bool Engine::listen(int start, int begin, int end, bool loop, double volume, const std::string& device) {
+    return setupListening(start,begin,end,loop,false) && startListening(volume,device);
+}
+
+bool Engine::primeListening(int start, int begin, int end, bool loop) {
+    return setupListening(start,begin,end,loop,true);
+}
+
+bool Engine::setupListening(int start, int begin, int end, bool loop, bool prime) {
     stopListening();
     if (!tractor_ || !profile_ || start<begin || start>=end || !completeGraph_) return false;
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
     auto s = std::make_unique<MonitorStream>();
     s->liveGains = !clipGains_.empty();
-    s->origin = start;
+    s->pos = start;
+    s->begin = begin;
+    s->end = end;
+    s->loop = loop;
     s->fps = mlt_profile_fps(static_cast<mlt_profile>(profile_));
+    auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
+    mlt_producer_seek(producer,start);
+    mlt_producer_set_speed(producer,1.);
+    if (prime) {
+        s->fill(producer,true);
+        if (s->failed || !s->written) return false;
+    }
+    listener_=s.release();
+    return true;
+}
+
+bool Engine::startListening(double volume, const std::string& device) {
+    auto* s=static_cast<MonitorStream*>(listener_);
+    if (!s || s->device || SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
     s->gain = float(std::clamp(volume,0.,1.));
     SDL_AudioSpec spec{};
     spec.freq = 48000;
@@ -1685,15 +1712,15 @@ bool Engine::listen(int start, int begin, int end, bool loop, double volume, con
     spec.samples = 512;
     spec.format = AUDIO_F32SYS;
     spec.callback = MonitorStream::consume;
-    spec.userdata = s.get();
+    spec.userdata = s;
     s->device = SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
-    if (!s->device) return false;
+    if (!s->device) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return false;
+    }
     auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
-    mlt_producer_seek(producer,start);
-    mlt_producer_set_speed(producer,1.);
-    s->decoder = std::thread(&MonitorStream::fill,s.get(),producer,begin,end,loop);
+    s->decoder = std::thread(&MonitorStream::fill,s,producer,false);
     SDL_PauseAudioDevice(s->device,0);
-    listener_ = s.release();
     return true;
 }
 
@@ -1709,7 +1736,7 @@ Engine::~Engine() {
 }
 
 bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesystem::path>& extraAudio,
-                        bool liveClipGains) {
+                        bool liveClipGains, int monitorStart) {
     if (!original.nested.empty()) {error_="复合片段需要先从原工程冻结，请重新导出";return false;}
     if (!ok_) return false;
     stopPreview();
@@ -1765,6 +1792,27 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             if (!layer.clips.empty()) expanded.push_back(std::move(layer));
         }
         *lanes=std::move(expanded);
+    }
+    const bool monitoring=monitorStart>=0;
+    int warmed=0;
+    if (monitoring) {
+        // Video-only producers still open their codecs at every cut in MLT.
+        // Retain track state (including solo), independent video sound and
+        // every audio transition, but omit silent lanes in the listening graph.
+        sequence.captions.clear();
+        sequence.adjustments.clear();
+        const bool hasAudioLane=std::any_of(sequence.audioTracks.begin(),sequence.audioTracks.end(),
+            [](const auto& t) {
+                return std::any_of(t.clips.begin(),t.clips.end(),[](const auto& c){return c.enabled;});
+            });
+        if (hasAudioLane) for (auto& track:sequence.videoTracks) {
+            const bool audible=std::any_of(track.clips.begin(),track.clips.end(),[this](const auto& c) {
+                const auto it=media_.find(c.assetVersionId);
+                return c.enabled && !c.pictureOnly && !c.linkGroupId &&
+                       (it==media_.end() || it->second.hasAudio);
+            });
+            if (!audible) track.clips.clear();
+        }
     }
     const int width = sequence.width ? sequence.width : 1920;
     const int height = sequence.height ? sequence.height : 1080;
@@ -2047,6 +2095,25 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     ++failed;
                     log << " affine-unavailable:" << clip.clipId;
                 }
+            }
+            // Warm the source cache before any channel/gain filter is
+            // attached. Do not extend the live, already-mixed sample queue.
+            if (monitoring && playsSound && !isVideo && !hasSpeed && warmed<6 &&
+                clip.timeline.begin>monitorStart &&
+                clip.timeline.begin-monitorStart<=20.*sequence.frameRate.toDouble()) {
+                ++warmed;
+                mlt_properties_set_int(properties,"mute_on_pause",0);
+                mlt_producer_seek(prod,in);
+                mlt_frame first=nullptr;
+                if (!mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod),&first,0) && first) {
+                    void* data=nullptr;
+                    mlt_audio_format format=mlt_audio_f32le;
+                    int hz=48000,channels=2;
+                    int samples=mlt_audio_calculate_frame_samples(float(sequence.frameRate.toDouble()),hz,in);
+                    mlt_frame_get_audio(first,&data,&format,&hz,&channels,&samples);
+                }
+                if (first) mlt_frame_close(first);
+                mlt_producer_seek(prod,in);
             }
             if (playsSound && clip.audio.channel!="stereo") {
                 auto route=mlt_filter_new();

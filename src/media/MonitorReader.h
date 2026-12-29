@@ -6,7 +6,9 @@ namespace manduo::media {
 // Serial use by one monitor job at a time. Never used for export.
 class MonitorReader {
 public:
-    MonitorReader();
+    // A sequential worker scales on the CPU without reading back 4K GPU surfaces.
+    enum class Mode { Interactive, ReadAhead };
+    explicit MonitorReader(Mode mode = Mode::Interactive);
     ~MonitorReader();
     static bool supportsSize(int width,int height);
     QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,

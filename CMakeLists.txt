@@ -274,6 +274,9 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdChromeIcon.qml
   )
   target_link_libraries(manduo-app PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Core Qt6::Concurrent Qt6::Network manduo_project)
+  if(MSVC)
+    set_property(SOURCE src/ui/workspace/Backend.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+  endif()
   if(WIN32)
     target_link_libraries(manduo-app PRIVATE comdlg32 ole32 uuid)
   endif()

@@ -3393,6 +3393,7 @@ int main(int argc, char* argv[]) {
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
     if (auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().value(0))) {
+        backend.setWorkspaceWindow(window);
         if (prepareTrailer) beginTrailerPreparation(*window,backend);
         if (auto* body=window->findChild<QQuickItem*>("timelineBody"))
             window->installEventFilter(new TimelinePanFilter(body));
@@ -3405,9 +3406,13 @@ int main(int argc, char* argv[]) {
         auto *win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         auto *flow = win ? win->findChild<QQuickItem*>("workspaceFlow") : nullptr;
         if (!flow) return 2;
+        QObject::connect(&backend,&Backend::agentReadActivity,flow,[flow]{
+            const auto text=flow->property("readSummary").toString();
+            if (!text.isEmpty()) std::cerr<<"[read] "<<text.toStdString()<<std::endl;
+        });
         auto *sample = new QTimer(win);
         QObject::connect(sample, &QTimer::timeout, win, [win, flow, testRoot, last=QString{}, saved=QSet<QString>{}]() mutable {
-            const auto phase=flow->property("phase").toString();
+            const auto phase=flow->property("displayPhase").toString();
             const auto summary=flow->property("summary").toString();
             if (summary==last) return;
             last=summary;

@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLockFile>
+#include <QMap>
 #include <QPointer>
 #include <QTimer>
 #include <algorithm>
@@ -155,6 +156,88 @@ class AgentWorkspace final : public QObject {
             if (timeline_.isEmpty()) emit editor_.agentTimelineActivity(false);
         });
     }
+    // Each external read owns its pipe. When a shorter, newer call finishes,
+    // return to the outstanding read instead of clearing another tool's status.
+    struct Read {
+        QString source, label, target, outcome;
+    };
+    QMap<quint64,Read> reads_;
+    quint64 nextRead_ = 0;
+    std::weak_ptr<manduo::application::Session> readOwner_;
+    QString readTarget(const QJsonObject& row) const {
+        const auto id=row.value("assetVersionId").toString();
+        QStringList parts;
+        if (!id.isEmpty()) {
+            try {
+                const auto title=editor_.assetDisplayName(id);
+                if (!title.isEmpty()) parts << QFileInfo(title).fileName().simplified().left(120);
+            } catch (const std::exception&) {
+                // An unavailable asset must not turn a progress message into a tool error.
+            }
+        }
+        const auto detail=row.value("detail").toString().simplified().left(160);
+        if (!detail.isEmpty()) parts << detail;
+        return parts.join(QStringLiteral(" · "));
+    }
+    void showRead(const Read& row,bool started) {
+        emit editor_.agentReadActivity(row.source,row.label,row.target,started,row.outcome);
+    }
+    void read(QLocalSocket* socket,const QJsonObject& request) {
+        auto session=editor_.session_;
+        const auto path=request.value("path").toString(), project=request.value("projectId").toString();
+        const auto source=request.value("source").toString();
+        const auto label=request.value("label").toString().simplified().left(48);
+        const bool opening=request.value("opening").toBool() && project.isEmpty();
+        if (!session || path.isEmpty() || QDir(path)!=QDir(editor_.projectPath()) ||
+            (!opening && project!=editor_.projectId()) || label.isEmpty() ||
+            (source!="CLI" && source!="MCP")) {
+            return reply(socket,{{"ok",false},{"code","read_target_mismatch"}});
+        }
+        if (readOwner_.lock()!=session) {
+            reads_.clear();
+            readOwner_=session;
+        }
+        const auto key=++nextRead_;
+        reads_.insert(key,{source,label,readTarget(request),{}});
+        showRead(reads_.last(),true);
+        auto receive=[this,socket,key]{
+            auto it=reads_.find(key);
+            if (it==reads_.end() || readOwner_.lock()!=editor_.session_) return;
+            while (socket->canReadLine()) {
+                const auto row=QJsonDocument::fromJson(socket->readLine()).object();
+                if (!it->outcome.isEmpty()) continue;
+                if (row.value("finished").toBool())
+                    it->outcome=row.value("ok").toBool() ? "done" : "failed";
+                else if (row.contains("assetVersionId") || row.contains("detail")) {
+                    it->target=readTarget(row);
+                    if (key==reads_.lastKey()) showRead(*it,false);
+                }
+            }
+        };
+        connect(socket,&QLocalSocket::readyRead,this,receive);
+        connect(socket,&QLocalSocket::disconnected,this,[this,key,receive]{
+            receive();
+            if (!reads_.contains(key)) return;
+            const bool displayed=key==reads_.lastKey();
+            auto last=reads_.take(key);
+            if (!displayed || readOwner_.lock()!=editor_.session_) return;
+            if (last.outcome.isEmpty()) last.outcome="interrupted";
+            showRead(reads_.isEmpty() ? last : reads_.last(),false);
+        });
+        receive();
+        // Give even a very short query a visible first frame. The external tool
+        // bounds this wait and can proceed if the window is hidden or stalled.
+        const auto ack=[socket]{
+            if (socket->state()!=QLocalSocket::ConnectedState) return;
+            socket->write("{\"ok\":true}\n");
+            socket->flush();
+        };
+        auto* window=editor_.workspaceWindow_.data();
+        if (window && window->isExposed() && editor_.agentWatching() && !editor_.playing()) {
+            connect(window,&QQuickWindow::frameSwapped,socket,ack,Qt::SingleShotConnection);
+            window->update();
+        } else ack();
+    }
     void activity(QLocalSocket* socket,const QJsonObject& request,bool analysis) {
         const auto path=editor_.projectPath(), project=editor_.projectId();
         if (path.isEmpty() || project!=request.value("projectId").toString() ||
@@ -258,6 +341,7 @@ class AgentWorkspace final : public QObject {
                 else if (op=="importStatus") reply(socket,imports_.value(request.value("importId").toString(),
                         QJsonObject{{"ok",false},{"code","unknown_import"}}));
                 else if (op=="timeline") timeline(socket,request);
+                else if (op=="read") read(socket,request);
                 else if (op=="analysis" || op=="assets") activity(socket,request,op=="analysis");
                 else reply(socket,{{"ok",false},{"code","invalid_operation"}});
             } catch (const std::exception& ex) {
@@ -270,6 +354,13 @@ class AgentWorkspace final : public QObject {
         parse();
     }
 public:
+    ~AgentWorkspace() override {
+        // The server owns accepted sockets. Its destructor can emit disconnected
+        // after our request maps and even the owning Backend's state are gone.
+        for (auto* socket : server_.findChildren<QLocalSocket*>())
+            QObject::disconnect(socket,nullptr,this,nullptr);
+        server_.close();
+    }
     explicit AgentWorkspace(Backend& editor):QObject(&editor),editor_(editor){
         expiry_.setSingleShot(true);
         connect(&expiry_,&QTimer::timeout,this,&AgentWorkspace::endPreparation);

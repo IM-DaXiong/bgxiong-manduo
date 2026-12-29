@@ -9,6 +9,8 @@ public:
     ~ToolCatalog();
     nlohmann::json rpc(const nlohmann::json& request);
     nlohmann::json list();
+    // Internal CLI setup, not a user-requested open_project step.
+    nlohmann::json attachProject(const std::string& path);
     nlohmann::json call(const std::string& name,const nlohmann::json& args);
     void cancel() noexcept;
 private:

@@ -37,6 +37,7 @@
 #include <QGuiApplication>
 #include <QFontDatabase>
 #include <QLockFile>
+#include <QScopedValueRollback>
 #include <cstdlib>
 #endif
 #include "media/MediaProbe.h"
@@ -143,6 +144,7 @@ struct ServerState {
 #ifdef MANDUO_CAPTIONS
     std::unordered_map<std::string, std::unique_ptr<AsyncShotTask>> asyncShots;
     bool shortLived=false;
+    bool attaching=false;
     std::unique_ptr<QLocalSocket> preparation;
 #endif
     std::string workspaceId, importId, automaticRun;
@@ -226,7 +228,7 @@ Json failure(const Json& id, int code, const std::string& message) {
     return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", code}, {"message", message}}}};
 }
 
-Json okCall(const Json& body) {
+Json encodeToolResult(const Json& body) {
     return {{"content", Json::array({{{"type", "text"}, {"text", body.dump()}}})}};
 }
 
@@ -393,7 +395,7 @@ Json managedBlock(Session& session, const std::string& runId, const std::string&
     const bool sameRun = runId == *session.boundRunId();
     const bool sameSequence = !session.boundSequenceId() || sequenceId.empty() || sequenceId == *session.boundSequenceId();
     if (allowMatchingCommit && sameRun && sameSequence) return nullptr;
-    return okCall(withNext({{"ok", false},
+    return encodeToolResult(withNext({{"ok", false},
                             {"code", "managed_write_refused"},
                             {"message", "this session is bound to rough-cut run " + *session.boundRunId()}}));
 }
@@ -1558,9 +1560,22 @@ Json handle(const Json& request, ServerState& state) {
             if (!state.automaticRun.empty() && state.session && !Runs(state.session->store()).isWritable(state.automaticRun))
                 state.closeAutomatic();
             auto target=state.workspaceId;
-            if (target.empty() && state.session && state.session->boundRunId())
+            if (name!="manduo_open_project" && target.empty() && state.session && state.session->boundRunId())
                 target=Runs(state.session->store()).workspaceId(*state.session->boundRunId());
-            manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui,target);
+            // A recovery query can target an import from a different window.
+            const bool ownImport=name!="manduo_import_status" ||
+                (!state.importId.empty() && arguments.contains("importId") && arguments.at("importId")==state.importId &&
+                 arguments.contains("workspaceId") && arguments.at("workspaceId")==state.workspaceId);
+            const char* source=(state.attaching || !ownImport)?nullptr:(state.shortLived?"CLI":"MCP");
+            manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui,target,source);
+            // Capture the actual result before encoding it. No second parse of
+            // large frame/audio responses, and no change to the MCP envelope.
+            const auto okCall=[&activity](const Json& body) {
+                activity.readResult(body);
+                return encodeToolResult(body);
+            };
+#else
+            const auto okCall=encodeToolResult;
 #endif
             auto targetId=[&] {
                 auto session=requireSession(state);
@@ -3311,6 +3326,9 @@ Json handle(const Json& request, ServerState& state) {
                     Json outItems = Json::array();
                     size_t succeeded = 0, failed = 0;
                     for (const auto& item : arguments["items"]) {
+#ifdef MANDUO_CAPTIONS
+                        activity.readItem(item,outItems.size(),arguments["items"].size());
+#endif
                         if (!item.is_object() || !item.contains("assetVersionId") || !item.contains("frames")) {
                             ++failed;
                             outItems.push_back({{"ok", false}, {"code", "invalid_item"}, {"message", "item requires assetVersionId and frames"}});
@@ -3746,7 +3764,7 @@ Json handle(const Json& request, ServerState& state) {
             }
             if (message.starts_with("workspace_") || message=="run_not_writable" || message=="managed_write_refused" ||
                 message=="presentation_timeout" || message=="run_conflict" || message=="partial_snapshot_cannot_refresh") code=message;
-            result = okCall(withNext({{"ok", false}, {"code", code}, {"message", message}}));
+            result = encodeToolResult(withNext({{"ok", false}, {"code", code}, {"message", message}}));
         }
     } else if (method == "resources/list") {
         result = {{"resources",
@@ -3820,6 +3838,12 @@ Json ToolCatalog::rpc(const Json& request) {
 Json ToolCatalog::list() {
     state_->initialized=true;
     return rpc({{"jsonrpc","2.0"},{"id",1},{"method","tools/list"}}).at("result");
+}
+Json ToolCatalog::attachProject(const std::string& path) {
+#ifdef MANDUO_CAPTIONS
+    QScopedValueRollback<bool> attaching(state_->attaching,true);
+#endif
+    return call("manduo_open_project",{{"path",path}});
 }
 Json ToolCatalog::call(const std::string& name,const Json& args) {
 #ifdef MANDUO_CAPTIONS

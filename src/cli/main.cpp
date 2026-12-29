@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
         bool opened=false;
         auto invoke=[&](const std::string& name,Json args,int code=3) {
             if (!opened) {
-                auto r=catalog.call("manduo_open_project",{{"path",argv[2]}});
+                auto r=catalog.attachProject(argv[2]);
                 if(!r.value("ok",false)) return emitResult(r,code);
                 opened=true;
             }
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
             const std::string project=argv[batch?2:3];
             const auto input=Json::parse(slurp(argv[batch?3:4]));
             if(project!="-") {
-                auto r=catalog.call("manduo_open_project",{{"path",project}});
+                auto r=catalog.attachProject(project);
                 if(!r.value("ok",false)) return emitResult(r);
             }
             if(!batch) return emitResult(catalog.call(argv[2],input));

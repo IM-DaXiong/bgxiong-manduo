@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import Manduo
 
-// Observe committed changes only. No business command depends on a frame, a target or a timer.
+// Read notifications are presentation only. Only edit receipts can move clips.
 Item {
     id: root
     required property var bin
@@ -42,17 +42,43 @@ Item {
     property var pending: new Map()
     property int revision: 0
     readonly property bool manualEdit: timeline.assetGesture || timeline.clipCaptured || !!timeline.pendingClipEdit
-    onManualEditChanged: if (manualEdit && phase) skip()
+    onManualEditChanged: if (manualEdit && (phase || reads.calls)) skip()
     readonly property bool inPool: phase === "pool"
     onInPoolChanged: backend.agentPoolBusy(inPool)
     onCompletedChanged: if (inPool) backend.agentPoolCompleted(completed)
     readonly property int expected: inPool && registering && batch.length && batch[0].discovered
         ? Math.max(total, batch[0].discovered - failedItems) : total
     readonly property string count: expected > 0 ? completed + " / " + expected : ""
-    readonly property string summary: phase ? stage + "  " + count : backgroundWait ? taskLabel : ""
-    readonly property bool presenting: (phase !== "" && !skipped) || backgroundWait
-    readonly property string operation: backgroundWait ? qsTr("处理中") : backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : timelineEdit ? "时间线" :
+    // Don't put reads on the edit queue. A read may start while a clip is still
+    // landing, and its completion must never acknowledge or interrupt the edit.
+    QtObject {
+        id: reads
+        property int calls: 0
+        property string source: ""
+        property string label: ""
+        property string target: ""
+        property string result: ""
+        property string previous: ""
+        readonly property string action: result ? label : qsTr("正在") + label
+        readonly property string ordinal: qsTr("第 %1 次").arg(calls)
+        function reset() {
+            readHold.stop()
+            calls = 0
+            previous = ""
+        }
+    }
+    Timer { id: readHold; interval: 1600; onTriggered: reads.reset() }
+    readonly property bool reading: reads.calls > 0 && (!phase || preparingEdit) && !backgroundWait
+    readonly property string readSummary: !reads.calls ? "" :
+        [reads.source, reads.action, reads.target, reads.result, reads.ordinal].filter(Boolean).join(" · ")
+    readonly property string displayPhase: reading ? "read" : phase
+    readonly property string summary: reading || (reads.calls && !reads.result) ? readSummary :
+        phase ? stage + "  " + count : backgroundWait ? taskLabel : ""
+    readonly property bool presenting: (phase !== "" && !skipped) || backgroundWait || reading
+    readonly property string operation: reading ? qsTr("智能体 · %1").arg(reads.source) :
+        backgroundWait ? qsTr("处理中") : backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : timelineEdit ? "时间线" :
         phase === "analysis" ? "素材分析" : preparingEdit ? qsTr("智能体") : "导入素材"
+    onPhaseChanged: if (phase && !preparingEdit && reads.calls && reads.result) reads.reset()
 
     // Short edits can finish between two frames. Hold only the display, never the
     // transaction or a run's acknowledgement. A live tool keeps the field up longer.
@@ -108,6 +134,7 @@ Item {
         ++revision
     }
     function skip() {
+        reads.reset()
         if (backgroundWait) {
             dismissedTask = taskLabel
             return
@@ -250,6 +277,7 @@ Item {
     // schedule a flight, including after a manual undo or a project switch.
     property string projectPath: backend.projectPath
     onProjectPathChanged: {
+        reads.reset()
         if (bin) bin.stopFollowing()
         analysis = ""
         timelineBusy = false
@@ -258,7 +286,23 @@ Item {
     Connections {
         target: backend
         function onPlayingChanged() {
+            if (backend.playing) reads.reset()
             if (backend.playing && (root.preparingEdit || root.timelineEdit || backend.activeMonitor === "source") && root.presenting) root.skip()
+        }
+        function onAgentReadActivity(source, label, target, started, outcome) {
+            if (!backend.agentWatching || backend.playing || root.manualEdit) return
+            if (started) {
+                if (reads.calls && (source !== reads.source || label !== reads.label || target !== reads.target))
+                    reads.previous = [reads.source, reads.label, reads.target].filter(Boolean).join(" · ")
+                ++reads.calls
+            } else if (!reads.calls) return // skipped or taken over
+            readHold.stop()
+            reads.source = source
+            reads.label = label
+            reads.target = target
+            reads.result = outcome === "done" ? qsTr("已完成") : outcome === "failed" ? qsTr("未完成") :
+                outcome === "interrupted" ? qsTr("已中断") : ""
+            if (reads.result) readHold.restart()
         }
         function onAgentTimelineActivity(active) {
             root.timelineBusy = active && backend.agentWatching && !backend.playing && !root.manualEdit
@@ -272,11 +316,13 @@ Item {
         }
         function onAgentPresentationChanged() { root.presentStep(backend.agentStep) }
         function onAgentRunChanged() {
+            if (!backend.agentWatching) reads.reset()
             if (root.planningRun && (!backend.agentRunActive || !backend.agentWatching ||
                                      backend.agentRunId !== root.planningRun)) root.endPlanning()
             if (!backend.agentWatching && root.followingAgent && root.presenting) root.skip()
         }
         function onAgentFollowLiveChanged() {
+            if (!backend.agentFollowLive) reads.reset()
             if (!backend.agentFollowLive && root.followingAgent) root.skip()
         }
         property int generation: 0
@@ -357,7 +403,8 @@ Item {
     Loader {
         id: waitField
         anchors.fill: parent
-        active: root.backgroundWait || (root.inPool && root.registering && !effect.running && !root.manualEdit)
+        active: (root.reading && !root.phase) || root.backgroundWait ||
+                (root.inPool && root.registering && !effect.running && !root.manualEdit)
         sourceComponent: MdMotionFlow {
             sourceItem: root.sourceScreen
             targetFor: () => Qt.rect(0,0,0,0)
@@ -460,7 +507,9 @@ Item {
                 }
             }
             Text {
-                text: root.backgroundWait ? root.taskLabel : root.stage
+                text: root.reading ? (panel.height > 130 ? "" : reads.source + " · ") + reads.action +
+                    (panel.height > 170 || !reads.target ? "" : " · " + reads.target) :
+                    root.backgroundWait ? root.taskLabel : root.stage
                 textFormat: Text.PlainText
                 color: backend.displaySkin.text
                 Layout.fillWidth: true
@@ -472,13 +521,22 @@ Item {
             }
             Text {
                 Layout.fillWidth: true
-                text: root.analysis && root.phase !== "analysis" ? root.analysis :
+                text: root.reading ? reads.target : root.analysis && root.phase !== "analysis" ? root.analysis :
                       root.inPool && root.completed < root.batch.length ? (root.batch[root.completed].label || "") :
                       root.phase === "prepare" && root.importName !== root.stage ? root.importName : ""
                 visible: text.length > 0 && panel.height > 170
+                color: root.reading ? backend.displaySkin.text : backend.displaySkin.textMuted
+                textFormat: Text.PlainText
+                font.pixelSize: root.reading ? 15 : 13
+                elide: Text.ElideMiddle
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: root.reading && !!reads.previous && panel.height > 235
+                text: qsTr("上次") + "  " + reads.previous
                 color: backend.displaySkin.textMuted
                 textFormat: Text.PlainText
-                font.pixelSize: 13
+                font.pixelSize: 12
                 elide: Text.ElideRight
             }
             Rectangle {
@@ -491,13 +549,14 @@ Item {
                     height: parent.height
                     radius: 2
                     color: backend.displaySkin.accentFill
-                    width: parent.width * (root.expected ? root.completed / root.expected : .24)
-                    x: root.total ? 0 : (parent.width - width) * sweep.value
+                    width: root.reading && reads.result ? parent.width :
+                        parent.width * (root.expected ? root.completed / root.expected : .24)
+                    x: root.total || (root.reading && reads.result) ? 0 : (parent.width - width) * sweep.value
                     QtObject {
                         id: sweep
                         property real value: 0
                         SequentialAnimation on value {
-                            running: root.presenting && !root.total
+                            running: root.presenting && !root.total && !(root.reading && reads.result)
                             loops: Animation.Infinite
                             NumberAnimation { from: 0; to: 1; duration: 690; easing.type: Easing.InOutSine }
                             NumberAnimation { from: 1; to: 0; duration: 690; easing.type: Easing.InOutSine }
@@ -507,7 +566,13 @@ Item {
             }
             RowLayout {
                 Layout.fillWidth: true
-                Text { text: root.count; color: backend.displaySkin.text; font.pixelSize: 14; Layout.fillWidth: true }
+                Text {
+                    text: root.reading ? [reads.ordinal, reads.result].filter(Boolean).join(" · ") : root.count
+                    color: backend.displaySkin.text
+                    font.pixelSize: 14
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
                 MdButton { objectName: "skipMotion"; visible: !backend.preparingTrailer && root.loading; text: "跳过动画"; pixelSize: 12; onClicked: root.skip() }
             }
         }

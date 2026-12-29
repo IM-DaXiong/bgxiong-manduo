@@ -6,6 +6,8 @@
 #include <QCache>
 #include <QImage>
 #include <QProcess>
+#include <QPointer>
+#include <QQuickWindow>
 #include <QQueue>
 #include <QSet>
 #include <QSemaphore>
@@ -120,6 +122,7 @@ class Backend : public QObject {
 public:
     Q_PROPERTY(bool preparingTrailer READ preparingTrailer NOTIFY preparingTrailerChanged)
     explicit Backend(QObject* parent = nullptr,bool prepareTrailer=false);
+    void setWorkspaceWindow(QQuickWindow* window) { workspaceWindow_=window; }
     bool preparingTrailer() const { return preparingTrailer_; }
     void finishTrailerPreparation();
     ~Backend() override { cancelProjectCopy(); cancelRelink(); cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); proxyQueue_.close(); }
@@ -508,6 +511,7 @@ signals:
     void importingChanged();
     void preparingTrailerChanged();
     void agentPreparing(bool active);
+    void agentReadActivity(QString source, QString label, QString target, bool started, QString outcome);
     void agentTimelineActivity(bool active);
     void agentTimelineCommitted(QVariantList changes);
     void importFlowStarted(QString stage, bool byAgent=false);
@@ -538,6 +542,7 @@ signals:
 
 private:
     friend class AgentWorkspace;
+    QPointer<QQuickWindow> workspaceWindow_;
     bool preparingTrailer_=false;
     bool shotAnalysisBusy_{};
     std::shared_ptr<std::atomic_bool> importCancel_;

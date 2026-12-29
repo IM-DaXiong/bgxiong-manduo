@@ -8,7 +8,13 @@
 #include <QtEndian>
 #include <cmath>
 #include <algorithm>
-#include <map>
+#include <QImage>
+#include <QPainter>
+#include <QBuffer>
+#include <array>
+#include <iterator>
+#include <optional>
+#include <set>
 #include <vector>
 #include <stdexcept>
 
@@ -43,75 +49,336 @@ QByteArray Film::exec(const QString& name,QStringList args) {
 }
 
 namespace {
-// Use a low-resolution, uniformly sampled pass only to locate short actions.
-// Keep local motion visible even with a still background. Broad cuts/flashes
-// can dominate full-frame differences, so discount uniform global changes.
-constexpr int side = 96, area = side*side;
-double activity(const uchar* before,const uchar* now) {
-    constexpr int block = 16;
-    int total=0,local=0;
-    for(int y=0;y<side;y+=block)for(int x=0;x<side;x+=block) {
-        int delta=0;
-        for(int j=y;j<y+block;++j)for(int i=x;i<x+block;++i) {
-            const int k=j*side+i;
-            delta+=std::abs(int(before[k])-int(now[k]));
+// This low-resolution pass is only a motion and discontinuity detector. The
+// observations themselves are decoded by source frame number in original aspect.
+constexpr int side=48;
+constexpr int block=6;
+constexpr int cells=side/block;
+constexpr int area=side*side;
+constexpr int stride=3*area;
+
+struct Difference {
+    double mean=0, peak=0, coverage=0;
+    std::array<double,cells*cells> local{};
+    bool abrupt() const {return mean>32 && coverage>.50;}
+};
+Difference difference(const uchar* first,const uchar* last) {
+    Difference result;
+    for(int y=0;y<side;++y)for(int x=0;x<side;++x) {
+        const int p=3*(y*side+x);
+        int distance=0;
+        for(int c=0;c<3;++c)distance+=std::abs(int(last[p+c])-int(first[p+c]));
+        result.mean+=distance;
+        result.coverage+=distance>3*24;
+        result.local[(y/block)*cells+x/block]+=distance;
+    }
+    result.mean/=3*area;
+    result.coverage/=area;
+    for(auto& v:result.local) {
+        v/=3*block*block;
+        result.peak=std::max(result.peak,v);
+    }
+    return result;
+}
+
+
+// Measure only coherent image-plane translation. A pan can produce the
+// same signal as subject motion, so this never establishes causality,
+// contact, identity or a real-world direction. Ambiguous matches abstain.
+std::optional<QPoint> displacement(const QImage& a,const QImage& b) {
+    auto error=[&](int dx,int dy) {
+        const int left=std::max(0,-dx),right=std::min(side,side-dx);
+        const int top=std::max(0,-dy),bottom=std::min(side,side-dy);
+        int sum=0;
+        for(int y=top;y<bottom;++y) {
+            const auto u=a.constScanLine(y),v=b.constScanLine(y+dy);
+            for(int i=3*left;i<3*right;++i)sum+=std::abs(int(u[i])-v[i+dx*3]);
         }
-        total+=delta;
-        local=std::max(local,delta);
+        return double(sum)/(3*(bottom-top)*(right-left));
+    };
+    const double raw=error(0,0);
+    if(raw<1.)return {};
+    constexpr int extent=side/3;
+    double best=raw;
+    QPoint match;
+    std::vector<std::pair<QPoint,double>> scores;
+    for(int y=-extent;y<=extent;++y)for(int x=-extent;x<=extent;++x) {
+        auto distance=error(x,y);
+        scores.emplace_back(QPoint(x,y),distance);
+        if(distance<best) {
+            best=distance;
+            match=QPoint(x,y);
+        }
     }
-    return double(local)/(block*block)-.75*total/area;
+    if(best>raw*.30 || std::abs(match.x())==extent || std::abs(match.y())==extent)return {};
+    for(const auto& [pos,value]:scores)
+        if((pos-match).manhattanLength()>2 && value<best+raw*.12)return {};
+    return match;
+}
+
+J translation(const QList<QImage>& images,const QList<bool>& cuts) {
+    if(images.size()<3 || cuts.contains(true))return nullptr;
+    auto scaled=[](const QImage& image) {
+        return image.scaled(side,side,Qt::IgnoreAspectRatio,Qt::SmoothTransformation)
+                    .convertToFormat(QImage::Format_RGB888);
+    };
+    const auto start=scaled(images.front()),middle=scaled(images[images.size()/2]),last=scaled(images.back());
+    const auto whole=displacement(start,last);
+    if(!whole || whole->manhattanLength()<3)return nullptr;
+    const auto first=displacement(start,middle),second=displacement(middle,last);
+    if(!first || !second || (*first+*second-*whole).manhattanLength()>1 ||
+       QPoint::dotProduct(*first,*second)<=0)return nullptr;
+    const int x=whole->x(),y=whole->y();
+    if(std::max(std::abs(x),std::abs(y))<2*std::min(std::abs(x),std::abs(y)))return nullptr;
+    const char* axis=std::abs(x)>std::abs(y)?(x>0?"right":"left"):(y>0?"down":"up");
+    // Compare identical source pixels before and after alignment. Give the
+    // reviewer a high-contrast patch it can locate in the three full frames.
+    double raw=0,aligned=0,bestGain=0;
+    int samples=0;
+    QPoint anchor;
+    for(int j=1;j<side-1;j+=3)for(int i=1;i<side-1;i+=3) {
+        const QPoint p(i,j);
+        auto inside=[](QPoint q) {return q.x()>0 && q.x()<side-1 && q.y()>0 && q.y()<side-1;};
+        if(!inside(p+*first) || !inside(p+*whole))continue;
+        double before=0,after=0;
+        for(int row=-1;row<=1;++row) {
+            auto patch=[&](const QImage& image,QPoint q) {
+                return image.constScanLine(q.y()+row)+(q.x()-1)*3;
+            };
+            const auto a=patch(start,p),b=patch(middle,p),c=patch(last,p);
+            const auto movedB=patch(middle,p+*first),movedC=patch(last,p+*whole);
+            for(int n=0;n<9;++n) {
+                before+=std::abs(a[n]-b[n])+std::abs(a[n]-c[n]);
+                after+=std::abs(a[n]-movedB[n])+std::abs(a[n]-movedC[n]);
+            }
+        }
+        raw+=before;
+        aligned+=after;
+        samples+=54;
+        if(before-after>bestGain) {
+            anchor=p;
+            bestGain=before-after;
+        }
+    }
+    if(!samples || bestGain<=0 || aligned>=raw*.35)return nullptr;
+    auto point=[](QPoint p){return J::array({std::lround(100.*(p.x()+.5)/side),std::lround(100.*(p.y()+.5)/side)});};
+    return {{"dxPct",100.*x/side},{"dyPct",100.*y/side},{"axis",axis},
+            {"patchXYPercent",{point(anchor),point(anchor+*first),point(anchor+*whole)}},
+            {"fixedError",std::round(raw*100/samples)/100.},{"alignedError",std::round(aligned*100/samples)/100.}};
+}
+
+QList<int> nearbyFrames(const Film& film,int center) {
+    if(center<0 || center>=film.frames)throw std::runtime_error("候选时刻超出视频范围");
+    const int radius=std::max(1,film.at(1.2));
+    const int inside=std::max(1,film.at(.4));
+    const int begin=std::max(0,center-radius),end=std::min(film.frames-1,center+radius);
+    std::set<int> positions{begin,std::max(begin,center-inside),center,std::min(end,center+inside),end};
+    // At either end fill the largest available gap, never repeat/reflect an
+    // image to suggest a preceding or subsequent state that was not observed.
+    while(positions.size()<5) {
+        int best=1,next=0,prev=begin;
+        for(int p:positions) {
+            if(p-prev>best) {
+                best=p-prev;
+                next=prev+best/2;
+            }
+            prev=p;
+        }
+        if(best<=1)break;
+        positions.insert(next);
+    }
+    return QList<int>(positions.begin(),positions.end());
+}
+
+// Accumulate local motion within the center shot. A fixed square through the
+// entire strip keeps movement in scene coordinates, without following a hand
+// or changing its apparent movement by re-centering each image.
+QRect motionCrop(QSize image,const QList<Difference>& changes,const QList<bool>& cutBefore,int center) {
+    int a=center,b=center;
+    while(a>0 && !cutBefore[a])--a;
+    while(b+1<cutBefore.size() && !cutBefore[b+1])++b;
+    std::array<double,cells*cells> weights{};
+    for(int i=a+1;i<=b;++i) {
+        const auto& change=changes[i];
+        const double weight=(i==center || i==center+1)?1.:.5;
+        for(size_t n=0;n<weights.size();++n)
+            weights[n]+=weight*std::max(0.,change.local[n]-change.mean-2.);
+    }
+    const int w=image.width(),h=image.height(),edge=std::max(1,int(.78*std::min(w,h)));
+    QPoint focus(w/2,h/2);
+    double best=0;
+    for(int y=0;y<cells;++y)for(int x=0;x<cells;++x) {
+        double score=0;
+        for(int v=0;v<cells;++v)for(int u=0;u<cells;++u) {
+            const auto dx=double(x-u)*w/(cells*edge),dy=double(y-v)*h/(cells*edge);
+            score+=weights[v*cells+u]*std::max(0.,1.-4.*(dx*dx+dy*dy));
+        }
+        if(score>best) {
+            best=score;
+            focus=QPoint((2*x+1)*w/(2*cells),(2*y+1)*h/(2*cells));
+        }
+    }
+    return QRect(std::clamp(focus.x()-edge/2,0,w-edge),std::clamp(focus.y()-edge/2,0,h-edge),edge,edge);
+}
+
+QByteArray strip(const QList<QImage>& images,const QRect& crop) {
+    const QSize whole=images.front().size().scaled(280,280,Qt::KeepAspectRatio);
+    constexpr int detail=208, gap=6;
+    const int width=std::max(whole.width(),detail);
+    QImage page((width+gap)*int(images.size())+gap,whole.height()+detail+3*gap,QImage::Format_RGB32);
+    if(page.isNull())throw std::runtime_error("无法创建动作对照图");
+    page.fill(Qt::darkGray);
+    QPainter painter(&page);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    for(int i=0;i<images.size();++i) {
+        int left=gap+i*(width+gap);
+        painter.drawImage(QRect(QPoint(left+(width-whole.width())/2,gap),whole),images[i]);
+        painter.drawImage(QRect(left+(width-detail)/2,whole.height()+2*gap,detail,detail),images[i],crop);
+    }
+    painter.end();
+    QBuffer out;
+    if(!out.open(QIODevice::WriteOnly) || !page.save(&out,"JPEG",95))
+        throw std::runtime_error("无法编码动作对照图");
+    return out.data();
 }
 }
 
-QList<PlotFrame> Film::plotFrames(const QString& path) {
-    const int step=std::max(1,at(.125));
-    const int count=1+(frames-1)/step;
-    const auto filter=QString("select=not(mod(n\\,%1)),scale=%2:%2:flags=area,format=gray").arg(step).arg(side);
-    const auto raw=exec("ffmpeg",{"-nostdin","-i",path,"-map","0:v:0","-an","-vf",filter,
-        "-fps_mode","passthrough","-frames:v",QString::number(count),"-f","rawvideo","pipe:1"});
-    if(raw.size()!=qsizetype(count)*area)throw std::runtime_error("时序抽样与源片帧数不一致");
-
-    // Always include both endpoints and the intervening timeline. Add up to
-    // three distinct bursts, showing a lead-in, the change and its aftermath.
-    std::map<int,QString> picks;
-    for(int i=0;i<=6;++i)picks.emplace(int(std::lround((frames-1)*i/6.)),"timeline");
-    std::vector<std::pair<double,int>> peaks;
-    const auto pixels=reinterpret_cast<const uchar*>(raw.constData());
-    for(int i=1;i<count;++i) {
-        const auto score=activity(pixels+(i-1)*area,pixels+i*area);
-        if(score>3.)peaks.emplace_back(score,i*step);
-    }
-    std::stable_sort(peaks.begin(),peaks.end(),[](auto a,auto b){return a.first>b.first;});
-    std::vector<int> centers;
-    const int distance=std::max(step*5,frames/10);
-    for(const auto& [score,center]:peaks) {
-        if(std::any_of(centers.begin(),centers.end(),[&](int t){return std::abs(t-center)<distance;}))continue;
-        centers.push_back(center);
-        picks[center-step]="before";
-        picks[center]="motion";
-        picks[std::min(frames-1,center+step*2)]="after";
-        if(centers.size()==3)break;
-    }
-    if(picks.size()<2)throw std::runtime_error("缺少可比较的时序画面");
+QMap<int,QByteArray> Film::decodeFrames(const QString& path,const QList<int>& indices,int bound) {
+    const std::set<int> unique(indices.begin(),indices.end());
+    if(unique.empty())return {};
     QStringList selected;
-    for(const auto& item:picks)selected.append(QString("eq(n\\,%1)").arg(item.first));
-    const auto decode="select="+selected.join('+')+",scale=448:448:force_original_aspect_ratio=decrease:force_divisible_by=2";
-    // Select by decode index, without seeking or fps duplication. Only the
-    // analysis frames are scaled. The project still imports the original.
+    for(int index:unique)selected.append(QString("eq(n\\,%1)").arg(index));
+    const auto limit=std::min(bound,std::max(metadata.at("width").get<int>(),metadata.at("height").get<int>()));
+    const auto decode="select="+selected.join('+')+QString(",scale=%1:%1:force_original_aspect_ratio=decrease:force_divisible_by=2").arg(limit);
+    // Decode each requested position once, even if several windows overlap.
     const auto bytes=exec("ffmpeg",{"-nostdin","-i",path,"-map","0:v:0","-an","-vf",decode,
         "-fps_mode","passthrough","-frames:v",QString::number(selected.size()),"-q:v","2",
         "-f","image2pipe","-c:v","mjpeg","pipe:1"});
+    QMap<int,QByteArray> result;
     qsizetype offset=0;
-    QList<PlotFrame> result;
-    for(const auto& [frame,reason]:picks) {
-        auto end=bytes.indexOf("\xff\xd9",offset);
+    for(int frame:unique) {
+        const auto end=bytes.indexOf("\xff\xd9",offset);
         if(end<0 || bytes.mid(offset,2)!="\xff\xd8")throw std::runtime_error("时序画面解码不完整");
-        result.append(PlotFrame{frame,bytes.mid(offset,end+2-offset),reason});
+        result.insert(frame,bytes.mid(offset,end+2-offset));
         offset=end+2;
     }
     if(offset!=bytes.size())throw std::runtime_error("时序画面与取证位置不一致");
     return result;
 }
+
+QList<PlotFrame> Film::plotFrames(const QString& path) {
+    if(frames<2)throw std::runtime_error("缺少可比较的时序画面");
+    // Bound the RGB buffer even at unusual input frame rates.
+    const int step=std::max(1,1+(frames-1)/7200);
+    const int count=1+(frames-1)/step;
+    const auto filter=QString("select=not(mod(n\\,%1)),scale=%2:%2:flags=area,format=rgb24").arg(step).arg(side);
+    const auto raw=exec("ffmpeg",{"-nostdin","-i",path,"-map","0:v:0","-an","-vf",filter,
+        "-fps_mode","passthrough","-frames:v",QString::number(count),"-f","rawvideo","pipe:1"});
+    if(raw.size()!=qsizetype(count)*stride)throw std::runtime_error("时序抽样与源片帧数不一致");
+    const auto pixels=reinterpret_cast<const uchar*>(raw.constData());
+    std::vector<Difference> changes(count);
+    for(int i=1;i<count;++i) {
+        if(cancel_())throw std::runtime_error("已停止");
+        changes[i]=difference(pixels+(i-1)*stride,pixels+i*stride);
+    }
+
+    std::vector<std::pair<double,int>> peaks;
+    QList<int> cuts;
+    for(int i=1;i<count;++i) {
+        const auto& delta=changes[i];
+        const auto neighbor=std::max(changes[i-1].mean,i+1<count?changes[i+1].mean:0.);
+        if(delta.abrupt() && (delta.mean>1.8*neighbor || delta.mean>70)) {
+            cuts.append(i*step);
+            continue;
+        }
+        const auto score=delta.peak-delta.mean;
+        if(score>5.)peaks.emplace_back(score,i*step);
+    }
+    // Never move or remove a regular point to make room for a motion peak.
+    const int regular=std::min(frames,std::clamp(int(std::ceil(duration()))+1,10,36));
+    QMap<int,QString> picks;
+    for(int i=0;i<regular;++i)picks.insert(int(std::lround((frames-1.)*i/(regular-1))),"timeline");
+    std::stable_sort(peaks.begin(),peaks.end(),[](auto a,auto b){return a.first>b.first;});
+    const int room=std::min(36,regular+int(std::ceil(duration()/5.)));
+    const int distance=std::max(1,at(.26));
+    for(const auto& [score,frame]:peaks) {
+        if(picks.size()>=room)break;
+        auto next=picks.lowerBound(frame);
+        if(next!=picks.end() && next.key()-frame<distance)continue;
+        if(next!=picks.begin() && frame-std::prev(next).key()<distance)continue;
+        picks.insert(frame,"motion");
+    }
+    const auto all=decodeFrames(path,picks.keys(),320);
+    QList<PlotFrame> result;
+    for(auto it=picks.cbegin();it!=picks.cend();++it)
+        result.append(PlotFrame{it.key(),all.value(it.key()),it.value()});
+    scannedSource_=path;
+    cuts_=std::move(cuts);
+    return result;
+}
+
+QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>& centers) {
+    QList<EvidenceWindow> result;
+    QList<int> indices;
+    for(int center:centers) {
+        EvidenceWindow window;
+        window.center=center;
+        window.frames=nearbyFrames(*this,center);
+        indices.append(window.frames);
+        result.append(std::move(window));
+    }
+    const auto all=decodeFrames(path,indices,640);
+    for(auto& window:result) {
+        if(cancel_())throw std::runtime_error("已停止");
+        const int centerIndex=int(window.frames.indexOf(window.center));
+        QList<QImage> images;
+        QList<bool> cuts;
+        QList<Difference> changes;
+        QImage previous;
+        J marks=J::array(),times=J::array(),hashes=J::array(),breaks=J::array();
+        for(int frame:window.frames) {
+            const auto jpeg=all.value(frame);
+            const auto image=QImage::fromData(jpeg,"JPEG");
+            if(image.isNull() || (!images.empty() && images.front().size()!=image.size()))
+                throw std::runtime_error("无法核实动作窗口画面");
+            const auto small=image.scaled(side,side,Qt::IgnoreAspectRatio,Qt::SmoothTransformation)
+                                  .convertToFormat(QImage::Format_RGB888);
+            bool cut=false;
+            Difference delta;
+            if(!previous.isNull()) {
+                delta=difference(previous.constBits(),small.constBits());
+                // A full-rate scan, when available, also detects cuts that
+                // land between two otherwise similar evidence samples.
+                if(path==scannedSource_) {
+                    const auto left=window.frames[images.size()-1];
+                    const auto it=std::upper_bound(cuts_.cbegin(),cuts_.cend(),left);
+                    cut=(it!=cuts_.cend() && *it<=frame);
+                } else cut=delta.abrupt();
+            }
+            previous=small;
+            changes.append(delta);
+            cuts.append(cut);
+            images.append(image);
+            window.fullFrames.append(jpeg);
+            marks.push_back(frame);
+            times.push_back(std::llround(frame*duration()*1000./frames));
+            hashes.push_back(hashBytes(jpeg).toStdString());
+            breaks.push_back(cut);
+        }
+        const auto size=images.front().size();
+        const auto crop=motionCrop(size,changes,cuts,centerIndex);
+        window.jpeg=strip(images,crop);
+        window.evidence={{"center",window.center},{"centerIndex",centerIndex},
+            {"frames",marks},{"timesMs",times},{"cutBefore",breaks},
+            {"crop",{{"x",double(crop.x())/size.width()},{"y",double(crop.y())/size.height()},
+                     {"width",double(crop.width())/size.width()},{"height",double(crop.height())/size.height()}}},
+            {"frameSha256",hashes},{"sheetSha256",hashBytes(window.jpeg).toStdString()}};
+        const auto shift=translation(images,cuts);
+        if(!shift.is_null())window.evidence["translation"]=shift;
+    }
+    return result;
+}
+
 Film::Film(const QString& data,const QString& source,std::function<bool()> cancel): cancel_(std::move(cancel)) {
     QFile active(data+"/runtimes/active.json");
     if(!active.open(QIODevice::ReadOnly))throw std::runtime_error("找不到当前本机运行时");

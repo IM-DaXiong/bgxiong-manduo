@@ -75,11 +75,11 @@ Model findModel(const QDir& data, LocalDirector::Role role) {
         const auto enabled = QByteArray::fromHex("0700000001");
         if (!header.startsWith("GGUF") || !header.contains("clip.has_vision_encoder" + enabled)) continue;
         const bool audio = header.contains("clip.has_audio_encoder" + enabled);
-        if (role == LocalDirector::Role::Sound && !audio) continue;
+        if (role != LocalDirector::Role::Vision && !audio) continue;
         auto name = get("name");
         Model candidate{name.isEmpty() ? main.completeBaseName() : name,
                         main.canonicalFilePath(), proj.canonicalFilePath()};
-        if (role == LocalDirector::Role::Sound || !audio) return candidate;
+        if (role != LocalDirector::Role::Vision || !audio) return candidate;
         // Prefer a separate visual reader. A registered audiovisual model
         // can read the same images when it is the only local option.
         if (shared.weights.isEmpty()) shared = candidate;
@@ -189,7 +189,7 @@ struct LocalDirector::State {
         return result;
     }
 
-    void start(const QString& dataRoot) {
+    void start(const QString& dataRoot, bool accelerated) {
         check();
         if (!QCoreApplication::instance() || !QFileInfo(dataRoot).isAbsolute() || !QFileInfo(dataRoot).isDir())
             throw std::runtime_error("本地模型数据目录未绑定");
@@ -209,7 +209,7 @@ struct LocalDirector::State {
             if (name.startsWith("LLAMA_", Qt::CaseInsensitive)) env.remove(name);
         env.insert("LLAMA_API_KEY", QString::fromLatin1(key));
         env.insert("HF_HUB_OFFLINE", "1");
-        env.insert("CUDA_VISIBLE_DEVICES", "-1");
+        if(!accelerated)env.insert("CUDA_VISIBLE_DEVICES", "-1");
         process.setProcessEnvironment(env);
         process.setWorkingDirectory(QFileInfo(server).absolutePath());
         process.setStandardInputFile(QProcess::nullDevice());
@@ -227,10 +227,12 @@ struct LocalDirector::State {
             throw std::runtime_error("本地模型进程保护不可用");
 #endif
         port.close();
-        process.start(server, {"--host", "127.0.0.1", "--port", number, "-m", model.weights,
-                              "--mmproj", model.projection, "--offline", "--no-mmproj-offload",
-                              "-ngl", "0", "-np", "1", "-c", "8192", "-t", "10", "--no-warmup",
-                              "--reasoning", "off", "--no-ui", "--alias", alias, "--jinja"});
+        QStringList args={"--host","127.0.0.1","--port",number,"-m",model.weights,
+                          "--mmproj",model.projection,"--offline","-ngl",accelerated?"12":"0",
+                          "-np","1","-c","8192","-t","10","--no-warmup","--reasoning","off",
+                          "--no-ui","--alias",alias,"--jinja"};
+        if(!accelerated)args.append("--no-mmproj-offload");
+        process.start(server,args);
         if (!process.waitForStarted(5000)) throw std::runtime_error("本机多模态运行时无法启动");
 #ifdef Q_OS_WIN
         HANDLE child = OpenProcess(PROCESS_SET_QUOTA|PROCESS_TERMINATE, FALSE, DWORD(process.processId()));
@@ -249,14 +251,23 @@ struct LocalDirector::State {
         const auto modes = props.value("modalities", Json::object());
         if (props.value("model_alias", "") != alias.toStdString() || !modes.value("vision", false))
             throw std::runtime_error("当前本机模型未能启用画面理解");
-        if (role == Role::Sound && !modes.value("audio", false))
+        if (role != Role::Vision && !modes.value("audio", false))
             throw std::runtime_error("当前本机模型未能启用画面和音频理解");
     }
 };
 
 LocalDirector::LocalDirector(const QString& dataRoot, std::function<bool()> cancelled,Role role)
-    : state_(std::make_unique<State>(std::move(cancelled),role)) {
-    state_->start(dataRoot);
+    : state_(std::make_unique<State>(cancelled,role)) {
+    // Visual checks finish before synthesis. Leave the GPU free while the
+    // long-lived audio critic shares the machine with the generation engines.
+    const bool visual=role!=Role::Sound;
+    try { state_->start(dataRoot,visual); }
+    catch(const std::runtime_error&) {
+        if(!visual || cancelled())throw;
+        state_.reset();
+        state_=std::make_unique<State>(std::move(cancelled),role);
+        state_->start(dataRoot,false);
+    }
 }
 
 LocalDirector::~LocalDirector() = default;
@@ -266,7 +277,7 @@ Json LocalDirector::complete(const QString& prompt, const Json& schema, const QL
                              const QList<QByteArray>& wav, int maxTokens, const QStringList& imageLabels) {
     state_->check();
     Json content = Json::array();
-    const bool visual = state_->role == Role::Vision;
+    const bool visual = state_->role != Role::Sound;
     if (visual && !wav.isEmpty()) throw std::runtime_error("画面审稿不接收音频");
     if (visual && imageLabels.size()!=images.size()) throw std::runtime_error("时序画面与编号不匹配");
     int frameId = 0;

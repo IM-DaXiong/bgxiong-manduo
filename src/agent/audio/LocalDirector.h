@@ -12,7 +12,7 @@ namespace manduo::agent {
 // Each role owns a private, offline process. Call on the job's thread.
 class LocalDirector {
 public:
-    enum class Role { Sound, Vision };
+    enum class Role { Sound, Vision, Witness };
     explicit LocalDirector(const QString& dataRoot, std::function<bool()> cancelled, Role role=Role::Sound);
     ~LocalDirector();
     nlohmann::json complete(const QString& prompt, const nlohmann::json& schema,

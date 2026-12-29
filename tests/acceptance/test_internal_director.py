@@ -62,34 +62,85 @@ def verify(root):
     assert request["brief"] not in blind["prompt"] and len(blind["frames"]) >= 2
     frames = [f["frame"] for f in blind["frames"]]
     assert frames == sorted(set(frames)) and frames[0] == 0 and frames[-1] == request["media"]["frames"]-1
-    assert set(checked[0]["result"]["frames"]) == {f["id"] for f in blind["frames"]}
-    audits = [item for item in visual if item["phase"]=="check"]
-    assert audits and all(item["frames"]==blind["frames"] and len(item["sheet"]["sha256"])==64 for item in audits)
+    nominated = checked[0]["result"]["moments"]
+    assert nominated and all(x["index"] in {f["id"] for f in blind["frames"]} for x in nominated)
+    pairs = {(v["phase"],v["round"]):(v,c["result"]) for v,c in zip(visual,checked)}
+    assert len(pairs)==len(visual)
+    decisions = events("eventGate")
+    assert decisions and len(decisions)==sum(i["phase"]=="inspect" for i in visual)
+    valid = {}
+    for event in decisions:
+        k, w, result = event["eventId"],event["window"],event["result"]
+        local, a = pairs["inspect",k]
+        witness, b = pairs["witness",k]
+        review, verdict = pairs["check",k]
+        assert local["window"]==witness["window"]==review["window"]==w
+        assert w["center"]==w["frames"][w["centerIndex"]] and w["center"] in frames
+        assert w["frames"]==sorted(set(w["frames"])) and w["timesMs"]==sorted(w["timesMs"])
+        assert len(w["frames"])==len(w["timesMs"])==len(w["frameSha256"])==len(w["cutBefore"])
+        assert all(len(s)==64 for s in w["frameSha256"])
+        assert local["imageSha256"]==review["imageSha256"]==w["sheetSha256"]
+        assert len(witness["imageSha256"])==64 and witness["imageSha256"]!=local["imageSha256"]
+        for v in (local,witness,review):
+            assert request["source"] not in v["prompt"] and request["brief"] not in v["prompt"]
+            payload = json.loads(v["prompt"].split("\nJSON Schema\n")[0].splitlines()[-1])
+            assert payload["timesMs"]==w["timesMs"] and payload["cutBefore"]==w["cutBefore"]
+            if v is review:
+                assert payload["local"]==a and payload["witness"]==b
+            else:
+                assert set(payload) <= {"timesMs","cutBefore","center","translation"}
+        if not result["accepted"]:
+            assert result["issues"]
+            continue
+        for obs in (a,b):
+            assert obs["visibility"]=="clear" and obs["first"]<=obs["peak"]<=obs["last"]
+            assert not any(w["cutBefore"][obs["first"]:obs["last"]])
+            if "translation" in w:
+                assert obs["direction"]==w["translation"]["axis"]
+        assert abs(a["peak"]-b["peak"])<=1 and b["first"]<=a["peak"]<=b["last"]
+        assert result["frame"]==w["frames"][a["peak"]-1]
+        assert result["firstFrame"]==w["frames"][max(a["first"],b["first"])-1]
+        assert result["endFrame"]==w["frames"][min(a["last"],b["last"])-1]+1
+        assert all(verdict[key]=="confirmed" for key in ("actor","action","time"))
+        for text in result["lines"]:
+            short = text==a["simple"] and verdict["simple"]=="actionOnly"
+            full = text==a["line"] and verdict["line"]=="supported" and (
+                a["relation"]==b["relation"]=="contact" and verdict["object"]=="confirmed" or
+                a["relation"]==b["relation"]=="none" and verdict["object"]=="absent")
+            assert short or full
+        valid[k]=result
     gates = events("plotGate")
-    assert 1 <= len(gates) <= 3 and gates[-1]["passed"] and not gates[-1]["issues"]
+    assert 2 <= len(gates) <= 4 and gates[-1]["passed"] and not gates[-1]["issues"]
     assert all(not g["passed"] and g["issues"] for g in gates[:-1])
-    rewrites = [v for v in checked if v["phase"] in ("rewrite","rescore")]
-    assert len(rewrites) == len(gates)-1
-    focus, = events("plotFocus")
-    observed = checked[0]["result"]
-    assert focus["scene"] == observed["motion"]+" "+observed["outcome"]
-    assert focus["anchors"] and all(a["field"] in ("motion","outcome") and
-              a["text"] in observed[a["field"]] and 3<=len(a["text"])<=18 for a in focus["anchors"])
-    assert any(a["text"] in approved["scene"] and
-               any(a["text"] in line["text"] for line in approved["lines"]) for a in focus["anchors"])
+    rewrites = [v["result"] for v in checked if v["phase"]=="rewrite"]
+    assert len(rewrites)==len(gates)-1 and checked[-1]["result"]["music"]=="fits"
+    schedule, = events("plotSchedule")
+    chosen = rewrites[-1]
+    for i,key in enumerate(("scoreA","scoreB")):
+        sent, result = pairs["fit",2*len(rewrites)-1+i]
+        payload = json.loads(sent["prompt"].split("\nJSON Schema\n")[0].splitlines()[-1])
+        assert sent["candidate"]==key and sent["proposal"]==len(rewrites)
+        assert result["music"]=="fits" and payload["instrumental"]==chosen[key]
+        assert payload["lines"]==approved["lines"] and set(payload)=={"durationSec","lines","instrumental"}
+    assert chosen["optionId"]==gates[-1]["optionId"]
+    lines = schedule["options"][chosen["optionId"]-1]["lines"]
+    assert min(valid) in [line["eventId"] for line in lines]
     final_plan = decision[0]["result"].copy()
-    for edit in rewrites:
-        if edit["phase"]=="rescore":
-            assert set(edit["result"])=={"scoreA","scoreB"}
-            final_plan.update(edit["result"])
-        else:
-            made = edit["result"]
-            assert made["keyLine"]["text"] in [a["text"] for a in focus["anchors"]]
-            lines = sorted(made.get("otherLines", [])+[made["keyLine"]], key=lambda v:v["startPct"])
-            assert len(lines)==len(final_plan["lines"])
-            final_plan.update(scene=focus["scene"],idea=made["idea"],lines=lines,
-                              scoreA=made["scoreA"],scoreB=made["scoreB"])
-    assert final_plan == approved and checked[-1]["result"]["music"]=="节奏情绪贴合"
+    final_plan.update(scene="，".join(x["text"] for x in lines),idea=chosen["idea"],lines=lines,
+                      scoreA=chosen["scoreA"],scoreB=chosen["scoreB"])
+    assert final_plan==approved
+    alignment = events("alignment")
+    assert len(alignment)==len(lines)
+    for i,(line,placed) in enumerate(zip(lines,alignment)):
+        assert placed["line"]==line and placed["receipt"]==data["selections"][i]
+        r, fact = placed["receipt"],valid[line["eventId"]]
+        assert all(line[key]==fact[key] for key in ("frame","firstFrame","endFrame"))
+        assert line["text"] in fact["lines"] and line["firstFrame"]<=line["frame"]<line["endFrame"]
+        assert 0<=r["begin"]<=line["frame"]<r["end"]<=request["media"]["frames"]
+        timing = [v for v in events("timing") if v["cue"]==placed["cue"]][-1]
+        assert timing["line"]==line and timing["cursor"]<=r["begin"]
+        assert any(label in timing["allowed"] and start==r["begin"]
+                   for label,start in zip("AB",timing["starts"]))
     assert all(d["context"]["lines"] == approved["lines"] for d in inputs[1:])
     follow = [(i,d) for i,d in zip(inputs,decision) if i["phase"]=="follow"]
     assert len(follow)==len(events("speaker"))

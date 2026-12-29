@@ -3,6 +3,8 @@
 #include "Film.h"
 #include "Voice.h"
 #include "Plot.h"
+#include "Grounding.h"
+#include <array>
 #include "Balance.h"
 #include "application/CreatorAudio.h"
 #include <optional>
@@ -323,11 +325,15 @@ void narrate(Run& run,Judgement& director,Takes& takes,Film& film,const J& plan,
                 criteria["match"]=match;
                 sounds.prepend(anchor);
             }
-            J allowed=J::array();
+            J allowed=J::array(),starts=J::array();
+            std::array<std::optional<int>,2> aligned;
             for(int i=0;i<2;++i) {
-                const bool fits=cursor+int(std::ceil(voices[i].seconds*film.frames/film.duration()))<=film.frames;
-                if(fits && match.at("eligible").at(i)==true)allowed.push_back(i?"B":"A");
+                aligned[i]=timedStart(line,voices[i],cursor,film.frames,film.frames/film.duration());
+                starts.push_back(aligned[i]?J(*aligned[i]):J(nullptr));
+                if(aligned[i] && match.at("eligible").at(i)==true)allowed.push_back(i?"B":"A");
             }
+            run.log("timing",{{"cue",key.toStdString()},{"attempt",attempt+1},{"line",line},
+                {"cursor",cursor},{"starts",starts},{"allowed",allowed}});
             allowed.push_back("reject");
             criteria["allowed"]=allowed;
             auto schema=choiceSchema(director.rules,phase);
@@ -345,14 +351,15 @@ void narrate(Run& run,Judgement& director,Takes& takes,Film& film,const J& plan,
             const int pick=winner(verdict);
             const auto& voice=voices.at(pick);
             const auto& ref=fresh.at("items").at(pick).at("ref");
-            const int last=film.frames-int(std::ceil(voice.seconds*film.frames/film.duration()));
-            expect(cursor<=last && match.at("eligible").at(pick)==true,"未通过人声复核");
-            const int begin=std::clamp(int(std::round(line.at("startPct").get<int>()*film.frames/100.)),cursor,last);
+            expect(aligned.at(pick).has_value() && match.at("eligible").at(pick)==true,"未通过人声或时序复核");
+            const int begin=*aligned.at(pick);
             const double gain=voice.gain(plan.at("voiceRms").get<double>());
             const J placement={{"trackId","A2"},{"begin",begin},{"gainDb",gain}};
             const auto placed=takes.apply(cue,attempt*2+pick,notes,placement,run.revision);
             run.receipt("voice",placed);
-            expect(placed.at("end")<=film.frames && placed.at("sha256")==ref.at("sha256"),"旁白入轨异常");
+            expect(placed.at("begin")==begin && coversEvent(line,begin,placed.at("end"),film.frames) &&
+                   placed.at("sha256")==ref.at("sha256"),"旁白入轨时间或音频不符");
+            run.log("alignment",{{"cue",key.toStdString()},{"line",line},{"receipt",placed}});
             cursor=placed.at("end").get<int>()+film.at(.2);
             selections.push_back(placed);
             speech.append(Stem{voice,begin*film.duration()/film.frames,gain});
@@ -397,7 +404,7 @@ struct Mix {
 
     // Rebuild the effective gains from the committed sequence. Measure the
     // un-ducked bed as an upper bound so even short gaps cannot mask a line.
-    J check(Run& run,const Film& film,const J& selections) {
+    J check(Run& run,const Film& film,const J& selections,const J& lines) {
         for(int pass=0;pass<2;++pass) {
             const auto seq=run.call("dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");
             expect(seq.at("revision")==run.revision,"混音复查前工程已变化");
@@ -423,7 +430,11 @@ struct Mix {
                 throw std::runtime_error("未找到待复听音轨");
             };
             if(original)read("A1",*original,{{"clipId","original-sound"},{"assetVersionId","original"},{"begin",0},{"end",film.frames}});
-            for(int i=0;i<speech.size();++i)read("A2",speech[i],selections.at(i));
+            for(int i=0;i<speech.size();++i) {
+                const auto& receipt=selections.at(i);
+                read("A2",speech[i],receipt);
+                expect(coversEvent(lines.at(i),receipt.at("begin"),receipt.at("end"),film.frames),"旁白没有覆盖核实的画面");
+            }
             read("A3",bed,selections.back());
             auto report=measure(bed);
             run.log("balance",{{"phase","timeline"},{"trackGainDb",gains},{"report",report}});
@@ -495,7 +506,7 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan,const QString& 
 J render(Run& run,Film& film,Judgement& director,const J& plan,Mix& mix,const J& selections) {
     const auto& meta=film.metadata;
     for(int pass=0;pass<2;++pass) {
-        const auto gains=mix.check(run,film,selections);
+        const auto gains=mix.check(run,film,selections,plan.at("lines"));
         run.progress(pass?"正在渲染调整后的版本":"正在渲染并检查音画");
         const auto draft=run.output+QString("/试听-%1.mp4").arg(pass+1);
         const auto verification=run.call("export_job",{{"outputPath",draft.toStdString()},{"kbps",meta.at("kbps")},

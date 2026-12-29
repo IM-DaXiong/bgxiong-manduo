@@ -106,6 +106,32 @@ void eventGuards() {
     w.evidence["cutBefore"][3]=false;
     w.evidence["translation"]["alignedError"]=3.;
     rejected(evaluate(),"unreliable translation");
+    EvidenceWindow exact;
+    exact.center=53;
+    exact.frames={53};
+    exact.evidence={{"cutBefore",{false}}};
+    auto snapshot=wide;
+    snapshot["peak"]=1;
+    auto proof=saved;
+    proof["kind"]="result";
+    proof["first"]=proof["peak"]=proof["last"]=1;
+    proof["evidence"]="direct";
+    auto locate=[&](){return groundEvent(exact,wide,snapshot,proof,rules);};
+    const auto confirmed=locate();
+    check(confirmed.at("accepted")==true && confirmed.at("localized")==true &&
+          confirmed.at("firstFrame")==53 && confirmed.at("frame")==53 && confirmed.at("endFrame")==54,
+          "source timestamp inferred from a model index");
+    proof["evidence"]="aftermath";
+    rejected(locate(),"aftermath is not an active event");
+    proof["evidence"]="uncertain";
+    rejected(locate(),"uncertain event placed");
+    proof["evidence"]="direct";
+    proof["object"]="uncertain";
+    rejected(locate(),"object absent from evidence");
+    proof["object"]="confirmed";
+    proof["peak"]=2;
+    rejected(locate(),"wrong point in single-frame evidence");
+
 }
 
 ListeningClip voice(int block) {

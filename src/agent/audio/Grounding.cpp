@@ -48,7 +48,8 @@ J measured(const EvidenceWindow& w,const J& wide,const J& close,const J& review,
 J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& review,const J& rules) {
     const auto& cuts=w.evidence.at("cutBefore");
     const int size=int(w.frames.size());
-    if(size<3 || cuts.size()!=size_t(size) || !std::is_sorted(w.frames.begin(),w.frames.end()) ||
+    const bool single=size==1 && review.contains("evidence");
+    if((size<3 && !single) || cuts.size()!=size_t(size) || !std::is_sorted(w.frames.begin(),w.frames.end()) ||
        std::adjacent_find(w.frames.begin(),w.frames.end())!=w.frames.end() || !w.frames.contains(w.center))
         throw std::runtime_error("时序证据编号错误");
     auto critical=[](const J& x){return x.at("kind")=="result" || x.at("kind")=="reveal";};
@@ -59,7 +60,7 @@ J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& revi
     const bool rigid=wide.at("kind")=="motion" && t.contains("alignedError") &&
         t.at("alignedError")<2. && t.at("alignedError")<.10*t.at("fixedError").get<double>() &&
         review.at("coverage")!="missed";
-    if(rigid || (!critical(wide) && !critical(close) && !critical(review))) {
+    if(!single && (rigid || (!critical(wide) && !critical(close) && !critical(review)))) {
         auto verified=measured(w,wide,close,review,rules);
         if(!verified.is_null())return verified;
     }
@@ -87,8 +88,13 @@ J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& revi
     }
     require(eligible(text,rules),"没有可直接使用的有据短句");
     require(review.at("claim")=="visible","不可将变化小解释为没有发生动作");
+    if(single) {
+        require(review.at("evidence")=="direct" && review.at("coverage")=="covered" && critical(review),
+                "没有当时画面的直接证据，不能拿事后迹象代替");
+        require(cuts.front()==false && !w.evidence.contains("translation"),"单帧不能支持位移或切镜推断");
+    }
     if(!issues.empty())return {{"accepted",false},{"issues",issues}};
-    return {{"accepted",true},{"kind",review.at("kind")},{"select",choice},{"frame",w.frames[peak]},
+    return {{"accepted",true},{"localized",single},{"kind",review.at("kind")},{"select",choice},{"frame",w.frames[peak]},
             {"firstFrame",w.frames[first]},{"endFrame",w.frames[last]+1},{"lines",J::array({text})}};
 }
 bool coversEvent(const J& line,int begin,int end,int frames) {

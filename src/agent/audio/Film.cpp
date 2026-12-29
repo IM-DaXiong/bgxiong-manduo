@@ -356,8 +356,38 @@ QList<EvidenceWindow> Film::storyWindows(const QString& path) {
     }
     scannedSource_=path;
     cuts_=std::move(cuts);
-    populateWindows(path,result,false);
+    populateWindows(path,result,416,false);
     return result;
+}
+
+EvidenceWindow Film::localizeFrames(const QString& path,const EvidenceWindow& segment,int budget) {
+    const auto& ids=segment.frames;
+    if(budget<2 || ids.size()<2 || ids.front()<0 || ids.back()>=frames ||
+       !std::is_sorted(ids.begin(),ids.end()) || !ids.contains(segment.center) ||
+       std::adjacent_find(ids.begin(),ids.end())!=ids.end())
+        throw std::runtime_error("无法按给定帧范围和数量复查画面");
+
+    // Include the overlapping margins, not just the non-overlapping core.
+    // Smaller budgets keep both endpoints and thin out the entire grid.
+    const int first=ids.front(),span=ids.back()-first;
+    const int target=std::max(1,int(std::ceil(span*duration()/frames/.3)));
+    const int intervals=std::min({span,budget-1,target});
+    std::set<int> picks;
+    for(int i=0;i<=intervals;++i)
+        picks.insert(first+int(std::lround(double(span)*i/intervals)));
+    if(int(picks.size())<budget && segment.evidence.contains("strength") && segment.evidence.at("strength")>0.)
+        picks.insert(segment.center);
+
+    QList<EvidenceWindow> result;
+    auto& window=result.emplaceBack();
+    window.frames=QList<int>(picks.begin(),picks.end());
+    window.center=*std::min_element(picks.begin(),picks.end(),[&](int a,int b) {
+        return std::abs(a-segment.center)<std::abs(b-segment.center);
+    });
+    for(const auto key:{"coreBegin","coreEnd"})
+        if(segment.evidence.contains(key))window.evidence[key]=segment.evidence.at(key);
+    populateWindows(path,result,640,false);
+    return result.takeFirst();
 }
 
 QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>& centers,double radiusSeconds) {
@@ -370,14 +400,14 @@ QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>
         window.frames=nearbyFrames(*this,center,std::min(duration(),radiusSeconds));
         result.append(std::move(window));
     }
-    populateWindows(path,result,true);
+    populateWindows(path,result,640,true);
     return result;
 }
 
-void Film::populateWindows(const QString& path,QList<EvidenceWindow>& result,bool details) {
+void Film::populateWindows(const QString& path,QList<EvidenceWindow>& result,int bound,bool details) {
     QList<int> indices;
     for(const auto& window:result)indices.append(window.frames);
-    const auto all=decodeFrames(path,indices,details?640:416);
+    const auto all=decodeFrames(path,indices,bound);
     const auto& rate=metadata.at("frameRate");
     const int num=rate.at("num"),den=rate.at("den");
     for(auto& window:result) {

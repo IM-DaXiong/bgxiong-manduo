@@ -33,6 +33,7 @@ public:
     double duration() const;
     QByteArray storyboard(const QString& path);
     QList<EvidenceWindow> storyWindows(const QString& path);
+    EvidenceWindow localizeFrames(const QString& path,const EvidenceWindow& segment,int budget);
     QList<EvidenceWindow> evidenceWindows(const QString& path,const QList<int>& centers,double radiusSeconds=1.2);
     ListeningClip listen(const QStringList& files);
 private:
@@ -40,7 +41,7 @@ private:
     std::function<bool()> cancel_;
     QByteArray exec(const QString& name,QStringList args);
     QMap<int,QByteArray> decodeFrames(const QString& path,const QList<int>& indices,int bound);
-    void populateWindows(const QString& path,QList<EvidenceWindow>& windows,bool details);
+    void populateWindows(const QString& path,QList<EvidenceWindow>& windows,int bound,bool details);
     QString scannedSource_;
     QList<int> cuts_;
 };

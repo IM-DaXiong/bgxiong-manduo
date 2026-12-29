@@ -60,13 +60,18 @@ def verify_window(window, media):
         assert all(len(h) == 64 and len(bytes.fromhex(h)) == 32 for h in window[key])
 
 
-def verify_images(sent, window, request, rules, review=None, excluded=None):
-    assert sent["window"] == window and sent["model"]
+def visual_context(sent, request, rules):
+    assert sent["model"]
     assert request["source"] not in sent["prompt"] and request["brief"] not in sent["prompt"]
     # An exact preamble and a closed context prevent filename, draft or prior answer leakage.
     prefix = sent["prompt"].rpartition("\nJSON Schema\n")[0].rsplit("\n", 1)[0]
     assert prefix == rules["common"] + "\n" + rules[sent["phase"]]
-    payload = context(sent)
+    return context(sent)
+
+
+def verify_images(sent, window, request, rules, review=None, excluded=None):
+    assert sent["window"] == window
+    payload = visual_context(sent, request, rules)
     fields = {key: window[key] for key in ("frames", "timesMs", "cutBefore")}
     fields["center"] = window["centerIndex"] + 1
     if "translation" in window:
@@ -96,6 +101,10 @@ def verify_fact(result, window, wide, close, verdict, rules):
     phrase = "".join(text.split())
     assert phrase and not any(word in phrase for word in rules["exclude"])
     frames = window["frames"]
+    if len(frames) == 1:
+        assert verdict["evidence"] == "direct" and verdict["coverage"] == "covered"
+        assert verdict["first"] == verdict["peak"] == verdict["last"] == close["peak"] == 1
+        assert is_priority(result) and "measurement" not in result and result["localized"] is True
     if result.get("measurement") == "translation":
         motion = window["translation"]
         rigid = (wide["kind"]=="motion" and motion["alignedError"]<min(2, .10*motion["fixedError"])
@@ -138,25 +147,85 @@ def verify_fact(result, window, wide, close, verdict, rules):
     assert result["endFrame"] == frames[last]+1
 
 
+def verify_localization(story, target, location, final, checks, request, rules, pairs, positions):
+    k = location["eventId"]
+    sample = location["window"]
+    verify_window(sample, request["media"])
+    frames = sample["frames"]
+    assert location["target"] == target and 6 <= len(frames) <= 18
+    assert frames[0] == story["frames"][0] and frames[-1] == story["frames"][-1]
+    assert all(sample[key] == story[key] for key in ("coreBegin", "coreEnd"))
+    first_round = 100*k + 1
+    assert [r for phase, r in pairs if phase == "single" and r//100 == k] == list(
+        range(first_round, first_round + len(frames)))
+    observations = []
+    previous = positions[id(location)]
+    for i, frame in enumerate(frames):
+        sent, seen = pairs["single", first_round+i]
+        assert previous < positions[id(sent)]
+        previous = positions[id(sent)]
+        single = dict(center=frame, centerIndex=0, frames=[frame], timesMs=[sample["timesMs"][i]],
+                      cutBefore=[False], frameSha256=[sample["frameSha256"][i]])
+        verify_images(sent, single, request, rules)
+        assert set(seen) == {"subject", "change", "kind", "peak", "fact", "core"}
+        assert seen["peak"] == 1 and seen["fact"] and seen["core"] and seen["kind"]
+        observations.append(dict(seen, index=i+1))
+
+    rank, order = pairs["locate", k]
+    assert previous < positions[id(rank)] and rank["images"] == [] and "window" not in rank
+    assert visual_context(rank, request, rules) == dict(target=target, observations=observations)
+    picks = [order[key] for key in ("first", "second", "third")]
+    assert order["reason"] and all(type(i) is int and 0 <= i <= len(frames) for i in picks)
+    candidates = list(dict.fromkeys(100*k+i for i in picks if i))
+    rounds = [g["round"] for g in checks]
+    assert rounds and rounds == candidates[:len(rounds)]
+    previous = positions[id(rank)]
+    for gate in checks:
+        n, result = gate["round"], gate["result"]
+        sent, verdict = pairs["confirm", n]
+        assert previous < positions[id(sent)] < positions[id(gate)]
+        previous = positions[id(gate)]
+        single, seen = pairs["single", n]
+        verify_images(sent, single["window"], request, rules, (target, seen))
+        assert verdict["evidence"] in ("direct", "aftermath", "uncertain")
+        assert result["accepted"] == (n == rounds[-1])
+        if not result["accepted"]:
+            assert result["issues"]
+            continue
+        verify_fact(result, single["window"], target, seen, verdict, rules)
+        assert final["result"] == result and result["localized"] is True
+        assert final["round"] == n and final["window"] == single["window"]
+    assert previous < positions[id(final)]
+    return target, pairs["single", rounds[-1]][1]
+
+
 def verify_story(log, events, request, pairs):
     policy_file = Path(__file__).resolve().parents[2] / "src/agent/audio/director.zh-CN.json"
     rules = json.loads(policy_file.read_bytes())["plot"]
     media = request["media"]
     scan, = events("coverageScan")
     windows = scan["windows"]
+    segments = events("segmentGate")
     decisions = events("eventGate")
+    locations = {loc["eventId"]: loc for loc in events("localization")}
+    checks = events("frameGate")
     repairs = {item["eventId"]: item for item in events("visualRepair")}
     positions = {id(row["data"]): i for i, row in enumerate(log)}
     schedule, = events("plotSchedule")
     ids = list(range(1, len(windows)+1))
-    assert ids and [d["eventId"] for d in decisions] == ids
+    assert ids and [d["eventId"] for d in decisions] == [s["eventId"] for s in segments] == ids
+    assert len(locations) == len(events("localization")) and locations.keys() <= set(ids)
+    assert {r for p, r in pairs if p == "locate"} == locations.keys()
+    assert {r//100 for p, r in pairs if p == "single"} == locations.keys()
+    assert {g["eventId"] for g in checks} == locations.keys()
+    assert [(g["eventId"], g["round"]) for g in checks] == [(n//100, n) for p, n in pairs if p == "confirm"]
     assert len(repairs) == len(events("visualRepair")) and repairs.keys() <= set(ids)
     assert list(pairs)[:len(ids)] == [("scan", k) for k in ids]
     expected = {2*k-1 for k in ids} | {2*k for k in repairs}
     for phase, rounds in (("scan", set(ids)), ("inspect", expected), ("check", expected)):
         assert {r for p, r in pairs if p == phase} == rounds
-    cursor, valid = 0, {}
-    for story, gate in zip(windows, decisions):
+    cursor, valid, evidence = 0, {}, {}
+    for story, gate, final in zip(windows, segments, decisions):
         k = gate["eventId"]
         verify_window(story, media)
         assert story["frames"][0] <= cursor == story["coreBegin"] <= story["center"]
@@ -190,6 +259,9 @@ def verify_story(log, events, request, pairs):
                 repair = repairs[k]
                 previous = positions[id(repair)]
                 assert positions[id(review)] < previous and repair["reason"] == verdict["reason"]
+                # A primary outcome bypasses the grouped retry and goes straight to localization.
+                assert not important and not is_priority(repair["previous"])
+                assert "measurement" not in repair["previous"]
                 assert repair["radiusSeconds"] > 0 and repair["center"] in (peak, story["center"])
                 assert pairs["inspect", attempt+1][0]["window"]["center"] == repair["center"]
                 assert repair["poseOnly"] == (repair["previous"].get("kind")=="pose" and story["strength"]>0)
@@ -202,15 +274,29 @@ def verify_story(log, events, request, pairs):
                 important |= verdict["coverage"] == "missed"
                 prior_frames = window["frames"]
         assert gate["window"] == window
-        assert positions[id(review)] < positions[id(gate)] < positions[id(schedule)]
+        assert positions[id(review)] < positions[id(gate)] < positions[id(final)] < positions[id(schedule)]
+        assert gate["strength"] == final["strength"]
         result = gate["result"]
-        if important and not is_priority(result) and result.get("measurement")!="translation":
-            assert verdict["coverage"] == "disproved"
-        if not result["accepted"]:
-            assert k in repairs and result["issues"]
-            continue
-        verify_fact(result, window, wide, close, verdict, rules)
-        valid[k] = result
+        needs_frame = "measurement" not in result and any(is_priority(v) for v in (wide, close, result))
+        assert gate["locate"] is needs_frame and (k in locations) == needs_frame
+        if result["accepted"]:
+            verify_fact(result, window, wide, close, verdict, rules)
+        else:
+            assert (k in repairs or needs_frame) and result["issues"]
+        if needs_frame:
+            target = wide if is_priority(wide) else close
+            assert gate["target"] == target
+            assert positions[id(gate)] < positions[id(locations[k])]
+            attempts = [g for g in checks if g["eventId"] == k]
+            evidence[k] = verify_localization(story, target, locations[k], final, attempts,
+                                              request, rules, pairs, positions)
+        else:
+            assert all(gate[key] == final[key] for key in ("round", "window", "result"))
+            if important and not is_priority(result) and result.get("measurement") != "translation":
+                assert verdict["coverage"] == "disproved"
+            evidence[k] = wide, close
+        if final["result"]["accepted"]:
+            valid[k] = final["result"]
     assert cursor == media["frames"] and valid
     alternates = events("alternateGate")
     assert [a["eventId"] for a in alternates] == [k for phase, k in pairs if phase == "alternate"]
@@ -219,8 +305,7 @@ def verify_story(log, events, request, pairs):
         assert k in valid and is_priority(valid[k])
         original = decisions[k-1]
         window = original["window"]
-        wide = pairs["scan", k][1]
-        close = pairs["inspect", original["round"]][1]
+        wide, close = evidence[k]
         sent, verdict = pairs["alternate", k]
         assert positions[id(decisions[-1])] < positions[id(sent)] < positions[id(alternate)] < positions[id(schedule)]
         excluded, = original["result"]["lines"]
@@ -321,7 +406,8 @@ def verify(root):
     assert len(pairs) == len(visual)
     trace = [r["event"] for r in log if r["event"] in ("plotInput", "plotDecision")]
     assert trace == ["plotInput", "plotDecision"] * len(pairs)
-    assert all(p in ("scan", "inspect", "check", "alternate", "rewrite", "fit") for p, _ in pairs)
+    assert all(p in ("scan", "inspect", "check", "single", "locate", "confirm", "alternate", "rewrite", "fit")
+               for p, _ in pairs)
     valid, schedule = verify_story(log, events, request, pairs)
     verify_schedule(schedule, valid, request["media"], events("alternateGate"))
     gates = events("plotGate")

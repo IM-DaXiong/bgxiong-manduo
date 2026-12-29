@@ -110,7 +110,8 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
     bool cancelled=false;
     Film film(data,source,[&](){return cancelled;});
     check(film.frames==count && !film.hasSound,"fixture metadata");
-    const auto overview=coverage(film,film.storyWindows(source));
+    const auto segments=film.storyWindows(source);
+    const auto overview=coverage(film,segments);
     check(overview.size()>=10,"too few full frames");
     bool sawFirst=false,sawSecond=false;
     for(int frame:overview) {
@@ -118,6 +119,40 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
         if(std::abs(frame-second)<=3)sawSecond=true;
     }
     check(sawFirst && sawSecond,"repeated short motion not sampled");
+    for(int part=0;part<segments.size();++part) {
+        const auto& segment=segments[part];
+        const int budget=part==1?18:6;
+        const auto dense=film.localizeFrames(source,segment,budget);
+        const auto& proof=dense.evidence;
+        check(dense.frames.size()<=budget && dense.frames.size()==dense.fullFrames.size() &&
+              dense.details.empty() && dense.frames.front()==segment.frames.front() &&
+              dense.frames.back()==segment.frames.back(),"localized bounds or budget");
+        check(proof.at("coreBegin")==segment.evidence.at("coreBegin") &&
+              proof.at("coreEnd")==segment.evidence.at("coreEnd") && proof.at("center")==dense.center &&
+              dense.frames.at(proof.at("centerIndex").get<int>())==dense.center,"localized center or core");
+        int previous=-1;
+        for(int i=0;i<dense.frames.size();++i) {
+            const int frame=dense.frames[i];
+            const auto& bytes=dense.fullFrames[i];
+            check(frame>previous && proof.at("frames").at(i)==frame &&
+                  proof.at("timesMs").at(i)==std::llround(1000.*frame*den/num) &&
+                  proof.at("frameSha256").at(i)==digest(bytes),"localized order, timestamp or checksum");
+            const int restored=cut+num/den;
+            const bool cutHere=i && ((previous<cut && frame>=cut) || (previous<restored && frame>=restored));
+            check(proof.at("cutBefore").at(i)==cutHere,"localized cut mapping");
+            const auto image=QImage::fromData(bytes);
+            check(image.size()==QSize(width,height) &&
+                  (image.pixelColor(0,0).red()>128)==(frame>=cut && frame<restored),"localized image mismatch");
+            if(budget==6) {
+                const auto expected=dense.frames.front()+std::lround(
+                    (dense.frames.back()-dense.frames.front())*i/5.);
+                check(dense.frames.size()==6 && frame==expected,"low budget did not cover uniformly");
+            } else if(i)check(frame-previous<=int(std::ceil(.3*num/den)),"localization gap");
+            previous=frame;
+        }
+    }
+    rejects([&]{film.localizeFrames(source,segments.front(),1);});
+    rejects([&]{film.localizeFrames(source,{},6);});
     const QList<int> ids{second,first,cut,0,count-1,first+film.at(.4)};
     const auto windows=film.evidenceWindows(source,ids);
     check(windows.size()==ids.size(),"missing windows");
@@ -201,6 +236,10 @@ void shortChanges(const QString& data,const QString& ffmpeg) {
     const auto details=film.evidenceWindows(source,{brief.center});
     check(QImage::fromData(brief.fullFrames.front()).width()>=384 &&
           QImage::fromData(details.front().fullFrames.front()).size()==QSize(640,360),"frame scales");
+    const auto dense=film.localizeFrames(source,brief,18);
+    check(dense.center==brief.center && dense.frames.size()<=18 &&
+          dense.fullFrames.at(dense.evidence.at("centerIndex").get<int>())==details.front().fullFrames[2],
+          "localized peak differs from original 640px frame");
     std::cout<<"PASS 6s repeated two-frame state, flash and persistent change\n";
 }
 

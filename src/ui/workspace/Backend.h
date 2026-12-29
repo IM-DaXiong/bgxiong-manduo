@@ -816,7 +816,11 @@ private:
     std::shared_ptr<ScrubGraph> scrubGraph_;
     quint64 scrubContext_{0};
     quint64 programScrubSerial_{0};
-    quint64 programScrubEpoch_{0};
+    bool asyncMonitor(bool program) const;
+    void requestPicture(bool program,bool draft);
+    bool draftPicture_[2]{};
+    bool sourceDragging_{false};
+    int sourceDirection_{0};
     int programScrubDirection_{0};
     bool programDragging_{false};
     quint64 sourceScrubSerial_{0};

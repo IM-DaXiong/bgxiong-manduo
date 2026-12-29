@@ -19,6 +19,10 @@
 #include "media/AudioEnvelope.h"
 #include "media/MediaProbe.h"
 #include "media/ProxyFrame.h"
+#ifdef MANDUO_HAS_MEDIA
+#include "media/MonitorReader.h"
+#include <atomic>
+#endif
 #include <QThreadPool>
 #include "domain/PlayheadRipple.h"
 #include <QtEndian>
@@ -473,6 +477,8 @@ void Backend::refresh(const QString& status) {
 
 #ifdef MANDUO_HAS_MEDIA
 struct Backend::ScrubGraph {
+    manduo::media::MonitorReader reader;
+    std::atomic<quint64> generation[2]{};
     manduo::Sequence sequence;
     manduo::media::MediaInputs paths,originals;
     int64_t length = 0;
@@ -531,6 +537,7 @@ void Backend::rebuildEngine(bool deferProgram) {
     deferProgram = deferProgram && session_ && media_ && media_->ok();
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
+    if (scrubGraph_) for (auto& epoch:scrubGraph_->generation) ++epoch;
     scrubGraph_.reset();
     // A proxy can change without an edit, selection or playhead change.
     if (transformWanted_) emit transformPreviewInvalidated();
@@ -669,7 +676,12 @@ void Backend::rebuildEngine(bool deferProgram) {
         [](const auto& track) { return !track.clips.empty(); });
     if (!programGraphReady_ && hasTimelineClips)
         refresh(QString::fromStdString(media_->error()));
-    pullFrames();
+    // Prepare the same decoder used by transport while displaying the
+    // opening frame. Do not reopen the first GOP on the first play command.
+    if (asyncMonitor(true) && asyncMonitor(false) && (programGraphReady_ || !hasTimelineClips)) {
+        requestPicture(true,false);
+        requestPicture(false,false);
+    } else pullFrames();
     } catch (const std::exception& ex) {
         framesReady_ = false;
         refresh(QStringLiteral("Media engine error: %1").arg(QString::fromUtf8(ex.what())));
@@ -777,6 +789,7 @@ void Backend::pullFrames(bool playback) {
 #ifdef MANDUO_HAS_MEDIA
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
+    if (scrubGraph_) for (auto& epoch:scrubGraph_->generation) ++epoch;
     try {
     if (!media_ || !media_->ok()) {
         framesReady_ = false;
@@ -1183,6 +1196,7 @@ void Backend::applyShuttleTimer() {
     auditionTimer_.stop();
     playTimer_.stop();
 #ifdef MANDUO_HAS_MEDIA
+    const bool wasPlaying=playing_;
     if (media_) media_->stopPreview();
     listener_.reset();
     busPeak_=0;busLufs_=-200;
@@ -1202,6 +1216,10 @@ void Backend::applyShuttleTimer() {
     if (!session_ || !shuttleRate_ || clockEnd_ <= clockBegin_) {
         playing_ = false;
         shuttleRate_ = 0;
+#ifdef MANDUO_HAS_MEDIA
+        if (wasPlaying && session_ && asyncMonitor(program))
+            requestPicture(program,false);
+#endif
         emit playingChanged();
         return;
     }
@@ -1215,7 +1233,10 @@ void Backend::applyShuttleTimer() {
         || (shuttleRate_ < 0 && pos == clockBegin_)) {
         pos = shuttleRate_ > 0 ? clockBegin_ : clockEnd_-1;
         if (program) emit playheadChanged(); else emit sourcePlayheadChanged();
-        pullFrames();
+#ifdef MANDUO_HAS_MEDIA
+        if (!asyncMonitor(program))
+#endif
+            pullFrames();
     }
     auto& store = session_->store();
     clockFps_ = program ? double(store.frameRateNum()) / store.frameRateDen() : sourceFps();
@@ -1223,7 +1244,7 @@ void Backend::applyShuttleTimer() {
     playedSamples_ = 0;
 #ifdef MANDUO_HAS_MEDIA
     if (shuttleRate_ == 1 && scrubGraph_ && (program || (!sourceMedia_.empty() && selectedMediaKind()!="image"))) {
-        if (program && !scrubGraph_->videoRanges.empty()) {
+        if (program && !asyncMonitor(true) && !scrubGraph_->videoRanges.empty()) {
             ensureProgramGraph();
             if (programGraphReady_) media_->startPreview(pos+1,clockEnd_,960);
         }
@@ -1271,6 +1292,9 @@ void Backend::applyShuttleTimer() {
 #endif
     clock_.restart();
     playing_ = true;
+#ifdef MANDUO_HAS_MEDIA
+    if (asyncMonitor(program)) requestPicture(program,true);
+#endif
     playTimer_.start(4);
     emit playingChanged();
 }
@@ -1335,9 +1359,20 @@ void Backend::tickPlayback() {
     const bool done = next >= clockEnd_ || next < clockBegin_;
     const int target = int(std::clamp<qint64>(next, clockBegin_, clockEnd_-1));
     if (pos != target) {
+#ifdef MANDUO_HAS_MEDIA
+        const int previous=pos;
+#endif
         pos = target;
         if (program) emit playheadChanged(); else emit sourcePlayheadChanged();
-        pullFrames(true);
+#ifdef MANDUO_HAS_MEDIA
+        if (asyncMonitor(program)) {
+            // On loop wrap an older picture must never replace the new head.
+            if ((shuttleRate_>0 && target<previous) || (shuttleRate_<0 && target>previous))
+                ++scrubGraph_->generation[program];
+            if (!done) requestPicture(program,true);
+        } else
+#endif
+            pullFrames(true);
     }
     if (done) pause();
 }
@@ -1369,6 +1404,13 @@ void Backend::step(int frames) {
         playhead_ = std::max(0, playhead_ + frames);
         emit playheadChanged();
     }
+#ifdef MANDUO_HAS_MEDIA
+    const bool program = activeMonitor_=="program";
+    if (asyncMonitor(program)) {
+        requestPicture(program,false);
+        return;
+    }
+#endif
     pullFrames();
 }
 
@@ -1381,6 +1423,9 @@ void Backend::setPlayhead(int frame) {
     if (playing_) pause();
     playhead_ = std::max(0, frame);
     emit playheadChanged();
+#ifdef MANDUO_HAS_MEDIA
+    if (asyncMonitor(true)) { requestPicture(true,false); return; }
+#endif
     pullFrames();
 }
 
@@ -1389,6 +1434,9 @@ void Backend::setSourcePlayhead(int frame) {
     if (playing_) pause();
     sourcePlayhead_ = sourceLength_ > 0 ? std::clamp(frame, 0, sourceLength_-1) : std::max(0,frame);
     emit sourcePlayheadChanged();
+#ifdef MANDUO_HAS_MEDIA
+    if (asyncMonitor(false)) { requestPicture(false,false); return; }
+#endif
     pullFrames();
 }
 
@@ -1397,18 +1445,19 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
     if (playing_) pause();
     const int requested = program ? std::max(0,frame) : std::clamp(frame, 0, std::max(0, sourceLength_-1));
     auto& position = program ? playhead_ : sourcePlayhead_;
-    bool finishedProgramDrag = false;
+    bool finishedDrag = false;
 #ifdef MANDUO_HAS_MEDIA
-    const auto* range = program && scrubGraph_ ? scrubGraph_->pictureRangeAt(requested) : nullptr;
-    if (program) {
-        finishedProgramDrag = programDragging_ && !dragging;
-        const int direction = (requested > position) - (requested < position);
-        const bool reversed = direction && programScrubDirection_ && direction != programScrubDirection_;
-        const bool crossedGap = scrubGraph_ && range != scrubGraph_->pictureRangeAt(position);
-        if (!programDragging_ || !dragging || reversed || crossedGap) ++programScrubEpoch_;
-        if (direction || !dragging) programScrubDirection_ = dragging ? direction : 0;
-        programDragging_ = dragging;
-    }
+    auto& wasDragging=program ? programDragging_ : sourceDragging_;
+    auto& lastDirection=program ? programScrubDirection_ : sourceDirection_;
+    finishedDrag=wasDragging && !dragging;
+    const int direction=(requested>position)-(requested<position);
+    const bool reversed=direction && lastDirection && direction!=lastDirection;
+    const bool crossedGap=program && scrubGraph_ &&
+        scrubGraph_->pictureRangeAt(requested)!=scrubGraph_->pictureRangeAt(position);
+    if (scrubGraph_ && dragging && (!wasDragging || reversed || crossedGap))
+        ++scrubGraph_->generation[program];
+    if (direction || !dragging) lastDirection=dragging?direction:0;
+    wasDragging=dragging;
 #else
     Q_UNUSED(dragging);
 #endif
@@ -1418,16 +1467,31 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
         return;
     }
     if (position == requested) {
-        if (!finishedProgramDrag) return;
+        if (!finishedDrag) return;
     } else {
         position = requested;
         if (program) emit playheadChanged();
         else emit sourcePlayheadChanged();
     }
 #ifdef MANDUO_HAS_MEDIA
-    auto& serial = program ? programScrubSerial_ : sourceScrubSerial_;
-    ++serial;
-    if (program && scrubGraph_ && !range) {
+    requestPicture(program,dragging);
+#endif
+}
+
+#ifdef MANDUO_HAS_MEDIA
+bool Backend::asyncMonitor(bool program) const {
+    if (!scrubGraph_) return false;
+    const auto& seq=scrubGraph_->sequence;
+    return program ? std::max(seq.width,seq.height)>=3840 :
+        largeCfr_ && !sourceMedia_.empty() && proxyFile_.isEmpty();
+}
+
+void Backend::requestPicture(bool program,bool draft) {
+    if (!scrubGraph_) return;
+    if (!draft || !draftPicture_[program]) ++scrubGraph_->generation[program];
+    draftPicture_[program]=draft;
+    ++(program ? programScrubSerial_ : sourceScrubSerial_);
+    if (program && !scrubGraph_->pictureRangeAt(playhead_)) {
         pendingProgramScrub_ = false;
         if (!programBlank_) {
             publishMonitorFrame(true, blankProgramFrame());
@@ -1438,10 +1502,8 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
     }
     (program ? pendingProgramScrub_ : pendingSourceScrub_) = true;
     renderPendingScrub();
-#endif
 }
 
-#ifdef MANDUO_HAS_MEDIA
 void Backend::renderPendingScrub() {
     if (scrubInFlight_ || !scrubGraph_ || (!pendingProgramScrub_ && !pendingSourceScrub_)) return;
     const bool program = pendingProgramScrub_ && (!pendingSourceScrub_ || activeMonitor_ == "program");
@@ -1449,19 +1511,21 @@ void Backend::renderPendingScrub() {
     const int frame = program ? playhead_ : sourcePlayhead_;
     const auto context = scrubContext_;
     const auto serial = program ? programScrubSerial_ : sourceScrubSerial_;
-    const auto epoch = programScrubEpoch_;
-    const int previewLimit = program && programDragging_ ? 960 : 0;
+    const auto epoch = scrubGraph_->generation[program].load();
+    const bool draft=draftPicture_[program];
+    const int previewLimit = draft && (program || largeCfr_) ? 960 : 0;
     scrubInFlight_ = true;
     auto* worker = new QFutureWatcher<QImage>(this);
-    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program] {
+    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft] {
         const auto image = worker->result();
         worker->deleteLater();
         scrubInFlight_ = false;
         const bool latest = serial == (program ? programScrubSerial_ : sourceScrubSerial_);
         // In order within a drag, show completed frames while decoding catches up.
         // A reversal, a gap, or release requires a frame from the new request.
-        const bool progressing = program && programDragging_ && epoch == programScrubEpoch_;
-        if (context == scrubContext_ && (latest || progressing)) {
+        const bool valid=context==scrubContext_ && scrubGraph_ &&
+            epoch==scrubGraph_->generation[program];
+        if (valid && (latest || (draft && !image.isNull()))) {
             publishMonitorFrame(program, image);
             if (program) {
                 programBlank_ = false;
@@ -1471,16 +1535,24 @@ void Backend::renderPendingScrub() {
         }
         renderPendingScrub();
     });
-    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit, rate=sourceRate_,proxy=proxyFile_,randomAccess=largeCfr_]() -> QImage {
+    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit, rate=sourceRate_,proxy=proxyFile_,randomAccess=largeCfr_,epoch]() -> QImage {
         try {
             if (!program && !proxy.isEmpty()) return proxyFrame(proxy,frame);
+            const auto obsolete=[&]{return graph->generation[program].load()!=epoch;};
+            if (obsolete()) return {};
+            QImage image;
+            if (program && std::max(graph->sequence.width,graph->sequence.height)>=3840)
+                image=graph->reader.program(graph->sequence,graph->paths,frame,previewLimit,obsolete);
+            else if (!program && randomAccess)
+                image=graph->reader.source(source,rate,frame,previewLimit,obsolete);
+            if (!image.isNull() || obsolete()) return image;
             if (!graph->engine) graph->engine = std::make_unique<manduo::media::Engine>();
             if (program) graph->preparePicture(frame);
             int width = 0, height = 0;
             std::vector<uint8_t> pixels;
             const bool decoded = program
                 ? graph->programReady && graph->engine->getFrameRgb(frame, width, height, pixels, previewLimit)
-                : !source.empty() && graph->engine->getMediaFrameRgb(source, frame, width, height, pixels, 0, 0, rate,randomAccess);
+                : !source.empty() && graph->engine->getMediaFrameRgb(source, frame, width, height, pixels, previewLimit, previewLimit, rate,randomAccess);
             return decoded ? rgbToImage(width, height, pixels) : QImage{};
         } catch (const std::exception&) {
             return {};
@@ -1852,7 +1924,11 @@ void Backend::selectAsset(const QString& assetVersionId) {
         if (auto rec = session_->store().getAsset(assetVersionId.toStdString()); rec && rec->originalPath)
             sourceMedia_ = manduo::pathFromUtf8(*rec->originalPath);
         updateSourceLength();
-        pullFrames();
+        if (asyncMonitor(false)) {
+            publishMonitorFrame(false,{});
+            emit framesChanged();
+            requestPicture(false,false);
+        } else pullFrames();
     }
 #endif
     emit selectionChanged();
@@ -1972,6 +2048,7 @@ void Backend::addSourceRoute(std::vector<manduo::Command>& ops,const manduo::Seq
 void Backend::updateSourceLength() {
 #ifdef MANDUO_HAS_MEDIA
     int frames = 0;
+    largeCfr_=false;
     if (session_ && media_ && !sourceMedia_.empty()) {
         auto& store = session_->store();
         auto rec = store.getAsset(selectedAssetId_.toStdString());
@@ -1991,7 +2068,7 @@ void Backend::updateSourceLength() {
         }
         sourceTimeBase_ = info.timeBase;
         variable_ = info.variable;
-        largeCfr_ = !info.variable && std::max(info.width,info.height)>=3840;
+        largeCfr_ = info.video && !info.variable && std::max(info.width,info.height)>=3840;
         const auto key = selectedAssetId_ + "|" + QString::fromStdString(manduo::pathToUtf8(sourceMedia_));
         if (indexedSource_ != key) {
             indexedSource_ = key;

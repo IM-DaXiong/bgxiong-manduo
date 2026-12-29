@@ -1218,6 +1218,12 @@ std::filesystem::path defaultMltPrefix() {
     return {};
 }
 
+#ifdef MANDUO_STILL_IMAGE
+bool overlayMonitorCaptions(QImage& image, const std::vector<Cue>& cues, int64_t frame) {
+    return drawCaptions(image,cues,frame)==0;
+}
+#endif
+
 // One reader owns the prepared program tractor until stopPreview joins it.
 // Position is the audio clock's next request, not a second playback clock.
 struct Engine::Preview {

@@ -1,0 +1,22 @@
+#pragma once
+#include "Engine.h"
+#include <QImage>
+
+namespace manduo::media {
+// Serial use by one monitor job at a time. Never used for export.
+class MonitorReader {
+public:
+    MonitorReader();
+    ~MonitorReader();
+    QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,
+                  const std::function<bool()>& obsolete, QSize required = {});
+    QImage program(const Sequence&, const MediaInputs&, int frame, int limit,
+                   const std::function<bool()>& obsolete);
+private:
+    struct Device;
+    std::unique_ptr<Device> device_;
+    struct Reader;
+    std::unique_ptr<Reader> current_, previous_;
+};
+bool overlayMonitorCaptions(QImage&, const std::vector<Cue>&, int64_t);
+}

@@ -17,7 +17,8 @@ Item {
     property string analysis: ""
     property bool agentAnalysis: false
     property bool agentImport: false
-    readonly property bool followingAgent: preparingEdit || phase === "cut" ||
+    readonly property bool timelineEdit: phase === "timeline" || phase === "cut"
+    readonly property bool followingAgent: preparingEdit || timelineEdit ||
         (phase === "analysis" ? agentAnalysis : (phase === "prepare" || inPool) && agentImport)
     required property string taskLabel
     property string dismissedTask: ""
@@ -50,8 +51,27 @@ Item {
     readonly property string count: expected > 0 ? completed + " / " + expected : ""
     readonly property string summary: phase ? stage + "  " + count : backgroundWait ? taskLabel : ""
     readonly property bool presenting: (phase !== "" && !skipped) || backgroundWait
-    readonly property string operation: backgroundWait ? qsTr("处理中") : backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : phase === "cut" ? "时间线" :
+    readonly property string operation: backgroundWait ? qsTr("处理中") : backend.preparingTrailer ? qsTr("粗剪") : inPool ? "媒体池" : timelineEdit ? "时间线" :
         phase === "analysis" ? "素材分析" : preparingEdit ? qsTr("智能体") : "导入素材"
+
+    // Short edits can finish between two frames. Hold only the display, never the
+    // transaction or a run's acknowledgement. A live tool keeps the field up longer.
+    property bool timelineBusy: false
+    Timer {
+        id: timelineHold
+        interval: 700
+        onTriggered: if (!root.timelineBusy && root.phase === "timeline") root.clear()
+    }
+    function showTimeline() {
+        if (manualEdit || backend.playing || !backend.agentWatching ||
+            (phase && phase !== "timeline" && !preparingEdit)) return
+        endPlanning()
+        skipped = false
+        phase = "timeline"
+        stage = qsTr("智能体正在剪辑时间线")
+        if (!effect.running) effect.prepare(0)
+        timelineHold.restart()
+    }
 
     function showPlanning() {
         if (!planningRun || phase || skipped || manualEdit || !backend.agentWatching || backend.playing) return
@@ -72,6 +92,7 @@ Item {
         return pending.has(area + "/" + id)
     }
     function clear() {
+        timelineHold.stop()
         effect.stop()
         phase = ""
         completed = total = 0
@@ -92,6 +113,7 @@ Item {
             return
         }
         endPlanning()
+        timelineBusy = false
         if (inPool) bin.stopFollowing()
         const muted = registering || phase === "prepare" || phase === "analysis"
         const step = liveStep
@@ -135,7 +157,8 @@ Item {
             phase = "analysis"
             stage = analysis
             effect.prepare(0)
-        } else showPlanning()
+        } else if (timelineBusy) showTimeline()
+        else showPlanning()
     }
 
     function poolStage() {
@@ -172,13 +195,19 @@ Item {
             endPlanning()
             if (phase === "handoff") clear()
         }
-        if (step.phase !== "committed" || !backend.agentVisualRun) return
+        if (!backend.agentVisualRun) return
+        if (step.phase === "preview") showTimeline()
+        if (step.phase !== "committed") return
+        presentChanges(step.changes, step)
+    }
+
+    function presentChanges(changes, step) {
         const entries = []
         const seq = timeline.seq || {}
         const tracks = (seq.videoTracks || []).concat(seq.audioTracks || [])
         const seen = new Set()
         if (!skipped && !manualEdit && backend.agentWatching && !backend.playing) {
-            for (const change of step.changes || []) {
+            for (const change of changes || []) {
                 const span = change.after
                 if (!span) continue
                 if (change.object === "captions" || change.trackId === "captions") {
@@ -201,11 +230,19 @@ Item {
             }
         }
         if (!entries.length) {
-            backend.agentLanded(step.runId, step.eventSeq, step.index || 0)
+            if (step) {
+                // Moves, trims, gain changes and removals have no arriving card.
+                if (!skipped) showTimeline()
+                backend.agentLanded(step.runId, step.eventSeq, step.index || 0)
+            }
+            return
+        }
+        if (!step && phase === "cut") {
+            deferred = deferred.concat(entries)
             return
         }
         liveStep = step
-        if (inPool || phase === "prepare") deferred = entries
+        if (inPool || phase === "prepare") deferred = deferred.concat(entries)
         else start(entries, "cut")
     }
 
@@ -215,12 +252,23 @@ Item {
     onProjectPathChanged: {
         if (bin) bin.stopFollowing()
         analysis = ""
+        timelineBusy = false
         if (phase !== "prepare") clear()
     }
     Connections {
         target: backend
         function onPlayingChanged() {
-            if (backend.playing && (root.preparingEdit || backend.activeMonitor === "source") && root.presenting) root.skip()
+            if (backend.playing && (root.preparingEdit || root.timelineEdit || backend.activeMonitor === "source") && root.presenting) root.skip()
+        }
+        function onAgentTimelineActivity(active) {
+            root.timelineBusy = active && backend.agentWatching && !backend.playing && !root.manualEdit
+            if (root.timelineBusy) root.showTimeline()
+            else if (root.phase === "timeline" && !timelineHold.running) root.clear()
+        }
+        function onAgentTimelineCommitted(changes) {
+            // Once skipped or taken over, a late receipt must not restart the animation.
+            if (root.timelineBusy && !root.liveStep && (root.timelineEdit || root.inPool || root.phase === "prepare"))
+                root.presentChanges(changes, null)
         }
         function onAgentPresentationChanged() { root.presentStep(backend.agentStep) }
         function onAgentRunChanged() {
@@ -357,11 +405,40 @@ Item {
         }
     }
 
+    // Keep the program frame visible while the source monitor shows the star field.
+    Rectangle {
+        parent: root.progressScreen
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: Math.min(parent.height, 40)
+        visible: root.presenting && root.timelineEdit
+        z: 50
+        color: backend.displaySkin.bgRaised
+        clip: true
+        RowLayout {
+            anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
+            Text {
+                Layout.fillWidth: true
+                text: root.stage
+                elide: Text.ElideRight
+                color: backend.displaySkin.text
+                font.pixelSize: 13
+            }
+            Text { text: root.count; visible: !!text; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
+            MdButton { text: qsTr("跳过动画"); pixelSize: 12; onClicked: root.skip() }
+        }
+        Rectangle {
+            height: 2
+            color: backend.displaySkin.accentFill
+            width: parent.width * (root.total ? root.completed / root.total : .24)
+            x: root.total ? 0 : (parent.width - width) * sweep.value
+        }
+    }
+
     Rectangle {
         id: panel
         parent: root.progressScreen
         anchors.fill: parent
-        visible: root.presenting && !(root.liveStep && root.phase === "cut")
+        visible: root.presenting && !root.timelineEdit
         z: 50
         color: backend.displaySkin.mediaMatte
         ColumnLayout {
@@ -420,7 +497,7 @@ Item {
                         id: sweep
                         property real value: 0
                         SequentialAnimation on value {
-                            running: panel.visible && !root.total
+                            running: root.presenting && !root.total
                             loops: Animation.Infinite
                             NumberAnimation { from: 0; to: 1; duration: 690; easing.type: Easing.InOutSine }
                             NumberAnimation { from: 1; to: 0; duration: 690; easing.type: Easing.InOutSine }

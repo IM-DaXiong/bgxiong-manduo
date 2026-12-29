@@ -22,6 +22,7 @@ if __name__=="__main__":
         "live_reconnect":[app,mcp,out],
         "agent_workspace":[app,mcp,out],
         "agent_loading":[app,mcp,out],
+        "agent_timeline_loading":[app,mcp,out],
         "prepare_trailer":[app,mcp,out],
         "live_import":[app,mcp,out,68],
         "agent_live_events":[app,mcp,out],

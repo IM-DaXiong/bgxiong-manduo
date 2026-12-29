@@ -506,6 +506,8 @@ signals:
     void importingChanged();
     void preparingTrailerChanged();
     void agentPreparing(bool active);
+    void agentTimelineActivity(bool active);
+    void agentTimelineCommitted(QVariantList changes);
     void importFlowStarted(QString stage, bool byAgent=false);
     void importRegistered(QVariantMap item);
     void importSkipped(int index,QString reason);

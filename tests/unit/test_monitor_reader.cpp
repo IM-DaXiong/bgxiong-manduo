@@ -1,12 +1,92 @@
 // Default: 4k.mp4 from test_scrub_latency.py. With --hd: 1920x1080 24 fps counter.
 #include "media/MonitorReader.h"
 #include "ui/workspace/MonitorPictures.h"
+#include "ui/workspace/ThumbnailSchedule.h"
+#include <future>
 #include <cmath>
 #include <iostream>
 #include <string_view>
 using namespace manduo;
 
+// Use a 50 fps camera file with original sound. Exercise source offsets,
+// a silent picture lane, a cut and a live fader after pre-roll.
+static int monitorSound(const std::filesystem::path& camera) {
+    Sequence seq;
+    seq.width=3840; seq.height=2160; seq.frameRate={50,1};
+    Track pic,audio;
+    pic.trackId="V1"; pic.kind=TrackKind::Video;
+    audio.trackId="A1"; audio.kind=TrackKind::Audio;
+    pic.clips.push_back({"picture","id","V1",{0,80},{0,{1,50}},{80,{1,50}}});
+    pic.clips.front().pictureOnly=true;
+    audio.clips.push_back({"left","id","A1",{0,40},{0,{1,50}},{40,{1,50}}});
+    audio.clips.push_back({"right","id","A1",{40,80},{73,{1,50}},{113,{1,50}}});
+    audio.clips.back().audio.channel="right";
+    seq.audioTracks.push_back(audio);
+    seq.videoTracks.push_back(pic);
+    media::Engine reference,monitor;
+    for (auto* engine:{&reference,&monitor}) {
+        engine->setMinFrames(80);
+        engine->setMediaInputs({{"id",{camera,"video",true}}});
+        if (!engine->buildGraph(seq,{},true,engine==&reference?-1:0)) return 24;
+    }
+    int maxDiff=0,peak[2]{};
+    for (int n=0;n<80;++n) {
+        std::vector<int16_t> a,b;
+        int hz=0,ch=0;
+        if (n==36 && (!reference.setListenClipGain("right",-6) || !monitor.setListenClipGain("right",-6)))
+            return 25;
+        if (!reference.getAudioS16(n,hz,ch,a) || !monitor.getAudioS16(n,hz,ch,b) ||
+            hz!=48000 || ch!=2 || a.size()!=1920 || a.size()!=b.size()) return 26;
+        for (size_t i=0;i<a.size();++i) {
+            maxDiff=std::max(maxDiff,std::abs(int(a[i])-b[i]));
+            peak[n>=40]=std::max(peak[n>=40],std::abs(int(a[i])));
+        }
+    }
+    std::cout<<"50 fps reference vs monitor PCM: max delta "<<maxDiff<<" peaks "<<peak[0]<<"/"<<peak[1]<<"\n";
+    return maxDiff>1 || !peak[0] || !peak[1] ? 27 : 0;
+}
+
+static int scheduling() {
+    using namespace std::chrono_literals;
+    auto schedule=std::make_shared<ThumbnailSchedule>();
+    std::promise<void> entered,advance,second;
+    auto first=std::async(std::launch::async,[&] {
+        ThumbnailSchedule::Decode decoding(schedule);
+        entered.set_value();
+        advance.get_future().wait();
+        return decoding.continueWork();
+    });
+    entered.get_future().wait();
+    schedule->setPlaying(true);
+    const bool active=!schedule->idle();
+    advance.set_value();
+    auto queued=std::async(std::launch::async,[&] {
+        second.set_value();
+        ThumbnailSchedule::Decode decoding(schedule);
+    });
+    second.get_future().wait();
+    const auto limit=std::chrono::steady_clock::now()+1s;
+    while (!schedule->idle() && std::chrono::steady_clock::now()<limit) std::this_thread::yield();
+    const bool held=schedule->idle() && first.wait_for(10ms)==std::future_status::timeout &&
+                    queued.wait_for(10ms)==std::future_status::timeout;
+    schedule->setPlaying(false);
+    const bool resumed=first.get();
+    queued.get();
+    if (!active || !held || !resumed || !schedule->idle()) return 28;
+    schedule->setPlaying(true);
+    auto closing=std::async(std::launch::async,[schedule]{
+        ThumbnailSchedule::Decode decoding(schedule);
+        return decoding.continueWork();
+    });
+    schedule->close();
+    if (closing.get() || !schedule->idle()) return 29;
+    std::cout<<"Thumbnail queue, in-flight tile, suspension and resume OK\n";
+    return 0;
+}
+
 int main(int argc,char** argv) {
+    if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
+    if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
     const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
     if (argc!=2 && !hd && !portrait) return 2;

@@ -1,0 +1,247 @@
+// Dedicated visible-window acceptance. A requested playhead is not a displayed frame.
+// Queue the id of the image QML actually fetched, latch it at scene synchronization,
+// and record the swap of that scene. No per-frame file I/O or screenshots.
+#include <memory>
+#include <mutex>
+#include <vector>
+#include <QTimer>
+#include "media/PlaybackTrace.h"
+#include <thread>
+
+namespace {
+struct RealCadenceTrace {
+    struct Image { int frame=-1,width=0; };
+    struct Row { qint64 usec; const char* key; bool program; int frame; qint64 detail; };
+    QElapsedTimer clock;
+    std::mutex lock;
+    Image pending[2],synced[2],displayed[2];
+    std::vector<Row> rows;
+    RealCadenceTrace() { rows.reserve(24000);clock.start(); }
+    void event(const char* key,bool program,int frame,qint64 detail=0) {
+        std::lock_guard guard(lock);
+        rows.push_back({clock.nsecsElapsed()/1000,key,program,frame,detail});
+    }
+    void fetched(bool program,int frame,int width) {
+        std::lock_guard guard(lock);
+        pending[program]={frame,width};
+        rows.push_back({clock.nsecsElapsed()/1000,"fetch",program,frame,width});
+    }
+    void sync() {
+        std::lock_guard guard(lock);
+        for(bool p:{false,true}) {
+            synced[p]=pending[p];
+            pending[p]={};
+            if(synced[p].width)rows.push_back({clock.nsecsElapsed()/1000,"sync",p,synced[p].frame,synced[p].width});
+        }
+    }
+    void swap() {
+        std::lock_guard guard(lock);
+        for(bool p:{false,true}) {
+            if(synced[p].width) {
+                displayed[p]=synced[p];
+                rows.push_back({clock.nsecsElapsed()/1000,"swap",p,synced[p].frame,synced[p].width});
+            }
+            synced[p]={};
+        }
+    }
+    bool full(bool program,int frame) {
+        std::lock_guard guard(lock);
+        return displayed[program].frame==frame && displayed[program].width==3840;
+    }
+    bool save(const QString& path) {
+        std::lock_guard guard(lock);
+        QByteArray out;
+        for(const auto& r:rows) {
+            out+=QByteArray::number(r.usec)+'\t'+r.key+'\t'+(r.program?'1':'0')+'\t'+
+                QByteArray::number(r.frame)+'\t'+QByteArray::number(r.detail)+'\n';
+        }
+        QSaveFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(out)==out.size() && file.commit();
+    }
+};
+
+int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QString& root,
+                const QStringList& args,const std::shared_ptr<RealCadenceTrace>& trace) {
+    if(!win || !trace || args.size()!=6 || root.isEmpty() ||
+       QGuiApplication::platformName()=="offscreen" || QGuiApplication::platformName()=="minimal" ||
+       QFileInfo(args[0]).canonicalPath()!=QFileInfo(root).canonicalFilePath())return 571;
+    using AudioTrace=manduo::media::PlaybackTrace;
+    static AudioTrace audio;
+    const auto zero=AudioTrace::now()-trace->clock.nsecsElapsed()/1000;
+    AudioTrace::capture=&audio;
+    std::jthread watchdog([](std::stop_token done){
+        while (!done.stop_requested()) {
+            const auto before=AudioTrace::now();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            const auto span=AudioTrace::now()-before;
+            if (span>=4000) audio.wakes.put({before,"wake",0,0,span,0,0});
+        }
+    });
+    QObject lifetime;
+    const auto out=QDir(root).filePath("events.tsv");
+    auto fail=[&](int rc){
+        trace->save(out);
+        std::cerr<<"real-cadence error="<<rc<<" status="<<backend.statusText().toStdString()<<std::endl;
+        return rc;
+    };
+    QObject::connect(win,&QQuickWindow::beforeSynchronizing,&lifetime,[trace]{trace->sync();},Qt::DirectConnection);
+    QObject::connect(win,&QQuickWindow::frameSwapped,&lifetime,[trace]{trace->swap();},Qt::DirectConnection);
+    QObject::connect(&backend,&Backend::playbackStarted,&lifetime,[&]{
+        const bool p=backend.activeMonitor()=="program";
+        trace->event("start",p,p?backend.playhead():backend.sourcePlayhead(),backend.playedSamples());
+    });
+    QObject::connect(&backend,&Backend::playingChanged,&lifetime,[&]{
+        const bool p=backend.activeMonitor()=="program";
+        trace->event(backend.playing()?"requested":"stop",p,p?backend.playhead():backend.sourcePlayhead(),backend.playedSamples());
+    });
+    QObject::connect(&backend,&Backend::playheadChanged,&lifetime,[&]{
+        trace->event("clock",true,backend.playhead(),backend.playedSamples());
+    });
+    QObject::connect(&backend,&Backend::sourcePlayheadChanged,&lifetime,[&]{
+        trace->event("clock",false,backend.sourcePlayhead(),backend.playedSamples());
+    });
+    auto settle=[](int ms) {
+        QEventLoop wait;
+        QTimer::singleShot(ms, &wait, &QEventLoop::quit);
+        wait.exec();
+    };
+    auto waitFor=[&](auto ready,int timeout){
+        QElapsedTimer elapsed;elapsed.start();
+        while(!ready() && elapsed.elapsed()<timeout)settle(10);
+        return ready();
+    };
+    win->resize(1440,900);
+    win->show();
+    if(!waitFor([&]{return win->isExposed();},5000))return fail(572);
+    if(!backend.openProject(args[0]) || backend.sequenceSize()!=QSize(3840,2160))return fail(573);
+    const int revision=backend.revision();
+    QMetaObject::invokeMethod(flow,"skip");
+    settle(400);
+    trace->event("screen",false,qRound(win->screen()->refreshRate()*1000.),revision);
+    auto find=[](QQuickItem* parent,const QString& name)->QQuickItem* {
+        if(!parent)return nullptr;
+        QVector<QQuickItem*> list;
+        collectNamed(parent,name,list);
+        for(auto* item:list)if(item->isVisible() && item->width()>0 && item->height()>0)return item;
+        return nullptr;
+    };
+    for(int run=0;run<3;++run) {
+        const bool p=run==1;
+        trace->event("case",p,run);
+        if(!p) {
+            const auto id=args[run==0?1:2];
+            backend.selectAsset(id);
+            if(backend.selectedAssetId()!=id || std::abs(backend.sourceFps()-50.)>.001)return fail(574);
+        }
+        backend.activateMonitor(p?"program":"source");
+        if(p)backend.setPlayhead(0);else backend.setSourcePlayhead(0);
+        QMetaObject::invokeMethod(flow,"skip");
+        auto position=[&]{return p?backend.playhead():backend.sourcePlayhead();};
+        auto exact=[&](int f){
+            return waitFor([&]{
+                return !backend.playing() && position()==f && backend.monitorImageIndex(p)==f &&
+                       trace->full(p,f) && (p?backend.programFrame():backend.sourceFrame()).size()==QSize(3840,2160);
+            },8000);
+        };
+        if(!exact(0))return fail(575);
+        settle(250);
+        auto* deck=find(win->contentItem(),p?"programMonitor":"sourceMonitor");
+        if(!deck)return fail(576);
+        const int length=deck->property("endFrame").toInt()+1;
+        const int target=args[3+run].toInt();
+        if(target<60 || target+2>=length)return fail(577);
+        trace->event("play",p,length);
+        backend.togglePlay();
+        trace->event("returned",p,position());
+        if(!backend.playing())return fail(578);
+        QEventLoop loop;
+        QObject::connect(&backend,&Backend::playingChanged,&loop,[&]{if(!backend.playing())loop.quit();});
+        QTimer::singleShot(length*40+5000,&loop,&QEventLoop::quit);
+        loop.exec();
+        if(backend.playing() || !win->isExposed() || !exact(length-1))return fail(579);
+        trace->event("tail",p,position(),backend.playedSamples());
+        if(!trace->save(out))return fail(580);
+        settle(160);
+        auto* timeline=find(win->contentItem(),"timeline");
+        auto* track=p?find(timeline,"timelineRuler"):find(deck,"monitorScrubMouse");
+        if(!track || !track->isEnabled())return fail(581);
+        double x0=0.,stride=0.;
+        if(p) {
+            x0=timeline->property("nameWidth").toReal();
+            stride=std::min(2.,(track->width()-x0-18)/length);
+            timeline->setProperty("pixelsPerFrame",stride);
+            timeline->setProperty("scrollX",0);
+            settle(100);
+        } else {
+            auto* slider=track->parentItem();
+            auto* handle=slider->property("handle").value<QQuickItem*>();
+            if(!handle || slider->property("mirrored").toBool())return fail(582);
+            x0=slider->property("leftPadding").toReal()+handle->width()/2.;
+            stride=(slider->property("availableWidth").toReal()-handle->width())/(length-1);
+        }
+        if(stride<=0)return fail(583);
+        auto mouse=[&](QEvent::Type type,int frame){
+            const auto pos=track->mapToScene({x0+stride*frame,p?5.:track->height()/2.});
+            QMouseEvent action(type,pos,pos,win->mapToGlobal(pos),
+                type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            trace->event(type==QEvent::MouseButtonPress?"press":type==QEvent::MouseMove?"move":"release",p,frame);
+            QCoreApplication::sendEvent(win,&action);
+            trace->event("dispatch",p,position());
+            return position()==frame && !backend.playing() && backend.activeMonitor()==(p?"program":"source");
+        };
+        const int start=p?42:14;
+        const int turn=std::min(length-2,target+std::max(20,length/10));
+        if(!mouse(QEvent::MouseButtonPress,start))return fail(584);
+        for(int leg=0;leg<2;++leg) {
+            const int from=leg?turn:start,to=leg?target:turn,steps=leg?24:64;
+            for(int i=1;i<=steps;++i) {
+                settle(16);
+                if(leg && i==1)trace->event("reverse",p,turn);
+                if(!mouse(QEvent::MouseMove,from+qRound(double(to-from)*i/steps)))return fail(585);
+            }
+        }
+        if(!mouse(QEvent::MouseButtonRelease,target) || !exact(target))return fail(586);
+        settle(300);
+        if(!trace->full(p,target) || backend.monitorImageIndex(p)!=target)return fail(587);
+        for(int step:{-1,1}) {
+            const auto next=position()+step;
+            trace->event("step",p,next);
+            backend.step(step);
+            if(!exact(next))return fail(588);
+            settle(150);
+        }
+        trace->event("end",p,position(),backend.revision());
+        if (run==2) {
+            backend.togglePlay();
+            backend.pause();
+            settle(1800);
+            if (backend.playing() || position()!=target || backend.deviceSamples()>=0 || !exact(target))
+                return fail(590);
+            trace->event("cancelled",p,position());
+        }
+        if(backend.revision()!=revision || !trace->save(out))return fail(589);
+    }
+    AudioTrace::capture=nullptr;
+    watchdog.request_stop();
+    watchdog.join();
+    // Only the self-test owns audio and all tested streams have stopped.
+    QByteArray table("us\tkind\tsample\tavailable\tduration\tvalue\textra\n");
+    for (const auto* lane:{&audio.mixes,&audio.callbacks,&audio.wakes,&audio.closes}) {
+        const auto count=lane->count.load();
+        if (count>lane->entries.size()) return fail(591);
+        for (size_t i=0;i<count;++i) {
+            if (!lane->entries[i].ready.load(std::memory_order_acquire)) return fail(591);
+            const auto& row=lane->entries[i].row;
+            table+=QByteArray::number(row.time-zero)+'\t'+row.kind;
+            for (auto n:{row.position,row.available,row.duration,row.value,row.extra})
+                table+='\t'+QByteArray::number(n);
+            table+='\n';
+        }
+    }
+    QSaveFile measurements(QDir(root).filePath("audio.tsv"));
+    if (!measurements.open(QIODevice::WriteOnly) || measurements.write(table)!=table.size() ||
+        !measurements.commit()) return fail(592);
+    return 0;
+}
+}

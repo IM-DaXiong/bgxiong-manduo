@@ -1,4 +1,4 @@
-"""Acceptance tests for P2 episode context, layered asset metadata, editor notes, pagination, digest, v5->v8 migration, and CLI/MCP parity."""
+"""Acceptance tests for P2 episode context, layered asset metadata, editor notes, pagination, digest, v5->v9 migration, and CLI/MCP parity."""
 import argparse
 import hashlib
 import json
@@ -449,7 +449,7 @@ def main():
         finally:
             mcp.close()
 
-        # 9. Optional v5 -> v8 migration check (V6)
+        # 9. Optional v5 -> v9 migration check (V6)
         if args.v5_cli and args.v5_cli.exists():
             v5_dir = base / "v5-proj"
             run_cli(args.v5_cli, "create", v5_dir, "v5-id", "v5-name")
@@ -466,14 +466,14 @@ def main():
             with closing(sqlite3.connect(v5_dir / "project.manduo")) as db:
                 v_proj = db.execute("select schema_version from project").fetchone()[0]
                 v_tab = db.execute("select version from schema_version").fetchone()[0]
-                assert v_proj == 8 and v_tab == 8, (v_proj, v_tab)
+                assert v_proj == 9 and v_tab == 9, (v_proj, v_tab)
             if old_file != current_file:
                 assert not current_file.with_name(current_file.name + "-wal").exists()
                 current_file.rename(old_file)
             rejection = subprocess.run([args.v5_cli, "open", v5_dir], env=make_env(args.v5_cli),
                                        capture_output=True, timeout=60)
-            assert rejection.returncode and b"unsupported schema_version 8" in rejection.stdout + rejection.stderr
-            print(f"PASS v{old_v} -> v8 migration & old CLI rejection")
+            assert rejection.returncode and b"unsupported schema_version 9" in rejection.stdout + rejection.stderr
+            print(f"PASS v{old_v} -> v9 migration & old CLI rejection")
 
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)

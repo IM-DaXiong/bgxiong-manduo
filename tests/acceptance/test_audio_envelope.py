@@ -169,9 +169,13 @@ def main():
         with wave.open(str(base / "probe.wav"), "wb") as output:
             output.setparams((2, 2, 48000, 0, "NONE", ""))
             output.writeframes(pcm.tobytes())
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.75:s=48000:d=3",
-                        "-af", "asetnsamples=n=480,aselect='not(between(t,1,1.99))'",
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.75:s=48000:d=2",
+                        "-af", r"asetnsamples=n=480,asetpts=PTS+gte(N\,48000)/TB",
                         "-c:a", "pcm_s16le", "gaps.mka"], cwd=base, check=True)
+        # Establish the timestamp gap independently of the waveform decoder.
+        times = subprocess.check_output(["ffprobe","-v","error","-show_entries","packet=pts_time",
+                                         "-of","csv=p=0","gaps.mka"],cwd=base,text=True)
+        assert [round(float(t)*100) for t in times.splitlines()] == [*range(100), *range(200,300)]
         with wave.open(str(base / "ten.wav"), "wb") as mono:
             mono.setparams((1, 2, 44100, 0, "NONE", ""))
             for second in range(600):

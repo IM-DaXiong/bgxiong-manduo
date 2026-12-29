@@ -676,7 +676,7 @@ int main() {
                 CHECK(lc && lc->speed && lc->speed->keys.size() == 4);
                 CHECK(lc->transform.keys.size() == 2 && lc->transform.keys[0].curve == "easeInOut");
             }
-            // Simulate schema v4 project -> reopen upgrades to v8 and creates pre-v8 backup
+            // Simulate schema v4 project -> reopen upgrades to v9 and creates pre-v9 backup
             {
                 sqlite3* raw = nullptr;
                 CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
@@ -686,15 +686,15 @@ int main() {
                 auto migrated = project::ProjectStore::open(k1Dir);
                 bool foundBackup = false;
                 for (const auto& entry : std::filesystem::directory_iterator(k1Dir)) {
-                    if (entry.path().filename().string().rfind("pre-v8-", 0) == 0) foundBackup = true;
+                    if (entry.path().filename().string().rfind("pre-v9-", 0) == 0) foundBackup = true;
                 }
                 CHECK(foundBackup);
             }
-            // Simulate future schema v9 -> open must refuse
+            // Simulate future schema v10 -> open must refuse
             {
                 sqlite3* raw = nullptr;
                 CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
-                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=9; UPDATE schema_version SET version=9;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=10; UPDATE schema_version SET version=10;", nullptr, nullptr, nullptr) == SQLITE_OK);
                 sqlite3_close(raw);
 
                 bool refusedFuture = false;

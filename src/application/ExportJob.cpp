@@ -1,5 +1,8 @@
 #include <cmath>
 #include "ExportJob.h"
+#include "media/MediaProbe.h"
+#include <map>
+#include <cctype>
 #include "domain/RateMap.h"
 #include "common/PathUtf8.h"
 #include "project/Sha256.h"
@@ -9,6 +12,32 @@
 #include <unordered_set>
 
 namespace manduo::application {
+// Only visible picture in the requested range participates. Added music,
+// speech and inactive sources must not change the automatic video bitrate.
+int deliveryBitrate(const Sequence& seq,const media::MediaInputs& inputs,int64_t begin,int64_t end,
+                    const std::filesystem::path& destination,int requested) {
+    if (requested) return requested;
+    auto ext=pathToUtf8(destination.extension());
+    for (auto& c:ext) c=char(std::tolower(static_cast<unsigned char>(c)));
+    if (ext!=".mp4") return 0;
+    std::map<Id,int64_t> lengths;
+    Id dominant;
+    int64_t longest=0;
+    for (const auto& lane:seq.videoTracks) if (!lane.hidden) for (const auto& clip:lane.clips) {
+        const auto span=std::min(end,clip.timeline.end)-std::max(begin,clip.timeline.begin);
+        const auto file=inputs.find(clip.assetVersionId);
+        if (!clip.enabled || span<=0 || file==inputs.end() ||
+            (file->second.kind!="legacy" && file->second.kind!="video")) continue;
+        const auto total=(lengths[clip.assetVersionId]+=span);
+        if (total>longest) {longest=total;dominant=clip.assetVersionId;}
+    }
+    if (!longest) return 0;
+    const auto src=media::probeLocal(inputs.at(dominant).path,seq.frameRate);
+    if (!src.video || src.still || src.width!=seq.width || src.height!=seq.height ||
+        src.fps!=seq.frameRate || src.streamBitRate<=0) return 0;
+    return int(std::clamp<int64_t>((src.streamBitRate+500)/1000,1,200000));
+}
+
 namespace {
 
 std::filesystem::path normPath(const std::filesystem::path& p) {
@@ -182,6 +211,7 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         if (ec) return fail("io_error", "cannot create output directory: " + ec.message());
     }
 
+    int targetKbps=snap.encoding.kbps;
     out.hwAccelRequested = snap.encoding.hwAccel;
     try {
         media::Engine engine;
@@ -191,6 +221,8 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
             engine.setHwAccel("");
         }
         auto enc=snap.encoding;
+        targetKbps=enc.kbps=deliveryBitrate(snap.sequence,snap.mediaInputs,snap.startFrame,snap.endFrame,
+                                            snap.finalPath,enc.kbps);
         const int64_t totalFrames = std::max<int64_t>(1, snap.endFrame - snap.startFrame);
         if (cancelFlag || req.progressCallback) {
             enc.progress = [cancelFlag, &req, totalFrames](int percent) {
@@ -312,7 +344,7 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     out.reusedTempVerification = true;
 
     out.manifest = buildDeliveryManifest(req.projectDir, snap.sequence, snap.assets, out.finalCheck);
-    out.manifest["encoding"]={{"encoder",out.videoCodecUsed},{"targetKbps",snap.encoding.kbps},
+    out.manifest["encoding"]={{"encoder",out.videoCodecUsed},{"targetKbps",targetKbps},
         {"startFrame",snap.startFrame},{"endFrame",snap.endFrame}};
     out.ok = true;
     out.state = "completed";

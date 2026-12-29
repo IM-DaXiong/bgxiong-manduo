@@ -56,16 +56,32 @@ CREATE TABLE IF NOT EXISTS roughcut_subscription (
   run_id TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS roughcut_music_link (
-  run_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS roughcut_audio_link (
+  run_id TEXT NOT NULL REFERENCES roughcut_run(run_id),
+  cue_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('music','speech')),
+  attempt_id TEXT NOT NULL,
   request_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
   host_task_id TEXT,
+  change_set_id TEXT,
+  plan_ref TEXT,
   state TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  outputs TEXT NOT NULL DEFAULT '[]',
+  evidence TEXT NOT NULL DEFAULT '[]',
+  choice_revision INTEGER NOT NULL DEFAULT 0,
+  selection TEXT,
+  placement TEXT,
+  origin TEXT NOT NULL DEFAULT 'creator',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(run_id,cue_id,kind,attempt_id),
+  UNIQUE(run_id,request_key)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS roughcut_one_audio_selection
+  ON roughcut_audio_link(run_id,cue_id,kind) WHERE selection IS NOT NULL;
 )SQL";
 
-inline constexpr int kSchemaVersion = 8;
+inline constexpr int kSchemaVersion = 9;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.

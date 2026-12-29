@@ -214,6 +214,8 @@ def package():
         with closing(sqlite3.connect(dbfile)) as db:
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             assert not db.execute("SELECT * FROM history_stack").fetchall()
+            assert not db.execute("SELECT * FROM roughcut_audio_link").fetchall()
+            assert not db.execute("SELECT * FROM roughcut_run").fetchall()
             assert not db.execute("SELECT * FROM edit_batch").fetchall()
             assert not db.execute("SELECT * FROM media_object WHERE original_path IS NOT NULL").fetchall()
             assert db.execute("SELECT COUNT(*) FROM clip WHERE enabled=0").fetchone()[0]==2

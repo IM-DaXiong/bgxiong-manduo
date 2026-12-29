@@ -24,6 +24,7 @@
 #include "application/ExportJob.h"
 #include "application/SpeechAnalysis.h"
 #include "application/SpeechAttach.h"
+#include "application/MusicCreator.h"
 #include "application/EventSearch.h"
 #include "application/ShotAnalysis.h"
 #include "application/PrecisionEdit.h"
@@ -696,7 +697,8 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
     settings.channels=options.value("channels",sequence.audioChannels);
     settings.codec=options.value("codec","h264");
     settings.hwAccel=options.value("hwAccel",settings.codec=="hevc"?"auto":"off");
-    settings.kbps=options.value("kbps",0);
+    settings.kbps=manduo::application::deliveryBitrate(sequence,media,begin,end,
+        manduo::pathFromUtf8(outputPath),options.value("kbps",0));
     if (options.value("progress",false))
         settings.progress=[](int p){std::cerr<<"MD_PROGRESS "<<p<<std::endl;};
     manduo::media::Engine engine;
@@ -856,7 +858,9 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_capabilities", "List compile-time and runtime capabilities and the optional BGXiong motion template workflow.", emptyObjectSchema(), true);
 #ifdef MANDUO_MOTION_CARDS
-        add("manduo_speech","BGXiong TTS. Discover, preflight and quote before submitting an artifact. Use taskId and sha256 to audition or preview. Commit requires the same verified previewRef.",
+        add("manduo_music","Local music generation. Read rules, discover models, describe and preflight, then generate with a stable requestKey. For a bound run use sequenceId, runId, cueId, attemptId. Read status, inspect, review each WAV, mix, select, preview and commit in this session before run_finish.",
+            manduo::application::musicSchema(),false);
+        add("manduo_speech","BGXiong TTS. Read rules, discover models and voices, preflight and quote before submitting an artifact. Use taskId and sha256 to audition. In a run use cueId and attemptId, review, mix and select before preview. Commit with the same session and previewRef before run_finish.",
             manduo::application::speechSchema(),false);
         add("manduo_motion_project",
             "Inspect capabilities or local.media/local.references in the open project. "
@@ -998,7 +1002,7 @@ Json handle(const Json& request, ServerState& state) {
         add("manduo_run_status", "Read run status. Pass bind true to attach this session to an existing run.",
             {{"type", "object"},
              {"properties",
-              {{"runId", {{"type", "string"}}}, {"changeOffset",{{"type","integer"},{"minimum",0}}},{"changeLimit",{{"type","integer"},{"minimum",1},{"maximum",256}}},{"afterEventSeq", {{"type", "integer"}}}, {"bind", {{"type", "boolean"}}}}},
+              {{"runId", {{"type", "string"}}}, {"audioOffset",{{"type","integer"},{"minimum",0}}},{"audioLimit",{{"type","integer"},{"minimum",1},{"maximum",50}}},{"changeOffset",{{"type","integer"},{"minimum",0}}},{"changeLimit",{{"type","integer"},{"minimum",1},{"maximum",256}}},{"afterEventSeq", {{"type", "integer"}}}, {"bind", {{"type", "boolean"}}}}},
              {"required", Json::array({"runId"})},
              {"additionalProperties", false}},
             true);
@@ -1109,6 +1113,7 @@ Json handle(const Json& request, ServerState& state) {
   ],
   "additionalProperties": false
 })schema"),false);
+#ifdef MANDUO_HAS_MEDIA
         add("manduo_attach_music",
             "Place an already resolved audio file on the run's music track. Returns attached true only after the commit is stored.",
             {{"type", "object"},
@@ -1119,7 +1124,7 @@ Json handle(const Json& request, ServerState& state) {
                {"expectedRevision", {{"type", "integer"}}},
                {"mediaPath", {{"type", "string"}}},
                {"assetVersionId", {{"type", "string"}}},
-               {"hostTaskId", {{"type", "string"}}},
+               {"trackId", {{"type", "string"}}},
                {"durationSec", {{"type", "number"}}},
                {"durationFrames", {{"type", "integer"}}},
                {"replaceClipId", {{"type", "string"}}},
@@ -1131,6 +1136,7 @@ Json handle(const Json& request, ServerState& state) {
              {"additionalProperties", false}},
             false);
 
+#endif
         add("manduo_list_assets", "List project assets with stable pagination, filter-bound cursor and offline detection.",
             {{"type", "object"},
              {"properties",
@@ -1451,10 +1457,11 @@ Json handle(const Json& request, ServerState& state) {
                {"note", {{"type", "string"}}}}},
              {"required", Json::array({"action"})}},
             false);
-        add("manduo_duck_audio", "Detect active dialogue on the selected stream/channel. Preview or apply a separate music envelope in dB. Set bypass=true to remove it without editing manual gain keys.",
+        add("manduo_duck_audio", "Detect active dialogue on the selected stream/channel. Preview or apply a separate music envelope in dB. Set bypass=true to remove it without editing manual gain keys. A managed run requires its own music and speech placements and a same-session previewRef with identical requestId, revision and parameters.",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
+               {"runId", {{"type", "string"}}}, {"previewRef", {{"type", "string"}}},
                {"dialogueTrackId", {{"type", "string"}}},
                {"musicTrackId", {{"type", "string"}}},
                {"musicClipId", {{"type","string"}}},
@@ -1917,6 +1924,10 @@ Json handle(const Json& request, ServerState& state) {
                     if (snap.value("projectId", "") == session->projectId())
                         session->bindRun(snap.value("sequenceId", ""), snap.value("runId", ""));
                 }
+                if(status.value("ok",false)) {
+                    auto page=run.audioPage(rid,std::max(0,arguments.value("audioOffset",0)),std::clamp(arguments.value("audioLimit",10),1,50));
+                    if(!page["items"].empty() || arguments.contains("audioOffset"))status["audioLinks"]=std::move(page);
+                }
                 result = okCall(status);
             } else if (name == "manduo_run_observe") {
                 auto& store = requireSession(state)->store();
@@ -1933,6 +1944,12 @@ Json handle(const Json& request, ServerState& state) {
                 const auto runId = arguments.at("runId").get<std::string>();
                 manduo::application::RoughCutRun run(store);
                 auto res = run.stop(runId);
+#ifdef MANDUO_MOTION_CARDS
+                if(res.value("ok",false) && !res.value("idempotent",false)) {
+                    auto requested=manduo::application::audio::cancelRun(store,runId);
+                    if(!requested.empty())res["audioCancellation"]=std::move(requested);
+                }
+#endif
                 if (res.value("ok", false) && session->boundRunId() && *session->boundRunId() == runId) {
                     session->clearRunBinding();
                 }
@@ -2356,14 +2373,25 @@ Json handle(const Json& request, ServerState& state) {
                                  {"observations", compiledMedia
                                      ? Json::array({"dump_sequence", "search", "status", "detect_cuts", "list_analysis", "run_status", "update_status"})
                                      : Json::array({"dump_sequence", "search", "status", "run_status", "update_status"})},
+#ifdef MANDUO_MOTION_CARDS
+                                 {"audio",Json::array({"music","speech"})},
+#endif
                                  {"roughCut", Json::array({"run_start", "run_status", "run_observe", "run_stop", "run_finish", "attach_music", "attach_sfx"})},
                                  {"cutWriteback", compiledMedia ? Json::array({"detect_cuts", "apply_cuts_preview", "apply_cuts_commit"})
                                                                 : Json::array()}});
 #ifdef MANDUO_MOTION_CARDS
-            } else if (name=="manduo_speech") {
+            } else if (name=="manduo_speech" || name=="manduo_music") {
                 auto session=requireSession(state);
-                if(session->boundRunId()) result=managedBlock(*session,"","",false);
-                else result=okCall(manduo::application::speechAttach(session->store(),arguments,state.cancelled));
+                auto body=name=="manduo_music"?manduo::application::musicCreator(*session,arguments,state.cancelled)
+                                                :manduo::application::speechAttach(*session,arguments,state.cancelled);
+                Json resource;
+                if(body.contains("_resource")) {
+                    resource=std::move(body["_resource"]);
+                    body.erase("_resource");
+                }
+                result=okCall(body);
+                result["structuredContent"]=body;
+                if(resource.is_object())result["content"].push_back({{"type","resource"},{"resource",std::move(resource)}});
             } else if (name == "manduo_motion_project") {
                 auto& session = requireSession(state);
                 const auto action = arguments.value("action", "");
@@ -2505,17 +2533,20 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_attach_sfx") {
                 auto& session=requireSession(state);
                 result=okCall(withNext(manduo::application::attachSfx(*session,arguments)));
+#ifdef MANDUO_HAS_MEDIA
             } else if (name == "manduo_attach_music") {
                 auto& session = requireSession(state);
                 const auto runId = arguments.value("runId", "");
                 const auto sequenceId = arguments.value("sequenceId", "");
-                if (session->boundRunId() && (runId != *session->boundRunId() ||
-                                               (session->boundSequenceId() && sequenceId != *session->boundSequenceId()))) {
+                if (session->boundRunId().value_or("")!=runId ||
+                    (session->boundSequenceId() && sequenceId != *session->boundSequenceId())) {
                     result = okCall(withNext({{"ok", false},
                                               {"attached", false},
                                               {"code", "managed_write_refused"},
                                               {"message", "music attach does not match the bound run"}}));
                 } else {
+                    for(auto& [key,value]:arguments.items()) if(key.starts_with("_") || key=="hostTaskId")
+                        return failure(id,-32602,"Internal audio fields cannot be supplied");
                     auto enriched = arguments;
 #ifdef MANDUO_HAS_MEDIA
                     const auto mpath = arguments.value("mediaPath", "");
@@ -2544,12 +2575,9 @@ Json handle(const Json& request, ServerState& state) {
                     }
 #endif
                     auto attached = manduo::application::attachMusic(session->store(), enriched);
-                    if (arguments.contains("hostTaskId") && arguments["hostTaskId"].is_string()) {
-                        manduo::application::RoughCutRun runs(session->store());
-                        runs.rememberMusicIntent(runId, arguments.value("requestId", ""), arguments["hostTaskId"].get<std::string>());
-                    }
                     result = okCall(attached);
                 }
+#endif
             } else if (name == "manduo_list_assets") {
                 auto& store = requireSession(state)->store();
                 const std::string scope = arguments.value("scope", "all");
@@ -3562,8 +3590,11 @@ Json handle(const Json& request, ServerState& state) {
                     result = okCall({{"ok", false}, {"code", "invalid_action"}, {"message", "unknown music_budget action"}});
                 }
             } else if (name == "manduo_duck_audio") {
-                auto& store = requireSession(state)->store();
+                auto session=requireSession(state);
+                auto& store=session->store();
                 manduo::application::AudioDuckRequest req;
+                req.runId = arguments.value("runId", "");
+                req.previewRef = arguments.value("previewRef", "");
                 req.sequenceId = targetId();
                 // Copied/new sequences receive fresh physical IDs. Preserve
                 // legacy A1/A2 when present, otherwise use their lane order.
@@ -3583,7 +3614,15 @@ Json handle(const Json& request, ServerState& state) {
                 req.previewOnly = arguments.value("previewOnly", false);
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
                 req.requestId = arguments.value("requestId", "");
-                result = okCall(manduo::application::duckMusicUnderDialogue(store, req));
+                if(session->boundRunId().value_or("")!=req.runId ||
+                   session->boundSequenceId().value_or(req.sequenceId)!=req.sequenceId ||
+                   (!req.runId.empty() && !req.previewOnly && (req.previewRef.empty() || session->duckPreview!=req.previewRef))) {
+                    result=okCall({{"ok",false},{"code","managed_write_refused"}});
+                } else {
+                    auto out=manduo::application::duckMusicUnderDialogue(store,req);
+                    session->duckPreview=req.previewOnly?out.value("previewRef",""):"";
+                    result=okCall(out);
+                }
             } else if (name == "manduo_export_captions") {
                 auto& store = requireSession(state)->store();
                 manduo::application::CaptionExportRequest req;
@@ -3776,6 +3815,12 @@ Json ToolCatalog::call(const std::string& name,const Json& args) {
     if(name=="manduo_export_job" && args.value("async",false)) { auto sync=args; sync["async"]=false; return call(name,sync); }
     auto r=rpc({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},{"params",{{"name",name},{"arguments",args}}}});
     if(r.contains("error")) return {{"ok",false},{"code","invalid_arguments"},{"error",r.at("error")}};
-    return Json::parse(r.at("result").at("content").at(0).at("text").get<std::string>());
+    const auto& result=r.at("result");
+    if(result.contains("structuredContent")) {
+        auto out=result.at("structuredContent");
+        for(auto& part:result.at("content"))if(part.value("type","")=="resource")out["resource"]=part.at("resource");
+        return out;
+    }
+    return Json::parse(result.at("content").at(0).at("text").get<std::string>());
 }
 } // namespace manduo::application

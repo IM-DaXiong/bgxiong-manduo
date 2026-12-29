@@ -48,6 +48,8 @@ struct AudioDuckRequest {
     std::string requestId;
     std::string musicClipId;
     bool bypass{false};
+    std::string runId;
+    std::string previewRef;
 };
 
 nlohmann::json planDucking(project::ProjectStore&,const Sequence&,const AudioDuckRequest&,

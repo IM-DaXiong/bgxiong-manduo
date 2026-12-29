@@ -351,7 +351,7 @@ ApplicationWindow {
                 Text { text:renderDialog.codec==="prores"?"PCM":"AAC";color:backend.displaySkin.textMuted }
                 Text {
                     visible:renderDialog.format==="mp4" && !bitrate.text
-                    text:"单源同规格随原片，其他自动"
+                    text:"同规格随区间内使用最长的视频，其他自动"
                     color:backend.displaySkin.textMuted
                     Layout.fillWidth:true
                     wrapMode:Text.Wrap

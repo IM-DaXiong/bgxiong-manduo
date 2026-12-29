@@ -18,10 +18,13 @@ public:
     const Id& projectId() const { return store_.projectId(); }
     const std::filesystem::path& root() const { return store_.root(); }
     void clearRunBinding() {
+        audioPreview.clear();
+        duckPreview.clear();
         boundSequenceId_.reset();
         boundRunId_.reset();
     }
     void bindRun(const std::string& sequenceId, const std::string& runId) {
+        if(boundRunId_!=runId || boundSequenceId_!=sequenceId) {audioPreview.clear();duckPreview.clear();}
         boundSequenceId_ = sequenceId;
         boundRunId_ = runId;
     }
@@ -32,6 +35,10 @@ private:
     project::ProjectStore store_;
     std::optional<std::string> boundSequenceId_;
     std::optional<std::string> boundRunId_;
+public:
+    // Bound previews are valid only in the session that actually checked the edit.
+    std::string audioPreview;
+    std::string duckPreview;
 };
 
 class SessionRegistry {

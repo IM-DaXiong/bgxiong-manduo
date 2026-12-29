@@ -10,6 +10,7 @@
 #endif
 #include <chrono>
 #include <unordered_map>
+#include <regex>
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include <cstdlib>
@@ -376,12 +377,80 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     return store;
 }
 
+// A live insertion holds BEGIN IMMEDIATE through its final integrity check.
+// Only uncommitted media with the writer's matching stage link is reclaimed.
+static void recoverAudioStage(sqlite3* db,const std::filesystem::path& root) {
+    namespace fs=std::filesystem;
+    auto stage=root/".audio-stage";
+    if(!fs::is_directory(stage) || fs::is_empty(stage))return;
+    const auto base=fs::canonical(root);
+    if(fs::canonical(stage)!=base/".audio-stage" || fs::weakly_canonical(base/"media")!=base/"media")return;
+    Transaction tx(db);
+    static const std::regex pattern(R"(^[a-zA-Z0-9]{6}-((?:music|tts)-([0-9a-f]{64})[.](?:wav|mp3|flac|ogg|m4a|aac|opus))$)");
+    for(const auto& item:fs::directory_iterator(base/".audio-stage")) {
+        std::smatch match;
+        auto name=pathToUtf8(item.path().filename());
+        if(!std::regex_match(name,match,pattern) || !fs::is_regular_file(item.symlink_status()))continue;
+        const auto rel="media/"+match[1].str();
+        const auto dest=base/rel;
+        auto q=prepare(db,"SELECT 1 FROM media_object WHERE relative_path=? OR sha256=? LIMIT 1");
+        bindText(q.get(),1,rel);bindText(q.get(),2,match[2].str());
+        const auto rc=sqlite3_step(q.get());
+        check(rc,db,"recover audio insertion");
+        if(rc==SQLITE_DONE && fs::is_regular_file(fs::symlink_status(dest)) && fs::canonical(dest)==dest &&
+            fs::equivalent(dest,item.path()) && sha256File(dest)==match[2].str())
+            fs::remove(dest);
+        std::error_code ec;
+        fs::remove(item.path(),ec);
+    }
+    tx.commit();
+}
+
+// Development v7 existed in two layouts. Identify them before switching the
+// journal mode or creating tables. Upgrading either leaves its original rows in
+// place, including the routing table whose foreign key cascades on clip removal.
+static void requireCompatibleAudioLayout(sqlite3* db) {
+    auto version=prepare(db,"SELECT schema_version FROM project LIMIT 1");
+    const auto rc=sqlite3_step(version.get());
+    check(rc,db,"check project layout");
+    if(rc!=SQLITE_ROW)return;
+    const int v=sqlite3_column_int(version.get(),0);
+    if(v>kSchemaVersion)throw std::runtime_error("unsupported schema_version "+std::to_string(v));
+    if(v<7)return;
+    auto layout=prepare(db,
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_audio_link'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_music_link'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clip_routing'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequence_mix'),"
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sequence_nested'),"
+        "(SELECT count(*) FROM pragma_table_info('roughcut_audio_link') WHERE name IN ("
+        "'run_id','cue_id','kind','attempt_id','request_key','fingerprint','host_task_id','change_set_id',"
+        "'plan_ref','state','outputs','evidence','choice_revision','selection','placement','origin','updated_at'))=17,"
+        "(SELECT count(*) FROM pragma_table_info('roughcut_music_link') WHERE name IN ("
+        "'run_id','request_key','host_task_id','state','updated_at'))=5,"
+        "(SELECT count(*) FROM pragma_table_info('clip_routing') WHERE name IN ('clip_id','params'))=2,"
+        "(SELECT count(*) FROM pragma_table_info('sequence_mix') WHERE name IN ('sequence_id','master_db','adjustments'))=3,"
+        "(SELECT count(*) FROM pragma_table_info('sequence_nested') WHERE name IN ('sequence_id','refs_json'))=2");
+    const auto step=sqlite3_step(layout.get());
+    check(step,db,"check audio layout");
+    auto has=[&](int column){return sqlite3_column_int(layout.get(),column)!=0;};
+    const bool audio=has(0),legacy=has(1),routing=has(2),mix=has(3),nested=has(4);
+    const bool complete=(!audio || has(5)) && (!legacy || has(6)) &&
+        (!routing || has(7)) && (!mix || has(8)) && (!nested || has(9));
+    const bool candidateOnly=audio && !legacy && !routing && !mix && !nested;
+    const bool cut4=routing && mix;
+    const bool supported=v==7 ? candidateOnly || cut4 :
+        v==8 ? cut4 && nested : cut4 && nested && audio && !legacy;
+    if(step!=SQLITE_ROW || !complete || !supported)
+        throw std::runtime_error("incompatible_schema_v"+std::to_string(v)+": 工程结构不完整，请保留原件并用原版本检查");
+}
+
 ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     const auto dbPath = directory / "project.manduo";
     if (!std::filesystem::exists(dbPath)) throw std::runtime_error("missing project.manduo in " + directory.string());
     ProjectStore store;
     store.root_ = std::filesystem::absolute(directory);
-    store.db_ = openDb(pathToUtf8(dbPath));
+    store.db_ = openDb(pathToUtf8(dbPath),true,requireCompatibleAudioLayout);
     auto stmt = prepare(store.db_.get(), "SELECT project_id, schema_version FROM project LIMIT 1");
     const auto rc = sqlite3_step(stmt.get());
     check(rc, store.db_.get(), "read project");
@@ -505,6 +574,28 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         }
 
         manduo::application::ensureRoughCutSchema(store.db_.get());
+        {
+            auto db=store.db_.get();
+            auto old=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_music_link'");
+            const auto exists=sqlite3_step(old.get());
+            check(exists,db,"inspect old music links");
+            old.reset();
+            if (exists==SQLITE_ROW) {
+                check(sqlite3_exec(db,
+                    "INSERT INTO roughcut_audio_link(run_id,cue_id,kind,attempt_id,request_key,fingerprint,"
+                    "host_task_id,state,origin,updated_at) SELECT run_id,'legacy','music','legacy',request_key,"
+                    "'',host_task_id,state,'legacy',updated_at FROM roughcut_music_link WHERE true "
+                    "ON CONFLICT(run_id,cue_id,kind,attempt_id) DO NOTHING",
+                    nullptr,nullptr,nullptr),db,"migrate music links");
+                auto compare=prepare(db,"SELECT NOT EXISTS(SELECT run_id,request_key,host_task_id,state,updated_at "
+                    "FROM roughcut_music_link EXCEPT SELECT run_id,request_key,host_task_id,state,updated_at "
+                    "FROM roughcut_audio_link WHERE origin='legacy' AND cue_id='legacy' AND kind='music' AND attempt_id='legacy')");
+                if (sqlite3_step(compare.get())!=SQLITE_ROW || sqlite3_column_int(compare.get(),0)!=1)
+                    throw std::runtime_error("music link migration incomplete");
+                compare.reset();
+                check(sqlite3_exec(db,"DROP TABLE roughcut_music_link",nullptr,nullptr,nullptr),db,"retire old music links");
+            }
+        }
         ensureBin(store.db_.get());
         // Rebuild FTS index using layered projection inside migration transaction
         check(sqlite3_exec(store.db_.get(), "DELETE FROM asset_fts; DELETE FROM short_token;", nullptr, nullptr, nullptr),
@@ -531,6 +622,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         auto bump2 = prepare(store.db_.get(), "UPDATE schema_version SET version=?");
         bindInt64(bump2.get(), 1, kSchemaVersion);
         check(sqlite3_step(bump2.get()), store.db_.get(), "bump schema_version");
+        requireCompatibleAudioLayout(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
         migrateTx.commit();
     } else {
@@ -538,6 +630,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         ensureBin(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
     }
+    recoverAudioStage(store.db_.get(),store.root_);
     return store;
 }
 
@@ -697,6 +790,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
+    // Refuse writes if another process restored an incompatible layout since open.
+    requireCompatibleAudioLayout(db);
     auto meta=prepare(db,"INSERT INTO sequence(sequence_id,name,frame_rate_num,frame_rate_den,width,height,audio_sample_rate,audio_channels,color_space) "
         "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(sequence_id) DO UPDATE SET name=coalesce(nullif(excluded.name,''),sequence.name),"
         "frame_rate_num=excluded.frame_rate_num,frame_rate_den=excluded.frame_rate_den,width=excluded.width,height=excluded.height,"

@@ -11,6 +11,9 @@
 
 namespace manduo::application {
 
+int deliveryBitrate(const Sequence&,const media::MediaInputs&,int64_t begin,int64_t end,
+                    const std::filesystem::path& destination,int requested);
+
 struct ExportJobRequest {
     std::string jobId;
     std::filesystem::path projectDir;

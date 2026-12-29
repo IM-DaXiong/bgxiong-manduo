@@ -177,12 +177,26 @@ ApplyOutcome compensate(sqlite3* db,const Sequence& current,const EditBatch& bat
         int rc;
         while((rc=sqlite3_step(stmt.get()))==SQLITE_ROW) {
             auto delta=J::parse(columnText(stmt.get(),0));
-            for(const auto& d:delta) {
+            for(auto& d:delta) {
                 auto k=d.at("key").get<std::string>();
+                // v6 and the candidate-only v7 stored complete transforms before
+                // transition/effects existed. Compare against the same defaults
+                // as sequenceFromJson, without ignoring any subsequent edits.
+                for (auto side:{"before","after"}) {
+                    auto& value=d.at(side);
+                    if (k.starts_with("clip/") && value.contains("transform")) {
+                        auto& t=value.at("transform");
+                        if (!t.contains("transition")) t["transition"]=CutTransition{};
+                        if (!t.contains("effects")) t["effects"]=VisualEffects{};
+                    } else if (k.starts_with("marker/") && value.is_string()) {
+                        const auto frame=std::stoll(k.substr(7));
+                        value=Marker{frame,value.get<std::string>(),"legacy-mark-"+std::to_string(frame)};
+                    }
+                }
                 if(flat.value(k,J(nullptr))!=d.at("after")) throw std::runtime_error(k);
                 for(auto key:{"before","after"}) {
                     const auto& v=d.at(key);
-                    if(!v.contains("clipId")) continue;
+                    if(!k.starts_with("clip/") || !v.contains("clipId")) continue;
                     auto t=flat.find("track/"+v.at("trackId").get<Id>());
                     if(t!=flat.end() && t->at("locked").get<bool>()) throw std::runtime_error("locked/"+k);
                     for(auto group:{"linkGroupId","groupId"}) if(v.contains(group)) {

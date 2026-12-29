@@ -69,9 +69,65 @@ def target():
     assert not r["ok"] and r["code"] == "motion_target_required", r.keys()
 
 
+def bitrate():
+    import subprocess
+    import sqlite3
+    import json
+    from contextlib import closing
+
+    t.setup("bitrate")
+    assert t.commit(
+        0, t.clip("picture", 0, 50), t.clip("bed", 0, 50, track="A2", asset="new")
+    )["ok"]
+    bits = int(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=bit_rate",
+                "-of",
+                "csv=p=0",
+                t.paths["old"],
+            ]
+        )
+    )
+    auto = (bits + 500) // 1000
+    assert auto > 0
+    for name, settings, expected in [
+        ("auto", {}, auto),
+        ("manual", {"kbps": 1270}, 1270),
+        ("scaled", {"width": 640, "height": 360}, 0),
+    ]:
+        reply = t.invoke(
+            "export-job",
+            t.project,
+            "-",
+            data=dict(
+                sequenceId="seq-1", outputPath=str(t.root / (name + ".mp4")), **settings
+            ),
+        )
+        assert reply["ok"], reply
+        with closing(sqlite3.connect(t.project / "project.manduo")) as db:
+            receipt = json.loads(
+                db.execute(
+                    "SELECT result FROM job WHERE job_id=? AND status='completed'",
+                    (reply["jobId"],),
+                ).fetchone()[0]
+            )
+        assert receipt["manifest"]["encoding"]["targetKbps"] == expected, receipt
+    assert (
+        t.export(t.read(), "snapshot-auto").read_bytes()
+        == (t.root / "auto.mp4").read_bytes()
+    )
+
+
 if __name__ == "__main__":
     failures = []
-    for key in sys.argv[3:] or ["layers", "ripple", "target"]:
+    for key in sys.argv[3:] or ["layers", "ripple", "target", "bitrate"]:
         try:
             globals()[key]()
             print("PASS", key)

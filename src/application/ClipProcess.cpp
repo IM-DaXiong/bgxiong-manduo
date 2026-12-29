@@ -1,4 +1,7 @@
 #include "ClipProcess.h"
+#include "RoughCutRun.h"
+#include <map>
+#include <set>
 #include "common/PathUtf8.h"
 #include "media/MediaProbe.h"
 #include "media/AudioEnvelope.h"
@@ -373,32 +376,113 @@ nlohmann::json planDucking(project::ProjectStore& store,const Sequence& seq,cons
 }
 
 nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioDuckRequest& req) {
+    using J=nlohmann::json;
+    auto refuse=[](const std::string& code){ return J{{"ok",false},{"code",code}}; };
     const auto seq=store.loadSequence(req.sequenceId);
+    RoughCutRun runs(store);
+    const auto active=runs.activeForSequence(seq.sequenceId);
+    if (active ? active->runId!=req.runId || !runs.isWritable(req.runId) : !req.runId.empty())
+        return refuse("managed_write_refused");
+    if (active && (req.expectedRevision<0 || req.requestId.empty() ||
+        (!runs.workspaceId(req.runId).empty() && !runs.confirmed(req.runId))))
+        return refuse("managed_write_refused");
+    if (req.expectedRevision>=0 && req.expectedRevision!=seq.revision)
+        return refuse("revision_conflict");
+
+    const auto* music=findTrack(seq,req.musicTrackId);
+    const auto* dialogue=findTrack(seq,req.dialogueTrackId);
+    if (active) {
+        if (!music || music->kind!=TrackKind::Audio || (!req.bypass &&
+            (!dialogue || dialogue==music || dialogue->kind!=TrackKind::Audio)))
+            return refuse("track_not_found");
+        // Restrict both the edited clips and the level detector to this run's
+        // committed placements. A copied clip or a replacement is not a grant.
+        std::map<Id,J> beds,voices;
+        auto links=project::prepare(store.raw(),"SELECT kind,placement FROM roughcut_audio_link "
+            "WHERE run_id=? AND state='committed' AND placement IS NOT NULL");
+        project::bindText(links.get(),1,req.runId);
+        while (sqlite3_step(links.get())==SQLITE_ROW) {
+            const auto kind=project::columnText(links.get(),0);
+            if (kind!="music" && kind!="speech") continue;
+            const auto placement=J::parse(project::columnText(links.get(),1));
+            (kind=="music"?beds:voices).emplace(placement.at("clipId").get<Id>(),placement);
+        }
+        auto matches=[&](const std::map<Id,J>& placements,const Track& track,const Clip& clip) {
+            const auto it=placements.find(clip.clipId);
+            if (it==placements.end()) return false;
+            const auto& row=it->second;
+            if (row.at("assetVersionId")!=clip.assetVersionId || row.at("trackId")!=track.trackId ||
+                row.at("begin")!=clip.timeline.begin || row.at("end")!=clip.timeline.end) return false;
+            const auto rec=store.getAsset(clip.assetVersionId);
+            return rec && rec->originalPath && rec->sha256 && row.at("source").at("sha256")==*rec->sha256 &&
+                   project::sha256File(pathFromUtf8(*rec->originalPath))==*rec->sha256;
+        };
+        bool targeted=false;
+        for (const auto& bed:music->clips) {
+            if (!req.musicClipId.empty() && bed.clipId!=req.musicClipId) continue;
+            if (!matches(beds,*music,bed)) return refuse("duck_target_mismatch");
+            targeted=true;
+        }
+        if (!targeted) return refuse("clip_not_found");
+        if (!req.bypass) for (const auto& voice:dialogue->clips) {
+            if (!voice.enabled || voice.audio.muted || voice.pictureOnly) continue;
+            const bool overlaps=std::any_of(music->clips.begin(),music->clips.end(),[&](const Clip& bed) {
+                return (req.musicClipId.empty() || bed.clipId==req.musicClipId) &&
+                       bed.timeline.overlaps(voice.timeline);
+            });
+            if (overlaps && !matches(voices,*dialogue,voice)) return refuse("duck_target_mismatch");
+        }
+    }
+
     EditBatch batch;
     batch.projectId=store.projectId();
-    batch.sequenceId=req.sequenceId;
+    batch.sequenceId=seq.sequenceId;
+    if (active) batch.runId=req.runId;
     batch.expectedRevision=seq.revision;
     batch.requestId=req.requestId.empty()?("duck-"+req.musicTrackId+"-r"+std::to_string(seq.revision)):req.requestId;
     auto out=planDucking(store,seq,req,batch.operations);
-    if (!out.at("ok").get<bool>() || batch.operations.empty()) return out;
-
-    if (req.previewOnly) {
-        const auto pr=store.preview(batch);
-        out["ok"]=pr.ok;
-        if (pr.error) out["error"]={{"code",pr.error->code},{"message",pr.error->message}};
+    if (!out.at("ok").get<bool>()) return out;
+    J regions=J::array();
+    for (const auto& bed:music->clips) {
+        if (!out.at("envelopes").contains(bed.clipId)) continue;
+        for (const auto& interval:out.at("activeRanges")) {
+            const auto left=std::max(bed.timeline.begin,interval.at("begin").get<int64_t>());
+            const auto right=std::min(bed.timeline.end,interval.at("end").get<int64_t>());
+            if (left<right) regions.push_back({{"clipId",bed.clipId},{"begin",left},{"end",right}});
+        }
+    }
+    out["regions"]=regions;
+    const auto proof="duck-"+project::sha256Bytes(J::array({
+        pathToUtf8(store.root()),batch.projectId,batch.sequenceId,batch.expectedRevision,
+        req.runId,batch.requestId,req.musicTrackId,req.musicClipId,req.dialogueTrackId,
+        req.duckGainDb,req.fadeFrames,req.bypass,regions,out.at("activeRanges"),out.at("envelopes"),
+        out.at("bypassParams"),toJson(*music),dialogue?toJson(*dialogue):J(nullptr)}).dump());
+    if (active && !req.previewOnly && proof!=req.previewRef) return refuse("stale_preview");
+    if (batch.operations.empty()) {
+        if (req.previewOnly) out["previewRef"]=proof;
         return out;
     }
-
-    auto comm = store.commit(batch);
-    const auto* musTrack=findTrack(seq,req.musicTrackId);
-    if (comm.ok && !musTrack->clips.empty()) {
+    if (req.previewOnly) {
+        J changes=J::array();
+        const auto pr=store.preview(batch,nullptr,nullptr,&changes);
+        out["ok"]=pr.ok;
+        if (pr.error) out["error"]={{"code",pr.error->code},{"message",pr.error->message}};
+        if (pr.ok) {
+            if (active && !runs.preview(req.runId,batch.requestId,seq.revision,changes,true).value("ok",false))
+                return refuse("managed_write_refused");
+            out["previewRef"]=proof;
+        }
+        return out;
+    }
+    auto comm=store.commit(batch);
+    if (comm.ok && !active && !music->clips.empty()) {
         project::AnalysisRecord rec;
         rec.analysisId = "duck-" + batch.requestId;
-        rec.assetVersionId = musTrack->clips.front().assetVersionId;
+        rec.assetVersionId = music->clips.front().assetVersionId;
         rec.kind = "audio_duck_bypass";
         rec.algorithmVersion = "manduo-duck-v2";
         rec.confidence = 1.0;
-        rec.payload = nlohmann::json{{"bypassParams", out.at("bypassParams")}, {"duckGainDb", req.duckGainDb}}.dump();
+        rec.payload = J{{"bypassParams", out.at("bypassParams")}, {"duckGainDb", req.duckGainDb}}.dump();
         store.upsertAnalysis(rec);
     }
     out.erase("unchangedRevision");

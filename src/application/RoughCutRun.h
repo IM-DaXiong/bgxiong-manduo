@@ -57,9 +57,7 @@ public:
 
     void touchSubscription(const std::string& windowId, const std::string& runId);
     void clearSubscription(const std::string& windowId);
-    nlohmann::json rememberMusicIntent(const std::string& runId, const std::string& requestKey,
-                                       const std::optional<std::string>& hostTaskId);
-    nlohmann::json musicLink(const std::string& runId) const;
+    nlohmann::json audioPage(const std::string& runId,int offset,int limit) const;
     std::optional<RoughCutRunSnapshot> load(const std::string& runId) const;
     std::optional<RoughCutRunSnapshot> activeForSequence(const std::string& sequenceId) const;
     bool isWritable(const std::string& runId) const;

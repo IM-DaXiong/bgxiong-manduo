@@ -217,7 +217,7 @@ void prunePackage(sqlite3* db,const std::set<Id>& keep,const std::set<Id>& versi
     // can otherwise resurrect tracks, assets, or references that were omitted.
     run(R"SQL(
         DELETE FROM roughcut_subscription;
-        DELETE FROM roughcut_music_link;
+        DELETE FROM roughcut_audio_link;
         DELETE FROM roughcut_step;
         DELETE FROM roughcut_event;
         DELETE FROM roughcut_workspace;

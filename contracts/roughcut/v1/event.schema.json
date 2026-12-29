@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "manduo://contracts/roughcut/v1/event.schema.json",
   "title": "RoughCutEvent",
+  "description": "Audio placement follows preview and commit events. Read candidate state separately in run_status.audioLinks. No samples or local paths are embedded in the event.",
   "type": "object",
   "additionalProperties": false,
   "required": ["runId", "projectId", "sequenceId", "eventSeq", "phase"],

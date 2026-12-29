@@ -38,13 +38,14 @@ inline void check(int rc, sqlite3* db, const char* what) {
     throw SqliteError(rc, msg);
 }
 
-inline DbPtr openDb(const std::string& path, bool exclusive = true) {
+inline DbPtr openDb(const std::string& path, bool exclusive = true, void (*beforeConfigure)(sqlite3*) = nullptr) {
     sqlite3* raw = nullptr;
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI;
     int rc = sqlite3_open_v2(path.c_str(), &raw, flags, nullptr);
     DbPtr db(raw);
     if (rc != SQLITE_OK) throw SqliteError(rc, sqlite3_errmsg(raw ? raw : nullptr));
     check(sqlite3_busy_timeout(db.get(), 5000), db.get(), "busy_timeout");
+    if (beforeConfigure) beforeConfigure(db.get());
     check(sqlite3_exec(db.get(), "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr,
                        nullptr, nullptr),
           db.get(), "pragma");

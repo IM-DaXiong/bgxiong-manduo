@@ -36,6 +36,8 @@ J schema(bool music);
 J bridge(Session&,const J&,const std::atomic<bool>& cancel,bool music);
 J refOf(const J& args,bool music);
 J place(Scope&,const J& args,const J& ref,const std::atomic<bool>&);
+bool automaticSpeech(const Scope&,const J& params);
+J selectSpeech(Scope&,J& params,const std::string& action,const std::atomic<bool>& cancel);
 J submitMusic(Scope&,J params,const std::string& key,bool preflight,const std::atomic<bool>& cancel);
 J recoverMusic(Scope&,const std::string& change);
 J cancelRun(project::ProjectStore&,const std::string& run);

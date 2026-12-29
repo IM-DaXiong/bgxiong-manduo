@@ -36,6 +36,7 @@ bool nextPage(J& args,const J& data,std::set<std::string>& seen) {
 
 J resolveOperation(J& selection,const std::atomic<bool>& cancel) try {
     if(nativeGenerator(selection))return nullptr;
+    const bool choose=selection.is_null();
     J args={{"limit",100},{"localOnly",true}},candidate;
     bool matched=false;
     std::set<std::string> seen;
@@ -46,6 +47,14 @@ J resolveOperation(J& selection,const std::atomic<bool>& cancel) try {
         const auto& data=reply.at("data");
         for(const auto& row:data.at("items")) {
             const auto& s=row.at("selection");
+            if(choose) {
+                if(candidate.is_null() && nativeGenerator(s) && s.at("pluginId")=="local.music.acestep" &&
+                   s.at("capabilityKey")=="music.generate" && row.value("billingClass",J())=="localFree" &&
+                   row.value("ready",J())==true && row.value("authorized",J())==true &&
+                   row.value("resourcesVerified",J())==true && row.value("packageInstalled",J())==true)
+                    candidate=s;
+                continue;
+            }
             if(s==selection)matched=true;
             if(!nativeGenerator(s) || s.at("pluginId")!=selection.at("pluginId") ||
                s.at("version")!=selection.at("version") || s.at("modelId")!=selection.at("modelId") ||
@@ -58,7 +67,8 @@ J resolveOperation(J& selection,const std::atomic<bool>& cancel) try {
             break;
         }
     } while(true);
-    if(!matched || candidate.is_null())return fail("music_operation_unavailable");
+    if(choose && candidate.is_null())return fail("music_local_model_unavailable");
+    if((!choose && !matched) || candidate.is_null())return fail("music_operation_unavailable");
     selection=std::move(candidate);
     return nullptr;
 } catch(const std::exception&) {return fail("music_host_invalid_reply");}
@@ -154,9 +164,10 @@ J submitMusic(Scope& scope,J p,const std::string& key,bool preflight,const std::
         p["manduoSequenceId"]=scope.seq;
         p["manduoRunId"]=scope.run;
     }
-    const bool managed=managedGeneration(scope,p.at("selection"));
+    const bool choose=scope.managed() && !p.contains("selection");
+    const bool managed=choose || managedGeneration(scope,p.at("selection"));
     if(managed) {
-        auto error=resolveOperation(p.at("selection"),cancel);
+        auto error=resolveOperation(p["selection"],cancel);
         if(!error.is_null())return preflight?error:scope.refuse(error);
     }
     const bool automatic=managed && automaticPlanner(p);
@@ -187,8 +198,8 @@ J submitMusic(Scope& scope,J p,const std::string& key,bool preflight,const std::
     J applyContext=context;
     applyContext["hostIdempotencyKey"]="apply:"+key;
     auto result=accept(scope,call("change.apply",{{"changeSetId",change},{"callContext",applyContext}},false,true),change);
-    if(automatic && result.value("ok",false)) {
-        result["data"]["plannerModel"]=p.at("input").at("quality").at("plannerModel");
+    if((choose || automatic) && result.value("ok",false)) {
+        if(automatic)result["data"]["plannerModel"]=p.at("input").at("quality").at("plannerModel");
         result["data"]["selection"]=p.at("selection");
     }
     return result;

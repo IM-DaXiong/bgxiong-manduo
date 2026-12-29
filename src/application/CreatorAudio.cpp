@@ -162,7 +162,7 @@ J schema(bool music) {
     J actions=J::array({"rules","mix","release","audition","inspect","review","select","adopt","candidates","preview","commit"});
     for(const auto& [name,tool]:music?musicActions:speech) actions.push_back(name);
     J props={{"action",{{"enum",actions}}},
-        {"params",{{"type","object"},{"description",music?"Use selection/input/sources. In bound ACE-Step generation omit quality.plannerModel for automatic local planning (0.6B first). Only send planning=false or a specific plannerModel when requested.":"For narration use kind=tts and input.target.kind=artifact."}}},
+        {"params",{{"type","object"},{"description",music?"Use input/sources. Omit selection in a bound run for automatic installed local music. In bound ACE-Step generation omit quality.plannerModel for automatic local planning (0.6B first). Only send planning=false or a specific plannerModel when requested.":"For narration use kind=tts, prompt and input.target.kind=artifact. In a bound run omit input.selectionRef and speechModelId for installed local voices. Design the voice with input.mode=voice_design and input.voiceDesign.controlPrompt."}}},
         {"reviews",{{"type","array"},{"description","Each candidate's original reference, reason and heardRangesMs [{startMs,endMs,evidenceRef}] from delivered review audio."},{"items",{{"type","object"}}}}},
         {"gainDb",{{"type","number"}}}};
     for(const char* k:{"runId","sequenceId","cueId","attemptId","requestKey","taskId","outputId","sha256","planRef","segmentId",
@@ -223,12 +223,14 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
     if(!s.live()) return fail("managed_write_refused");
     // Validate the local music contract before reserving any request key.
     if(music && (action=="preflight" || action=="generate") &&
-       (p.size()!=3 || !p.contains("selection") || !p.at("selection").is_object() ||
+       ((p.contains("selection") ? p.size()!=3 || !p.at("selection").is_object() : !s.managed() || p.size()!=2) ||
         !p.contains("input") || !p.at("input").is_object() ||
         !p.contains("sources") || !p.at("sources").is_array())) return fail("invalid_music_parameter");
     if(action=="preflight" && music) return submitMusic(s,p,a.value("requestKey",""),true,cancel);
     if((action=="preflight" || action=="quote" || action=="generate") && !music && !artifact(p)) return fail("artifact_only");
-    if(action=="generate" && !music && p.value("billingClass","")!="localFree" && p.value("grantId","").empty())
+    const bool autoVoice=!music && (action=="preflight" || action=="quote" || action=="generate") && automaticSpeech(s,p);
+    if(autoVoice && action!="generate")return selectSpeech(s,p,action,cancel);
+    if(action=="generate" && !music && !autoVoice && p.value("billingClass","")!="localFree" && p.value("grantId","").empty())
         return fail("speech_grant_required");
     if(action=="preflight" || (action=="quote" && !music)) return call(item->second,p);
     if(action=="candidates") {
@@ -305,6 +307,11 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
             return s.capture(imported);
         }
         if(music) return submitMusic(s,p,key,false,cancel);
+        if(autoVoice) {
+            auto checked=selectSpeech(s,p,action,cancel);
+            if(!checked.value("ok",false))return s.refuse(checked);
+            if(cancel || !s.live())return s.refuse(fail("managed_write_refused"));
+        }
         auto response=call(item->second,p);
         if(!response.value("ok",false))
             return action=="generate" && refusedBeforeDispatch(response)?s.refuse(response):response;
@@ -314,6 +321,7 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
         auto task=data.value("taskId","");
         if((task.empty() && plan.empty()) || !s.record(plan.empty()?"accepted":"batch",task,"",plan))
             return fail("audio_submission_unknown");
+        if(autoVoice)data["selectionRef"]=p.at("input").at("selectionRef");
         return response;
     }
     if(!music && item!=methods.end()) {

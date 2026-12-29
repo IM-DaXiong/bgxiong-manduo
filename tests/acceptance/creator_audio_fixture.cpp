@@ -30,7 +30,16 @@ int main(int argc,char** argv) {
         key=method+":"+source.at("sha256").get<std::string>();
         if(input.contains("cursor"))key+=":"+input.at("cursor").get<std::string>();
     }
-    if((method=="music.model.describe" || method=="music.models.list") && input.contains("cursor"))
+    if(method=="speech.model.describe" || method=="speech.preflight" ||
+       method=="generation.quote" || method=="generation.submit") {
+        const auto ref=J::json_pointer(method=="speech.model.describe"?"/selectionRef":"/input/selectionRef");
+        if(input.contains(ref) && input.at(ref).is_string()) {
+            const auto specific=method+":"+input.at(ref).get<std::string>();
+            if(answers.contains(specific))key=specific;
+        }
+    }
+    if((method=="music.model.describe" || method=="music.models.list" ||
+        method=="speech.models.list" || method=="speech.model.describe") && input.contains("cursor"))
         key+=":"+input.at("cursor").get<std::string>();
     if(method=="music.preflight") {
         const auto model=J::json_pointer("/input/quality/plannerModel");

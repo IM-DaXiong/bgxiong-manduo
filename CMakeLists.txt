@@ -171,7 +171,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
   target_link_libraries(manduo_media PUBLIC manduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}" "${MD_swscale}")
   if(MANDUO_HAVE_QT)
     target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp src/application/CreatorProcess.cpp src/application/SpeechAttach.cpp
-      src/application/CreatorAudio.cpp src/application/AudioChoice.cpp src/application/MusicCreator.cpp)
+      src/application/CreatorAudio.cpp src/application/SpeechAuto.cpp src/application/AudioChoice.cpp src/application/MusicCreator.cpp)
     target_compile_definitions(manduo_tools PRIVATE MANDUO_MOTION_CARDS MANDUO_CAPTIONS QT_NO_KEYWORDS)
     target_link_libraries(manduo_tools PRIVATE Qt6::Gui Qt6::Network)
     target_sources(manduo_media PRIVATE src/media/ColorOps.cpp src/media/Mask.cpp src/media/MonitorReader.cpp)

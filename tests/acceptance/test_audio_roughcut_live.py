@@ -120,23 +120,62 @@ def rules(call,root,state,unused):
     save(root/"audio-rules.json",pages)
     print(revision)
 
-def generate(call,root,state,config):
+CANCELLED={"cancelled","canceled"}
+
+def read_attempt(call,root,state,info,scope):
+    entry=info["submitted"][scope["attemptId"]]
+    params={"taskId":entry["taskId"]} if entry.get("taskId") else {}
+    data=call(info["kind"],action="status",params=params,**scope)["data"]
+    task=data.get("taskId") or data.get("aiTaskId")
+    if not task or (entry.get("taskId") and task!=entry["taskId"]):
+        raise RuntimeError("Unexpected task identity")
+    entry.update(taskId=task,status=data.get("status","accepted"))
+    save(root/"state.json",state)
+    return data
+
+def generate(call,root,state,config,retry_cancelled=False):
     # Only explicit generation stages can submit. Never retry a missing receipt.
     for cue in config:
         key=cue["cueId"]
         kind=cue["kind"]
         assert kind in ("speech","music") and key and key==Path(key).name
+        if retry_cancelled and (kind!="music" or key not in state["cues"]):continue
         info=state["cues"].setdefault(key,dict(kind=kind,options=[],submitted={}))
+        assert info["kind"]==kind
+        if retry_cancelled and ("selected" in info or "placed" in info):
+            raise RuntimeError("Cannot retry after selection")
         for index,params in enumerate(cue["requests"]):
             attempt="source-"+str(index)
             scope=dict(runId=state["runId"],sequenceId=state["sequenceId"],cueId=key,attemptId=attempt)
             digest=hashlib.sha256(json.dumps(params,sort_keys=True).encode()).hexdigest()
-            if attempt in info["submitted"]:
-                prior=info["submitted"][attempt]
-                assert prior["digest"]==digest, "Changed parameters require a separate explicitly authorized attempt"
-                if "taskId" not in prior:raise RuntimeError("Check original intent before any further submissions")
-                continue
             key_id="audio-"+state["runId"]+"-"+key+"-"+str(index)
+            prior=info["submitted"].get(attempt)
+            if retry_cancelled and prior is None:continue
+            if prior is not None:
+                if prior.get("digest")!=digest or prior.get("requestKey")!=key_id:
+                    raise RuntimeError("Changed parameters or request key require separate authorization")
+                if not prior.get("taskId"):raise RuntimeError("Check original intent before any further submissions")
+                if not retry_cancelled:continue
+                retry=attempt+"-retry1"
+                previous=info["submitted"].get(retry)
+                if previous is not None:
+                    if (previous.get("retryOf")!=attempt or previous.get("digest")!=digest or
+                        previous.get("requestKey")!=key_id+"-retry1" or not previous.get("taskId")):
+                        raise RuntimeError("Check the retry intent with status before proceeding")
+                    print(key,retry,"already submitted",previous["taskId"],flush=True)
+                    continue
+                data=read_attempt(call,root,state,info,scope)
+                if data.get("status") not in CANCELLED:
+                    print(key,attempt,"skipped",data.get("status"),flush=True)
+                    continue
+                candidates=call(kind,action="candidates",runId=scope["runId"],sequenceId=scope["sequenceId"],cueId=key)
+                if (any(data.get(k) for k in ("musicResult","audioResult","result","outputs")) or
+                    any(x["attemptId"]==attempt or x["source"].get("taskId")==prior["taskId"] for x in candidates["items"]) or
+                    any(x["ref"].get("taskId")==prior["taskId"] for x in info["options"])):
+                    raise RuntimeError("The cancelled task already has output. No retry.")
+                scope["attemptId"]=retry
+                attempt=retry
+                key_id+="-retry1"
             pre=call(kind,action="preflight",params=params,requestKey=key_id,**scope)
             if pre["data"].get("ready") is False or pre["data"].get("blockers"):
                 raise RuntimeError("Preflight blocked: "+str(pre["data"].get("blockers"))[:600])
@@ -145,6 +184,7 @@ def generate(call,root,state,config):
                 q=call(kind,action="quote",params={k:v for k,v in params.items() if k in ("kind","prompt","durationSeconds","count","input")},**scope)
                 assert q["data"]["billingClass"]=="localFree" and q["data"]["estimatedTotal"]==0
             info["submitted"][attempt]=dict(digest=digest,requestKey=key_id)
+            if retry_cancelled:info["submitted"][attempt]["retryOf"]="source-"+str(index)
             save(root/"state.json",state)
             result=call(kind,action="generate",params=params,requestKey=key_id,**scope)
             task=result["data"].get("taskId") or result["data"]["aiTaskId"]
@@ -154,13 +194,11 @@ def generate(call,root,state,config):
 
 def status(call,root,state,config):
     for cue in config:
-        info=state["cues"][cue["cueId"]]
-        for attempt,entry in info["submitted"].items():
+        info=state["cues"].get(cue["cueId"])
+        if not info:continue
+        for attempt,entry in info.get("submitted",{}).items():
             scope=dict(runId=state["runId"],sequenceId=state["sequenceId"],cueId=cue["cueId"],attemptId=attempt)
-            result=call(info["kind"],action="status",params={"taskId":entry["taskId"]} if "taskId" in entry else {},**scope)
-            data=result["data"]
-            entry.update(taskId=data["taskId"],status=data.get("status","accepted"))
-            save(root/"state.json",state)
+            data=read_attempt(call,root,state,info,scope)
             print(cue["cueId"],attempt,entry["status"],data.get("currentStep",""),data.get("failure",""),flush=True)
 
 def review(call,root,state,config):
@@ -171,14 +209,26 @@ def review(call,root,state,config):
         assert Path(key).name==key and key not in (".","..")
         kind=cue["kind"]
         assert kind in ("speech","music")
-        info=state["cues"].setdefault(key,dict(kind=kind,options=[]))
-        tasks=cue["tasks"] if "tasks" in cue else [x["taskId"] for x in info["submitted"].values()]
-        for i,task in enumerate(tasks):
-            scope=dict(runId=state["runId"],sequenceId=state["sequenceId"],cueId=key,attemptId="source-"+str(i))
-            if "tasks" in cue: call(kind,action="adopt",requestKey=key+"-source-"+str(i),params=dict(taskId=task),**scope)
-            result=call(kind,action="status",params=dict(taskId=task),**scope)
-            assert result["data"]["status"]=="succeeded"
-            options=result["data"]["musicResult"]["outputs"] if kind=="music" else [result["data"]["audioResult"]]
+        if key not in state["cues"] and "tasks" not in cue:continue
+        info=state["cues"].setdefault(key,dict(kind=kind,options=[],submitted={}))
+        assert info["kind"]==kind
+        submitted=info.setdefault("submitted",{})
+        if "tasks" in cue:
+            for i,item in enumerate(cue["tasks"]):
+                attempt,task=(item["attemptId"],item["taskId"]) if isinstance(item,dict) else ("source-"+str(i),item)
+                scope=dict(runId=state["runId"],sequenceId=state["sequenceId"],cueId=key,attemptId=attempt)
+                if attempt in submitted and submitted[attempt]["taskId"]!=task:raise RuntimeError("Adoption changed task")
+                call(kind,action="adopt",requestKey=key+"-"+attempt,params=dict(taskId=task),**scope)
+                submitted.setdefault(attempt,dict(taskId=task))
+        for attempt,entry in submitted.items():
+            scope=dict(runId=state["runId"],sequenceId=state["sequenceId"],cueId=key,attemptId=attempt)
+            d=read_attempt(call,root,state,info,scope)
+            if d.get("status")!="succeeded":
+                print(key,attempt,"not reviewed",entry["status"],flush=True)
+                continue
+            task=entry["taskId"]
+            i=int(attempt.split("-")[1])
+            options=d["musicResult"]["outputs"] if kind=="music" else [d["audioResult"]]
             for o,candidate in enumerate(options):
                 ref=dict(taskId=task,sha256=candidate["sha256"])
                 if kind=="music":ref["outputId"]=candidate["outputId"]
@@ -200,6 +250,7 @@ def review(call,root,state,config):
                     params["cursor"]=d["nextCursor"]
                 info["options"].append(dict(scope=scope,ref=ref,ranges=ranges,durationMs=d["durationMs"],analysis=measurement["data"]["analysis"]))
                 save(root/"state.json",state)
+        info["options"].sort(key=lambda x:int(x["scope"]["attemptId"].split("-")[1]))
         info["choiceRevision"]=call(kind,action="candidates",runId=state["runId"],cueId=key)["choiceRevision"]
         save(root/"state.json",state)
 
@@ -305,7 +356,10 @@ def main():
     ap.add_argument("--cli",action="store_true",help="Use the supplied manduo-cli executable and batches")
     ap.add_argument("--reuse-state",type=Path,help="Only for review on the CLI copy. Never generates.")
     ap.add_argument("--output",type=Path)
+    ap.add_argument("--retry-cancelled",action="store_true",help="Once per cancelled music attempt, using the original run and parameters.")
     args=ap.parse_args()
+    if args.retry_cancelled and (args.stage!="generate" or args.cli or args.reuse_state):
+        ap.error("--retry-cancelled only applies to MCP generate")
     root=args.workspace.resolve()
     root.mkdir(parents=True,exist_ok=True)
     with (root/"mcp.log").open("ab") as log:
@@ -329,10 +383,14 @@ def main():
                             assert args.cli and args.stage=="review"
                             prev=json.loads(args.reuse_state.read_text(encoding="utf8"))
                             assert prev["runId"]!=state["runId"] and prev["sourceSha256"]==state["sourceSha256"]
-                            config=[dict(cueId=k,kind=c["kind"],tasks=[r["taskId"] for r in c["submitted"].values()])
+                            config=[dict(cueId=k,kind=c["kind"],tasks=[dict(attemptId=a,taskId=r["taskId"])
+                                for a,r in c["submitted"].items() if r.get("status")=="succeeded" and r.get("taskId")])
                                 for k,c in prev["cues"].items()]
+                            config=[c for c in config if c["tasks"]]
+                            if not config:raise RuntimeError("No successful tasks. Read status on the original project first.")
                         else:config=json.loads(args.config.read_text(encoding="utf-8-sig"))
-                        {"rules":rules,"generate":generate,"status":status,"review":review,"mix":mix,"apply":apply,"duck":duck}[args.stage](call,root,state,config)
+                        if args.stage=="generate":generate(call,root,state,config,args.retry_cancelled)
+                        else:{"rules":rules,"status":status,"review":review,"mix":mix,"apply":apply,"duck":duck}[args.stage](call,root,state,config)
             validate(call,root,state)
             if args.stage=="export":export(call,root,state,args.output.resolve())
         finally:

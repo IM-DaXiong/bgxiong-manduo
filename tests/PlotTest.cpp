@@ -70,6 +70,18 @@ void exchangeGuards() {
     states[2]["visible"]="独自拿着画册";
     rejected(checkExchange(),"single holder");
     states[2]["holder"]="shared";
+    const auto original=states;
+    support["item"]="画册";
+    sequence["item"]="精装画册";
+    states[1]["item"]=states[4]["item"]="精装画册";
+    states[3]["holder"]="shared";
+    rejected(checkExchange(),"unresolved name tie");
+    contact["before"]="左侧托着画册";
+    check(checkExchange().at("lines")==J::array({"接过画册"}),"corroborated tied noun lost");
+    support["item"]="画纸";
+    rejected(checkExchange(),"inconsistent contact resolved tie");
+    states=original;
+    sequence["item"]="画册";
     for(auto& o:states)if(o.at("frame")>20)o["item"]="画笔";
     rejected(checkExchange(),"substituted object");
 
@@ -279,6 +291,41 @@ int main(int argc,char** argv) try {
         return 0;
     }
     if(args.size()!=3)return 2;
+    if(args[1]=="--replay-exchanges") {
+        QFile input(args[2]);
+        check(input.open(QIODevice::ReadOnly),"missing event log");
+        const auto rules=policy();
+        std::map<int,J> evidence,states,frames;
+        int checked=0;
+        while(!input.atEnd()) {
+            const auto row=J::parse(input.readLine().toStdString());
+            const auto& d=row.at("data");
+            if(row.at("event")=="localization")frames[d.at("eventId").get<int>()]=d.at("window").at("frames");
+            if(row.at("event")=="plotDecision") {
+                const int round=d.at("round");
+                const auto key=d.at("phase").get<std::string>();
+                if(key=="state") {
+                    auto o=d.at("result");
+                    o["frame"]=frames.at(round/100).at(round%100-1);
+                    states[round/100].push_back(o);
+                } else evidence[round][key]=d.at("result");
+            }
+            if(row.at("event")!="exchangeGate")continue;
+            const int id=d.at("segment");
+            const auto& v=evidence.at(id);
+            EvidenceWindow w;
+            w.evidence=d.at("window");
+            w.center=w.evidence.at("center");
+            for(const auto& f:w.evidence.at("frames"))w.frames.append(f.get<int>());
+            const auto result=groundExchange(w,states.at(id),v.at("contact"),v.at("sequence"),
+                                              v.at("support"),v.at("inspect"),rules);
+            std::cout<<id<<" "<<result.dump()<<std::endl;
+            if(d.at("result").at("accepted")==true)check(result==d.at("result"),"confirmed event changed");
+            ++checked;
+        }
+        check(checked>0,"no exchanges");
+        return 0;
+    }
     const auto cancel=[](){return false;};
     Film film(args[1],args[2],cancel);
     QFile rules(app.applicationDirPath()+"/director.zh-CN.json");

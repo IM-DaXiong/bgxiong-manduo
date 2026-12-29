@@ -253,6 +253,19 @@ def verify_exchanges(events, observations, request, rules, pairs, positions):
         assert name and name not in rules["noItem"]
         held = [o["frame"] for o in active if o["item"] == name and o["holder"] in ("main", "other")]
         assert min(held) < point < max(held)
+        ranks = {}
+        for noun in {o["item"] for o in active} - set(rules["noItem"]):
+            if any(word in "".join(noun.split()) for word in rules["exclude"]):
+                continue
+            hits = [o["frame"] for o in active if o["item"] == noun and o["frame"] != point
+                    and o["holder"] in ("main", "other")]
+            if hits and min(hits) < point < max(hits):
+                overlap = any(frames[1] <= o["frame"] <= frames[3] and o["holder"] == "shared"
+                              and o["item"] == noun for o in active)
+                corroborated = overlap and support["item"] == noun and any(
+                    noun in contact[side] for side in ("before", "after"))
+                ranks[noun] = (len(hits), corroborated)
+        assert [noun for noun in ranks if ranks[noun] == max(ranks.values())] == [name]
         scene = pairs["inspect", k][1]
         assert sequence["item"] not in rules["noItem"]
         assert sequence["item"] in {s["item"] for s in active} or any(

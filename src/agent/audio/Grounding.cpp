@@ -134,11 +134,20 @@ J groundExchange(const EvidenceWindow& w,const J& observations,const J& contact,
         auto& pair=counts[item];
         ++(f<frame?pair.first:pair.second);
     }
-    int best=0;
+    std::pair<int,bool> best{0,false};
     string item;
     for(const auto& [name,hits]:counts) {
         if(!hits.first || !hits.second)continue;
-        const int score=hits.first+hits.second;
+        // An overlapping hold cannot establish the two independent sides.
+        // It can distinguish tied nouns if both local readings name it too.
+        const bool overlap=std::any_of(observations.begin(),observations.end(),[&](const J& o) {
+            return o.at("frame")>=w.frames[1] && o.at("frame")<=w.frames[3] &&
+                   o.at("holder")=="shared" && o.at("item")==name;
+        });
+        const bool supported=overlap && support.at("item")==name &&
+            (contact.at("before").get<string>().find(name)!=string::npos ||
+             contact.at("after").get<string>().find(name)!=string::npos);
+        const auto score=std::pair{hits.first+hits.second,supported};
         if(score==best)item.clear();
         if(score>best){item=name;best=score;}
     }

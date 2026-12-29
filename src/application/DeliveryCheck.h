@@ -19,6 +19,7 @@ struct DeliveryExpectation {
     int expectedSampleRate{48000};
     double durationToleranceSec{0.5};
     int expectedChannels{};
+    bool requireFps{};
     std::string videoCodec,audioCodec;
 };
 

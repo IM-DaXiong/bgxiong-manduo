@@ -25,6 +25,7 @@ MdDialog {
     property string sample: ""
     property string channel: "luma"
     property int sourceFrame: 0
+    property bool sampling: false
     property var pose: ({})
     property var resolution: ({width:1,height:1})
     property int beginFrame: 0
@@ -110,8 +111,14 @@ MdDialog {
         selectLayer(Math.min(index,layers.length-1))
     }
     function change(values) {fx=Object.assign({},fx,values)}
-    function put(k,value) {let obj={};obj[k]=value;change(obj)}
-    function grade(k,v) {let next=Object.assign({},tx);next[k]=v;tx=next}
+    function put(k,value) {
+        let obj={};obj[k]=value;change(obj)
+        if (!sampling && k==="points" && fx.shapeKeys.length) key("shapeKeys",false)
+    }
+    function grade(k,v) {
+        let next=Object.assign({},tx);next[k]=v;tx=next
+        if (!sampling && fx.gradeKeys.length) key("gradeKeys",false)
+    }
     function setShape(kind) {
         if (kind!==fx.shape && fx.shapeKeys.length) {status="更换形状前请移除蒙版关键帧";return}
         change({shape:kind,local:kind?(fx.local || "mosaic"):"",
@@ -119,6 +126,7 @@ MdDialog {
         status=""
     }
     function sampleKeys() {
+        sampling=true
         sourceFrame=layerMode?Math.max(0,backend.playhead-beginFrame):backend.visualFrame()
         pose=layerMode?{}:JSON.parse(backend.visualDraft() || "{}")
         function between(list,fn) {
@@ -133,6 +141,7 @@ MdDialog {
         between(fx.gradeKeys,(a,b,mix)=>{
             for (let n of gradeNames) grade(n,mix(a[n],b[n]))
         })
+        sampling=false
     }
     function key(kind,remove) {
         const values=(fx[kind] || []).filter(k=>k.frame!==sourceFrame)
@@ -221,7 +230,7 @@ MdDialog {
             Field {
                 text:String(dlg.beginFrame);enabled:dlg.current>=0
                 validator:IntValidator {bottom:0}
-                onEditingFinished:if (acceptableInput) dlg.setLayer({begin:Number(text)})
+                onEditingFinished:if (acceptableInput) {dlg.setLayer({begin:Number(text)});dlg.sampleKeys()}
             }
             Ink {text:"止帧"}
             Field {
@@ -349,6 +358,7 @@ MdDialog {
                             required property string modelData
                             required property int index
                             visible:!dlg.layerMode || index>=2
+                            objectName:"effects-tab-"+index
                             text:modelData;flat:dlg.tab!==index;pixelSize:12
                             onClicked:{dlg.tab=index;dlg.sample=""}
                         }
@@ -359,7 +369,7 @@ MdDialog {
                     RowLayout {
                         Repeater {
                             model:[["","无"],["rect","矩形"],["ellipse","椭圆"],["path","闭合路径"]]
-                            MdButton {text:modelData[1];flat:(dlg.fx.shape || "")!==modelData[0];onClicked:dlg.setShape(modelData[0])}
+                            MdButton {objectName:"shape-"+modelData[0];text:modelData[1];flat:(dlg.fx.shape || "")!==modelData[0];onClicked:dlg.setShape(modelData[0])}
                         }
                     }
                     RowLayout {
@@ -425,6 +435,7 @@ MdDialog {
                                 readonly property string name:dlg.gradeNames[index]
                                 Ink {text:parent.modelData+" %"}
                                 Field {
+                                    objectName:"grade-"+parent.name
                                     text:String(Math.round(10000*(dlg.tx[parent.name]??((parent.index===5||parent.index===6)?1:0)))/100)
                                     validator:DoubleValidator {locale:"C";bottom:-100;top:400}
                                     onEditingFinished:if (acceptableInput) dlg.grade(parent.name,Number(text)/100)
@@ -516,9 +527,9 @@ MdDialog {
         }
         RowLayout {
             Ink {Layout.fillWidth:true;wrapMode:Text.Wrap;text:dlg.status}
-            MdButton {text:"预览";enabled:dlg.layerMode || !!dlg.clipId;onClicked:dlg.apply(true)}
+            MdButton {objectName:"layerPreview";text:"预览";enabled:dlg.layerMode || !!dlg.clipId;onClicked:dlg.apply(true)}
             MdButton {text:"取消";onClicked:dlg.close()}
-            MdButton {id:commitButton;text:"确定";enabled:dlg.layerMode || !!dlg.clipId;primary:true;onClicked:dlg.apply(false)}
+            MdButton {id:commitButton;objectName:"layerCommit";text:"确定";enabled:dlg.layerMode || !!dlg.clipId;primary:true;onClicked:dlg.apply(false)}
         }
     }
 }

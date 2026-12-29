@@ -13,15 +13,17 @@ bool Backend::sequenceAction(const QString& action,const QVariantMap& params) {
     auto& store=session_->store();
     try {
         auto req=nlohmann::json::parse(QJsonDocument::fromVariant(params).toJson().toStdString());
-        const auto current=store.resolveSequence();
+        const auto current=action=="switch" ? manduo::Id{} : store.resolveSequence();
+        SequenceView restore{QString::fromStdString(current),playhead_,programIn_,programOut_,monitor_[1].loop};
+        bool keep=false;
         auto target=current;
         if (action=="switch" || action=="enter" || action=="back") {
             if (action=="back" && sequenceParents_.isEmpty()) return false;
-            const auto id=action=="back"?sequenceParents_.last():params.value("childId").toString();
+            const auto id=action=="back"?sequenceParents_.last().id:params.value("childId").toString();
             if (id.isEmpty()) {refresh("请选择序列");return false;}
             target=store.resolveSequence(id.toStdString());
-            if (action=="enter") sequenceParents_.append(QString::fromStdString(current));
-            else if (action=="back") sequenceParents_.removeLast();
+            if (action=="enter") sequenceParents_.append(restore);
+            else if (action=="back") {restore=sequenceParents_.takeLast();keep=true;}
             else sequenceParents_.clear();
         } else {
             req["requestId"]=newClipId("ui-sequence");
@@ -35,7 +37,16 @@ bool Backend::sequenceAction(const QString& action,const QVariantMap& params) {
             const auto out=store.manageSequence(req);
             if (action=="copy" || action=="new") {target=out.at("sequenceId").get<manduo::Id>();sequenceParents_.clear();}
         }
+        // Keep the parent's editing position on return, including its range.
+        if (target==current && action!="configure") keep=true;
         focusSequence(target);
+        if (keep) {
+            if (restore.outPoint<=programLength_) {
+                programIn_=restore.inPoint;programOut_=restore.outPoint;monitor_[1].loop=restore.loop;
+                emit marksChanged();
+            }
+            setPlayhead(std::min(restore.frame,programLength_));
+        }
         return true;
     } catch (const std::exception& e) {
         refresh(QString::fromUtf8(e.what()));

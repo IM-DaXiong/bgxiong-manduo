@@ -40,6 +40,8 @@ MdDialog {
         required property real maximum
         property real draft: 0
         property int revision: -1
+        property string owner: ""
+        readonly property string context: backend.projectPath + "/" + (mixer.sequence.sequenceId || "")
         readonly property real shown: drag.pressed ? draft : saved
         readonly property real position: Math.max(0,Math.min(1,(shown-minimum)/(maximum-minimum)))
         implicitHeight: 30
@@ -91,11 +93,15 @@ MdDialog {
             cursorShape:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
             onPressed: mouse=>{
                 fader.forceActiveFocus()
+                fader.owner=fader.context
                 fader.revision=backend.revision
                 fader.setValue(mouse.x)
             }
-            onPositionChanged: mouse=>{ if(pressed) fader.setValue(mouse.x) }
-            onReleased: mixer.edit(fader.channelId,fader.parameter,fader.draft,fader.revision,true)
+            onPositionChanged: mouse=>{ if(pressed && fader.owner===fader.context) fader.setValue(mouse.x) }
+            onReleased: {
+                if (fader.owner!==fader.context) { backend.cancelMixerEdit(); return }
+                mixer.edit(fader.channelId,fader.parameter,fader.draft,fader.revision,true)
+            }
             onCanceled: backend.cancelMixerEdit()
         }
     }
@@ -114,7 +120,7 @@ MdDialog {
             color:mixer.skin.text
             font.pixelSize:14
             font.bold:strip.master
-            text:strip.master?"总线":strip.key+(strip.row.name?" "+strip.row.name:"")
+            text:strip.master?"总线":(strip.row.name || strip.key)
             elide:Text.ElideRight
         }
         MdButton {

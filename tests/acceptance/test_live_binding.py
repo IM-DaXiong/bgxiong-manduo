@@ -48,6 +48,9 @@ def main(app, mcp, out):
         started=call("manduo_run_start",dict(args,workspaceId=one["workspaceId"]))
         assert started["ok"],started
         rid=started["run"]["runId"]
+        assert call("manduo_edit_history",{})["ok"]
+        inspected=call("manduo_multicam",dict(action="inspect",runId=rid))
+        assert inspected["ok"] and inspected["sequenceId"]=="seq-2",inspected
         status=call("manduo_run_status",dict(runId=rid))
         assert [s["windowId"] for s in status["subscriptions"]]==[one["workspaceId"]],status
         windows={w["pid"]:w for w in call("manduo_list_workspaces",{})["workspaces"]}

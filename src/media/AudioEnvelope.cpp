@@ -3,6 +3,7 @@
 #include "domain/IntMath.h"
 #include <memory>
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <cstring>
 #include <deque>
@@ -343,13 +344,18 @@ std::vector<float> dialogueLevels(const std::filesystem::path& path,SourceTime s
 
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,
                                     int width,SourceTime start,SourceTime end,int requestedStream,
-                                    int offset,int fullWidth,int selectedChannel) try {
+                                    int offset,int fullWidth,int selectedChannel,
+                                    const std::vector<double>& columnSeconds) try {
     if (width<=0 || width>16384 || selectedChannel< -1 || selectedChannel>1) return {};
     if (!fullWidth) fullWidth=width;
     if (fullWidth<width || offset<0 || offset>fullWidth-width) return {};
+    const bool retimed=!columnSeconds.empty();
+    if (retimed && (columnSeconds.size()!=size_t(width+1) ||
+        !std::is_sorted(columnSeconds.begin(),columnSeconds.end()) ||
+        std::any_of(columnSeconds.begin(),columnSeconds.end(),[](double v){return !std::isfinite(v) || v<0;}))) return {};
     // A source analysis selects one physical stream and a finite video interval.
     // Keep the editor's full-waveform cache separate and avoid decoding the rest of the file.
-    if (requestedStream >= 0 && end.pts > 0 && fullWidth==width) {
+    if (!retimed && requestedStream >= 0 && end.pts > 0 && fullWidth==width) {
         if (start.pts < 0 || end.timeBase.den <= 0 || start.timeBase.den <= 0 ||
             end.timeBase.num <= 0 || start.timeBase.num <= 0) return {};
         std::vector<Envelope> bins(width);
@@ -401,11 +407,14 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
     // start/end separately. Only allocate this page, even at maximum zoom.
     const auto whole=(b-a)/fullWidth, rest=(b-a)%fullWidth;
     auto boundary=[&](int x){
+        if (retimed) return std::clamp<int64_t>(std::llround(columnSeconds[x]*data.rate),a,b);
         const int64_t column=offset+x;
         return a+whole*column+rest*column/fullWidth;
     };
+    const auto held=[&](int x){return retimed && (std::abs(columnSeconds[x]-columnSeconds[x+1])<1e-10 || boundary(x)>=b);};
     if (!data.streaming) {
         for(int x=0;x<width;++x) {
+            if (held(x)) continue;
             if (!data.range(result[x],boundary(x),std::max(boundary(x)+1,boundary(x+1)))) {
                 data.discardPcm();
                 break;
@@ -435,6 +444,7 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
     },nullptr,requestedStream) || pos!=data.frames) return {};
     for (int i=width-2;i>=0;--i)
         if (boundary(i)==boundary(i+1)) result[i]=result[i+1];
+    if (retimed) for (int i=0;i<width;++i) if (held(i)) result[i]={};
     return result;
 } catch (const std::exception&) {
     return {};

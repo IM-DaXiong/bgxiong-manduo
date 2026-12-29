@@ -248,8 +248,14 @@ ApplicationWindow {
             if (movie) {
                 s.codec=codec
                 if (outFps.text) {
-                    const parts=outFps.text.split("/")
-                    s.fps=Number(parts[0]);s.fpsDen=Number(parts[1]||1)
+                    if (outFps.text.includes(".")) {
+                        const decimal=outFps.text.split(".")
+                        s.fps=Number(decimal.join(""))
+                        s.fpsDen=Math.pow(10,decimal[1].length)
+                    } else {
+                        const parts=outFps.text.split("/")
+                        s.fps=Number(parts[0]);s.fpsDen=Number(parts[1]||1)
+                    }
                 }
                 if (format==="mp4") s.kbps=Number(bitrate.text)||0
             }
@@ -331,7 +337,7 @@ ApplicationWindow {
                     id:outFps;objectName:"outputFps"
                     Layout.preferredWidth:120
                     placeholderText:"工程帧率"
-                    validator:RegularExpressionValidator {regularExpression:/[1-9]\d{0,7}(\/[1-9]\d{0,4})?/}
+                    validator:RegularExpressionValidator {regularExpression:/([1-9]\d{0,2}(\.\d{1,5})?|[1-9]\d{0,7}\/(100000|[1-9]\d{0,4}))/}
                 }
                 MdButton {text:"跟随工程";flat:!outFps.text;onClicked:outFps.clear()}
                 MdButton {text:"29.97";flat:outFps.text!=="30000/1001";onClicked:outFps.text="30000/1001"}

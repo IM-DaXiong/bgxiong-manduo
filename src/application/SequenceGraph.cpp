@@ -28,7 +28,10 @@ void freshIds(Sequence& seq,const Id& key) {
     for (auto& cue:seq.captions) {id("s",cue.id);id("c",cue.clipId);}
     for (auto& m:seq.markers) {id("m",m.id);id("c",m.clipId);}
     for (auto& a:seq.adjustments) {id("a",a.id);id("t",a.trackId);}
-    for (auto& r:seq.nested) id("n",r.id);
+    for (auto& r:seq.nested) {
+        id("n",r.id);
+        for (auto& origin:r.origins) id("t",origin.second);
+    }
 }
 
 int64_t sequenceEnd(const Sequence& seq) {
@@ -86,24 +89,36 @@ Sequence extractSelection(Sequence& parent,const std::vector<Id>& selected,const
 void appendChild(Sequence& parent,Sequence child,const NestedRef& ref) {
     convertRate(child,parent.frameRate);
     if (ref.begin<0 || ref.begin>INT32_MAX-sequenceEnd(child)) throw std::runtime_error("复合片段超出时间线");
+    std::unordered_map<Id,Id> origins(ref.origins.begin(),ref.origins.end());
+    std::vector<Id> anchors;
+    for (auto* lanes:{&child.videoTracks,&child.audioTracks}) for (auto& t:*lanes)
+        anchors.push_back(origins[t.trackId]);
+    size_t slot=0;
     freshIds(child,ref.id);
     bool solo=false;
     for (auto* lanes:{&child.videoTracks,&child.audioTracks}) for (auto& t:*lanes) solo|=t.solo;
     auto append=[&](auto& dest,auto& tracks) {
-        int index=-1;
-        for (auto& t:dest) index=std::max(index,t.index);
         for (auto& track:tracks) {
+            const auto& anchor=anchors.at(slot++);
             if (track.clips.empty() && std::none_of(child.adjustments.begin(),child.adjustments.end(),
                     [&](auto& item){return item.trackId==track.trackId;})) continue;
-            track.index=++index;
+            auto lane=std::find_if(dest.begin(),dest.end(),[&](auto& t){return t.trackId==anchor;});
             track.muted|=solo && !track.solo;
-            track.solo=false;
+            track.solo=lane!=dest.end() && lane->solo;
             track.target=false;
             track.gainDb+=child.masterGainDb;
             for (auto& c:track.clips) {
                 c.timeline.begin+=ref.begin;c.timeline.end+=ref.begin;
             }
-            dest.push_back(std::move(track));
+            // Place extracted material below the next higher layer. Keep a
+            // separate lane for independent gain, automation and overlapping edits.
+            if (lane==dest.end()) dest.push_back(std::move(track));
+            else dest.insert(std::next(lane),std::move(track));
+        }
+        int index=-1;
+        for (auto& t:dest) {
+            t.index=std::max(index+1,t.index);
+            index=t.index;
         }
     };
     append(parent.videoTracks,child.videoTracks);

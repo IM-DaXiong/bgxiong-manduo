@@ -223,15 +223,30 @@ Snapshot freeze(project::ProjectStore& store,const J& args,const std::atomic<boo
                     s.warn("verify_mixed_rate_xml",c.clipId);
                 }
                 if (args["format"]=="fcpxml" && c.linkGroupId) s.warn("av_link_in_manifest_only",c.clipId);
+                const auto fades=[&](int64_t in,int64_t out) {
+                    if (in>0) s.feature(c.clipId,"淡入",{c.timeline.begin,c.timeline.begin+std::min(in,c.timeline.duration())},"render");
+                    if (out>0) s.feature(c.clipId,"淡出",{c.timeline.end-std::min(out,c.timeline.duration()),c.timeline.end},"render");
+                };
                 auto visual=c.transform;
-                if (!visual.transition.id.empty()) {
+                const bool picture=c.enabled && video(track) && !track.hidden;
+                const bool sound=c.enabled && carriesAudio(track,c,src);
+                if ((picture || sound) && !visual.transition.id.empty()) {
                     s.feature(visual.transition.id,"转场",{c.timeline.end-visual.transition.frames,c.timeline.end},"render");
                     visual.transition={};
                 }
-                if (visual!=Transform{}) s.feature(c.clipId,"变换或画面效果",c.timeline,"render");
-                if (carriesAudio(track,c,src) && (c.audio!=AudioParams{} || track.gainDb || track.pan || track.solo ||
-                        track.muted || s.seq.masterGainDb || muted(track,c,s.seq)))
-                    s.feature(c.clipId,"混音",c.timeline,"render");
+                if (picture) {
+                    fades(visual.fadeIn,visual.fadeOut);
+                    visual.fadeIn=visual.fadeOut=0;
+                    if (visual!=Transform{}) s.feature(c.clipId,"变换或画面效果",c.timeline,"render");
+                }
+                if (sound) {
+                    auto audio=c.audio;
+                    fades(audio.fadeInFrames,audio.fadeOutFrames);
+                    audio.fadeInFrames=audio.fadeOutFrames=0;
+                    if (audio!=AudioParams{} || track.gainDb || track.pan || track.solo || track.muted ||
+                            s.seq.masterGainDb || muted(track,c,s.seq) || !c.transform.keys.empty())
+                        s.feature(c.clipId,"混音",c.timeline,"render");
+                }
                 if (!speed) s.feature(c.clipId,"原片剪点",c.timeline,"editable");
                 if (args["format"]=="fcpxml" && c.linkGroupId) s.feature(c.clipId,"音画链接",c.timeline,"manifest");
                 if (c.transform!=Transform{}) s.warn("visual_effects_in_manifest_only",c.clipId);
@@ -254,7 +269,10 @@ Snapshot freeze(project::ProjectStore& store,const J& args,const std::atomic<boo
             s.feature(cue.id,"标题与图文",{cue.begin,cue.end},"render");
         }
     }
-    for (const auto& a:s.seq.adjustments) if (a.enabled) s.feature(a.id,"调整图层",{a.begin,a.end},"render");
+    for (const auto& a:s.seq.adjustments) if (a.enabled && a.transform!=Transform{}) {
+        const auto track=findTrack(s.seq,a.trackId);
+        if (track && !track->hidden) s.feature(a.id,"调整图层",{a.begin,a.end},"render");
+    }
     for (const auto& n:s.original.nested) s.feature(n.id,"嵌套序列",{n.begin,n.end},"render");
     if (!s.seq.markers.empty() && args["format"]=="fcpxml") s.feature(s.seq.sequenceId,"标记",{0,s.duration},"manifest");
     std::sort(s.windows.begin(),s.windows.end(),[](auto x,auto y){return x.begin<y.begin;});
@@ -562,6 +580,10 @@ void cutWindows(Snapshot& s) {
                     if (part.linkGroupId) *part.linkGroupId+=suffix;
                 }
                 part.transform.transition={};
+                // Surviving pieces lie strictly outside any rendered envelope.
+                if (part.enabled && video(track) && !track.hidden) part.transform.fadeIn=part.transform.fadeOut=0;
+                if (part.enabled && carriesAudio(track,c,s.sources.at(c.assetVersionId)))
+                    part.audio.fadeInFrames=part.audio.fadeOutFrames=0;
                 kept.push_back(std::move(part));
             };
             auto start=c.timeline.begin;

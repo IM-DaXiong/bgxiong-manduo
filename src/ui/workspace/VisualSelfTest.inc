@@ -1,3 +1,45 @@
+if (arguments.contains("--self-test-cut4-composite-review")) {
+    const auto id=backend.selectedClipId();
+    if (!backend.sequenceAction("copy",{{"name","子序列"}})) return 901;
+    const auto child=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["sequenceId"].toString();
+    if (!backend.sequenceAction("switch",{{"childId","seq-1"}}) ||
+        !backend.sequenceAction("insert",{{"childId",child},{"begin",96}})) return 902;
+    backend.selectClip(id);
+    backend.setPlayhead(10);
+    settle();
+    auto deck=lookup(root,"programMonitor");
+    auto panel=deck?deck->findChild<QObject*>("layerEditor"):nullptr;
+    auto write=[&](QString kind){
+        return QMetaObject::invokeMethod(panel,"key",Q_ARG(QVariant,QVariant(kind)),Q_ARG(QVariant,QVariant(false)));
+    };
+    if (!panel || !QMetaObject::invokeMethod(panel,"start",Q_ARG(QVariant,QVariant(false))) ||
+        !capture("mask.png") || !click(lookup(root,"shape-ellipse")) || !write("shapeKeys")) return 903;
+    backend.setPlayhead(25);
+    if (!QMetaObject::invokeMethod(panel,"sampleKeys")) return 904;
+    settle();
+    auto canvas=lookup(root,"shapeControl");
+    if (!canvas || !drag(canvas,canvas->width()*.5,canvas->width()*.62) ||
+        !click(lookup(root,"effects-tab-2")) || !write("gradeKeys")) return 905;
+    backend.setPlayhead(35);
+    if (!QMetaObject::invokeMethod(panel,"sampleKeys")) return 906;
+    settle();
+    auto brightness=lookup(root,"grade-brightness");
+    if (!brightness || !brightness->setProperty("text","27") ||
+        !QMetaObject::invokeMethod(brightness,"editingFinished") || !click(lookup(root,"layerPreview")) ||
+        !panel->property("previewed").toBool() || !capture("graded.png")) return 907;
+    const auto preview=backend.programFrame().copy();
+    if (preview.isNull() || !preview.save(QDir(layoutOut).filePath("draft.png")) ||
+        !click(lookup(root,"layerCommit")) || !capture("committed.png")) return 908;
+    auto fx=QJsonDocument::fromJson(backend.selectedClipJson().toUtf8()).object()["transform"].toObject()["effects"].toObject();
+    const auto shapes=fx["shapeKeys"].toArray(),grades=fx["gradeKeys"].toArray();
+    if (shapes.size()!=2 || grades.size()!=2 || shapes.last().toObject()["points"].toArray().first().toArray().first().toDouble()<.34 ||
+        std::abs(grades.last().toObject()["brightness"].toDouble()-.27)>.00001 || backend.programFrame()!=preview) return 909;
+    if (!backend.exportMediaFile(QDir(layoutOut).filePath("delivered.png"))) return 910;
+    QElapsedTimer limit;limit.start();
+    while (backend.exporting() && limit.elapsed()<20000) settle();
+    if (backend.exporting() || !QFile::exists(QDir(layoutOut).filePath("delivered.png")) || !backend.undo()) return 911;
+    return 0;
+}
 if (arguments.contains("--self-test-cut4-visual")) {
     auto deck=lookup(root,"programMonitor");
     if (!deck) return 781;

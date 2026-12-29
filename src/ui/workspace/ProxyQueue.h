@@ -39,6 +39,7 @@ private:
     struct Job {
         Request request;
         QString mode,status,error,target;
+        manduo::Rational cachedRate{0,1};
         std::atomic<int> control{0},progress{0};
         std::atomic<bool> started{false};
     };

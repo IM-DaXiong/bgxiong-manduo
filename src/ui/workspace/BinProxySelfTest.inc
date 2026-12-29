@@ -133,5 +133,9 @@ if (arguments.contains("--self-test-cut4-binproxy") || arguments.contains("--sel
     backend.proxyAction("pause");
     if (!backend.openProject(many) || !backend.proxyJobs().isEmpty() || !backend.openProject(edits) || state("old")!="paused") return 878;
     if (!backend.proxyJobAction(job("old")["key"].toString(),"resume") || !waitJob("old","ready")) return 879;
+    if (!backend.openProject(many) || !backend.openProject(edits) || state("lost")!="cached" ||
+        !job("lost")["canClean"].toBool() || !backend.proxyJobAction(job("lost")["key"].toString(),"clear") ||
+        dir.entryList({"*.mdp"},QDir::Files).size()!=1 || !state("lost").isEmpty() || !QFileInfo::exists(test.filePath("lost.mov")))
+        return 880;
     return 0;
 }

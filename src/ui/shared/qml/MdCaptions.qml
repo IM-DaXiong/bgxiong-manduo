@@ -14,6 +14,9 @@ MdDialog {
     property var presets: []
     property string scope: "clip"
     property string ownerPath: ""
+    property string ownerSequence: ""
+    readonly property bool ownsDraft: visible && ownerPath === backend.projectPath &&
+                                      ownerSequence === JSON.parse(backend.sequenceJson || "{}").sequenceId
     onOpened:confirmCaptions.forceActiveFocus()
     property int baseRevision: -1
     property string notice: ""
@@ -24,7 +27,7 @@ MdDialog {
     Connections {
         target:backend
         function onCaptionDraft(cues,message) {
-            if (!dlg.visible) return
+            if (!dlg.ownsDraft) return
             dlg.notice=message
             dlg.retryAvailable=backend.canRetryCaptions()
             if (!cues) return
@@ -38,6 +41,7 @@ MdDialog {
     function editCue(i) {
         baseRevision=backend.revision
         ownerPath=backend.projectPath
+        ownerSequence=JSON.parse(backend.sequenceJson || "{}").sequenceId || ""
         retryAvailable=false
         chosen=[]
         try {presets=JSON.parse(backend.layoutValue("captionPresets","[]"))} catch(e) {presets=[]}
@@ -183,6 +187,7 @@ MdDialog {
             }
             MdButton {
                 text:"导入"
+                enabled:dlg.ownsDraft
                 onClicked: {
                     let data=backend.importCaptions()
                     if (!data) { dlg.notice=backend.statusText; return }
@@ -193,8 +198,8 @@ MdDialog {
                     dlg.jump(start)
                 }
             }
-            MdButton { text:"导出 SRT"; onClicked: dlg.exportTrack("srt") }
-            MdButton { text:"导出 VTT"; onClicked: dlg.exportTrack("vtt") }
+            MdButton { text:"导出 SRT"; enabled:dlg.ownsDraft; onClicked: dlg.exportTrack("srt") }
+            MdButton { text:"导出 VTT"; enabled:dlg.ownsDraft; onClicked: dlg.exportTrack("vtt") }
         }
         RowLayout {
             Layout.fillHeight: true
@@ -341,6 +346,9 @@ MdDialog {
                     MdButton {
                         text:"合并下句"
                         enabled: !!dlg.cue && dlg.rows[dlg.selected+1]?.language===dlg.cue.language &&
+                            dlg.rows[dlg.selected+1]?.visible===dlg.cue.visible &&
+                            (dlg.rows[dlg.selected+1]?.binding || "fixed")===(dlg.cue.binding || "fixed") &&
+                            (dlg.rows[dlg.selected+1]?.clipId || "")===(dlg.cue.clipId || "") &&
                             dlg.rows[dlg.selected+1]?.role===dlg.cue.role && dlg.rows[dlg.selected+1]?.title===dlg.cue.title &&
                             dlg.rows[dlg.selected+1]?.layer===dlg.cue.layer
                         onClicked: {
@@ -378,7 +386,7 @@ MdDialog {
             }
         }
         RowLayout {
-            LabelText { Layout.fillWidth:true; elide:Text.ElideRight; text:dlg.notice || dlg.warning }
+            LabelText { Layout.fillWidth:true; elide:Text.ElideRight; text:!dlg.ownsDraft ? "序列已切换，请重新打开字幕" : dlg.notice || dlg.warning }
             MdButton {
                 enabled:!backend.recognizing
                 text:dlg.scope==="clip"?"所选片段":dlg.scope==="range"?"时间线选区":"所选整轨"
@@ -391,13 +399,13 @@ MdDialog {
                 }
             }
             MdButton {
-                visible:dlg.retryAvailable && !backend.recognizing
+                visible:dlg.ownsDraft && dlg.retryAvailable && !backend.recognizing
                 text:"重试失败段"
                 onClicked:dlg.notice=backend.recognizeCaptions(lang.text.trim(),"retry")?"正在重试":backend.statusText
             }
             MdButton {
                 text:backend.recognizing?"停止等待":"识别"
-                enabled:backend.recognizing || !!lang.text.trim()
+                enabled:backend.recognizing || (dlg.ownsDraft && !!lang.text.trim())
                 onClicked:{
                     if (backend.recognizing) {backend.cancelRecognition();dlg.notice="已停止等待，服务端任务可能仍在运行";return}
                     if (backend.projectPath!==dlg.ownerPath || backend.revision!==dlg.baseRevision) {dlg.notice="工程有新编辑，请重新打开字幕";return}
@@ -410,10 +418,10 @@ MdDialog {
                 id:confirmCaptions
                 text:"确定"
                 primary:true
-                enabled:!backend.recognizing
+                enabled:dlg.ownsDraft && !backend.recognizing
                 onClicked: {
-                    if (backend.projectPath!==dlg.ownerPath) {dlg.notice="请重新打开字幕";return}
-                    if (backend.saveCaptions(JSON.stringify(dlg.rows),dlg.baseRevision)) dlg.close()
+                    if (!dlg.ownsDraft) {dlg.notice="请重新打开字幕";return}
+                    if (backend.saveCaptions(JSON.stringify(dlg.rows),dlg.baseRevision,dlg.ownerSequence)) dlg.close()
                     else dlg.notice=backend.statusText
                 }
             }

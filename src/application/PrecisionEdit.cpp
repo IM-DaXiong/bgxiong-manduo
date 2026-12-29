@@ -1,4 +1,5 @@
 #include "PrecisionEdit.h"
+#include "domain/ClipEdge.h"
 #include "domain/Rational.h"
 #include <algorithm>
 #include <set>
@@ -53,8 +54,8 @@ nlohmann::json planPrecisionEdit(project::ProjectStore& store,const Sequence& se
     auto trim = [&](const Clip& c, int64_t left, int64_t right) -> bool {
         const HalfOpenRange range{c.timeline.begin + left, c.timeline.end + right};
         if (range.begin < 0 || range.begin >= range.end) return false;
-        const auto start = sourceAtFrame(c.sourceStart, left, seq.frameRate);
-        const auto end = sourceAtFrame(c.sourceEnd, right, seq.frameRate);
+        const auto start = sourceEdge(c,left,seq.frameRate);
+        const auto end = sourceEdge(c,c.timeline.duration()+right,seq.frameRate);
         if (start.pts < 0 || end.pts <= start.pts) return false;
         const auto asset = store.getAsset(c.assetVersionId);
         if (asset && asset->durationTicks > 0 && asset->kind != project::MediaKind::Image) {
@@ -85,8 +86,8 @@ nlohmann::json planPrecisionEdit(project::ProjectStore& store,const Sequence& se
                 return boundaryErr("请先解锁并对齐关联片段");
             if (c.timeline.duration()+delta<1 || cut+delta>INT32_MAX) return boundaryErr("至少保留一帧");
             auto start=c.sourceStart,end=c.sourceEnd;
-            if (left) start=sourceAtFrame(start,-delta,seq.frameRate);
-            else end=sourceAtFrame(end,delta,seq.frameRate);
+            if (left) start=sourceEdge(c,-delta,seq.frameRate);
+            else end=sourceEdge(c,c.timeline.duration()+delta,seq.frameRate);
             if (start.pts<0 || end.pts<=start.pts) return boundaryErr("原片余量不足");
             (delta<0?shrink:extend).emplace_back(TrimClip{c.clipId,{c.timeline.begin,cut+delta},start,end});
         }

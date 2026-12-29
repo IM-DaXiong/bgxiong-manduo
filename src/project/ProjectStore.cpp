@@ -85,7 +85,7 @@ Json stepChanges(const Json& detail) {
         const auto& after=delta.at("after");
         const auto& current=after.is_null()?before:after;
         Json item={{"op",step.at("op")},{"object",key},{"clipId",""},{"trackId",""}};
-        if (key=="masterGainDb" || key=="adjustments") {
+        if (key=="masterGainDb" || key=="adjustments" || key=="nested") {
             item["parameters"][key]={{"before",before},{"after",after}};
             append(std::move(item));
             continue;
@@ -959,7 +959,7 @@ PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion
                                     nlohmann::json* detail, nlohmann::json* changes) const {
     PreviewResult result;
     std::lock_guard lock(*mutex_);
-    const auto seq = readSequence(db_.get(),batch.sequenceId);
+    const auto seq = loadSequence(batch.sequenceId);
     result.unchangedRevision = seq.revision;
     if (batch.projectId != projectId_) {
         result.error = OperationError{-1, "project_mismatch", "batch targets a different project"};
@@ -1052,7 +1052,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
 
     Sequence before;
     try {
-        before = readSequence(db_.get(), batch.sequenceId);
+        before = loadSequence(batch.sequenceId);
     } catch (const std::exception& ex) {
         result.error = OperationError{-1, "sequence_not_found", ex.what()};
         return result;

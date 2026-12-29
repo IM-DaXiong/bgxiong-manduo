@@ -22,6 +22,9 @@ if (arguments.contains("--self-test-cut4-delivery")) {
     dialog->setProperty("codec","prores");
     dialog->setProperty("sizeOption",5);
     settle();
+    if (!field("outputFps","23.976") || !dialog->property("valid").toBool()) return 874;
+    const auto decimal=configure();
+    if (decimal["fps"].toInt()!=23976 || decimal["fpsDen"].toInt()!=1000) return 875;
     if (!field("outputWidth","642") || !field("outputHeight","364") || !field("outputFps","30000/1001") ||
         !field("deliveryName","审片") || !dialog->property("valid").toBool() ||
         !QMetaObject::invokeMethod(dialog,"savePreset",Q_ARG(QVariant,QVariant(false))) ||

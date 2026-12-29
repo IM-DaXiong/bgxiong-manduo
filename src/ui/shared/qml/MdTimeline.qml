@@ -419,7 +419,7 @@ Rectangle {
         contentItem: ColumnLayout {
             RowLayout {
                 MdButton {
-                    text:duck.speech || "选择对白轨"
+                    text:root.audioTracks.find(t=>t.trackId===duck.speech)?.name || duck.speech || "选择对白轨"
                     onClicked:dialogues.popup()
                     MdMenu {
                         id:dialogues
@@ -427,7 +427,7 @@ Rectangle {
                             model:root.audioTracks
                             MenuItem {
                                 required property var modelData
-                                text:modelData.trackId+" "+(modelData.name||"")
+                                text:modelData.name || modelData.trackId
                                 enabled:!modelData.muted && !modelData.clips.some(c=>c.clipId===duck.music)
                                 onTriggered:{duck.speech=modelData.trackId;duck.resetPreview()}
                             }
@@ -494,13 +494,14 @@ Rectangle {
                 Item {Layout.fillWidth:true}
                 MdButton {text:"取消";onClicked:duck.close()}
                 MdButton {
+                    objectName:"duckPreview"
                     text:"预演包络";enabled:!duck.busy && !!duck.speech && depth.acceptableInput && ramp.acceptableInput
                     onClicked:{
                         duck.resetPreview();duck.busy=true
                         backend.previewDuck(duck.music,duck.speech,Number(depth.text),Number(ramp.text),duck.rev)
                     }
                 }
-                MdButton {text:"应用";primary:true;enabled:!duck.busy && duck.points.length>0;onClicked:duck.run(false)}
+                MdButton {objectName:"duckApply";text:"应用";primary:true;enabled:!duck.busy && duck.points.length>0;onClicked:duck.run(false)}
             }
         }
     }

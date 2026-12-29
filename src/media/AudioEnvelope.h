@@ -31,9 +31,12 @@ struct Envelope {
 // Local-file decoder. Call on the thumbnail worker, never the playback clock.
 // The editor can request [offset, offset+width) of fullWidth display columns.
 // A zero fullWidth requests the whole envelope, as in source analysis.
+// A retimed page supplies width+1 absolute source seconds. Equal adjacent
+// boundaries are silent timeline holds, not repeated source samples.
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,
                                     int width,SourceTime start={},SourceTime end={},int requestedStream=-1,
-                                    int offset=0,int fullWidth=0,int channel=-1);
+                                    int offset=0,int fullWidth=0,int channel=-1,
+                                    const std::vector<double>& columnSeconds={});
 // One RMS value per source frame at project rate. Stream is an absolute AVStream index.
 std::vector<float> dialogueLevels(const std::filesystem::path&,SourceTime start,SourceTime end,
                                   Rational fps,int stream,int channel,const std::atomic_bool* cancel=nullptr);

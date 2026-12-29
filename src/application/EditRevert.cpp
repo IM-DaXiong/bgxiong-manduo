@@ -30,6 +30,7 @@ J flatten(const Sequence& seq) {
     out["captions"]=doc.at("captions");
     out["masterGainDb"]=seq.masterGainDb;
     out["adjustments"]=doc.at("adjustments");
+    out["nested"]=doc.at("nested");
     for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m;
     return out;
 }
@@ -75,6 +76,7 @@ Sequence unflatten(const Sequence& original,const J& flat) {
     doc["captions"]=flat.at("captions");
     doc["masterGainDb"]=flat.at("masterGainDb");
     doc["adjustments"]=flat.at("adjustments");
+    doc["nested"]=flat.at("nested");
     doc["markers"]=J::array();
     std::map<std::string,J> tracks;
     std::map<int64_t,J> markers;

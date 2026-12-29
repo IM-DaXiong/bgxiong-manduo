@@ -112,6 +112,13 @@ nlohmann::json ProjectStore::manageSequence(const nlohmann::json& req) {
     } else if (action=="compound") {
         auto child=extractSelection(seq,req.at("clipIds").get<std::vector<Id>>(),key);
         create(std::move(child));
+        const auto stored=readSequence(db,key);
+        auto remember=[&](const auto& from,const auto& to) {
+            for (size_t i=0;i<from.size();++i)
+                seq.nested.back().origins.emplace_back(from[i].trackId,to.at(i).trackId);
+        };
+        remember(stored.videoTracks,seq.videoTracks);
+        remember(stored.audioTracks,seq.audioTracks);
     } else if (action=="insert") {
         const auto childId=req.at("childId").get<Id>();
         auto child=renderSequence(childId);

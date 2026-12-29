@@ -54,11 +54,17 @@ void ProxyQueue::open(const QString& project,Resolve resolve,Finish finish,std::
             if (request.id.isEmpty() || request.key()!=o["key"].toString() || lookup(request.key())) continue;
             auto job=std::make_shared<Job>();
             job->request=request;
-            job->mode=o["mode"].toString()=="use"?"use":"build";
+            job->mode=o["mode"].toString();
+            if (job->mode!="auto" && job->mode!="use") job->mode="build";
             job->status=o["status"].toString();
             if (job->status=="ready") job->status="cached";
             if (job->status!="failed" && job->status!="cached") job->status="paused";
             job->error=o["error"].toString();
+            const int n=o["rateNum"].toInt(),d=o["rateDen"].toInt();
+            if (n>0 && d>0 && request.width>0 && request.height>0) {
+                job->cachedRate={n,d};
+                job->target=cache(project_,request,job->cachedRate,request.width,request.height);
+            }
             jobs_.push_back(job);
         }
     }
@@ -92,7 +98,7 @@ QVariantList ProxyQueue::items() const {
         const auto& r=job->request;
         list.push_back(QVariantMap{{"id",r.id},{"label",r.label},{"route",r.route()},{"key",r.key()},
             {"status",job->status=="building" && !job->started?QString("queued"):job->status},
-            {"error",job->error},{"progress",job->progress.load()}});
+            {"error",job->error},{"progress",job->progress.load()},{"canClean",!job->target.isEmpty()}});
     }
     return list;
 }
@@ -103,6 +109,7 @@ void ProxyQueue::save() {
     for (const auto& job:jobs_) {
         const auto& r=job->request;
         entries.append(QJsonObject{{"id",r.id},{"key",r.key()},{"audio",r.audio},{"channel",r.channel},
+            {"rateNum",int(job->cachedRate.num)},{"rateDen",int(job->cachedRate.den)},
             {"status",job->status},{"mode",job->mode},{"error",job->error}});
         busy|=job->status=="building";
     }
@@ -171,6 +178,8 @@ void ProxyQueue::schedule(const Ptr& job) {
         job->error=result.error;
         job->status=job->error.isEmpty()?"ready":"failed";
         job->target=result.target;
+        if (!result.target.isEmpty() && result.target==cache(project_,job->request,result.rate,
+                job->request.width,job->request.height)) job->cachedRate=result.rate;
         save();
         finish_(job->request,result);
     });

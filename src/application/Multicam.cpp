@@ -583,7 +583,7 @@ J inspect(Store& store,const Sequence& seq,const J& args) {
         items.push_back({{"assetVersionId",a.assetVersionId},{"label",a.alias},{"folder",item.folder},
                           {"hasAudio",a.hasAudio},{"kind",a.kindName()}});
     }
-    return {{"ok",true},{"revision",seq.revision},{"assets",items},{"groups",groups(store,seq)}};
+    return {{"ok",true},{"sequenceId",seq.sequenceId},{"revision",seq.revision},{"assets",items},{"groups",groups(store,seq)}};
 }
 
 J replay(Store& store,const J& args,const EditBatch& batch) {
@@ -618,7 +618,7 @@ J execute(Store& store,const J& args,Token cancel) {
                     "suggestions","confirmReview","previewRef"});
     auto ids=store.sequenceIds();
     require(!ids.empty(),"sequence_missing","请打开有时间线的工程");
-    auto seqId=args.contains("sequenceId")?id(args,"sequenceId"):ids.front();
+    auto seqId=args.contains("sequenceId")?id(args,"sequenceId"):store.resolveSequence();
     require(std::find(ids.begin(),ids.end(),seqId)!=ids.end(),"sequence_missing","找不到指定的时间线");
     auto seq=store.loadSequence(seqId);
     if(action=="inspect") return inspect(store,seq,args);

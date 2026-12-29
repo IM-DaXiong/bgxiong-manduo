@@ -335,7 +335,11 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     const auto revision = store.currentRevision();
     const auto ids = store.sequenceIds();
     if (ids.empty()) return failure("motion_missing_sequence");
-    const auto seqId = args.value("sequenceId",ids.front());
+    auto seqId=args.value("sequenceId","");
+    if (!args.contains("sequenceId")) {
+        try {seqId=store.resolveSequence();}
+        catch (const std::exception&) {return failure("motion_target_required");}
+    }
     if (args.value("projectId",store.projectId()) != store.projectId()) return failure("motion_project_changed");
     if (args.value("expectedRevision",revision) != revision) return failure("motion_revision_changed");
     if (std::find(ids.begin(),ids.end(),seqId)==ids.end()) return failure("motion_sequence_changed");

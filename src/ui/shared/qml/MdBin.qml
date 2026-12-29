@@ -268,8 +268,8 @@ Rectangle {
                         onClicked: backend.proxyJobAction(modelData.key,stateName==="paused" ? "resume" : busy ? "pause" : stateName==="failed" ? "retry" : "use")
                     }
                     MdButton {
-                        text: busy ? "取消" : stateName==="cached" ? "移出队列" : "清理"
-                        onClicked: backend.proxyJobAction(modelData.key,busy || stateName==="cached" ? "cancel":"clear")
+                        text: busy ? "取消" : modelData.canClean ? "清理" : "移出队列"
+                        onClicked: backend.proxyJobAction(modelData.key,busy || !modelData.canClean ? "cancel":"clear")
                     }
                 }
             }

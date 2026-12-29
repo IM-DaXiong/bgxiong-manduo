@@ -1,3 +1,102 @@
+if (arguments.contains("--self-test-cut4-sound-wave")) {
+    const QDir test(layoutOut);
+    backend.setSettingsFileForTest(test.filePath("sound.ini"));
+    if (!backend.openProject(test.filePath("sound-review"))) return 949;
+    const auto sequence=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+    if (sequence["sequenceId"].toString()!="seq-3") return 950;
+    const auto speech=sequence["audioTracks"].toArray().first().toObject()["clips"].toArray().first().toObject()["clipId"].toString();
+    auto strip=[&](int offset,int width) {
+        return QImage(QUrl(backend.clipPreviewUrl(speech,width,64,false,offset,250)).toLocalFile());
+    };
+    const auto full=strip(0,250),tile=strip(93,71);
+    if (full.isNull() || tile.isNull() || full.copy(93,0,71,64)!=tile || !full.save(test.filePath("hold-wave.png"))) return 951;
+    for (int x=0;x<250;++x)
+        if ((full.pixelColor(x,32).alpha()>0)!=(x<100 || x>=150)) return 952;
+    backend.selectAsset("video");
+    backend.activateMonitor("source");
+    backend.setSourcePlayhead(0);
+    backend.togglePlay();
+    const auto status=backend.statusText();
+    backend.pause();
+    if (!status.contains("音流")) return 953;
+    return 0;
+}
+if (arguments.contains("--self-test-cut4-sound-review") || arguments.contains("--self-test-cut4-sound-reopen")) {
+    const QDir test(layoutOut);
+    backend.setSettingsFileForTest(test.filePath("sound.ini"));
+    if (!backend.openProject(test.filePath("sound-review"))) return 930;
+    const bool reopen=arguments.contains("--self-test-cut4-sound-reopen");
+    const auto copy=QStringLiteral("seq-3");
+    backend.selectAsset("two");
+    if (!reopen && !backend.chooseAudioRoute(true,"two",backend.revision(),1,"right")) return 931;
+    auto right=[&] {
+        for (const auto& item:backend.audioChoices(true)["choices"].toList()) {
+            const auto m=item.toMap();
+            if (m["selected"].toBool()) return m["ordinal"].toInt()==1 && m["channel"].toString()=="right";
+        }
+        return false;
+    };
+    if (!right()) return 932;
+    auto waveformReady=[&] {
+        const auto wave=backend.sourceFrame();
+        if (wave.width()!=816 || wave.height()<12) return false;
+        const auto bg=wave.pixelColor(0,0);
+        const auto row=wave.height()/2+4;
+        return wave.pixelColor(wave.width()/8,row)==bg && wave.pixelColor(wave.width()/2,row)!=bg;
+    };
+    if (!waitUntil(backend,waveformReady,10000) || !backend.sourceFrame().save(test.filePath(reopen?"wave-again.png":"wave.png")))
+        return 933;
+    const auto read=[&]{return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();};
+    if (reopen) {
+        if (read()["sequenceId"].toString()!=copy || std::abs(read()["masterGainDb"].toDouble()+6)>.5 ||
+            !backend.sequenceJson().contains("\"duck\"")) return 934;
+        return 0;
+    }
+    backend.selectAsset("video");
+    for (const QString& side:QStringList{"right","left"}) {
+        if (!backend.chooseAudioRoute(true,"video",backend.revision(),1,side) || backend.proxyState()!="original") return 935;
+        backend.proxyAction("build");
+        if (!waitUntil(backend,[&]{return backend.proxyState()=="proxy";},15000)) return 936;
+    }
+    if (backend.proxyJobs().size()!=2) return 937;
+    const auto original=backend.captionData();
+    const int rev=backend.revision();
+    auto ui=engine.newQObject(dlg);
+    ui.property("editCue").callWithInstance(ui,{0});
+    settle();
+    if (!ui.property("ownsDraft").toBool() ||
+        !backend.sequenceAction("switch",{{"childId",copy}})) return 938;
+    settle();
+    if (ui.property("ownsDraft").toBool() || backend.saveCaptions(original,rev,"seq-1") ||
+        backend.revision()!=rev || read()["sequenceId"].toString()!=copy) return 939;
+    QMetaObject::invokeMethod(dlg,"close");
+    settle();
+    for (const auto& format:QStringList{"srt","vtt"}) {
+        const auto path=test.filePath("rate50."+format);
+        if (!backend.exportCaptions(backend.captionData(),format,path)) return 940;
+        const auto arr=QJsonDocument::fromJson(backend.importCaptions(path).toUtf8()).array();
+        if (arr.size()!=1 || arr.first().toObject()["begin"].toInt()!=50 || arr.first().toObject()["end"].toInt()!=100 ||
+            arr.first().toObject()["text"].toString()!="alpha\nbeta") return 941;
+    }
+    const auto lanes=read()["audioTracks"].toArray();
+    if (lanes.size()<2) return 942;
+    const auto speech=lanes.at(0).toObject()["trackId"].toString();
+    const auto music=lanes.at(1).toObject()["clips"].toArray().first().toObject()["clipId"].toString();
+    backend.selectClip(music);
+    auto* dialog=win->findChild<QObject*>("duckDialog");
+    if (!dialog || !QMetaObject::invokeMethod(dialog,"open")) return 943;
+    settle();
+    dialog->setProperty("speech",speech);
+    if (!click(lookup(root,"duckPreview"))) return 944;
+    if (!waitUntil(backend,[&]{return !dialog->property("busy").toBool();},10000)) return 945;
+    if (!capture("duck50.png") || !click(lookup(root,"duckApply")) || backend.revision()!=rev+1) return 946;
+    if (!click(lookup(root,"openMixer"))) return 947;
+    auto* master=lookup(root,"mixGain-master");
+    if (!master || !lookup(root,"mixGain-"+speech) ||
+        !drag(master,7.+(master->width()-14)*.80,7.+(master->width()-14)*.75) ||
+        backend.revision()!=rev+2 || std::abs(read()["masterGainDb"].toDouble()+6)>.5 || !capture("mixer50.png")) return 948;
+    return 0;
+}
 if (arguments.contains("--self-test-cut4-caption-presets")) {
     backend.setSettingsFileForTest(QDir(layoutOut).filePath("captions.ini"));
     const auto input=QStringLiteral(R"([

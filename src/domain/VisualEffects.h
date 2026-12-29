@@ -63,6 +63,40 @@ inline bool validGrade(const auto& k) {
         std::abs(k.brightness)<=1 && std::abs(k.temperature)<=1 &&
         k.contrast>=0 && k.contrast<=4 && k.saturation>=0 && k.saturation<=4;
 }
+
+// A simple polygon can first become invalid only when a moving vertex
+// reaches a non-incident edge. Linear interpolation makes the signed area
+// quadratic. Check its roots, including contacts between integer frames:
+// a variable speed map can sample those positions too.
+inline bool safePathInterpolation(const FxPoints& first,const FxPoints& last) {
+    constexpr double eps=1e-12;
+    const auto sub=[](FxPoint a,FxPoint b)->FxPoint {return {a[0]-b[0],a[1]-b[1]};};
+    const auto cross=[](FxPoint a,FxPoint b){return a[0]*b[1]-a[1]*b[0];};
+    const auto dot=[](FxPoint a,FxPoint b){return a[0]*b[0]+a[1]*b[1];};
+    for (size_t i=0;i<first.size();++i) {
+        const auto j=(i+1)%first.size();
+        for (size_t k=0;k<first.size();++k) {
+            if (k==i || k==j) continue;
+            auto u=sub(first[k],first[i]),v=sub(first[k],first[j]);
+            auto du=sub(sub(last[k],last[i]),u),dv=sub(sub(last[k],last[j]),v);
+            const double a=cross(du,dv),b=cross(u,dv)+cross(du,v),c=cross(u,v);
+            const double p=dot(du,dv),q=dot(u,dv)+dot(du,v),r=dot(u,v);
+            auto touches=[&](double t){return t>=0 && t<=1 && (p*t+q)*t+r<=eps;};
+            if (std::abs(a)<eps) {
+                if (std::abs(b)>=eps) {
+                    if (touches(-c/b)) return false;
+                } else if (std::abs(c)<eps && (touches(0) || touches(1) || (p>0 && touches(-q/(2*p)))))
+                    return false;
+            } else {
+                const auto d=b*b-4*a*c;
+                if (d< -eps) continue;
+                const auto root=std::sqrt(std::max(d,0.));
+                if (touches((-b+root)/(2*a)) || touches((-b-root)/(2*a))) return false;
+            }
+        }
+    }
+    return true;
+}
 inline bool validEffects(const VisualEffects& f) {
     auto rgb=[](const auto& v){return v.empty() || (v.size()==7 && v[0]=='#' &&
         v.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos);};
@@ -76,8 +110,11 @@ inline bool validEffects(const VisualEffects& f) {
     } else if (!validShape(f.shape,f.points) ||
         (f.local!="blur" && f.local!="mosaic" && f.local!="alpha")) return false;
     int64_t last=-1;
+    const FxPoints* previous=nullptr;
     for (const auto& k:f.shapeKeys) {
         if (k.frame<=last || k.points.size()!=f.points.size() || !validShape(f.shape,k.points)) return false;
+        if (previous && f.shape=="path" && !safePathInterpolation(*previous,k.points)) return false;
+        previous=&k.points;
         last=k.frame;
     }
     last=-1;

@@ -254,13 +254,14 @@ Json deliveryView(ServerState& state,const std::string& name,const Json& full) {
     for(auto k:{"runId","workspaceId","presentation","traceAnalysisId","startFrame","endFrame","done","async","progress","currentFrame","hwAccelRequested",
                 "usedHardwareDecode","usedHardwareEncode","videoCodecUsed","sha256","audioDecoded","audioPeakDb",
                 "audioRmsDb","channels","sampleRate","durationSec","unverifiedItems","firstFrameDecoded","lastFrameDecoded",
-                "midFrameDecoded","path","newClipIds","timelineIssues","mediaIssues"})
+                "midFrameDecoded","path","newClipIds","timelineIssues","mediaIssues","videoCodec","audioCodec"})
         if(full.contains(k) && (!full.at(k).is_array() || full.at(k).empty() || std::string_view(k)=="unverifiedItems"))
             summary[k]=full.at(k);
     for(auto k:{"changes","newClipIds"}) if(full.contains(k)) summary[std::string(k)+"Count"]=full.at(k).size();
     if(full.contains("tempCheck")) for(auto k:{"ok","sha256"})
         if(full.at("tempCheck").contains(k)) summary["tempCheck"][k]=full.at("tempCheck").at(k);
-    if(full.contains("finalCheck")) for(auto k:{"ok","sha256","fps","width","height","audioDecoded","audioPeakDb","audioRmsDb","unverifiedItems"})
+    if(full.contains("finalCheck")) for(auto k:{"ok","sha256","fps","width","height","audioDecoded","audioPeakDb","audioRmsDb",
+            "videoCodec","audioCodec","channels","sampleRate","frames","unverifiedItems"})
         if(full.at("finalCheck").contains(k)) summary["finalCheck"][k]=full.at("finalCheck").at(k);
     if(full.contains("result")) {
         auto& result=full.at("result");
@@ -1567,7 +1568,11 @@ Json handle(const Json& request, ServerState& state) {
                 else result=okCall(session->store().manageSequence(arguments));
             } else if(name=="manduo_edit_history" || name=="manduo_revert_edit") {
                 auto session=requireSession(state);
-                if(name=="manduo_edit_history") result=okCall(manduo::application::editHistory(session->store(),arguments));
+                if(name=="manduo_edit_history") {
+                    auto directed=arguments;
+                    directed["sequenceId"]=targetId();
+                    result=okCall(manduo::application::editHistory(session->store(),directed));
+                }
                 else if(session->boundRunId()) result=managedBlock(*session,"","",false);
                 else result=okCall(manduo::application::revertEdit(session->store(),arguments));
             } else if (name=="manduo_package" || name=="manduo_collect" || name=="manduo_relink") {
@@ -1616,9 +1621,11 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name=="manduo_multicam") {
                 auto session=requireSession(state);
                 auto action=arguments.value("action","");
-                auto blocked=managedBlock(*session,arguments.value("runId",""),targetId(),true);
+                auto directed=arguments;
+                directed["sequenceId"]=targetId();
+                auto blocked=managedBlock(*session,arguments.value("runId",""),directed.at("sequenceId").get<std::string>(),true);
                 if ((action=="commit" || action=="switch") && blocked.is_object()) result=blocked;
-                else result=okCall(manduo::application::multicam(session->store(),arguments,&state.cancelled));
+                else result=okCall(manduo::application::multicam(session->store(),directed,&state.cancelled));
             } else if (name=="manduo_export_snapshot") {
                 if(state.session && state.session->boundRunId()) result=managedBlock(*state.session,"","",false);
                 else if(arguments.size()!=2 || !arguments.contains("snapshot") || !arguments.contains("outputPath"))
@@ -2364,7 +2371,12 @@ Json handle(const Json& request, ServerState& state) {
                                   && !manduo::MotionProjectClient::readOnlyAction(action));
                 if (auto blocked = managedBlock(*session, "", "", false); edit && blocked.is_object())
                     result = blocked;
-                else result = okCall(manduo::MotionProjectClient::request(session->store(), arguments));
+                else {
+                    auto directed=arguments;
+                    if (session->boundSequenceId() && (action=="local.media" || action=="local.references" || action=="capabilities"))
+                        directed["sequenceId"]=targetId();
+                    result=okCall(manduo::MotionProjectClient::request(session->store(),directed));
+                }
             } else if (name == "manduo_import_motion_card") {
                 auto& session = requireSession(state);
                 if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
@@ -3202,7 +3214,8 @@ Json handle(const Json& request, ServerState& state) {
                 const auto fpath = manduo::pathFromUtf8(arguments.at("filePath").get<std::string>());
                 const auto seqId = targetId();
                 auto seq = store.renderSequence(seqId);
-                exp.expectedFps = arguments.contains("expectedFps")?
+                exp.requireFps=arguments.contains("expectedFps");
+                exp.expectedFps = exp.requireFps?
                     manduo::Rational::reduced(arguments.value("expectedFps",0),arguments.value("expectedFpsDen",1)):seq.frameRate;
                 exp.expectedChannels=arguments.value("expectedChannels",0);
                 exp.videoCodec=arguments.value("videoCodec","");
@@ -3552,8 +3565,17 @@ Json handle(const Json& request, ServerState& state) {
                 auto& store = requireSession(state)->store();
                 manduo::application::AudioDuckRequest req;
                 req.sequenceId = targetId();
-                req.dialogueTrackId = arguments.value("dialogueTrackId", "A1");
-                req.musicTrackId = arguments.value("musicTrackId", "A2");
+                // Copied/new sequences receive fresh physical IDs. Preserve
+                // legacy A1/A2 when present, otherwise use their lane order.
+                if (!arguments.contains("dialogueTrackId") || !arguments.contains("musicTrackId")) {
+                    const auto seq=store.loadSequence(req.sequenceId);
+                    if (!manduo::findTrack(seq,"A1") && !manduo::findTrack(seq,"A2") && seq.audioTracks.size()>=2) {
+                        req.dialogueTrackId=seq.audioTracks[0].trackId;
+                        req.musicTrackId=seq.audioTracks[1].trackId;
+                    }
+                }
+                req.dialogueTrackId = arguments.value("dialogueTrackId", req.dialogueTrackId);
+                req.musicTrackId = arguments.value("musicTrackId", req.musicTrackId);
                 req.duckGainDb = arguments.value("duckGainDb", -12.0);
                 req.musicClipId = arguments.value("musicClipId", "");
                 req.bypass = arguments.value("bypass",false);

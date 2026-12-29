@@ -319,6 +319,9 @@ nlohmann::json planDucking(project::ProjectStore& store,const Sequence& seq,cons
         const SpeedMap map(c.speed,start,end);
         for (int64_t i=0;i<c.timeline.duration();++i) {
             if (cancel && cancel->load()) return {{"ok",false},{"code","cancelled"}};
+            // The audio renderer emits silence for a hold. Its source sample
+            // can still contain speech and must not open the sidechain.
+            if (map.isHoldAtTimeline(i+.5)) continue;
             const auto source=map.sourceAtTimeline(i+.5);
             const auto pos=int64_t(std::floor(source-start));
             if (pos<0 || size_t(pos)>=levels.size()) continue;

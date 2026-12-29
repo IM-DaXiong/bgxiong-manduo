@@ -4187,6 +4187,7 @@ int main(int argc, char* argv[]) {
 #include "SequencesSelfTest.inc"
 #include "BinProxySelfTest.inc"
 #include "CaptionsSelfTest.inc"
+#include "ABReviewSelfTest.inc"
 #include "PortableSelfTest.inc"
 #include "VisualSelfTest.inc"
 #include "DeliverySelfTest.inc"

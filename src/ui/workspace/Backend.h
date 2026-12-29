@@ -351,7 +351,7 @@ public:
     Q_INVOKABLE bool copyAgentHandoff();
     Q_INVOKABLE QString agentHandoffText() const;
     Q_INVOKABLE QString captionData() const;
-    Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision);
+    Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence={});
     bool recognizing() const {return bool(recognition_);}
     Q_INVOKABLE bool recognizeClip(const QString& language);
     Q_INVOKABLE bool recognizeCaptions(const QString& language,const QString& scope);
@@ -712,9 +712,13 @@ private:
     int shuttleRate_{0};
     QString activeMonitor_{"program"};
     bool selectionEdit(const QString& action,int begin=0,const QString& track={});
-    QStringList selectedClips_,sequenceParents_;
+    QStringList selectedClips_;
+    struct SequenceView { QString id; int frame,inPoint,outPoint,loop; };
+    QList<SequenceView> sequenceParents_;
     void focusSequence(const manduo::Id& id);
     std::vector<manduo::Clip> clipboard_;
+    std::vector<manduo::Cue> clipboardCues_;
+    std::vector<manduo::Marker> clipboardMarks_;
     QString selectedClipId_;
     struct SourceDrag {
         std::weak_ptr<manduo::application::Session> owner;
@@ -725,7 +729,7 @@ private:
         manduo::SourceTime start,end;
     } sourceDrag_;
     QString selectedAssetId_;
-    QHash<QString,manduo::AudioParams> sourceRoutes_;
+    mutable QHash<QString,manduo::AudioParams> sourceRoutes_;
     manduo::AudioParams sourceRoute(const std::string& asset) const;
     void addSourceRoute(std::vector<manduo::Command>& ops,const manduo::Sequence& seq) const;
     QString lastSelectionSource_;

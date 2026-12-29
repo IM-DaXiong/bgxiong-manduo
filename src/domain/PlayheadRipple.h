@@ -1,5 +1,6 @@
 #pragma once
 #include "CommandApply.h"
+#include "ClipEdge.h"
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
@@ -77,55 +78,19 @@ inline PlayheadRipple planRipple(const Sequence& seq, int64_t frame, bool left,
                 if (clipIds.contains(rightId) || (link && linkIds.contains(*link)) ||
                     (group && groupIds.contains(*group)))
                     return reject("切分标识已存在，请重新预演，轨道 "+name);
-                if (group) plan.ops.emplace_back(SetClipMembership{rightId,group,link,c.pictureOnly,c.enabled});
             }
-            // Preserve the source's sub-frame offset. Rounding a one-frame duration
-            // repeatedly at 29.97 fps / 48 kHz would otherwise drift by 0.4 samples per edit.
-            auto boundary=[&](int64_t pos,const Id& id,HalfOpenRange kept,bool head) {
-                const auto tb=c.sourceStart.timeBase, rate=seq.frameRate;
-                const auto start=c.sourceStart.pts, end=c.sourceEnd.pts;
-                if (start<0 || end<=start || tb!=c.sourceEnd.timeBase) return false;
-                const auto offset=pos-c.timeline.begin;
-                const auto origin=ticksToProjectFrame(start,tb,rate);
-                if (origin>INT64_MAX-offset) return false;
-                auto ticks=[&](int64_t f){return ticksToProjectFrame(f,{rate.den,rate.num},{tb.den,tb.num});};
-                const auto delta=ticks(origin+offset)-ticks(origin);
-                if (delta<=0 || delta>=end-start) return false;
-                // SpliceRange is shared with other commands. Correct only differing
-                // source boundaries in this same batch, leaving other commands alone.
-                const auto legacy=mulDivRound(mulDivRound(offset,tb.den,tb.num),rate.den,rate.num);
-                if (legacy>INT64_MAX-start) return false;
-                if (delta!=legacy) {
-                    const SourceTime edge{start+delta,tb};
-                    plan.ops.emplace_back(TrimClip{id,kept,head?edge:c.sourceStart,head?c.sourceEnd:edge});
-                }
-                return true;
+            // The splice command slices the curve and envelopes exactly once.
+            auto boundary=[&](int64_t pos) {
+                const auto edge=sourceEdge(c,pos-c.timeline.begin,seq.frameRate);
+                return c.sourceStart.pts>=0 && c.sourceStart.timeBase==c.sourceEnd.timeBase &&
+                    edge.pts>c.sourceStart.pts && edge.pts<c.sourceEnd.pts;
             };
             try {
-                if ((first && !boundary(a,c.clipId,{c.timeline.begin,a},false)) ||
-                    (last && !boundary(b,rightId,{a,c.timeline.end-cut.duration()},true)))
+                if ((first && !boundary(a)) || (last && !boundary(b)))
                     return reject("请调整剪点，源时间无法对齐，轨道 "+name);
             } catch (const std::exception&) {
                 return reject("请检查素材时间基，轨道 "+name);
             }
-            // Fades belong to the original outside edges. Never create a new fade at a cut.
-            auto envelope=[&](const Id& id,int64_t length,bool keepIn) {
-                auto v=c.transform;
-                auto audio=c.audio;
-                if (keepIn) {
-                    v.fadeOut=0; audio.fadeOutFrames=0;
-                    v.fadeIn=int(std::min<int64_t>(v.fadeIn,length));
-                    audio.fadeInFrames=std::min(audio.fadeInFrames,length);
-                } else {
-                    v.fadeIn=0; audio.fadeInFrames=0;
-                    v.fadeOut=int(std::min<int64_t>(v.fadeOut,length));
-                    audio.fadeOutFrames=std::min(audio.fadeOutFrames,length);
-                }
-                if (v!=c.transform) plan.ops.emplace_back(SetTransform{id,v});
-                if (audio!=c.audio) plan.ops.emplace_back(SetAudioParams{id,audio});
-            };
-            if (first) envelope(c.clipId,a-c.timeline.begin,true);
-            if (last) envelope(rightId,c.timeline.end-b,false);
         }
     // SpliceRange maps once, including bound objects. Preview counts only.
     for (const auto& c:seq.captions) if (c.binding!="fixed" && c.end>a) {

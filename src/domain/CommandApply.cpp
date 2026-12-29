@@ -1,4 +1,5 @@
 #include "Placement.h"
+#include "ClipEdge.h"
 #include "CommandApply.h"
 #include "SpeedMap.h"
 #include <unordered_set>
@@ -56,14 +57,6 @@ bool ensureRange(const HalfOpenRange& range, OperationError& err, int index) {
     return true;
 }
 
-SourceTime advanceSource(const SourceTime& start, int64_t frames, const Rational& projectRate) {
-    // Convert project frames back to source ticks: ticks += frames * tb.den * pr.den / (tb.num * pr.num)
-    SourceTime out = start;
-    const int64_t mid = mulDivRound(frames, start.timeBase.den, start.timeBase.num);
-    out.pts = start.pts + mulDivRound(mid, projectRate.den, projectRate.num);
-    return out;
-}
-
 ApplyOutcome fail(Sequence seq, OperationError err) {
     ApplyOutcome o;
     o.ok = false;
@@ -83,6 +76,26 @@ bool validBinding(const Sequence& seq,const auto& item) {
 }
 
 // Map both edges of a half-open cue. A marker at the right edge survives.
+// A live reference cannot be split like a source clip. Never truncate a
+// child or silently remove an overlapping layer on a track-local delete.
+bool rippleNested(Sequence& seq,int64_t boundary,int64_t delta,bool extract=false) {
+    if (!delta) return true;
+    const auto start=boundary+std::min<int64_t>(0,delta);
+    for (const auto& r:seq.nested) {
+        if (r.end<=start) continue;
+        if (r.begin>=boundary) {
+            if (delta>0 && r.end>INT32_MAX-delta) return false;
+        } else if (!extract || r.begin<start || r.end>boundary) return false;
+    }
+    std::erase_if(seq.nested,[&](NestedRef& r) {
+        if (r.end<=start) return false;
+        if (r.begin<boundary) return true;
+        r.begin+=delta;r.end+=delta;
+        return false;
+    });
+    return true;
+}
+
 void rippleAnnotations(Sequence& seq,int64_t boundary,int64_t delta) {
     const auto start=boundary+std::min<int64_t>(0,delta);
     auto edge=[&](int64_t f) {
@@ -109,21 +122,25 @@ void rippleAnnotations(Sequence& seq,int64_t boundary,int64_t delta) {
     });
 }
 
-// Resolve clip bindings against the final batch. Moves may delete and reinsert
-// the same identity, while a split gives the right remainder a fresh identity.
-void followClips(const Sequence& before,Sequence& after,const std::vector<Command>& ops) {
-    auto owner=[&](auto& item,int64_t at) -> const Clip* {
-        for (const auto& op:ops) {
-            if (auto* cut=std::get_if<SplitClip>(&op);cut && cut->clipId==item.clipId && at>=cut->atTimelineFrame)
-                item.clipId=cut->rightClipId;
-            if (auto* splice=std::get_if<SpliceRange>(&op);splice && at>=(splice->openSpace?splice->timeline.begin:splice->timeline.end)) {
-                auto next=splice->splitPrefix+"-"+item.clipId;
-                if (findClip(after,next)) item.clipId=next;
-            }
-        }
-        return findClip(after,item.clipId);
+// Resolve each actual split in order. An overwrite can split the same clip
+// twice. A temporary deletion followed by insertion of the same identity is
+// a move, so defer removing orphans until the batch is complete.
+void followClips(const Sequence& original,const Sequence& before,Sequence& after,const Command* op,bool last) {
+    auto previous=[&](const Id& id) {
+        const auto* c=findClip(before,id);
+        return c ? c : findClip(original,id);
     };
-    auto offset=[&](const Clip* old,const Clip& now) {
+    auto remainder=[&](const Id& id) -> const Clip* {
+        if (!op) return nullptr;
+        if (const auto* split=std::get_if<SplitClip>(op);split && split->clipId==id)
+            return findClip(after,split->rightClipId);
+        if (const auto* splice=std::get_if<SpliceRange>(op)) {
+            const auto right=splice->splitPrefix+"-"+id;
+            if (!findClip(before,right)) return findClip(after,right);
+        }
+        return nullptr;
+    };
+    auto offset=[](const Clip* old,const Clip& now) {
         if (!old) return int64_t{0};
         if (now.sourceStart==old->sourceStart) return now.timeline.begin-old->timeline.begin;
         if (now.sourceEnd==old->sourceEnd) return now.timeline.end-old->timeline.end;
@@ -131,22 +148,42 @@ void followClips(const Sequence& before,Sequence& after,const std::vector<Comman
     };
     std::erase_if(after.markers,[&](Marker& m) {
         if (m.binding!="clip") return false;
-        const auto* old=findClip(before,m.clipId);
-        const auto* now=owner(m,m.frame);
-        if (!now) return true;
+        const auto* old=previous(m.clipId);
+        if (const auto* right=remainder(m.clipId);right && right->timeline.contains(m.frame+offset(old,*right)))
+            m.clipId=right->clipId;
+        const auto* now=findClip(after,m.clipId);
+        if (!now) return last;
         m.frame+=offset(old,*now);
         return !now->timeline.contains(m.frame);
     });
+    std::unordered_set<Id> ids;
+    std::vector<Cue> tails;
+    size_t serial=0;
     std::erase_if(after.captions,[&](Cue& c) {
         if (c.binding!="clip") return false;
-        const auto* old=findClip(before,c.clipId);
-        const auto* now=owner(c,c.begin);
-        if (!now) return true;
-        auto d=offset(old,*now);
-        c.begin=std::max(c.begin+d,now->timeline.begin);
-        c.end=std::min(c.end+d,now->timeline.end);
-        return c.begin>=c.end;
+        const auto* old=previous(c.clipId);
+        const auto* now=findClip(after,c.clipId);
+        if (!now) return last;
+        auto project=[&](Cue& part,const Clip& owner) {
+            const auto d=offset(old,owner);
+            part.clipId=owner.clipId;
+            part.begin=std::max(part.begin+d,owner.timeline.begin);
+            part.end=std::min(part.end+d,owner.timeline.end);
+            return part.begin<part.end;
+        };
+        const auto* right=remainder(c.clipId);
+        if (!right) return !project(c,*now);
+        auto tail=c;
+        const bool left=project(c,*now);
+        if (!project(tail,*right)) return !left;
+        if (!left) {c=std::move(tail);return false;}
+        if (ids.empty()) for (const auto& cue:after.captions) ids.insert(cue.id);
+        do {tail.id="part-"+std::to_string(after.revision)+"-"+std::to_string(serial++);}
+        while (!ids.insert(tail.id).second);
+        tails.push_back(std::move(tail));
+        return false;
     });
+    after.captions.insert(after.captions.end(),tails.begin(),tails.end());
 }
 
 ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
@@ -184,9 +221,7 @@ ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
             const bool left=before.begin<cut.begin;
             if (left) {
                 auto piece=c;
-                piece.timeline.end=cut.begin;
-                trimDuck(piece.audio.duck,0,piece.timeline.duration());
-                piece.sourceEnd=advanceSource(c.sourceStart,piece.timeline.duration(),seq.frameRate);
+                sliceAt(piece,cut.begin,true,seq.frameRate);
                 pushChange(result,"trimLeft",piece.clipId,before,piece.timeline,t.trackId);
                 kept.push_back(piece);
             }
@@ -197,12 +232,12 @@ ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
                     if (findClip(seq,piece.clipId) || !generated.insert(piece.clipId).second)
                         return fail(std::move(seq),{index,"duplicate_clip",piece.clipId});
                     if (c.linkGroupId) piece.linkGroupId=cmd.splitPrefix+"-"+*c.linkGroupId;
+                    if (c.groupId) piece.groupId=cmd.splitPrefix+"-"+*c.groupId;
                     result.newClipIds.push_back(piece.clipId);
                 }
                 const auto start=std::max(boundary,before.begin);
-                if (start>before.begin) piece.sourceStart=advanceSource(c.sourceStart,start-before.begin,seq.frameRate);
+                if (start>before.begin) sliceAt(piece,start,false,seq.frameRate);
                 piece.timeline={start+delta,before.end+delta};
-                trimDuck(piece.audio.duck,start-before.begin,piece.timeline.duration());
                 pushChange(result,"rippleMove",piece.clipId,before,piece.timeline,t.trackId);
                 kept.push_back(piece);
             } else if (!left) pushChange(result,"extract",c.clipId,before,std::nullopt,t.trackId);
@@ -210,6 +245,12 @@ ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
         t.clips=std::move(kept);
         sortClips(t);
     }
+    if (cmd.gapsOnly) for (auto& r:seq.nested)
+        if (r.end>cut.begin && r.begin<cut.end)
+            return fail(std::move(seq),{index,"occupied_gap",r.id});
+    if (!rippleNested(result.sequence,boundary,delta,true))
+        return fail(std::move(seq),{index,"nested_boundary","请先解散跨越剪点的复合片段或调整范围"});
+    changed|=seq.nested!=result.sequence.nested;
     if (!changed && !cmd.openSpace) return fail(std::move(seq),{index,"empty_range","no affected clips"});
     rippleAnnotations(result.sequence,boundary,delta);
     result.ok=true;
@@ -374,6 +415,12 @@ ApplyOutcome applyReplace(Sequence seq, const ReplaceClip& cmd, int index, const
             c.assetVersionId=cmd.assetVersionId;
             c.sourceStart=cmd.sourceStart;
             c.sourceEnd=cmd.sourceEnd;
+            // The linked audio carries the chosen route. A previous video's
+            // stream ordinal may not exist on a silent or single-stream shot.
+            if (video && (c.linkGroupId || mode=="video")) {
+                c.audio.audioStreamIndex=0;
+                c.audio.channel="stereo";
+            }
             if (video && !c.linkGroupId && mode=="video") c.pictureOnly=true;
             pushChange(o,"replaceClip",c.clipId,c.timeline,c.timeline,t.trackId);
         }
@@ -437,36 +484,12 @@ ApplyOutcome applySplit(Sequence seq, const SplitClip& cmd, int index) {
         return fail(std::move(o.sequence), {index, "duplicate_clip", cmd.rightClipId});
     }
     const auto before = clip->timeline;
-    const auto offset = cmd.atTimelineFrame - clip->timeline.begin;
     Clip right = *clip;
     right.clipId = cmd.rightClipId;
-    clip->transform.transition={};
     if (right.linkGroupId)
         right.linkGroupId=*right.linkGroupId+"-split-"+std::to_string(o.sequence.revision)+"-"+std::to_string(cmd.atTimelineFrame);
-    right.timeline = {cmd.atTimelineFrame, clip->timeline.end};
-    if (clip->speed && !clip->speed->keys.empty()) {
-        const double uStart = ticksToProjectFrameDouble(clip->sourceStart.pts, clip->sourceStart.timeBase, o.sequence.frameRate);
-        const double uEnd = ticksToProjectFrameDouble(clip->sourceEnd.pts, clip->sourceEnd.timeBase, o.sequence.frameRate);
-        SpeedMap sm(clip->speed, uStart, uEnd);
-        const double uSplit = sm.sourceAtTimeline(double(offset));
-        SourceTime splitPt = clip->sourceStart;
-        splitPt.pts = projectFrameDoubleToTicks(uSplit, clip->sourceStart.timeBase, o.sequence.frameRate);
-        if (splitPt.pts <= clip->sourceStart.pts) splitPt.pts = clip->sourceStart.pts + 1;
-        if (splitPt.pts >= clip->sourceEnd.pts) splitPt.pts = clip->sourceEnd.pts - 1;
-        right.sourceStart = splitPt;
-        clip->sourceEnd = splitPt;
-        auto [leftCurve, rightCurve] = splitSpeedCurveAtSource(*clip->speed, uSplit);
-        if (leftCurve.durationMode == "keep") leftCurve.fixedDuration = cmd.atTimelineFrame - clip->timeline.begin;
-        if (rightCurve.durationMode == "keep") rightCurve.fixedDuration = right.timeline.duration();
-        clip->speed = std::move(leftCurve);
-        right.speed = std::move(rightCurve);
-    } else {
-        right.sourceStart = advanceSource(clip->sourceStart, offset, o.sequence.frameRate);
-        clip->sourceEnd = right.sourceStart;
-    }
-    clip->timeline.end = cmd.atTimelineFrame;
-    trimDuck(clip->audio.duck,0,offset);
-    trimDuck(right.audio.duck,offset,right.timeline.duration());
+    sliceAt(*clip,cmd.atTimelineFrame,true,o.sequence.frameRate);
+    sliceAt(right,cmd.atTimelineFrame,false,o.sequence.frameRate);
     const auto leftRange=clip->timeline;
     track->clips.push_back(right);
     sortClips(*track);
@@ -489,9 +512,18 @@ ApplyOutcome applyTrim(Sequence seq, const TrimClip& cmd, int index) {
         return fail(std::move(o.sequence), {index, "collision", "trim refuses occupied ranges"});
     }
     const auto before = clip->timeline;
+    const auto duration=cmd.newTimeline.duration();
+    if (before.duration()!=duration) {
+        const auto head=cmd.newSourceEnd==clip->sourceEnd ? before.duration()-duration :
+            cmd.newTimeline.begin-before.begin;
+        if (duration<before.duration() && cmd.newSourceStart==clip->sourceStart)
+            sliceSpeed(*clip,cmd.newSourceEnd,duration,true,o.sequence.frameRate);
+        else if (duration<before.duration() && cmd.newSourceEnd==clip->sourceEnd)
+            sliceSpeed(*clip,cmd.newSourceStart,head,false,o.sequence.frameRate);
+        if (clip->speed && clip->speed->durationMode=="keep") clip->speed->fixedDuration=duration;
+        trimDuck(clip->audio.duck,head,duration);
+    }
     clip->timeline = cmd.newTimeline;
-    if (before.duration()!=cmd.newTimeline.duration())
-        trimDuck(clip->audio.duck,cmd.newTimeline.begin-before.begin,cmd.newTimeline.duration());
     clip->sourceStart = cmd.newSourceStart;
     clip->sourceEnd = cmd.newSourceEnd;
     sortClips(*track);
@@ -526,6 +558,8 @@ ApplyOutcome applyDelete(Sequence seq, const DeleteClip& cmd, int index, bool ri
                 pushChange(o, "rippleShift", c.clipId, b, c.timeline, trackId);
             }
         }
+        if (!rippleNested(o.sequence,before.end,-duration))
+            return fail(std::move(o.sequence),{index,"nested_boundary","请先移动或解散重叠的复合片段"});
         rippleAnnotations(o.sequence,before.end,-duration);
     }
     sortClips(*track);
@@ -721,6 +755,8 @@ ApplyOutcome applySetSpeedCurve(Sequence seq, const SetSpeedCurve& cmd, int inde
                 }
             }
         }
+        if (!rippleNested(o.sequence,primaryOldEnd,delta))
+            return fail(std::move(o.sequence),{index,"nested_boundary","请先移动或解散重叠的复合片段"});
         rippleAnnotations(o.sequence,primaryOldEnd,delta);
     }
 
@@ -1098,11 +1134,22 @@ ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations
             step.sequence.captions=sequence.captions;
             step.sequence.markers=sequence.markers;
             step.sequence.adjustments=sequence.adjustments;
+            step.sequence.nested=sequence.nested;
             if (i+1==operations.size())
-                for (auto it=cuts.rbegin();it!=cuts.rend();++it) rippleAnnotations(step.sequence,it->end,-it->duration());
+                for (auto it=cuts.rbegin();it!=cuts.rend();++it) {
+                    if (!rippleNested(step.sequence,it->end,-it->duration()))
+                        return fail(std::move(sequence),{i,"nested_boundary","请先移动或解散重叠的复合片段"});
+                    rippleAnnotations(step.sequence,it->end,-it->duration());
+                }
         }
-        if (i+1==operations.size()) {
-            followClips(sequence,step.sequence,operations);
+        const bool last=i+1==operations.size();
+        const auto& operation=operations[i];
+        if (last || (!rippleSelection && (std::holds_alternative<SplitClip>(operation) ||
+            std::holds_alternative<SpliceRange>(operation) || std::holds_alternative<MoveClip>(operation) ||
+            std::holds_alternative<TrimClip>(operation) || std::holds_alternative<InsertClip>(operation) ||
+            std::holds_alternative<RippleDeleteClip>(operation) || std::holds_alternative<SetSpeedCurve>(operation))))
+            followClips(sequence,rippleSelection ? sequence : all.sequence,step.sequence,&operation,last);
+        if (last) {
             for (const auto& a:step.sequence.adjustments) {
                 const auto* t=findTrack(step.sequence,a.trackId);
                 if (!t || a.end>INT32_MAX || hasCollision(*t,{a.begin,a.end},{}) ||

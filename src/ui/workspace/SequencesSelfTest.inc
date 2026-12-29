@@ -41,7 +41,7 @@ if (arguments.contains("--self-test-cut4-sequences")) {
     settle();
     if (backend.programFrame().isNull() || !capture("nested.png")) return 837;
     if (!backend.sequenceAction("enter",{{"childId",child}}) || !backend.insideSequence() ||
-        !backend.sequenceAction("back",{}) || id()!="seq-1") return 838;
+        !backend.sequenceAction("back",{}) || id()!="seq-1" || backend.playhead()!=120) return 838;
     const auto ref=doc()["nested"].toArray().first().toObject()["id"].toString();
     if (!backend.sequenceAction("dissolve",{{"refId",ref}}) || !doc()["nested"].toArray().isEmpty() ||
         !backend.undo() || doc()["nested"].toArray().size()!=1) return 839;

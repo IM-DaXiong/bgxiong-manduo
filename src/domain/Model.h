@@ -216,6 +216,8 @@ struct Adjustment {
 struct NestedRef {
     Id id,childId;
     int64_t begin{},end{};
+    // Child track -> parent lane, only for extracted selections.
+    std::vector<std::pair<Id,Id>> origins;
     bool operator==(const NestedRef&) const=default;
 };
 struct Sequence {

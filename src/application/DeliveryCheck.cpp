@@ -31,12 +31,17 @@ bool decodeOneVideoFrameAt(AVFormatContext* fmt, AVCodecContext* dec, int vIdx,
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     bool decoded = false;
-    int readLimit = 400;
-    while (!decoded && readLimit-- > 0 && av_read_frame(fmt, pkt) >= 0) {
+    // A backward seek starts at the preceding sync sample. Decode through
+    // the requested presentation timestamp instead of counting that sample.
+    const auto atTarget=[&] {
+        return frame->width>0 && frame->height>0 && frame->best_effort_timestamp!=AV_NOPTS_VALUE &&
+               frame->best_effort_timestamp>=seekTargetTs && !(frame->flags&AV_FRAME_FLAG_CORRUPT);
+    };
+    while (!decoded && av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == vIdx) {
             if (avcodec_send_packet(dec, pkt) >= 0) {
                 while (avcodec_receive_frame(dec, frame) == 0) {
-                    if (frame->width > 0 && frame->height > 0) {
+                    if (atTarget()) {
                         decoded = true;
                         break;
                     }
@@ -48,7 +53,7 @@ bool decodeOneVideoFrameAt(AVFormatContext* fmt, AVCodecContext* dec, int vIdx,
     if (!decoded) {
         avcodec_send_packet(dec, nullptr);
         while (avcodec_receive_frame(dec, frame) == 0) {
-            if (frame->width > 0 && frame->height > 0) {
+            if (atTarget()) {
                 decoded = true;
                 break;
             }
@@ -137,17 +142,21 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
                 r.firstFrameDecoded = decodeOneVideoFrameAt(fmt, vdec, vIdx, startTs);
                 if (r.firstFrameDecoded) r.decodedCheckFrames++;
                 if (durTs > 0) {
-                    r.midFrameDecoded = decodeOneVideoFrameAt(fmt, vdec, vIdx, startTs + durTs / 2);
+                    const auto frameStamp=[&](int64_t index,int64_t fallback) {
+                        return startTs + ((vst->nb_frames>0 && fr.num>0 && fr.den>0)?
+                            av_rescale_q(index,av_inv_q(fr),vst->time_base):fallback);
+                    };
+                    r.midFrameDecoded = decodeOneVideoFrameAt(fmt, vdec, vIdx, frameStamp(vst->nb_frames/2,durTs/2));
                     if (r.midFrameDecoded) r.decodedCheckFrames++;
-                    const int64_t tailTs = startTs + std::max<int64_t>(0, durTs - durTs / 10);
+                    const int64_t tailTs=frameStamp(vst->nb_frames-1,std::max<int64_t>(0,durTs-durTs/10));
                     r.lastFrameDecoded = decodeOneVideoFrameAt(fmt, vdec, vIdx, tailTs);
                     if (r.lastFrameDecoded) r.decodedCheckFrames++;
                 } else {
                     r.midFrameDecoded = r.firstFrameDecoded;
                     r.lastFrameDecoded = r.firstFrameDecoded;
                 }
-                if (!r.firstFrameDecoded || !r.lastFrameDecoded) {
-                    r.errors.push_back("video frame decode check failed (first/last frame unreadable)");
+                if (!r.firstFrameDecoded || !r.midFrameDecoded || !r.lastFrameDecoded) {
+                    r.errors.push_back("video frame decode check failed (first/mid/last frame unreadable)");
                 }
             }
             avcodec_free_context(&vdec);
@@ -233,9 +242,10 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
         r.errors.push_back("height mismatch: got " + std::to_string(r.height) +
                            " expected " + std::to_string(expect.expectedHeight));
     }
+    if ((expect.requireFps || expect.expectedFrames>0) && r.fps!=expect.expectedFps)
+        r.errors.push_back("video frame rate mismatch");
     if (expect.expectedFrames > 0 && expect.expectedFps.num > 0) {
         if (r.frames!=expect.expectedFrames) r.errors.push_back("video frame count mismatch");
-        if (r.fps!=expect.expectedFps) r.errors.push_back("video frame rate mismatch");
         const double expectDur = static_cast<double>(expect.expectedFrames) *
                                  static_cast<double>(expect.expectedFps.den) /
                                  static_cast<double>(expect.expectedFps.num);

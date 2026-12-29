@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$MediaPrefix,
     [Parameter(Mandatory)][string]$MediaDependencyRoot,
     [string]$OutputDirectory,
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '0.1.7',
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '0.1.8',
     [switch]$AllowDirtySource
 )
 $ErrorActionPreference = 'Stop'

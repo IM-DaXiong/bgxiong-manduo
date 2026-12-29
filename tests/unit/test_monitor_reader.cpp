@@ -1,13 +1,33 @@
-// Supply the 4k.mp4 counter from tests/acceptance/test_scrub_latency.py.
+// Default: 4k.mp4 from test_scrub_latency.py. With --hd: 1920x1080 24 fps counter.
 #include "media/MonitorReader.h"
+#include <cmath>
 #include <iostream>
+#include <string_view>
 using namespace manduo;
 
 int main(int argc,char** argv) {
-    if (argc!=2) return 2;
+    const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
+    const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
+    if (argc!=2 && !hd && !portrait) return 2;
+    const QSize native=hd?QSize(1920,1080):QSize(3840,2160);
     const std::filesystem::path path(argv[1]);
     media::MonitorReader reader;
     constexpr auto live=[] {return false;};
+    if (portrait) {
+        // H.264 yuvj420p, BT.709, 24 fps. Neutral chroma, luma 16 left / 235 right.
+        // Mistaking this for limited range would produce black and white.
+        for (int limit:{960,0,960}) {
+            const auto image=reader.source(path,{24,1},3,limit,live,{1080,1920});
+            if (image.size()!=(limit?QSize(540,960):QSize(1080,1920))) return 16;
+            for (int x:{1,3}) {
+                const auto color=image.pixelColor(image.width()*x/4,image.height()/2);
+                for (int level:{color.red(),color.green(),color.blue()})
+                    if (std::abs(level-(x==1?16:235))>2) return 17;
+            }
+        }
+        std::cout<<"Portrait full-range draft, full size and cached draft OK\n";
+        return 0;
+    }
     auto number=[](const QImage& image) {
         if (image.isNull()) return -1;
         int value=0;
@@ -25,12 +45,12 @@ int main(int argc,char** argv) {
     }
     for (int n:{119,118,117,118,119,1,0,1,2}) {
         auto exact=reader.source(path,{24,1},n,0,live);
-        if (number(exact)!=n || exact.size()!=QSize(3840,2160)) return 4;
+        if (number(exact)!=n || exact.size()!=native) return 4;
     }
     if (!reader.source(path,{24,1},20,960,[]{return true;}).isNull()) return 5;
     if (!reader.source(path,{25,1},20,960,live).isNull()) return 6;
     Sequence seq;
-    seq.width=3840; seq.height=2160;
+    seq.width=native.width(); seq.height=native.height();
     seq.videoTracks.resize(1);
     auto& clips=seq.videoTracks[0].clips;
     clips.push_back({"one","id","V1",{0,24},{0,{1,24}},{24,{1,24}}});
@@ -40,10 +60,21 @@ int main(int argc,char** argv) {
     auto get=[&](int n){return reader.program(seq,paths,n,960,live);};
     if (number(get(16))!=16 || number(get(23))!=71 || number(get(24))!=72) return 7;
     if (!get(48).isNull()) return 8;
+    // Cached source pictures must not include any previous program dissolve.
+    if (number(reader.source(path,{24,1},23,960,live))!=23) return 14;
+    if (reader.source(path,{24,1},23,640,live).width()!=640) return 15;
+    for (int n:{47,44,36,29,25,38,32,30,33}) {
+        if (number(get(n))!=n+48) return 11;
+        auto still=reader.program(seq,paths,n,0,live);
+        if (still.size()!=native || number(still)!=n+48) return 12;
+    }
+    ++seq.height;
+    if (!get(24).isNull()) return 13;
+    --seq.height;
     clips.back().transform.scale=1.2;
     if (!get(24).isNull() || !get(20).isNull()) return 9;
     clips.back().transform={};
     paths["id"].proxy.emplace();
     if (!get(24).isNull()) return 10;
-    std::cout<<"120 seeks, 9 full size, cancellation, rate, dissolve, cut, gap, effect and proxy OK\n";
+    std::cout<<"120 seeks, 18 full size, cache isolation, cancellation, rate, dissolve, cut, gap, effect and proxy OK\n";
 }

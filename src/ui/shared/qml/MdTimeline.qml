@@ -32,6 +32,7 @@ Rectangle {
         for (const a of JSON.parse(backend.actionsJson).actions) keys[a.id]=a.sequences.join(" / ")
         return keys
     }
+    signal chooseAudio()
     signal editCaption(int index)
     MdDialog {
         id:soundEdit
@@ -380,6 +381,8 @@ Rectangle {
     }
     MdDialog {
         id: duck
+        objectName:"duckDialog"
+        width:Math.min(parent.width-24,530)
         parent: Overlay.overlay
         anchors.centerIn: parent
         heading:"配乐避让对白"
@@ -387,15 +390,30 @@ Rectangle {
         property int rev:0
         property string music:""
         property string speech:""
-        function run(commit) {
-            points=backend.duckMusic(music,speech,Number(depth.text),Number(ramp.text),rev,commit)
-            graph.requestPaint()
-            if (commit && points.length) close()
+        property bool busy:false
+        property string message:""
+        function resetPreview() {
+            backend.cancelDuck()
+            points=[];message="";busy=false
+        }
+        function run(bypass) {
+            if (backend.applyDuck(music,rev,bypass)) close()
+            else message=backend.statusText
+        }
+        onClosed:resetPreview()
+        Connections {
+            target:backend
+            function onDuckPreviewReady(points,message) {
+                duck.busy=false
+                duck.message=message
+                duck.points=points
+                graph.requestPaint()
+            }
         }
         onAboutToShow: {
             rev=backend.revision
             music=backend.selectedClipId
-            points=[]
+            resetPreview()
             speech=""
         }
         contentItem: ColumnLayout {
@@ -411,7 +429,7 @@ Rectangle {
                                 required property var modelData
                                 text:modelData.trackId+" "+(modelData.name||"")
                                 enabled:!modelData.muted && !modelData.clips.some(c=>c.clipId===duck.music)
-                                onTriggered:{duck.speech=modelData.trackId;duck.points=[]}
+                                onTriggered:{duck.speech=modelData.trackId;duck.resetPreview()}
                             }
                         }
                     }
@@ -421,7 +439,7 @@ Rectangle {
                     id:depth;text:"12";Layout.preferredWidth:48
                     color:backend.displaySkin.text
                     validator:IntValidator{bottom:1;top:48}
-                    onTextEdited:duck.points=[]
+                    onTextEdited:duck.resetPreview()
                     background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
                 }
                 Text {text:"缓变帧";color:backend.displaySkin.text}
@@ -429,7 +447,7 @@ Rectangle {
                     id:ramp;text:"6";Layout.preferredWidth:48
                     color:backend.displaySkin.text
                     validator:IntValidator{bottom:1;top:300}
-                    onTextEdited:duck.points=[]
+                    onTextEdited:duck.resetPreview()
                     background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
                 }
             }
@@ -449,11 +467,40 @@ Rectangle {
                     ctx.stroke()
                 }
             }
-            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:backend.displaySkin.text;text:duck.points.length?"":backend.statusText}
+            Text {
+                Layout.fillWidth:true;wrapMode:Text.Wrap;color:backend.displaySkin.text
+                visible:!!text
+                text:duck.busy?"正在分析对白…":duck.message
+            }
+            Text {
+                Layout.fillWidth:true;elide:Text.ElideRight;color:backend.displaySkin.text
+                visible:duck.points.length>0
+                text:{
+                    let spans=[]
+                    for(let i=0;i<duck.points.length-1;i++) {
+                        const a=duck.points[i], b=duck.points[i+1]
+                        if(a.db<0 && a.db===b.db) spans.push(a.frame+"–"+(b.frame-1))
+                    }
+                    return "降低 "+depth.text+" dB　帧 "+spans.join("、")
+                }
+            }
             RowLayout {
+                MdButton {
+                    text:"移除避让"
+                    visible:root.audioTracks.some(t=>t.clips.some(c=>c.clipId===duck.music && c.audio.duck && c.audio.duck.length))
+                    enabled:!duck.busy
+                    onClicked:duck.run(true)
+                }
+                Item {Layout.fillWidth:true}
                 MdButton {text:"取消";onClicked:duck.close()}
-                MdButton {text:"预演包络";enabled:!!duck.speech && depth.acceptableInput && ramp.acceptableInput;onClicked:duck.run(false)}
-                MdButton {text:"应用";enabled:duck.points.length>0;onClicked:duck.run(true)}
+                MdButton {
+                    text:"预演包络";enabled:!duck.busy && !!duck.speech && depth.acceptableInput && ramp.acceptableInput
+                    onClicked:{
+                        duck.resetPreview();duck.busy=true
+                        backend.previewDuck(duck.music,duck.speech,Number(depth.text),Number(ramp.text),duck.rev)
+                    }
+                }
+                MdButton {text:"应用";primary:true;enabled:!duck.busy && duck.points.length>0;onClicked:duck.run(false)}
             }
         }
     }
@@ -865,10 +912,15 @@ Rectangle {
     property var trackHeights: ({})
     readonly property var videoTracks: (seq.videoTracks || []).slice().reverse()
     readonly property var audioTracks: seq.audioTracks || []
+    MdLayerEditor {id: adjustmentEditor}
+    property string selectedAdjustment: ""
+    readonly property int layerExtent:(seq.adjustments || []).reduce((n,a)=>Math.max(n,a.end),0)
     readonly property real frameRate: seq.frameRate ? seq.frameRate.num / seq.frameRate.den : 24
     readonly property int lastFrame: videoTracks.concat(audioTracks).reduce((end, track) =>
         (track.clips || []).reduce((trackEnd, clip) => clip.enabled === false ? trackEnd : Math.max(trackEnd, clip.timeline.end), end), 0)
-    readonly property real maxScroll: Math.max(200, lastFrame + Math.ceil(frameRate * 2)) * pixelsPerFrame
+    // An adjustment is visible and editable beyond the last shot. It never
+    // manufactures black frames or lengthens the playable media.
+    readonly property real maxScroll: Math.max(200, Math.max(lastFrame,layerExtent) + Math.ceil(frameRate * 2)) * pixelsPerFrame
 
     function reload() {
         // Keep the pressed delegate alive if an earlier writer finishes mid-drag.
@@ -887,6 +939,12 @@ Rectangle {
         trackHeights = heights
     }
     function boundedHeight(height) { return Math.max(18, Math.min(120, Math.round(height))) }
+    Connections {
+        target:backend
+        function onAdjustmentSelected(trackId) {
+            Qt.callLater(videoPane.revealAdjustment,trackId)
+        }
+    }
     function resizeTrack(trackId, height) {
         const next = Object.assign({}, trackHeights)
         next[trackId] = boundedHeight(height)
@@ -2015,6 +2073,13 @@ Rectangle {
         readonly property real maxY: Math.max(0, contentHeight - height)
 
         function panTo(y) { contentY = Math.max(0, Math.min(maxY, y)) }
+        function revealAdjustment(trackId) {
+            rows.forceLayout()
+            const row=trackItem(trackId)
+            if (!row) return
+            if (row.y<contentY) panTo(row.y)
+            else if (row.y+row.height>contentY+height) panTo(row.y+row.height-height)
+        }
         function revealSpeed() {
             if (!hasSpeed) return
             rows.forceLayout()
@@ -2141,6 +2206,71 @@ Rectangle {
                             x: -root.scrollX
                             width: parent.width + root.scrollX
                             height: parent.height
+                            Repeater {
+                                model:pane.video ? (root.seq.adjustments || []).filter(a=>a.trackId===trackRow.modelData.trackId):[]
+                                delegate: Rectangle {
+                                    id: gradeBlock
+                                    required property var modelData
+                                    objectName:"timelineAdjustment."+modelData.id
+                                    property int delta:0
+                                    property int edge:0
+                                    readonly property int startFrame:modelData.begin+(edge===1?0:delta)
+                                    readonly property int stopFrame:modelData.end+(edge===-1?0:delta)
+                                    x:startFrame*root.pixelsPerFrame
+                                    y:3
+                                    width:Math.max(4,(stopFrame-startFrame)*root.pixelsPerFrame)
+                                    height:Math.max(4,trackRow.mediaHeight-6)
+                                    color:root.selectedAdjustment===modelData.id?backend.displaySkin.clipSelected:backend.displaySkin.clipVideo
+                                    border.color:backend.displaySkin.accent
+                                    opacity:modelData.enabled?1:.55
+                                    radius:3
+                                    Text {
+                                        anchors.fill:parent;anchors.margins:5
+                                        text:"调整图层   "+gradeBlock.startFrame+" – "+gradeBlock.stopFrame
+                                        color:backend.displaySkin.text
+                                        elide:Text.ElideRight
+                                        verticalAlignment:Text.AlignVCenter
+                                    }
+                                    MouseArea {
+                                        anchors.fill:parent
+                                        hoverEnabled:true
+                                        preventStealing:true
+                                        property real startX
+                                        property int baseRevision
+                                        readonly property real grip:Math.min(8,width*.25)
+                                        cursorShape:trackRow.modelData.locked?Qt.ArrowCursor:
+                                            mouseX<grip || mouseX>width-grip?Qt.SizeHorCursor:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
+                                        onPressed:m=>{
+                                            root.selectedAdjustment=gradeBlock.modelData.id
+                                            backend.selectClip("")
+                                            backend.activateMonitor("program")
+                                            startX=mapToItem(body,m.x,m.y).x
+                                            baseRevision=backend.revision
+                                            gradeBlock.edge=m.x<grip?-1:m.x>width-grip?1:0
+                                        }
+                                        onPositionChanged:m=>{
+                                            if (!pressed || trackRow.modelData.locked) return
+                                            const layer=gradeBlock.modelData,span=layer.end-layer.begin
+                                            const offset=Math.round((mapToItem(body,m.x,m.y).x-startX)/root.pixelsPerFrame)
+                                            gradeBlock.delta=gradeBlock.edge===1 ? Math.max(1-span,offset) :
+                                                Math.max(-layer.begin,gradeBlock.edge===-1?Math.min(span-1,offset):offset)
+                                        }
+                                        onCanceled:gradeBlock.delta=0
+                                        onReleased:m=>{
+                                            if (!gradeBlock.delta) return
+                                            const list=root.seq.adjustments.map(a=>a.id!==gradeBlock.modelData.id?a:
+                                                Object.assign({},a,{begin:gradeBlock.startFrame,end:gradeBlock.stopFrame}))
+                                            gradeBlock.delta=0
+                                            backend.saveLayer("",JSON.stringify(list),baseRevision,false)
+                                        }
+                                        onDoubleClicked:{
+                                            const idx=root.seq.adjustments.findIndex(a=>a.id===gradeBlock.modelData.id)
+                                            adjustmentEditor.start(true)
+                                            if (idx>=0) adjustmentEditor.selectLayer(idx)
+                                        }
+                                    }
+                                }
+                            }
                             Repeater {
                                 id: visibleClips
                                 readonly property var items: root.viewportClips(trackRow.modelData.clips || [])
@@ -2522,6 +2652,7 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem {text:qsTr("片段音流与声道…");enabled:!!backend.selectedClipId;onTriggered:root.chooseAudio()}
                                 MenuItem {text:"滚动修剪双画面";enabled:!!backend.selectedClipId;onTriggered:roll.showCut()}
                                 MenuItem {text:"配乐避让对白";enabled:!!backend.selectedClipId;onTriggered:duck.open()}
                                 MenuItem {text:"录制旁白";onTriggered:voice.open()}
@@ -2761,27 +2892,26 @@ Rectangle {
                 objectName: "timelineRuler"
                 width: parent.width
                 readonly property var layoutRows: {
-                    const labels=[], offsets=[], tracks=new Map(), titles=[]
-                    const entries=(root.seq.captions || []).map((c,i)=>({c,i})).sort((a,b)=>a.c.begin-b.c.begin)
+                    const labels=[], offsets=[], tracks=new Map(), keys=[]
+                    const entries=(root.seq.captions || []).map((c,i)=>({c,i})).sort((a,b)=>
+                        (b.c.layer||0)-(a.c.layer||0) || a.c.begin-b.c.begin)
                     for (const {c,i} of entries) {
-                        if (c.title) {
-                            let lane=titles.find(t=>t.end<=c.begin)
-                            if (!lane) {
-                                lane={row:labels.length}
-                                titles.push(lane)
-                                labels.push("标题 "+titles.length)
-                            }
-                            lane.end=c.end
-                            offsets[i]=lane.row
-                        } else {
-                            if (!tracks.has(c.language)) {
-                                tracks.set(c.language,labels.length)
-                                labels.push(c.language)
-                            }
-                            offsets[i]=tracks.get(c.language)
+                        const role=c.role==="name"?"人名条":c.role==="text"?"文字":c.title||c.role==="title"?"标题":"字幕"
+                        const key=JSON.stringify([c.language,role,c.layer||0])
+                        if (!tracks.has(key)) tracks.set(key,[])
+                        const lanes=tracks.get(key)
+                        let lane=lanes.find(t=>t.end<=c.begin)
+                        if (!lane) {
+                            lane={row:labels.length}
+                            lanes.push(lane)
+                            keys.push(key)
+                            labels.push((role==="字幕"?c.language:role)+(c.layer?" · "+c.layer:"")+
+                                        (lanes.length>1?" ("+lanes.length+")":""))
                         }
+                        lane.end=c.end
+                        offsets[i]=lane.row
                     }
-                    return {labels,offsets}
+                    return {labels,offsets,keys}
                 }
                 height: 14+20*Math.min(3,layoutRows.labels.length)
                 color: backend.displaySkin.bgRaised
@@ -2880,6 +3010,16 @@ Rectangle {
                 Flickable {
                     id: captionLanes
                     objectName: "captionLanes"
+                    property var picked: []
+                    property var preview: ({})
+                    function choose(ids) {picked=ids}
+                    Connections {
+                        target:backend
+                        function onProjectChanged() {
+                            captionLanes.choose([])
+                            cueGesture.abort()
+                        }
+                    }
                     y: 14
                     width: parent.width
                     height: parent.height-y
@@ -2910,11 +3050,15 @@ Rectangle {
                         delegate: Rectangle {
                             required property int index
                             required property var modelData
-                            x: root.xOf(modelData.begin)
+                            objectName: "timelineCue."+modelData.id
+                            readonly property var span:captionLanes.preview[modelData.id] || modelData
+                            x: root.xOf(span.begin)
                             y: 20*(ruler.layoutRows.offsets[index] ?? 0)
-                            width: Math.max(1,(modelData.end-modelData.begin)*root.pixelsPerFrame-1)
+                            width: Math.max(1,(span.end-span.begin)*root.pixelsPerFrame-1)
                             height: 19
                             color: backend.displaySkin.border
+                            border.width: captionLanes.picked.includes(modelData.id)?2:0
+                            border.color: backend.displaySkin.accent
                             opacity: root.presentation && root.presentation.waiting("cut", "cue:" + index) ? 0 : modelData.visible ? 1 : .5
                             enabled: opacity > 0
                             Text {
@@ -2922,11 +3066,115 @@ Rectangle {
                                 text: modelData.text.split("\\n")[0]
                                 textFormat: Text.PlainText; elide: Text.ElideRight; color: backend.displaySkin.text
                             }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: backend.setPlayhead(parent.modelData.begin)
-                                onDoubleClicked: root.editCaption(parent.index)
+                        }
+                    }
+                    MouseArea {
+                        id:cueGesture
+                        objectName:"captionGesture"
+                        x:root.nameWidth
+                        width:Math.max(0,captionLanes.width-x)
+                        height:captionLanes.contentHeight
+                        preventStealing:true
+                        hoverEnabled:true
+                        property var pressInfo:null
+                        property bool moved:false
+                        readonly property var rows:root.seq.captions || []
+                        function hit(px,py) {
+                            const line=Math.floor(py/20)
+                            const frame=(px+root.scrollX)/root.pixelsPerFrame
+                            return rows.findIndex((c,i)=>ruler.layoutRows.offsets[i]===line &&
+                                c.begin<=frame && frame<c.end)
+                        }
+                        function edge(i,px) {
+                            if (i<0) return "box"
+                            const c=rows[i], a=root.xOf(c.begin)-x, b=root.xOf(c.end)-x
+                            const grip=Math.min(5,(b-a)/4)
+                            return px-a<grip?"begin":b-px<grip?"end":"move"
+                        }
+                        cursorShape:{
+                            const i=hit(mouseX,mouseY)
+                            const mode=pressInfo?pressInfo.mode:edge(i,mouseX)
+                            return mode==="box"?Qt.CrossCursor:mode==="move"?
+                                (pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor):Qt.SizeHorCursor
+                        }
+                        function abort() {
+                            pressInfo=null
+                            captionLanes.preview=({})
+                            root.snapGuideFrame=-1
+                        }
+                        onPressed:mouse=>{
+                            const i=hit(mouse.x,mouse.y), c=rows[i]
+                            moved=false
+                            const mode=edge(i,mouse.x)
+                            let ids=captionLanes.picked
+                            if (c) {
+                                if (mouse.modifiers & Qt.ControlModifier)
+                                    ids=ids.includes(c.id)?ids.filter(id=>id!==c.id):ids.concat(c.id)
+                                else if (mode!=="move" || !ids.includes(c.id)) ids=[c.id]
+                            } else if (!(mouse.modifiers & Qt.ControlModifier)) ids=[]
+                            captionLanes.choose(ids)
+                            pressInfo={mode,x:mouse.x,y:mouse.y,index:i,ids,rev:backend.revision,
+                                key:ruler.layoutRows.keys[Math.floor(mouse.y/20)],path:backend.projectPath}
+                        }
+                        onPositionChanged:mouse=>{
+                            const p=pressInfo
+                            if (!pressed || !p) return
+                            if (p.rev!==backend.revision || p.path!==backend.projectPath) {abort();return}
+                            if (!moved && Math.hypot(mouse.x-p.x,mouse.y-p.y)<3) return
+                            moved=true
+                            if (p.mode==="box") {
+                                const a=Math.min(p.x,mouse.x)+x, b=Math.max(p.x,mouse.x)+x
+                                let ids=p.ids.slice()
+                                rows.forEach((c,i)=>{
+                                    const line=ruler.layoutRows.offsets[i]
+                                    if (c.visible && ruler.layoutRows.keys[line]===p.key &&
+                                        line*20<=Math.max(p.y,mouse.y) && line*20+20>Math.min(p.y,mouse.y) &&
+                                        root.xOf(c.begin)<b && root.xOf(c.end)>a && !ids.includes(c.id)) ids.push(c.id)
+                                })
+                                captionLanes.choose(ids)
+                                return
                             }
+                            const c=rows[p.index]
+                            if (!c || !p.ids.includes(c.id)) return
+                            let delta=Math.round((mouse.x-p.x)/root.pixelsPerFrame)
+                            if (p.mode==="begin") delta=Math.min(delta,c.end-c.begin-1)
+                            if (p.mode==="end") delta=Math.max(delta,1-c.end+c.begin)
+                            const edges=p.mode==="move"?[c.begin,c.end]:[c[p.mode]]
+                            root.snapGuideFrame=-1
+                            if (!(mouse.modifiers & Qt.AltModifier))
+                                delta+=root.snapOffset(edges.map(v=>v+delta),null,v=>
+                                    p.mode==="move" || (p.mode==="begin"?c.begin+delta+v<c.end:c.end+delta+v>c.begin))
+                            const spans=Object.create(null)
+                            for (const item of rows) if (p.ids.includes(item.id)) {
+                                spans[item.id]={begin:item.begin+(p.mode==="end"?0:delta),
+                                                end:item.end+(p.mode==="begin"?0:delta)}
+                            }
+                            captionLanes.preview=spans
+                        }
+                        onReleased:mouse=>{
+                            const p=pressInfo, spans=captionLanes.preview
+                            abort()
+                            if (!p || p.rev!==backend.revision || p.path!==backend.projectPath || p.index<0) return
+                            if (!moved) {backend.setPlayhead(rows[p.index].begin);return}
+                            const next=rows.map(c=>spans[c.id]?Object.assign({},c,spans[c.id]):c)
+                            if (next.some((c,i)=>c.begin!==rows[i].begin || c.end!==rows[i].end))
+                                backend.saveCaptions(JSON.stringify(next),p.rev)
+                        }
+                        onDoubleClicked:mouse=>{
+                            const i=hit(mouse.x,mouse.y)
+                            abort()
+                            if (i>=0) root.editCaption(i)
+                        }
+                        onCanceled:abort()
+                        Shortcut {sequence:"Esc";enabled:!!cueGesture.pressInfo;onActivated:cueGesture.abort()}
+                        Rectangle {
+                            visible:cueGesture.pressInfo?.mode==="box" && cueGesture.moved
+                            x:Math.min(cueGesture.pressInfo?.x??0,cueGesture.mouseX)
+                            y:Math.min(cueGesture.pressInfo?.y??0,cueGesture.mouseY)
+                            width:Math.abs((cueGesture.pressInfo?.x??0)-cueGesture.mouseX)
+                            height:Math.abs((cueGesture.pressInfo?.y??0)-cueGesture.mouseY)
+                            color:backend.displaySkin.accent
+                            opacity:0.3
                         }
                     }
                 }

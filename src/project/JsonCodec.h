@@ -2,10 +2,11 @@
 #include "domain/Commands.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <climits>
 
 namespace manduo {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Marker,frame,name,id,binding,clipId)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline,id,binding,clipId)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline,id,binding,clipId,x,layer,align,role,color,outlineColor,backgroundColor)
 
 
 inline nlohmann::json toJson(const Rational& r) { return {{"num", r.num}, {"den", r.den}}; }
@@ -35,12 +36,36 @@ inline void from_json(const nlohmann::json& j,PropertyCurve& p) {
 }
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing,curve,lastPreset,outHandle,inHandle,propCurves)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(CutTransition,id,incoming,type,frames,still)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ShapeKey,frame,points)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(GradeKey,frame,cropLeft,cropRight,cropTop,cropBottom,brightness,contrast,saturation,temperature)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VisualEffects,shape,local,points,shapeKeys,feather,inverted,radius,
+    chroma,whiteBalance,tolerance,softness,blend,red,green,blue,luma,cube,cubeSha,strength,gradeKeys)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
     cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,
-    fadeIn,fadeOut,background,keys,transition)
+    fadeIn,fadeOut,background,keys,transition,effects)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Adjustment,id,trackId,begin,end,enabled,transform)
 inline nlohmann::json toJson(const Transform& t) {return nlohmann::json(t);}
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DuckPoint,frame,db)
 inline nlohmann::json toJson(const AudioParams& a) {
-    return {{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted},{"pan",a.pan}};
+    nlohmann::json j={{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted},{"pan",a.pan}};
+    if (a.audioStreamIndex) j["audioStreamIndex"]=a.audioStreamIndex;
+    if (a.channel!="stereo") j["channel"]=a.channel;
+    if (!a.duck.empty()) j["duck"]=a.duck;
+    return j;
+}
+inline AudioParams audioFromJson(const nlohmann::json& a) {
+    if (a.contains("audioStreamIndex") && (!a.at("audioStreamIndex").is_number_integer() ||
+        a.at("audioStreamIndex")<0 || a.at("audioStreamIndex")>INT_MAX))
+        throw std::invalid_argument("invalid audioStreamIndex");
+    AudioParams p{a.at("gainDb").get<double>(),a.at("fadeInFrames").get<int64_t>(),
+                  a.at("fadeOutFrames").get<int64_t>(),a.at("muted").get<bool>(),a.value("pan",0.0),
+                  a.value("audioStreamIndex",0),a.value("channel",std::string{"stereo"})};
+    if (a.contains("duck")) {
+        for (const auto& point:a.at("duck")) if (!point.at("frame").is_number_integer())
+            throw std::invalid_argument("invalid duck point frame");
+        p.duck=a.at("duck").get<std::vector<DuckPoint>>();
+    }
+    return p;
 }
 inline nlohmann::json toJson(const Clip& c) {
     nlohmann::json j = {{"clipId", c.clipId},
@@ -81,8 +106,10 @@ inline nlohmann::json toJson(const Sequence& s) {
             {"height", s.height},
             {"audioSampleRate", s.audioSampleRate},
             {"audioChannels", s.audioChannels},
+            {"masterGainDb",s.masterGainDb},
             {"colorSpace", s.colorSpace},
             {"revision", s.revision},
+            {"adjustments",s.adjustments},
             {"captions",s.captions},{"markers",s.markers},
             {"videoTracks", video},
             {"audioTracks", audio}};

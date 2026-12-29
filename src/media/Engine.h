@@ -2,6 +2,7 @@
 #include "domain/Model.h"
 #include "MediaProbe.h"
 #include <cstdint>
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -113,6 +114,9 @@ public:
     bool listen(int start, int begin, int end, bool loop, double volume, const std::string& device = {});
     void setListenVolume(double volume);
     bool setListenClipGain(const std::string& clipId, double db);
+    void setListenMix(const Sequence& seq,const Id& overrideTrack={},double db=0,double pan=0);
+    void setListenMaster(double db);
+    std::unordered_map<Id,std::array<float,2>> takeMixPeaks();
     bool setListenClipAutomation(const std::string& clipId, const Transform& transform);
     int64_t listenSamples() const;
     int64_t lastPulse() const;
@@ -157,6 +161,7 @@ private:
     friend struct TransformLayers;
     void* listener_{nullptr};
     std::unordered_map<std::string,std::unique_ptr<MonitorGain>> clipGains_;
+    std::unique_ptr<MonitorGain> masterControl_;
     void* profile_{nullptr};
     void* tractor_{nullptr};
     void* sourceProfile_{nullptr};

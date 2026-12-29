@@ -21,15 +21,41 @@ inline void convertRate(Sequence& seq,Rational rate,int64_t* begin=nullptr,int64
         if (result<0 || result>INT32_MAX) throw RateError("invalid_range","换算后超过工程帧数限制");
         return result;
     };
+    auto remapVisualKeys=[&](auto& keys,int64_t origin=0) {
+        int64_t previous=-1;
+        for (auto& key:keys) {
+            if (key.frame<0 || key.frame>INT32_MAX) throw RateError("invalid_range","画面关键帧超出工程范围");
+            key.frame=convert(origin+key.frame)-convert(origin);
+            if (key.frame<=previous)
+                throw RateError("short_keys","蒙版或校色关键帧会重合，请先调整间隔");
+            previous=key.frame;
+        }
+    };
+    for (auto& layer:seq.adjustments) {
+        remapVisualKeys(layer.transform.effects.gradeKeys,layer.begin);
+        layer.begin=convert(layer.begin);
+        layer.end=convert(layer.end);
+        if (layer.end<=layer.begin) throw RateError("short_adjustment","调整图层不足一帧，请先调整范围");
+    }
     for (auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
+        const auto previousBegin=c.timeline.begin;
         c.timeline={convert(c.timeline.begin),convert(c.timeline.end)};
         if (c.timeline.duration()<=0) throw RateError("short_clip","有片段会缩为零帧，请先调整剪点");
         const auto len=c.timeline.duration();
         auto fade=[&](int64_t n){return std::min(len,convert(n));};
         c.audio.fadeInFrames=fade(c.audio.fadeInFrames);
         c.audio.fadeOutFrames=fade(c.audio.fadeOutFrames);
+        int64_t priorDuck=-1;
+        for (auto& key:c.audio.duck) {
+            key.frame=convert(previousBegin+key.frame)-c.timeline.begin;
+            if (key.frame<=priorDuck || key.frame>len)
+                throw RateError("short_keys","配乐避让关键点会重合，请先调整间隔");
+            priorDuck=key.frame;
+        }
         c.transform.fadeIn=int(fade(c.transform.fadeIn));
         c.transform.fadeOut=int(fade(c.transform.fadeOut));
+        remapVisualKeys(c.transform.effects.shapeKeys);
+        remapVisualKeys(c.transform.effects.gradeKeys);
         auto& blend=c.transform.transition;
         if (blend.frames && !(blend.frames=convert(blend.frames)))
             throw RateError("short_transition","转场不足一帧");

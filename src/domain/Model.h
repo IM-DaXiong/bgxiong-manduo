@@ -2,6 +2,7 @@
 #include "Ids.h"
 #include "Curve.h"
 #include "Range.h"
+#include "VisualEffects.h"
 #include <algorithm>
 #include <optional>
 #include <string>
@@ -55,6 +56,7 @@ struct Transform {
     std::string background;
     std::vector<MotionKey> keys;
     CutTransition transition;
+    VisualEffects effects;
     std::string blendPreview; // temporary render overlay, never serialized
     friend bool operator==(const Transform&, const Transform&) = default;
 };
@@ -113,12 +115,40 @@ inline MotionKey motionAt(const Transform& t,double frame) {
             lerpF(a.gainDb, b->gainDb, uVol)};
 }
 
+struct DuckPoint {
+    int64_t frame{};
+    double db{};
+    friend bool operator==(const DuckPoint&,const DuckPoint&)=default;
+};
+
+inline double duckDbAt(const std::vector<DuckPoint>& points,double frame) {
+    if (points.empty()) return 0;
+    auto it=std::upper_bound(points.begin(),points.end(),frame,
+        [](double t,const DuckPoint& p){return t<p.frame;});
+    if (it==points.begin()) return it->db;
+    const auto& a=*(it-1);
+    if (it==points.end()) return a.db;
+    return a.db+(it->db-a.db)*(frame-a.frame)/(it->frame-a.frame);
+}
+
+inline void trimDuck(std::vector<DuckPoint>& points,int64_t offset,int64_t duration) {
+    if (points.empty()) return;
+    std::vector<DuckPoint> keep{{0,duckDbAt(points,double(offset))}};
+    for (const auto& p:points) if (p.frame>offset && p.frame<offset+duration)
+        keep.push_back({p.frame-offset,p.db});
+    keep.push_back({duration,duckDbAt(points,double(offset+duration))});
+    points=std::move(keep);
+}
+
 struct AudioParams {
     double gainDb{0.0};
     int64_t fadeInFrames{0};
     int64_t fadeOutFrames{0};
     bool muted{false};
     double pan{};
+    int audioStreamIndex{0};
+    std::string channel{"stereo"};
+    std::vector<DuckPoint> duck;
     friend bool operator==(const AudioParams&, const AudioParams&) = default;
 };
 
@@ -169,9 +199,20 @@ struct Cue {
     Id id;
     std::string binding{"timeline"};
     Id clipId;
+    int x{50}, layer{};
+    std::string align{"center"}, role{"subtitle"};
+    std::string color{"#FFFFFF"}, outlineColor{"#000000"}, backgroundColor{"#A2000000"};
+    bool isSubtitle() const { return !title && role=="subtitle"; }
     friend bool operator==(const Cue&,const Cue&)=default;
 };
 
+struct Adjustment {
+    Id id,trackId;
+    int64_t begin{},end{};
+    bool enabled{true};
+    Transform transform;
+    bool operator==(const Adjustment&) const=default;
+};
 struct Sequence {
     Id sequenceId;
     Rational frameRate{24, 1};
@@ -179,11 +220,13 @@ struct Sequence {
     int height{1080};
     int audioSampleRate{48000};
     int audioChannels{2};
+    double masterGainDb{};
     std::string colorSpace{"Rec.709"};
     std::vector<Track> videoTracks;
     std::vector<Track> audioTracks;
     int64_t revision{0};
     std::vector<Cue> captions;
+    std::vector<Adjustment> adjustments;
     std::vector<Marker> markers;
 };
 

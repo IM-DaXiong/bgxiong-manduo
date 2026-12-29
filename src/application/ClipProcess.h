@@ -1,6 +1,7 @@
 #pragma once
 #include "project/ProjectStore.h"
 #include <filesystem>
+#include <atomic>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -45,7 +46,12 @@ struct AudioDuckRequest {
     bool previewOnly{false};
     int64_t expectedRevision{-1};
     std::string requestId;
+    std::string musicClipId;
+    bool bypass{false};
 };
+
+nlohmann::json planDucking(project::ProjectStore&,const Sequence&,const AudioDuckRequest&,
+                           std::vector<Command>&,const std::atomic_bool* cancel=nullptr);
 
 /** T16 / C02: Dialogue-over-music ducking & stem loudness inspection. Preserves prior
     parameters in analysis so bypass comparison and revert are exact. */

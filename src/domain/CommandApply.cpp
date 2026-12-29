@@ -94,6 +94,13 @@ void rippleAnnotations(Sequence& seq,int64_t boundary,int64_t delta) {
         m.frame=edge(m.frame);
         return false;
     });
+    std::erase_if(seq.adjustments,[&](Adjustment& a) {
+        const auto* row=findTrack(seq,a.trackId);
+        if (!row || row->locked) return false;
+        a.begin=edge(a.begin);
+        if (delta<0 || a.end>boundary) a.end=edge(a.end);
+        return a.begin>=a.end;
+    });
     std::erase_if(seq.captions,[&](Cue& c) {
         if (c.binding!="timeline") return false;
         c.begin=edge(c.begin);
@@ -178,6 +185,7 @@ ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
             if (left) {
                 auto piece=c;
                 piece.timeline.end=cut.begin;
+                trimDuck(piece.audio.duck,0,piece.timeline.duration());
                 piece.sourceEnd=advanceSource(c.sourceStart,piece.timeline.duration(),seq.frameRate);
                 pushChange(result,"trimLeft",piece.clipId,before,piece.timeline,t.trackId);
                 kept.push_back(piece);
@@ -194,6 +202,7 @@ ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
                 const auto start=std::max(boundary,before.begin);
                 if (start>before.begin) piece.sourceStart=advanceSource(c.sourceStart,start-before.begin,seq.frameRate);
                 piece.timeline={start+delta,before.end+delta};
+                trimDuck(piece.audio.duck,start-before.begin,piece.timeline.duration());
                 pushChange(result,"rippleMove",piece.clipId,before,piece.timeline,t.trackId);
                 kept.push_back(piece);
             } else if (!left) pushChange(result,"extract",c.clipId,before,std::nullopt,t.trackId);
@@ -456,6 +465,8 @@ ApplyOutcome applySplit(Sequence seq, const SplitClip& cmd, int index) {
         clip->sourceEnd = right.sourceStart;
     }
     clip->timeline.end = cmd.atTimelineFrame;
+    trimDuck(clip->audio.duck,0,offset);
+    trimDuck(right.audio.duck,offset,right.timeline.duration());
     const auto leftRange=clip->timeline;
     track->clips.push_back(right);
     sortClips(*track);
@@ -479,6 +490,8 @@ ApplyOutcome applyTrim(Sequence seq, const TrimClip& cmd, int index) {
     }
     const auto before = clip->timeline;
     clip->timeline = cmd.newTimeline;
+    if (before.duration()!=cmd.newTimeline.duration())
+        trimDuck(clip->audio.duck,cmd.newTimeline.begin-before.begin,cmd.newTimeline.duration());
     clip->sourceStart = cmd.newSourceStart;
     clip->sourceEnd = cmd.newSourceEnd;
     sortClips(*track);
@@ -528,6 +541,8 @@ ApplyOutcome applySetTransform(Sequence seq, const SetTransform& cmd, int index)
     if (!clip) return fail(std::move(o.sequence), o.error);
     if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
     const auto& t=cmd.transform;
+    if (!validEffects(t.effects))
+        return fail(std::move(o.sequence),{index,"invalid_effects","检查蒙版自交、关键帧形状与校色参数"});
     auto good=[](double v,double a,double b){return std::isfinite(v) && v>=a && v<=b;};
     auto valid=[&](const auto& k){return good(k.scale,.01,100) && good(k.rotationDeg,-36000,36000)
         && good(k.x,-1e6,1e6) && good(k.y,-1e6,1e6) && good(k.opacity,0,1);};
@@ -563,11 +578,27 @@ ApplyOutcome applySetAudio(Sequence seq, const SetAudioParams& cmd, int index) {
     if (!clip) return fail(std::move(o.sequence), o.error);
     if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
     const auto& a=cmd.audio;
-    if (!std::isfinite(a.gainDb) || !std::isfinite(a.pan) || a.pan<-1 || a.pan>1 ||
+    if (a.audioStreamIndex<0 || (a.channel!="stereo" && a.channel!="left" && a.channel!="right"))
+        return fail(std::move(o.sequence),{index,"invalid_audio_stream","请检查音流和声道"});
+    int64_t prior=-1;
+    for (const auto& point:a.duck) {
+        if (point.frame<=prior || point.frame>clip->timeline.duration() ||
+            !std::isfinite(point.db) || point.db>0 || point.db< -48)
+            return fail(std::move(o.sequence),{index,"invalid_duck","请检查避让位置和深度"});
+        prior=point.frame;
+    }
+    if (!std::isfinite(a.gainDb) || a.gainDb< -96 || a.gainDb>24 || !std::isfinite(a.pan) || a.pan<-1 || a.pan>1 ||
         a.fadeInFrames<0 || a.fadeOutFrames<0 || a.fadeInFrames>clip->timeline.duration() ||
         a.fadeOutFrames>clip->timeline.duration())
         return fail(std::move(o.sequence),{index,"invalid_envelope","请检查声像和淡入淡出帧数"});
-    clip->audio = cmd.audio;
+    auto merge=[&](AudioParams& target) {
+        auto next=cmd.audio;
+        if (!cmd.setStream) next.audioStreamIndex=target.audioStreamIndex;
+        if (!cmd.setChannel) next.channel=target.channel;
+        if (!cmd.setDuck) next.duck=target.duck;
+        target=std::move(next);
+    };
+    merge(clip->audio);
     pushChange(o, "setAudioParams", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
     // A video insert has one public clip ID. Route its volume and mute edits
     // to the generated source audio, which actually plays the sound.
@@ -578,7 +609,7 @@ ApplyOutcome applySetAudio(Sequence seq, const SetAudioParams& cmd, int index) {
             if (!ensureUnlocked(*dest, o.error, index)) return fail(std::move(o.sequence), o.error);
             if (a.fadeInFrames > audio->timeline.duration() || a.fadeOutFrames > audio->timeline.duration())
                 return fail(std::move(o.sequence), {index, "invalid_envelope", "请检查原声音轨的淡入淡出帧数"});
-            audio->audio = cmd.audio;
+            merge(audio->audio);
             pushChange(o, "setAudioParams", audio->clipId, audio->timeline, audio->timeline, audio->trackId);
         }
     }
@@ -778,6 +809,8 @@ ApplyOutcome applyGain(Sequence seq, const SetTrackGain& cmd, int index) {
     auto* track = requireTrack(o.sequence, cmd.trackId, o.error, index);
     if (!track) return fail(std::move(o.sequence), o.error);
     if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (!std::isfinite(cmd.gainDb) || cmd.gainDb< -96 || cmd.gainDb>24)
+        return fail(std::move(o.sequence),{index,"invalid_gain","请检查轨道增益"});
     track->gainDb = cmd.gainDb;
     pushChange(o, "setTrackGain", {}, std::nullopt, std::nullopt, cmd.trackId);
     o.ok = true;
@@ -805,6 +838,8 @@ ApplyOutcome editTrack(Sequence seq,const EditTrack& cmd,int index) {
     else if (action=="remove" || action=="up" || action=="down") {
         if (!ensureUnlocked(*track,result.error,index)) return fail(std::move(seq),result.error);
         if (action=="remove") {
+            for (const auto& a:seq.adjustments) if (a.trackId==cmd.trackId)
+                return fail(std::move(seq),{index,"adjustment_track","请先移动或移除轨道上的调整图层"});
             if (list.size()<2 || cmd.value!=std::to_string(track->clips.size()))
                 return fail(std::move(seq),{index,"track_changed","保留最后一条同类轨道，或重新确认删除数量"});
             for (const auto& c:track->clips) if (c.linkGroupId)
@@ -922,9 +957,17 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
             }
             else if constexpr (std::is_same_v<T, SetCaptions>) {
                 ApplyOutcome o;
+                const auto validColor=[](const std::string& color) {
+                    return (color.size()==7 || color.size()==9) && color.front()=='#' &&
+                        color.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+                };
                 for (const auto& c:cmd.cues) {
                     if (c.begin<0 || c.begin>=c.end || c.end>2147483647 || c.text.empty() ||
                         c.text.size()>65536 || c.language.empty() || c.size<8 || c.size>360 ||
+                        c.x<0 || c.x>100 || c.layer<0 || c.layer>999 ||
+                        (c.align!="left" && c.align!="center" && c.align!="right") ||
+                        (c.role!="subtitle" && c.role!="title" && c.role!="text" && c.role!="name") ||
+                        !validColor(c.color) || !validColor(c.outlineColor) || !validColor(c.backgroundColor) ||
                         c.y<0 || c.y>100 || c.spacing<0 || c.spacing>60 || c.outline<0 || c.outline>20)
                         return fail(std::move(sequence),{index,"invalid_caption","Check caption time, text and style"});
                 }
@@ -968,12 +1011,49 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
             else if constexpr (std::is_same_v<T, DeleteClip>) return applyDelete(std::move(sequence), cmd, index, false);
             else if constexpr (std::is_same_v<T, RippleDeleteClip>)
                 return applyDelete(std::move(sequence), DeleteClip{cmd.clipId}, index, true);
+            else if constexpr (std::is_same_v<T, SetAdjustments>) {
+                for (const auto& t:sequence.videoTracks) if (t.locked) {
+                    auto onLane=[&](auto list) {
+                        std::erase_if(list,[&](const auto& a){return a.trackId!=t.trackId;});
+                        return list;
+                    };
+                    if (onLane(sequence.adjustments)!=onLane(cmd.adjustments))
+                        return fail(std::move(sequence),{index,"track_locked","请先解锁调整图层所在轨道"});
+                }
+                std::unordered_set<Id> ids;
+                for (const auto& a:cmd.adjustments) {
+                    const auto& v=a.transform;
+                    auto* lane=findTrack(sequence,a.trackId);
+                    if (!lane || lane->kind!=TrackKind::Video || !isStableId(a.id) || !ids.insert(a.id).second ||
+                        a.begin<0 || a.end<=a.begin || a.end>INT32_MAX || !validGrade(v) || !validEffects(v.effects) ||
+                        !v.effects.shape.empty() || !v.effects.chroma.empty() || v.effects.blend!="normal" ||
+                        v.scale!=1 || v.rotationDeg || v.x || v.y || v.opacity!=1 || !v.keys.empty() ||
+                        v.fill || v.flip || v.mirror || v.fadeIn || v.fadeOut || !v.background.empty() || !v.transition.id.empty())
+                        return fail(std::move(sequence),{index,"invalid_adjustment","检查调整图层的编号、视频轨、区间和校色参数"});
+                }
+                sequence.adjustments=cmd.adjustments;
+                ApplyOutcome o;
+                o.ok=true;
+                pushChange(o,"setAdjustments",sequence.sequenceId,{},{},{});
+                o.sequence=std::move(sequence);
+                return o;
+            }
             else if constexpr (std::is_same_v<T, SetTransform>) return applySetTransform(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetAudioParams>) return applySetAudio(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetSpeedCurve>) return applySetSpeedCurve(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetTrackLock>) return applyLock(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetTrackMute>) return applyMute(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetTrackGain>) return applyGain(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SetMasterGain>) {
+                if (!std::isfinite(cmd.gainDb) || cmd.gainDb< -96 || cmd.gainDb>24)
+                    return fail(std::move(sequence),{index,"invalid_gain","请检查总线增益"});
+                ApplyOutcome out;
+                out.sequence=std::move(sequence);
+                out.sequence.masterGainDb=cmd.gainDb;
+                pushChange(out,"setMasterGain",{},std::nullopt,std::nullopt,{});
+                out.ok=true;
+                return out;
+            }
             else if constexpr (std::is_same_v<T, AddTrack>) return applyAddTrack(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, UnlinkClip>) return applyUnlink(std::move(sequence), cmd, index);
             else {
@@ -1017,11 +1097,19 @@ ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations
         if (rippleSelection) {
             step.sequence.captions=sequence.captions;
             step.sequence.markers=sequence.markers;
+            step.sequence.adjustments=sequence.adjustments;
             if (i+1==operations.size())
                 for (auto it=cuts.rbegin();it!=cuts.rend();++it) rippleAnnotations(step.sequence,it->end,-it->duration());
         }
         if (i+1==operations.size()) {
             followClips(sequence,step.sequence,operations);
+            for (const auto& a:step.sequence.adjustments) {
+                const auto* t=findTrack(step.sequence,a.trackId);
+                if (!t || a.end>INT32_MAX || hasCollision(*t,{a.begin,a.end},{}) ||
+                    std::any_of(step.sequence.adjustments.begin(),step.sequence.adjustments.end(),[&](const auto& b){
+                        return a.trackId==b.trackId && a.id!=b.id && a.begin<b.end && b.begin<a.end;
+                    })) return fail(std::move(sequence),{i,"adjustment_collision","调整图层和片段不能在同一视频轨重叠"});
+            }
             for (auto* lanes:{&step.sequence.videoTracks,&step.sequence.audioTracks})
                 for (auto& track:*lanes) for (auto& c:track.clips) {
                     auto& fx=c.transform.transition;

@@ -75,6 +75,8 @@ struct SetTransform {
 struct SetAudioParams {
     Id clipId;
     AudioParams audio;
+    // Distinguish older mix-only requests from an explicit reset to stream 0 / stereo.
+    bool setStream{true}, setChannel{true}, setDuck{true};
 };
 
 struct SetSpeedCurve {
@@ -99,6 +101,8 @@ struct SetTrackGain {
     double gainDb;
 };
 
+struct SetMasterGain { double gainDb{}; };
+
 struct AddTrack {
     Id trackId;
     TrackKind kind{TrackKind::Video};
@@ -121,6 +125,7 @@ struct SpliceRange {
 
 struct SetMarker { int64_t frame; std::string name; Id id; std::string binding{"timeline"}; Id clipId; };
 struct SetCaptions { std::vector<Cue> cues; };
+struct SetAdjustments { std::vector<Adjustment> adjustments; };
 
 struct SetClipMembership {
     Id clipId;
@@ -137,7 +142,7 @@ struct EditTrack {
 
 using Command = std::variant<EditTrack,SetCaptions,SetMarker,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetSpeedCurve, SetTrackLock, SetTrackMute, SetTrackGain,
-                             AddTrack, UnlinkClip>;
+                             AddTrack, UnlinkClip, SetMasterGain, SetAdjustments>;
 
 struct EditBatch {
     Id projectId;

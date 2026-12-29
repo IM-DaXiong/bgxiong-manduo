@@ -9,7 +9,112 @@ Item {
     property string title: "监视器"
     property int playhead: 0
     property real frameRate: 24
+    signal chooseAudio()
     property bool program: false
+    property var reviewWindow: null
+    property bool safeFrame: false
+    property bool thirds: false
+    property bool customGuides: false
+    property real guideX: .5
+    property real guideY: .5
+    property var beforeReview: null
+    function showReview() {
+        if (!root.program || !reviewWindow || review.visible) return
+        beforeReview=reviewWindow.activeFocusItem
+        review.showFullScreen()
+        review.requestActivate()
+    }
+    component Guides: Item {
+        visible: root.program
+        Rectangle {
+            anchors.centerIn: parent
+            visible:root.safeFrame
+            width:parent.width*.9;height:parent.height*.9
+            color:"transparent";border.color:"#ccffffff"
+        }
+        Rectangle {
+            anchors.centerIn:parent
+            visible:root.safeFrame
+            width:parent.width*.8;height:parent.height*.8
+            color:"transparent";border.color:"#ccffffff"
+        }
+        Repeater {
+            model:root.thirds ? [1/3,2/3] : []
+            Item {
+                required property real modelData
+                anchors.fill: parent
+                Rectangle { x:parent.width*parent.modelData; width:1;height:parent.height;color:"#99ffffff" }
+                Rectangle { y:parent.height*parent.modelData;height:1;width:parent.width;color:"#99ffffff" }
+            }
+        }
+        Rectangle { visible:root.customGuides; x:parent.width*root.guideX; width:1; height:parent.height;color:backend.displaySkin.accent }
+        Rectangle { visible:root.customGuides; y:parent.height*root.guideY; height:1; width:parent.width;color:backend.displaySkin.accent }
+    }
+    MdLayerEditor { id: layerEditor }
+    MdDialog {
+        id: guidesDialog
+        parent:Overlay.overlay
+        anchors.centerIn:parent
+        heading:"审片辅助线"
+        onOpened:closeGuides.forceActiveFocus()
+        contentItem:ColumnLayout {
+            RowLayout {
+                MdButton {text:"安全框";flat:!root.safeFrame;onClicked:root.safeFrame=!root.safeFrame}
+                MdButton {text:"三分线";flat:!root.thirds;onClicked:root.thirds=!root.thirds}
+                MdButton {text:"自定义";flat:!root.customGuides;onClicked:root.customGuides=!root.customGuides}
+            }
+            RowLayout {
+                visible:root.customGuides
+                Repeater {
+                    model:["X %","Y %"]
+                    RowLayout {
+                        required property string modelData
+                        required property int index
+                        Text {text:parent.modelData;color:backend.displaySkin.text}
+                        TextField {
+                            Layout.preferredWidth:78
+                            text:String(Math.round((parent.index ? root.guideY:root.guideX)*1000)/10)
+                            validator:DoubleValidator {bottom:0;top:100;locale:"C"}
+                            color:backend.displaySkin.text
+                            background:Rectangle {radius:4;color:backend.displaySkin.bgSunken}
+                            onTextEdited:if (acceptableInput) {
+                                if (parent.index) root.guideY=Number(text)/100
+                                else root.guideX=Number(text)/100
+                            }
+                        }
+                    }
+                }
+            }
+            MdButton {id:closeGuides;text:"确定";primary:true;Layout.alignment:Qt.AlignHCenter;onClicked:guidesDialog.close()}
+        }
+    }
+    Shortcut {
+        sequence:"F11"
+        enabled:root.program && !review.visible && !layerEditor.visible && !guidesDialog.visible
+        onActivated:root.showReview()
+    }
+    Window {
+        id:review
+        objectName:"programReviewWindow"
+        transientParent: root.reviewWindow
+        color:backend.displaySkin.mediaMatte
+        visible:false
+        flags:Qt.Window | Qt.FramelessWindowHint
+        onVisibleChanged:if (!visible && root.reviewWindow) {
+            root.reviewWindow.requestActivate()
+            if (root.beforeReview) root.beforeReview.forceActiveFocus()
+        }
+        Shortcut {sequences:["F11","Esc"];enabled:review.visible;onActivated:review.hide()}
+        Shortcut {sequence:"Space";enabled:review.visible;onActivated:{root.activated();backend.invokeAction("play.toggle")}}
+        Image {
+            anchors.fill:parent
+            cache:false
+            fillMode:Image.PreserveAspectFit
+            source:review.visible ? backend.programFrameUrl : ""
+            Guides { anchors.centerIn:parent;width:parent.paintedWidth;height:parent.paintedHeight }
+            MouseArea { anchors.fill:parent;onDoubleClicked:review.hide() }
+        }
+    }
     property bool transformMode: false
     readonly property var targetClip: program && transformMode ? JSON.parse(backend.selectedClipJson || "{}") : ({})
     function focusVideo() {
@@ -129,6 +234,7 @@ Item {
                         cache: false
                         visible: status === Image.Ready
                         source: root.program ? backend.programFrameUrl : backend.sourceFrameUrl
+                        Guides {anchors.fill:parent}
                     }
                 }
                 Text {
@@ -253,7 +359,16 @@ Item {
                     }
                     // One paused frame, split into a background, the selected
                     // clip and a foreground. Only scene geometry moves on drag.
-                    readonly property string layerKey: visible ?
+                    // A flattened above/below pair cannot reproduce a cross-layer
+                    // grade or non-normal blend. Retain the actual program pixels.
+                    readonly property bool combined: {
+                        if (!visible) return false
+                        const seq=JSON.parse(backend.sequenceJson || "{}")
+                        return (seq.adjustments || []).some(a=>a.enabled && a.begin<=root.playhead && root.playhead<a.end) ||
+                            (seq.videoTracks || []).some(t=>t.clips.some(c=>c.enabled && c.timeline.begin<=root.playhead &&
+                                root.playhead<c.timeline.end && (c.transform?.effects?.blend || "normal")!=="normal"))
+                    }
+                    readonly property string layerKey: visible && !combined ?
                         JSON.stringify([backend.projectPath,backend.revision,backend.selectedClipId,root.playhead]) : ""
                     property int ticket: 0
                     property string readyKey: ""
@@ -684,6 +799,15 @@ Item {
                         onClicked: deckMenu.popup()
                         MdMenu {
                             id: deckMenu
+                            MenuItem {text:"全屏审片    F11";visible:root.program;onTriggered:root.showReview()}
+                            MenuItem {text:"辅助线…";visible:root.program;onTriggered:guidesDialog.open()}
+                            MenuItem {text:"调整图层…";visible:root.program;enabled:!!backend.projectPath;onTriggered:layerEditor.start(true)}
+                            MenuItem {text:"蒙版与校色…";visible:root.program;enabled:!!backend.selectedClipId;onTriggered:layerEditor.start(false)}
+                            MenuItem {
+                                text:root.program ? qsTr("片段音流与声道…") : qsTr("原片音流与声道…")
+                                enabled:root.program ? !!backend.selectedClipId : !!backend.selectedAssetId
+                                onTriggered:root.chooseAudio()
+                            }
                             MenuItem { text: "首帧"; onTriggered: root.jump(0) }
                             MenuItem { text: "尾帧  "+root.tc(Math.max(0,root.endFrame)); onTriggered: root.jump(root.endFrame) }
                             MenuItem { text: "设置入点"; onTriggered: {root.activated();backend.invokeAction("source.markIn")} }

@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS roughcut_music_link (
 );
 )SQL";
 
-inline constexpr int kSchemaVersion = 6;
+inline constexpr int kSchemaVersion = 7;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.

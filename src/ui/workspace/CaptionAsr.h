@@ -1,5 +1,8 @@
 #pragma once
 #include "application/AsrBatch.h"
+#ifdef MANDUO_HAS_MEDIA
+#include "application/SpeechAnalysis.h"
+#endif
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -16,14 +19,20 @@ namespace manduo::captions {
 // visible to the batch tool. Neither source folders nor export folders qualify.
 inline QString run(const QString& service,const QStringList& arguments,const QString& ffmpeg,
                    const QString& path,double start,double duration,const QString& language,
-                   const QTemporaryDir& stage,const std::atomic_bool& cancel) {
+                   const QTemporaryDir& stage,const std::atomic_bool& cancel,
+                   int stream=0,const std::string& channel="stereo") {
     const auto in=stage.filePath("input"),out=stage.filePath("output");
     if (!stage.isValid() || !QDir().mkdir(in) || !QDir().mkdir(out)) return "请检查临时目录剩余空间";
     QElapsedTimer clock;clock.start();
     QProcess extract;
     extract.setStandardErrorFile(QProcess::nullDevice());
-    extract.start(ffmpeg,{"-nostdin","-v","error","-ss",QString::number(start,'f',9),"-i",path,
-        "-t",QString::number(duration,'f',9),"-map","0:a:0","-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",in+"/clip.wav"});
+    QStringList args{"-nostdin","-v","error","-ss",QString::number(start,'f',9),"-i",path,
+        "-t",QString::number(duration,'f',9)};
+    const auto route=application::asrRoute(stream,channel);
+    if (route.empty()) return "请重新选择音流和声道";
+    for (const auto& s:route) args.append(QString::fromStdString(s));
+    args.append(QStringList{"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",in+"/clip.wav"});
+    extract.start(ffmpeg,args);
     while (!extract.waitForFinished(100)) {
         if (cancel || clock.elapsed()>300000 || extract.state()==QProcess::NotRunning) {
             extract.kill();extract.waitForFinished(1000);return "无法准备音频，请检查原件或缩短片段";

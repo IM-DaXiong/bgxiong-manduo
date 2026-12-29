@@ -9,14 +9,24 @@ MdDialog {
     heading: "标题与字幕"
     property var rows: []
     property int selected: -1
+    property var chosen: []
+    property bool retryAvailable: false
+    property var presets: []
+    property string scope: "clip"
+    property string ownerPath: ""
+    onOpened:confirmCaptions.forceActiveFocus()
     property int baseRevision: -1
     property string notice: ""
-    onAboutToHide:if (backend.recognizing) backend.cancelRecognition()
+    onAboutToHide:{
+        if (backend.recognizing) backend.cancelRecognition()
+        backend.clearCaptionRetry()
+    }
     Connections {
         target:backend
         function onCaptionDraft(cues,message) {
             if (!dlg.visible) return
             dlg.notice=message
+            dlg.retryAvailable=backend.canRetryCaptions()
             if (!cues) return
             let start=dlg.rows.length
             dlg.rows=dlg.rows.concat(JSON.parse(cues))
@@ -27,6 +37,10 @@ MdDialog {
     readonly property color ink: backend.displaySkin.text
     function editCue(i) {
         baseRevision=backend.revision
+        ownerPath=backend.projectPath
+        retryAvailable=false
+        chosen=[]
+        try {presets=JSON.parse(backend.layoutValue("captionPresets","[]"))} catch(e) {presets=[]}
         notice=""
         rows=JSON.parse(backend.captionData())
         selected=i>=0 ? i : (rows.length ? 0 : -1)
@@ -41,20 +55,51 @@ MdDialog {
         copy[selected][key]=value
         rows=copy
     }
-    function append(title) {
+    function isSubtitle(c) { return !c.title && (!c.role || c.role==="subtitle") }
+    function sameTrack(c) {return isSubtitle(c) && c.language===lang.text && (c.layer||0)===(cue?.layer||0)}
+    function style(c) {
+        const copy={}
+        for (const key of ["font","size","outline","spacing","background","color","outlineColor",
+                            "backgroundColor","align","x","y"]) copy[key]=c[key]
+        return copy
+    }
+    function applyStyle(s) {
+        rows=rows.map((c,i)=>chosen.length?chosen.includes(i)?Object.assign({},c,s):c:
+            i===selected?Object.assign({},c,s):c)
+    }
+    function rememberStyle() {
+        const name=presetName.text.trim()
+        if (!name || !cue) return
+        if (presets.some(p=>p.name===name)) {notice="样式名已存在";return}
+        presets=presets.concat([{name,values:style(cue)}])
+        backend.setLayoutValue("captionPresets",JSON.stringify(presets))
+        presetName.clear()
+        notice=""
+    }
+    function append(role) {
+        if (typeof role==="boolean") role=role?"title":"subtitle"
+        const title=role!=="subtitle"
+        const lower=role==="name"
         let marked=backend.programOut>backend.programIn
         let f=marked ? backend.programIn : backend.playhead
         let rate=JSON.parse(backend.sequenceJson).frameRate
         rows=rows.concat([{begin:f,end:marked?backend.programOut:f+Math.round(2*rate.num/rate.den),
-            language:lang.text||"zh",text:title?"标题":"字幕",title:title,background:!title,
-            size:title?80:52,spacing:0,outline:2,y:title?50:88,font:"",visible:true}])
+            language:lang.text||"zh",text:lower?"人名":role==="text"?"文字":title?"标题":"字幕",
+            title:title,role,background:lower||!title,layer:title?1:0,align:lower?"left":"center",
+            color:"#FFFFFF",outlineColor:"#000000",backgroundColor:"#A2000000",
+            size:role==="title"?80:52,spacing:0,outline:2,x:lower?8:50,y:lower?76:title?50:88,font:"",visible:true}])
+        chosen=[]
         selected=rows.length-1
         list.positionViewAtEnd()
         body.forceActiveFocus()
         body.selectAll()
     }
-    function jump(i) {
+    function jump(i,additive) {
         if (i<0 || i>=rows.length) return
+        if (additive) {
+            let ids=chosen.length?chosen:[selected]
+            chosen=ids.includes(i)?ids.filter(k=>k!==i):ids.concat(i)
+        } else chosen=[]
         selected=i
         lang.text=cue.language
         backend.setPlayhead(cue.begin)
@@ -85,11 +130,13 @@ MdDialog {
     }
     readonly property string warning: {
         let ends=new Map()
+        if (cue?.font && !backend.captionFontAvailable(cue.font)) return "字体未安装，将使用替代字体"
         for (let c of rows.slice().sort((a,b)=>a.begin-b.begin)) {
             if (c.begin<0 || c.end<=c.begin || !c.text.trim() || !c.language.trim()) return "请检查起止帧、语言及正文"
-            if (c.title) continue
-            if (ends.get(c.language)>c.begin) return c.language+" 字幕有重叠"
-            ends.set(c.language,c.end)
+            if (!isSubtitle(c) || !c.visible) continue
+            let key=c.language+"-"+(c.layer||0)
+            if (ends.get(key)>c.begin) return c.language+" 字幕有重叠"
+            ends.set(key,c.end)
         }
         return ""
     }
@@ -106,17 +153,33 @@ MdDialog {
         validator: IntValidator { bottom: 0 }
         onTextEdited: if (acceptableInput) dlg.update(key,Number(text))
     }
+    component ColorField: Field {
+        required property string key
+        Layout.preferredWidth: 104
+        leftPadding:21
+        text:dlg.cue?.[key]??""
+        maximumLength:9
+        validator: RegularExpressionValidator {regularExpression:/^#([a-fA-F0-9]{6}|[a-fA-F0-9]{8})$/}
+        onTextEdited:if (acceptableInput) dlg.update(key,text)
+        Rectangle {
+            x:4; width:12; height:12; anchors.verticalCenter:parent.verticalCenter
+            color:parent.acceptableInput?parent.text:"transparent"
+            border.color:backend.displaySkin.textMuted
+        }
+    }
     contentItem: ColumnLayout {
         spacing: 9
         RowLayout {
-            MdButton { text:"加字幕"; onClicked: dlg.append(false) }
-            MdButton { text:"加标题"; onClicked: dlg.append(true) }
+            MdButton { text:"加字幕"; onClicked: dlg.append("subtitle") }
+            MdButton { text:"加标题"; onClicked: dlg.append("title") }
+            MdButton { text:"文字"; onClicked: dlg.append("text") }
+            MdButton { text:"人名条"; onClicked: dlg.append("name") }
             LabelText { text:"语言轨" }
             Field { id:lang; text:"zh" }
             MdButton {
                 text:"仅显示此轨"
-                enabled: dlg.rows.some(c=>!c.title && c.language===lang.text)
-                onClicked: dlg.rows=dlg.rows.map(c=>c.title?c:Object.assign({},c,{visible:c.language===lang.text}))
+                enabled: dlg.rows.some(c=>dlg.isSubtitle(c) && c.language===lang.text)
+                onClicked: dlg.rows=dlg.rows.map(c=>!dlg.isSubtitle(c)?c:Object.assign({},c,{visible:c.language===lang.text}))
             }
             MdButton {
                 text:"导入"
@@ -147,14 +210,15 @@ MdDialog {
                     required property int index
                     width: list.width
                     height: 48
-                    color: index===dlg.selected ? backend.displaySkin.border : backend.displaySkin.bgSunken
+                    color: index===dlg.selected || dlg.chosen.includes(index) ? backend.displaySkin.border : backend.displaySkin.bgSunken
                     LabelText {
                         anchors.fill: parent; anchors.margins: 5
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
-                        text: (modelData.title?"标题":modelData.language)+"   "+modelData.begin+" – "+modelData.end+"\n"+modelData.text.split("\n")[0]
+                        text: (modelData.role==="name"?"人名条":modelData.role==="text"?"文字":modelData.title||modelData.role==="title"?"标题":modelData.language)+
+                              " · "+(modelData.layer||0)+"   "+modelData.begin+" – "+modelData.end+"\n"+modelData.text.split("\n")[0]
                     }
-                    MouseArea { anchors.fill: parent; onClicked: dlg.jump(index) }
+                    MouseArea { anchors.fill: parent; onClicked: mouse=>dlg.jump(index,mouse.modifiers&Qt.ControlModifier) }
                 }
             }
             ColumnLayout {
@@ -197,8 +261,33 @@ MdDialog {
                     Field { Layout.fillWidth:true; text: dlg.cue?.font ?? ""; onTextEdited: dlg.update("font",text) }
                     LabelText { text:"字号" }
                     Numeric { key:"size" }
+                    LabelText { text:"层级" }
+                    Numeric { key:"layer" }
+                }
+                RowLayout {
+                    LabelText { text:"横向 %" }
+                    Numeric { key:"x" }
                     LabelText { text:"纵向 %" }
                     Numeric { key:"y" }
+                    Repeater {
+                        model:["左对齐","居中","右对齐"]
+                        MdButton {
+                            required property int index
+                            required property string modelData
+                            text:modelData
+                            readonly property string value:["left","center","right"][index]
+                            flat:dlg.cue?.align!==value
+                            onClicked:dlg.update("align",value)
+                        }
+                    }
+                }
+                RowLayout {
+                    LabelText { text:"文字" }
+                    ColorField { key:"color" }
+                    LabelText { text:"描边" }
+                    ColorField { key:"outlineColor" }
+                    LabelText { text:"底色" }
+                    ColorField { key:"backgroundColor" }
                 }
                 RowLayout {
                     LabelText { text:"描边" }
@@ -209,25 +298,60 @@ MdDialog {
                     MdButton { text:dlg.cue?.visible?"烧录":"不烧录"; onClicked:dlg.update("visible",!dlg.cue.visible) }
                 }
                 RowLayout {
+                    Field { id:presetName; objectName:"captionPresetName"; Layout.fillWidth:true; placeholderText:"样式名" }
+                    MdButton { text:"保存样式"; enabled:!!presetName.text.trim(); onClicked:dlg.rememberStyle() }
+                    MdButton {
+                        text:"套用样式"
+                        enabled:dlg.presets.length>0
+                        onClicked:styleMenu.popup()
+                        MdMenu {
+                            id:styleMenu
+                            Instantiator {
+                                model:dlg.presets
+                                delegate:MenuItem {
+                                    required property var modelData
+                                    text:modelData.name
+                                    onTriggered:dlg.applyStyle(modelData.values)
+                                }
+                                onObjectAdded:(index,object)=>styleMenu.insertItem(index,object)
+                                onObjectRemoved:(index,object)=>styleMenu.removeItem(object)
+                            }
+                        }
+                    }
+                    MdButton {
+                        text:dlg.chosen.length?"应用至所选 "+dlg.chosen.length:"选择本轨"
+                        enabled:dlg.chosen.length>0 || (!!dlg.cue && dlg.isSubtitle(dlg.cue))
+                        onClicked:{
+                            if (dlg.chosen.length) dlg.applyStyle(dlg.style(dlg.cue))
+                            else dlg.chosen=dlg.rows.map((c,i)=>dlg.sameTrack(c)&&c.visible?i:-1).filter(i=>i>=0)
+                        }
+                    }
+                }
+                RowLayout {
                     MdButton {
                         text:"在播放头拆分"
                         enabled: !!dlg.cue && backend.playhead>dlg.cue.begin && backend.playhead<dlg.cue.end
                         onClicked: {
                             let copy=dlg.rows.slice()
-                            copy.splice(dlg.selected,1,Object.assign({},dlg.cue,{end:backend.playhead}),Object.assign({},dlg.cue,{begin:backend.playhead}))
+                            copy.splice(dlg.selected,1,Object.assign({},dlg.cue,{end:backend.playhead}),Object.assign({},dlg.cue,{id:"",begin:backend.playhead}))
+                            dlg.chosen=[]
                             dlg.rows=copy
                         }
                     }
                     MdButton {
                         text:"合并下句"
-                        enabled: !!dlg.cue && dlg.rows[dlg.selected+1]?.language===dlg.cue.language && dlg.rows[dlg.selected+1]?.title===dlg.cue.title
+                        enabled: !!dlg.cue && dlg.rows[dlg.selected+1]?.language===dlg.cue.language &&
+                            dlg.rows[dlg.selected+1]?.role===dlg.cue.role && dlg.rows[dlg.selected+1]?.title===dlg.cue.title &&
+                            dlg.rows[dlg.selected+1]?.layer===dlg.cue.layer
                         onClicked: {
+                            dlg.chosen=[]
                             let copy=dlg.rows.slice(), next=copy.splice(dlg.selected+1,1)[0]
                             copy[dlg.selected]=Object.assign({},dlg.cue,{begin:Math.min(dlg.cue.begin,next.begin),end:Math.max(dlg.cue.end,next.end),text:dlg.cue.text+"\n"+next.text})
                             dlg.rows=copy
                         }
                     }
                     MdButton { text:"删除"; onClicked: {
+                        dlg.chosen=[]
                         dlg.rows=dlg.rows.filter((c,i)=>i!==dlg.selected)
                         dlg.selected=Math.min(dlg.selected,dlg.rows.length-1)
                     } }
@@ -241,29 +365,54 @@ MdDialog {
             Field { id: replacement; Layout.fillWidth:true }
             MdButton {
                 text:"替换本轨"; enabled:find.text.length>0
-                onClicked: dlg.rows=dlg.rows.map(c=>c.language!==lang.text?c:Object.assign({},c,{text:c.text.split(find.text).join(replacement.text)}))
+                onClicked: dlg.rows=dlg.rows.map(c=>!dlg.sameTrack(c)||!c.visible?c:Object.assign({},c,{text:c.text.split(find.text).join(replacement.text)}))
             }
             Field { id: offset; text:"0"; validator:IntValidator{} }
             MdButton {
                 text:"本轨移帧"
-                onClicked: dlg.rows=dlg.rows.map(c=>c.language!==lang.text?c:Object.assign({},c,{begin:c.begin+Number(offset.text),end:c.end+Number(offset.text)}))
+                onClicked: {
+                    const next=dlg.rows.map(c=>!dlg.sameTrack(c)||!c.visible?c:Object.assign({},c,{begin:c.begin+Number(offset.text),end:c.end+Number(offset.text)}))
+                    if (next.some(c=>c.begin<0 || c.end>2147483647)) {dlg.notice="移帧超出时间线";return}
+                    dlg.rows=next
+                }
             }
         }
         RowLayout {
-            LabelText { Layout.fillWidth:true; elide:Text.ElideRight; text:dlg.warning || dlg.notice }
+            LabelText { Layout.fillWidth:true; elide:Text.ElideRight; text:dlg.notice || dlg.warning }
             MdButton {
-                text:backend.recognizing?"停止等待":"识别所选片段"
+                enabled:!backend.recognizing
+                text:dlg.scope==="clip"?"所选片段":dlg.scope==="range"?"时间线选区":"所选整轨"
+                onClicked:scopeMenu.popup()
+                MdMenu {
+                    id:scopeMenu
+                    MenuItem { text:"所选片段"; onTriggered:dlg.scope="clip" }
+                    MenuItem { text:"时间线选区"; onTriggered:dlg.scope="range" }
+                    MenuItem { text:"所选整轨"; onTriggered:dlg.scope="track" }
+                }
+            }
+            MdButton {
+                visible:dlg.retryAvailable && !backend.recognizing
+                text:"重试失败段"
+                onClicked:dlg.notice=backend.recognizeCaptions(lang.text.trim(),"retry")?"正在重试":backend.statusText
+            }
+            MdButton {
+                text:backend.recognizing?"停止等待":"识别"
                 enabled:backend.recognizing || !!lang.text.trim()
                 onClicked:{
                     if (backend.recognizing) {backend.cancelRecognition();dlg.notice="已停止等待，服务端任务可能仍在运行";return}
-                    dlg.notice=backend.recognizeClip(lang.text.trim())?"正在转写":backend.statusText
+                    if (backend.projectPath!==dlg.ownerPath || backend.revision!==dlg.baseRevision) {dlg.notice="工程有新编辑，请重新打开字幕";return}
+                    dlg.retryAvailable=false
+                    dlg.notice=backend.recognizeCaptions(lang.text.trim(),dlg.scope)?"正在转写":backend.statusText
                 }
             }
             MdButton { text:"取消"; onClicked:dlg.close() }
             MdButton {
+                id:confirmCaptions
                 text:"确定"
+                primary:true
                 enabled:!backend.recognizing
                 onClicked: {
+                    if (backend.projectPath!==dlg.ownerPath) {dlg.notice="请重新打开字幕";return}
                     if (backend.saveCaptions(JSON.stringify(dlg.rows),dlg.baseRevision)) dlg.close()
                     else dlg.notice=backend.statusText
                 }

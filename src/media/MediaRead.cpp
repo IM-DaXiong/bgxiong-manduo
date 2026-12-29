@@ -256,7 +256,7 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
                                   const std::string& assetVersionId,
                                   double startSec,
                                   double durationSec,
-                                  int audioStreamIndex) {
+                                  int audioStreamIndex,const std::string& channel) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
         return {{"ok", false}, {"code", "media_missing"}, {"message", "source media file not found"},
@@ -297,7 +297,10 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
     }
 
     const int sampleRate = dec->sample_rate > 0 ? dec->sample_rate : 48000;
-    const int channels = std::max(1, dec->ch_layout.nb_channels);
+    const int inputChannels=std::max(1,dec->ch_layout.nb_channels);
+    if ((channel!="stereo" && channel!="left" && channel!="right") || (channel=="right" && inputChannels<2))
+        return {{"ok",false},{"code","invalid_audio_channel"},{"message","请重新选择声道"}};
+    const int channels=channel=="stereo"?inputChannels:1;
     const double s0 = std::max(0.0, startSec);
     const double dur = durationSec > 0.0 ? durationSec : 5.0;
     const int64_t skipSamples = static_cast<int64_t>(std::llround(s0 * sampleRate));
@@ -320,7 +323,7 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
             for (int i = 0; i < frm->nb_samples; ++i) {
                 if (seenSamples >= skipSamples && static_cast<int64_t>(pcm.size() / channels) < wantSamples) {
                     for (int ch = 0; ch < channels; ++ch) {
-                        const float v = std::clamp(readSampleAsFloat(frm.get(), ch, i), -1.0f, 1.0f);
+                        const float v = std::clamp(readSampleAsFloat(frm.get(), channel=="right"?1:ch, i), -1.0f, 1.0f);
                         peakAbs = std::max(peakAbs, static_cast<double>(std::abs(v)));
                         sumSq += static_cast<double>(v) * v;
                         ++keptCount;
@@ -352,7 +355,7 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
         {"ok", true},
         {"kind", "source_audio"},
         {"assetVersionId", assetVersionId},
-        {"streamIndex", streamIdx},
+        {"streamIndex", streamIdx},{"channel",channel},
         {"sampleRate", sampleRate},
         {"channels", channels},
         {"startSec", s0},
@@ -373,7 +376,7 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                                   double startSec,
                                   double durationSec,
                                   int buckets,
-                                  int /*audioStreamIndex*/) {
+                                  int streamIndex,const std::string& channel) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
         return {{"ok", false}, {"code", "media_missing"}, {"message", "source media file not found"},
@@ -388,7 +391,13 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
     SourceTime st{}, en{};
     if (startSec > 0.0) st = SourceTime{static_cast<int64_t>(std::llround(startSec * 1000.0)), {1, 1000}};
     if (durationSec > 0.0) en = SourceTime{static_cast<int64_t>(std::llround((startSec + durationSec) * 1000.0)), {1, 1000}};
-    const auto env = audioEnvelope(file, assetVersionId, nBuckets, st, en);
+    const auto streams=probeAudioStreams(file);
+    const auto selected=std::find_if(streams.begin(),streams.end(),[&](const auto& s){return streamIndex<0 || s.streamIndex==streamIndex;});
+    if (selected==streams.end() || (channel=="right" && selected->channels<2) ||
+        (channel!="stereo" && channel!="left" && channel!="right"))
+        return {{"ok",false},{"code","invalid_audio_route"},{"message","请重新选择音流或声道"}};
+    const auto env = audioEnvelope(file,assetVersionId,nBuckets,st,en,selected->streamIndex,0,0,
+                                   channel=="stereo"?-1:channel=="left"?0:1);
     if (env.empty()) {
         return {{"ok", false}, {"code", "audio_decode_failed"}, {"message", "unable to compute audio envelope"}};
     }
@@ -460,8 +469,9 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
         {"analyzer", "audio-envelope-v1"},
         {"capabilities", {{"waveform", true}, {"peaks", true}, {"silence", true},
                           {"energySpeechActivity", true}, {"mlVad", false}}},
-        {"sampleRate", info.sampleRate},
-        {"channels", info.channels},
+        {"streamIndex",selected->streamIndex},{"channel",channel},
+        {"sampleRate", selected->sampleRate},
+        {"channels", channel=="stereo"?selected->channels:1},
         {"peakDb", linearToDb(globalPeak)},
         {"rmsDb", linearToDb(globalRms)},
         {"noiseFloorDb", noiseFloorDb},

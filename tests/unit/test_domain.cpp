@@ -686,7 +686,7 @@ int main() {
                 auto migrated = project::ProjectStore::open(k1Dir);
                 bool foundBackup = false;
                 for (const auto& entry : std::filesystem::directory_iterator(k1Dir)) {
-                    if (entry.path().filename().string().rfind("pre-v6-", 0) == 0) foundBackup = true;
+                    if (entry.path().filename().string().rfind("pre-v7-", 0) == 0) foundBackup = true;
                 }
                 CHECK(foundBackup);
             }
@@ -694,7 +694,7 @@ int main() {
             {
                 sqlite3* raw = nullptr;
                 CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
-                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=7; UPDATE schema_version SET version=7;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=8; UPDATE schema_version SET version=8;", nullptr, nullptr, nullptr) == SQLITE_OK);
                 sqlite3_close(raw);
 
                 bool refusedFuture = false;

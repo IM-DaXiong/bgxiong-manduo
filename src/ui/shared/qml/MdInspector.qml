@@ -7,6 +7,7 @@ Item {
     id: root
     objectName: "inspector"
     function openVisual() { visual.openPanel() }
+    MdLayerEditor { id: layerPanel }
     MdDialog {
         id: visual
         objectName: "visualDialog"
@@ -135,6 +136,15 @@ Item {
             }
             RowLayout {
                 Text { Layout.fillWidth:true; elide:Text.ElideRight; text:visual.error;color:backend.displaySkin.text }
+                MdButton {
+                    text:"蒙版与校色";visible:root.videoOnly
+                    onClicked:{
+                        if (visual.keyChanged && ((visual.draft.keys || []).length || visual.draft.gainDb)) visual.mark(false)
+                        visual.close()
+                        layerPanel.start(false)
+                        layerPanel.load(visual.draft)
+                    }
+                }
                 MdButton { text:"预览"; onClicked:visual.apply(true) }
                 MdButton { text:"取消"; onClicked:visual.close() }
                 MdButton { text:"确定"; onClicked:visual.apply(false) }

@@ -22,6 +22,7 @@ Window {
     property bool draggingKey: false
     property int dragHandleSide: 0
     property bool draggingPlayhead: false
+    MdLayerEditor {id:layerPanel;onClosed:win.reloadAll()}
 
     function openOnTab(tabName) {
         if (tabName && tabName.length > 0) activeTab = tabName
@@ -392,6 +393,7 @@ Window {
                     onClicked: { win.activeTab = modelData[0]; win.reloadAll() }
                 }
             }
+            MdButton {text:"蒙版与校色";pixelSize:12;enabled:!!backend.selectedClipId;onClicked:layerPanel.start(false)}
             Item { Layout.fillWidth: true }
         }
 

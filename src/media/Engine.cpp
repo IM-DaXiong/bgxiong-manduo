@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "MediaProbe.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
@@ -67,6 +68,8 @@ extern "C" {
 #ifdef MANDUO_STILL_IMAGE
 #include <QImageReader>
 #include "TransformLayers.h"
+#include "ColorOps.h"
+#include "Mask.h"
 #include "ProxyFrame.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
@@ -79,6 +82,10 @@ namespace manduo::media {
 // decoder alone advances the ramp. Filters borrow them until the tractor closes.
 struct MonitorGain {
     double trackLevel = 1;
+    Id track;
+    double clipDb{},clipPan{};
+    bool muted{};
+    std::atomic<float> peaks[2]{},pan{};
     std::atomic<float> target{1};
     float applied = 1;
     std::atomic<std::shared_ptr<const Transform>> targetCurve;
@@ -115,6 +122,26 @@ int padAacTail(mlt_frame frame,void** buffer,mlt_audio_format* fmt,int* rate,int
     return mlt_frame_set_audio(frame,padded,*fmt,bytes,mlt_pool_release);
 }
 
+// Route the chosen channel to both speakers before per-clip pan and level.
+static int routeChannel(mlt_frame frame,void** buffer,mlt_audio_format* fmt,int* rate,int* channels,int* samples) {
+    auto filter=static_cast<mlt_filter>(mlt_frame_pop_audio(frame));
+    const int side=mlt_properties_get_int(MLT_FILTER_PROPERTIES(filter),"side");
+    *fmt=mlt_audio_f32le;
+    const int rc=mlt_frame_get_audio(frame,buffer,fmt,rate,channels,samples);
+    if (rc || !*buffer || *channels<2) return rc;
+    const bool planar=*fmt==mlt_audio_float || *fmt==mlt_audio_s32;
+    const auto stride=*fmt==mlt_audio_s16 ? 2 : *fmt==mlt_audio_u8 ? 1 : 4;
+    auto* bytes=static_cast<unsigned char*>(*buffer);
+    for (int i=0;i<*samples;++i) {
+        const int src=planar ? side * (*samples)+i : i * (*channels)+side;
+        for (int c=0;c<*channels;++c) if (c!=side) {
+            const int dst=planar ? c * (*samples)+i : i * (*channels)+c;
+            std::memcpy(bytes+dst*stride,bytes+src*stride,stride);
+        }
+    }
+    return 0;
+}
+
 // Apply the envelope to the decoded samples. No optional MLT volume plugin required.
 int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* rate, int* channels, int* samples) {
     auto filter = static_cast<mlt_filter>(mlt_frame_pop_audio(frame));
@@ -134,7 +161,9 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
                              : static_cast<const Transform*>(mlt_properties_get_data(props,"automation",nullptr));
     const auto* previous = live ? live->appliedCurve.get() : curve;
     const int ramp = from == gain && previous == curve ? 0 : std::min(*samples, std::max(1,*rate / 200));
-    const double pan=mlt_properties_get_double(props,"pan");
+    const double pan=live?live->pan.load(std::memory_order_relaxed):mlt_properties_get_double(props,"pan");
+    const auto* duck=static_cast<const std::vector<DuckPoint>*>(mlt_properties_get_data(props,"duck",nullptr));
+    float peaks[2]{};
     const auto* smap=static_cast<const SpeedMap*>(mlt_properties_get_data(props,"speedMap",nullptr));
     const double source=mlt_properties_get_double(props,"start");
     const double length = mlt_properties_get_double(props, "lengthFrames");
@@ -152,7 +181,8 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
             const double oldLevel = from * (previous == curve ? factor : automation(previous));
             levelNow = oldLevel + (levelNow - oldLevel) * (i + 1) / ramp;
         }
-        const double envelope = levelNow * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
+        const double envelope = levelNow * (duck?std::pow(10.,duckDbAt(*duck,x)/20.):1.)
+                                  * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
                                   * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
         for (int c = 0; c < *channels; ++c) {
             const double level=envelope*(*channels<2?1.0:c==0?1-std::max(0.,pan):c==1?1+std::min(0.,pan):1.0);
@@ -164,9 +194,19 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
             else if (*fmt == mlt_audio_s32 || *fmt == mlt_audio_s32le)
                 static_cast<int32_t*>(*buffer)[k] = static_cast<int32_t>(std::clamp(static_cast<int32_t*>(*buffer)[k]*level,-2147483648.,2147483647.));
             else return 1;
+            if (live && c<2) {
+                const float v=(*fmt==mlt_audio_f32le || *fmt==mlt_audio_float)?static_cast<float*>(*buffer)[k]:
+                    *fmt==mlt_audio_s16?static_cast<int16_t*>(*buffer)[k]/32768.f:static_cast<int32_t*>(*buffer)[k]/2147483648.f;
+                peaks[c]=std::max(peaks[c],std::abs(v));
+            }
         }
     }
     if (live) {
+        if (*channels==1) peaks[1]=peaks[0];
+        for (int i=0;i<2;++i) {
+            auto seen=live->peaks[i].load(std::memory_order_relaxed);
+            while (peaks[i]>seen && !live->peaks[i].compare_exchange_weak(seen,peaks[i],std::memory_order_relaxed)) {}
+        }
         live->applied = static_cast<float>(gain);
         live->appliedCurve = std::move(snapshot);
     }
@@ -178,20 +218,29 @@ struct VisualLayer {
     Transform t;
     double width,height,start,length,origin;
     std::optional<SpeedMap> speedMap;
+    project::Cube cube;
+    bool adjustment{};
 };
 
 int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
     auto* filter=static_cast<mlt_filter>(mlt_frame_pop_service(frame));
     auto* layer=static_cast<const VisualLayer*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"visual",nullptr));
-    const auto& t=layer->t;
-    const auto at=mlt_filter_get_position(filter,frame)-layer->start;
+    const auto at=(layer->adjustment?mlt_frame_get_position(frame):mlt_filter_get_position(filter,frame))-layer->start;
     const double srcPos = layer->speedMap ? layer->speedMap->sourceAtTimeline(at) : (layer->origin + at);
+    std::optional<Transform> interpolated;
+    if (!layer->t.effects.gradeKeys.empty()) {
+        interpolated=layer->t;
+        gradeAt(*interpolated,srcPos);
+    }
+    const auto& t=interpolated?*interpolated:layer->t;
     const auto k=motionAt(t,srcPos);
     *format=mlt_image_rgba;
     if (mlt_frame_get_image(frame,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
     QImage output(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
     QImage input=output.copy();
     if (input.isNull()) return 1;
+    keyChroma(input,t.effects);
+    if (!applyMask(input,t.effects,srcPos)) return 1;
     if (t.brightness || t.contrast!=1 || t.saturation!=1 || t.temperature) {
         for (int y=0;y<*h;++y) {
             auto* p=input.scanLine(y);
@@ -205,7 +254,9 @@ int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,i
             }
         }
     }
-    output.fill(t.background.empty()?QColor(Qt::transparent):QColor(QString::fromStdString(t.background)));
+    gradeImage(input,t,layer->cube);
+    output.fill(layer->adjustment ? QColor(Qt::black) :
+        t.background.empty()?QColor(Qt::transparent):QColor(QString::fromStdString(t.background)));
     QPainter p(&output);
     if (!p.isActive()) return 1;
     p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -236,19 +287,66 @@ int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,i
     return 0;
 }
 
-bool attachVisual(mlt_producer producer,const VisualLayer& layer) {
+bool attachVisual(mlt_producer producer,VisualLayer layer,mlt_field field=nullptr) {
+    if (!validEffects(layer.t.effects) || !layer.cube.parse(layer.t.effects)) return false;
     auto* filter=mlt_filter_new();
     if (!filter) return false;
-    mlt_properties_set_data(MLT_FILTER_PROPERTIES(filter),"visual",new VisualLayer(layer),0,
+    layer.adjustment=field!=nullptr;
+    mlt_properties_set_data(MLT_FILTER_PROPERTIES(filter),"visual",new VisualLayer(std::move(layer)),0,
         [](void* ptr){delete static_cast<VisualLayer*>(ptr);},nullptr);
     filter->process=[](mlt_filter f,mlt_frame frame) {
+        auto* active=static_cast<VisualLayer*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(f),"visual",nullptr));
+        if (active->adjustment) {
+            const auto pos=mlt_frame_get_position(frame);
+            if (pos<active->start || pos>=active->start+active->length) return frame;
+        } else mlt_properties_set(MLT_FRAME_PROPERTIES(frame),"manduo.blend",active->t.effects.blend.c_str());
         mlt_frame_push_service(frame,f);
         mlt_frame_push_get_image(frame,paintVisual);
         return frame;
     };
-    auto result=mlt_producer_attach(producer,filter);
+    auto result=field?mlt_field_plant_filter(field,filter,0):mlt_producer_attach(producer,filter);
     mlt_filter_close(filter);
     return result==0;
+}
+
+// Force straight RGBA through the layer stack only when a project explicitly
+// requests a new compositing operation. The existing stock pipeline stays intact.
+int blendFrame(mlt_frame base,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
+    auto top=mlt_frame_pop_frame(base);
+    *format=mlt_image_rgba;
+    if (!top || mlt_frame_get_image(base,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
+    uint8_t* pixels=nullptr;
+    int width=*w,height=*h;
+    auto rgba=mlt_image_rgba;
+    if (mlt_frame_get_image(top,&pixels,&rgba,&width,&height,0) || !pixels || rgba!=mlt_image_rgba) return 1;
+    QImage under(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
+    QImage source(pixels,width,height,width*4,QImage::Format_RGBA8888);
+    const auto mode=mlt_properties_get(MLT_FRAME_PROPERTIES(top),"manduo.blend");
+    if (source.size()!=under.size()) {
+        QImage fit(under.size(),source.format());
+        fit.fill(Qt::transparent);
+        QPainter painter(&fit);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        auto size=source.size().scaled(fit.size(),Qt::KeepAspectRatio);
+        QRect target(QPoint{},size);target.moveCenter(fit.rect().center());
+        painter.drawImage(target,source);
+        painter.end();
+        source=fit;
+    }
+    compositeImage(under,source,mode?mode:"normal");
+    return 0;
+}
+mlt_transition rgbTransition(mlt_profile profile) {
+    auto tr=mlt_transition_new();
+    if (!tr) return nullptr;
+    mlt_service_set_profile(MLT_TRANSITION_SERVICE(tr),profile);
+    mlt_properties_set_int(MLT_TRANSITION_PROPERTIES(tr),"_transition_type",1);
+    tr->process=[](mlt_transition,mlt_frame a,mlt_frame b) {
+        mlt_frame_push_frame(a,b);
+        mlt_frame_push_get_image(a,blendFrame);
+        return a;
+    };
+    return tr;
 }
 
 static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) {
@@ -257,8 +355,12 @@ static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) 
     if (!painter.isActive()) return 1;
     painter.setRenderHint(QPainter::TextAntialiasing);
     const double unit=std::min(height/1080.,width/608.);
-    for (const auto& c:cues) {
-        if (!c.visible || pos<c.begin || pos>=c.end) continue;
+    std::vector<const Cue*> layers;
+    for (const auto& c:cues)
+        if (c.visible && pos>=c.begin && pos<c.end) layers.push_back(&c);
+    std::stable_sort(layers.begin(),layers.end(),[](const Cue* a,const Cue* b){return a->layer<b->layer;});
+    for (const auto* item:layers) {
+        const auto& c=*item;
         QFont font;
         if (!c.font.empty()) {
             font.setFamily(QString::fromStdString(c.font));
@@ -285,24 +387,30 @@ static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) 
         }
         font.setPixelSize(std::max(1,qRound(std::clamp(c.size,8,360)*unit)));
         font.setLetterSpacing(QFont::AbsoluteSpacing,std::clamp(c.spacing,0,60)*unit);
-        font.setBold(c.title);
+        font.setBold(c.title || c.role=="title" || c.role=="name");
         painter.setFont(font);
         const auto text=QString::fromStdString(c.text);
-        const int flags=Qt::AlignHCenter | Qt::AlignTop | Qt::TextWrapAnywhere;
-        QRectF bounds=painter.boundingRect(QRectF(0,0,width*.88,height),flags,text);
-        bounds.moveCenter(QPointF(width*.5,height*c.y/100.));
+        const int flags=(c.align=="left"?Qt::AlignLeft:c.align=="right"?Qt::AlignRight:Qt::AlignHCenter)
+            | Qt::AlignTop | Qt::TextWrapAnywhere;
+        const double x=width*c.x/100.;
+        const double maxWidth=std::max(1.,std::min(width*.88,
+            c.align=="left"?width-x:c.align=="right"?x:2.*std::min(x,width-x)));
+        const double left=c.align=="left"?x:c.align=="right"?x-maxWidth:x-maxWidth*.5;
+        QRectF bounds=painter.boundingRect(QRectF(left,0,maxWidth,height),flags,text);
+        bounds.moveTop(height*c.y/100.-bounds.height()*.5);
         if (bounds.bottom()>height*.96) bounds.moveBottom(height*.96);
         if (bounds.top()<height*.04) bounds.moveTop(height*.04);
-        if (c.background) painter.fillRect(bounds.adjusted(-10*unit,-4*unit,10*unit,4*unit),QColor(0,0,0,162));
-        bounds.setLeft(0.06*width);
-        bounds.setRight(0.94*width);
-        painter.setPen(Qt::black);
+        if (c.background) painter.fillRect(bounds.adjusted(-10*unit,-4*unit,10*unit,4*unit),
+                                            QColor(QString::fromStdString(c.backgroundColor)));
+        bounds.setLeft(left);
+        bounds.setRight(left+maxWidth);
+        painter.setPen(QColor(QString::fromStdString(c.outlineColor)));
         if (c.outline>0) {
             double r=std::clamp(c.outline,0,20)*unit;
             for (auto x:{-r,0.,r}) for (auto y:{-r,0.,r})
                 if (x || y) painter.drawText(bounds.translated(x,y),flags,text);
         }
-        painter.setPen(Qt::white);
+        painter.setPen(QColor(QString::fromStdString(c.color)));
         painter.drawText(bounds,flags,text);
     }
     return 0;
@@ -1410,6 +1518,7 @@ bool Engine::setListenClipGain(const std::string& clipId, double db) {
     const auto found = clipGains_.find(clipId);
     if (found == clipGains_.end() || !std::isfinite(db) || db < -96 || db > 24) return false;
     auto& gain = *found->second;
+    gain.clipDb=db;
     gain.target.store(float(gain.trackLevel * std::pow(10., db / 20.)), std::memory_order_relaxed);
     return true;
 }
@@ -1436,6 +1545,39 @@ int64_t Engine::listenSamples() const {
 int64_t Engine::lastPulse() const {
     auto* s = static_cast<MonitorStream*>(listener_);
     return s ? s->pulse.load() : -1;
+}
+
+void Engine::setListenMaster(double db) {
+    if (masterControl_ && std::isfinite(db) && db>=-96 && db<=24)
+        masterControl_->target.store(float(std::pow(10.,db/20.)));
+}
+
+void Engine::setListenMix(const Sequence& seq,const Id& overrideTrack,double db,double pan) {
+    if (!masterControl_) return;
+    masterControl_->target.store(float(std::pow(10.,seq.masterGainDb/20.)));
+    bool solo=false;
+    for (const auto* tracks:{&seq.audioTracks,&seq.videoTracks}) for(const auto& track:*tracks) solo|=track.solo;
+    for (auto& [id,ptr]:clipGains_) {
+        auto& slot=*ptr;
+        const auto* t=findTrack(seq,slot.track);
+        if (!t) continue;
+        const bool overrideFader=t->trackId==overrideTrack;
+        const double trackGain=overrideFader?db:t->gainDb;
+        slot.pan.store(float(std::clamp(slot.clipPan+(overrideFader?pan:t->pan),-1.,1.)));
+        slot.trackLevel=(slot.muted || t->muted || (solo && !t->solo))?0.:std::pow(10.,trackGain/20.);
+        slot.target.store(float(slot.trackLevel*std::pow(10.,slot.clipDb/20.)));
+    }
+}
+
+std::unordered_map<Id,std::array<float,2>> Engine::takeMixPeaks() {
+    std::unordered_map<Id,std::array<float,2>> result;
+    auto take=[&](MonitorGain& slot) {
+        auto& row=result[slot.track];
+        for (int c=0;c<2;++c) row[c]=std::max(row[c],slot.peaks[c].exchange(0.f));
+    };
+    if (masterControl_) take(*masterControl_);
+    for (auto& [id,ptr]:clipGains_) take(*ptr);
+    return result;
 }
 
 float Engine::busPeak() const {
@@ -1544,6 +1686,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
         tractor_ = nullptr;
     }
     clipGains_.clear();
+    masterControl_.reset();
     if (profile_) {
         mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
         profile_ = nullptr;
@@ -1614,6 +1757,8 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
     log << "profile=" << profile->width << "x" << profile->height << "@"
         << profile->frame_rate_num << "/" << profile->frame_rate_den
         << " explicit=" << profile->is_explicit;
+    std::unordered_map<Id,std::vector<AudioStreamInfo>> streams;
+    bool invalidRoute=false;
     int produced = 0;
     int missing = 0;
     int failed = 0;
@@ -1622,6 +1767,14 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
     bool solo=false;
     for (const auto* list:{&sequence.videoTracks,&sequence.audioTracks})
         for (const auto& row:*list) solo|=row.solo;
+#ifdef MANDUO_STILL_IMAGE
+    bool rgbStack=false;
+    for (const auto& lane:sequence.videoTracks)
+        for (const auto& item:lane.clips) {
+            const auto& fx=item.transform.effects;
+            rgbStack|=item.enabled && !lane.hidden && (fx.blend!="normal" || !fx.chroma.empty() || fx.local=="alpha");
+        }
+#endif
     auto connectTrack = [&](mlt_playlist list, int index, bool audioOnly) {
         auto* producer = MLT_PLAYLIST_PRODUCER(list);
         playtime = std::max(playtime, mlt_producer_get_playtime(producer));
@@ -1631,7 +1784,11 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             ++failed;
         } else {
             if (!audioOnly) {
-                auto* composite = mlt_factory_transition(profile, "composite", nullptr);
+                auto* composite =
+#ifdef MANDUO_STILL_IMAGE
+                    rgbStack ? rgbTransition(profile) :
+#endif
+                    mlt_factory_transition(profile, "composite", nullptr);
                 if (composite) {
                     auto* properties = MLT_TRANSITION_PROPERTIES(composite);
                     mlt_properties_set_int(properties, "always_active", 1);
@@ -1681,7 +1838,20 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             const auto resource = posixPath(it->second.path);
             if (!hwAccel_.empty()) applyHwAccelEnvironment();
             // Normalize source dimensions, pixel formats and audio to the graph profile.
-            const bool useProxy=track.kind==TrackKind::Video && it->second.proxy.has_value();
+            const bool playsSound=it->second.hasAudio && (track.kind==TrackKind::Audio || (!clip.linkGroupId && !clip.pictureOnly));
+            const bool useProxy=track.kind==TrackKind::Video && !playsSound && it->second.proxy.has_value();
+            int soundIndex=-1;
+            if (playsSound) {
+                auto [entry,fresh]=streams.try_emplace(clip.assetVersionId);
+                if (fresh) entry->second=probeAudioStreams(it->second.path);
+                soundIndex=streamNumber(entry->second,clip.audio);
+                if (soundIndex<0) {
+                    ++failed;
+                    invalidRoute=true;
+                    log<<" missing audio stream:"<<clip.clipId;
+                    continue;
+                }
+            }
             mlt_producer prod =
 #ifdef MANDUO_STILL_IMAGE
                 (it->second.kind=="image" || useProxy) ? pictureProducer(profile,it->second.path,it->second.proxy) :
@@ -1697,8 +1867,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             }
             const bool still=it->second.kind=="image";
             auto* properties=MLT_PRODUCER_PROPERTIES(prod);
-            if (still || !it->second.hasAudio || (track.kind==TrackKind::Video && (clip.linkGroupId || clip.pictureOnly)))
-                mlt_properties_set_int(properties,"audio_index",-1);
+            mlt_properties_set_int(properties,"audio_index",soundIndex);
             if (track.kind==TrackKind::Audio)
                 mlt_properties_set_int(properties,"video_index",-1);
             const bool hasSpeed = !still && clip.speed && !clip.speed->keys.empty();
@@ -1845,11 +2014,25 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     log << " affine-unavailable:" << clip.clipId;
                 }
             }
+            if (playsSound && clip.audio.channel!="stereo") {
+                auto route=mlt_filter_new();
+                if (!route) ++failed;
+                else {
+                    mlt_properties_set_int(MLT_FILTER_PROPERTIES(route),"side",clip.audio.channel=="right");
+                    route->process=[](mlt_filter filter,mlt_frame frame) {
+                        mlt_frame_push_audio(frame,filter);
+                        mlt_frame_push_audio(frame,reinterpret_cast<void*>(routeChannel));
+                        return frame;
+                    };
+                    if (mlt_producer_attach(prod,route)) ++failed;
+                    mlt_filter_close(route);
+                }
+            }
             const double gain = clip.audio.gainDb + track.gainDb;
             const bool muted = clip.audio.muted || track.muted || (solo && !track.solo);
             const double pan=std::clamp(clip.audio.pan+track.pan,-1.,1.);
-            const bool adjustable = liveClipGains && !isVideo;
-            if (adjustable || !tr.keys.empty() || muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
+            const bool adjustable = liveClipGains && (!isVideo || playsSound);
+            if (adjustable || !clip.audio.duck.empty() || !tr.keys.empty() || muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
                 auto vol = mlt_filter_new();
                 if (!vol) ++failed;
                 else {
@@ -1859,9 +2042,17 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     if (clipSpeedMap) mlt_properties_set_data(p,"speedMap",new SpeedMap(*clipSpeedMap),0,
                         [](void* ptr){delete static_cast<SpeedMap*>(ptr);},nullptr);
                     mlt_properties_set_double(p,"pan",pan);
+                    if (!clip.audio.duck.empty()) mlt_properties_set_data(p,"duck",new std::vector<DuckPoint>(clip.audio.duck),0,
+                        [](void* ptr){delete static_cast<std::vector<DuckPoint>*>(ptr);},nullptr);
                     const auto amplitude = muted ? 0. : std::pow(10., gain / 20.);
                     if (adjustable) {
                         auto slot = std::make_unique<MonitorGain>();
+                        slot->track=track.trackId;
+                        if (!findTrack(original,slot->track) && slot->track.ends_with("-transition"))
+                            slot->track.resize(slot->track.size()-11);
+                        slot->clipDb=clip.audio.gainDb;slot->clipPan=clip.audio.pan;
+                        slot->muted=clip.audio.muted;
+                        slot->pan.store(float(pan));
                         slot->trackLevel = muted ? 0. : std::pow(10.,track.gainDb/20.);
                         slot->applied = float(amplitude);
                         slot->target.store(slot->applied);
@@ -1910,6 +2101,14 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
     int index = 1;
     for (const auto& track : sequence.videoTracks) {
         if (!track.clips.empty()) connectTrack(appendClips(track), index++, track.hidden);
+        for (const auto& a:sequence.adjustments) if (a.trackId==track.trackId && a.enabled && !track.hidden) {
+#ifdef MANDUO_STILL_IMAGE
+            if (!attachVisual(nullptr,{a.transform,double(width),double(height),double(a.begin),double(a.end-a.begin),0.,{}},field))
+                ++failed;
+#else
+            ++failed;
+#endif
+        }
     }
     for (const auto& track : sequence.audioTracks) {
         if (!track.clips.empty()) connectTrack(appendClips(track), index++, true);
@@ -1939,6 +2138,29 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
         mlt_producer_set_in_and_out(prod, 0, minFrames_ - 1);
     }
     auto* tractorProd = mlt_tractor_producer(tractor);
+    // The master sits after all track mixing and before device-only monitor gain.
+    if (liveClipGains || sequence.masterGainDb!=0.) {
+        auto master=mlt_filter_new();
+        if (!master) ++failed;
+        else {
+            auto props=MLT_FILTER_PROPERTIES(master);
+            const double amplitude=std::pow(10.,sequence.masterGainDb/20.);
+            mlt_properties_set_double(props,"amplitude",amplitude);
+            if (liveClipGains) {
+                masterControl_=std::make_unique<MonitorGain>();
+                masterControl_->applied=float(amplitude);
+                masterControl_->target.store(float(amplitude));
+                mlt_properties_set_data(props,"monitorGain",masterControl_.get(),0,nullptr,nullptr);
+            }
+            master->process=[](mlt_filter f,mlt_frame frame) {
+                mlt_frame_push_audio(frame,f);
+                mlt_frame_push_audio(frame,reinterpret_cast<void*>(envelopeAudio));
+                return frame;
+            };
+            if (mlt_producer_attach(tractorProd,master)) ++failed;
+            mlt_filter_close(master);
+        }
+    }
     if (!sequence.captions.empty()) {
 #ifdef MANDUO_STILL_IMAGE
         if (!attachCaptions(tractorProd,sequence.captions)) ++failed;
@@ -1951,6 +2173,10 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
         << " failed=" << failed;
     completeGraph_ = missing == 0 && failed == 0 && produced > 0;
     graphLog_ = log.str();
+    if (invalidRoute) {
+        error_="原片音流或声道已变化，请重新选择";
+        return false;
+    }
     if (produced == 0) {
         error_ = "no avformat producers attached: " + graphLog_;
         return false;

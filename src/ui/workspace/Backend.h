@@ -68,6 +68,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
     Q_PROPERTY(double busPeak READ busPeak NOTIFY levelsChanged)
+    Q_PROPERTY(QVariantMap mixLevels READ mixLevels NOTIFY mixLevelsChanged)
     Q_PROPERTY(double busLufs READ busLufs NOTIFY levelsChanged)
     Q_PROPERTY(double leftPeak READ leftPeak NOTIFY levelsChanged)
     Q_PROPERTY(double rightPeak READ rightPeak NOTIFY levelsChanged)
@@ -131,6 +132,8 @@ public:
     Q_INVOKABLE void proxyAction(const QString& action);
     QString proxyState() const;
     QString projectPath() const;
+    Q_INVOKABLE QVariantMap audioChoices(bool source);
+    Q_INVOKABLE bool chooseAudioRoute(bool source,const QString& owner,int revision,int ordinal,const QString& channel);
     QString projectId() const;
     QString projectName() const;
     QString canvasName() const { return canvasName_; }
@@ -331,6 +334,10 @@ public:
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision);
     bool recognizing() const {return bool(recognition_);}
     Q_INVOKABLE bool recognizeClip(const QString& language);
+    Q_INVOKABLE bool recognizeCaptions(const QString& language,const QString& scope);
+    Q_INVOKABLE bool canRetryCaptions() const {return !recognitionRetry_.isEmpty();}
+    Q_INVOKABLE void clearCaptionRetry() {recognitionRetry_={};}
+    Q_INVOKABLE bool captionFontAvailable(const QString& family) const;
     Q_INVOKABLE void cancelRecognition() {if (recognition_) recognition_->store(true);}
     Q_INVOKABLE QString importCaptions(const QString& path = {});
     Q_INVOKABLE bool exportCaptions(const QString& json,const QString& format,const QString& path = {});
@@ -349,6 +356,9 @@ public:
     Q_INVOKABLE int prepareTransformPreview(bool active,int viewportPixels=0);
     QImage transformLayer(const QString& name) const;
     Q_INVOKABLE QString visualDraft() const;
+    Q_INVOKABLE QString importColorCube(const QString& path);
+    Q_INVOKABLE QString sampleProgramColor(double x,double y) const;
+    Q_INVOKABLE bool saveLayer(const QString& clipId,const QString& json,int revision,bool preview,int selected=-1);
     Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }
     Q_INVOKABLE int visualFrame() const;
     Q_INVOKABLE QString speedCurveDraft(const QString& clipId = {}) const;
@@ -371,6 +381,12 @@ public:
                                             const QString& targetClipId = QString(),
                                             const QVariantList& selectedGroups = QVariantList());
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
+    Q_INVOKABLE void previewDuck(const QString& clip,const QString& speech,int reduction,int ramp,int rev);
+    Q_INVOKABLE void cancelDuck();
+    Q_INVOKABLE bool applyDuck(const QString& clip,int rev,bool bypass);
+    Q_INVOKABLE bool mixerEdit(const QString& track,const QString& field,double value,int rev,bool commit);
+    Q_INVOKABLE void cancelMixerEdit();
+    QVariantMap mixLevels() const {return mixLevels_;}
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
@@ -442,6 +458,8 @@ signals:
     void recoveryChanged();
     void outputDeviceChanged();
     void levelsChanged();
+    void mixLevelsChanged();
+    void duckPreviewReady(QVariantList points,QString message);
     void playheadChanged();
     void sourcePlayheadChanged();
     void marksChanged();
@@ -484,6 +502,7 @@ signals:
     void agentFollowLiveChanged();
     void speedDraftChanged(const QString& clipId, const QString& draftJson);
     void curveWindowRequested(const QString& tab);
+    void adjustmentSelected(const QString& trackId);
 
 private:
     friend class AgentWorkspace;
@@ -594,6 +613,7 @@ private:
     AgentRunMonitor agentMonitor_;
     bool presentingAgent_=false, pendingAgentRefresh_=false;
     std::shared_ptr<std::atomic_bool> recognition_;
+    QJsonObject recognitionRetry_;
     void releaseInput();
     void voiceTick();
     bool pumpVoice();
@@ -675,6 +695,9 @@ private:
         manduo::SourceTime start,end;
     } sourceDrag_;
     QString selectedAssetId_;
+    QHash<QString,manduo::AudioParams> sourceRoutes_;
+    manduo::AudioParams sourceRoute(const std::string& asset) const;
+    void addSourceRoute(std::vector<manduo::Command>& ops,const manduo::Sequence& seq) const;
     QString lastSelectionSource_;
     bool framesReady_{false};
     bool programBlank_{false};
@@ -694,6 +717,12 @@ private:
     QElapsedTimer clock_;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;
+    QVariantMap mixLevels_;
+    QElapsedTimer meterClock_;
+    std::shared_ptr<std::atomic_bool> duckCancel_;
+    std::vector<manduo::Command> duckOps_;
+    QString duckClip_,duckProject_,duckSequence_;
+    int duckRevision_{-1};
     double peaks_[2]{};
     qint64 playedSamples_ = 0;
     struct MonitorOptions {

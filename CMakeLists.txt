@@ -173,6 +173,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp src/application/CreatorProcess.cpp src/application/SpeechAttach.cpp)
     target_compile_definitions(manduo_tools PRIVATE MANDUO_MOTION_CARDS MANDUO_CAPTIONS QT_NO_KEYWORDS)
     target_link_libraries(manduo_tools PRIVATE Qt6::Gui Qt6::Network)
+    target_sources(manduo_media PRIVATE src/media/ColorOps.cpp src/media/Mask.cpp)
     target_link_libraries(manduo_media PRIVATE Qt6::Gui)
     target_link_libraries(manduo-cli PRIVATE Qt6::Gui)
     target_compile_definitions(manduo-cli PRIVATE MANDUO_CAPTIONS QT_NO_KEYWORDS)
@@ -244,6 +245,8 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdButton.qml
       src/ui/shared/qml/MdSplit.qml
       src/ui/shared/qml/MdMonitor.qml
+      src/ui/shared/qml/MdMixer.qml
+      src/ui/shared/qml/MdLayerEditor.qml
       src/ui/shared/qml/MdTimeline.qml
       src/ui/shared/qml/MdSpeedLane.qml
       src/ui/shared/qml/MdCurveWindow.qml

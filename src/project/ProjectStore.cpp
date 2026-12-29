@@ -1,4 +1,5 @@
 #include "domain/RateMap.h"
+#include "media/MediaProbe.h"
 #include "application/EditRevert.h"
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -83,6 +84,11 @@ Json stepChanges(const Json& detail) {
         const auto& after=delta.at("after");
         const auto& current=after.is_null()?before:after;
         Json item={{"op",step.at("op")},{"object",key},{"clipId",""},{"trackId",""}};
+        if (key=="masterGainDb" || key=="adjustments") {
+            item["parameters"][key]={{"before",before},{"after",after}};
+            append(std::move(item));
+            continue;
+        }
         if (key=="captions") {
             // Match unchanged cues by content, not by position across revisions.
             std::unordered_map<std::string,int> counts;
@@ -124,7 +130,7 @@ Json stepChanges(const Json& detail) {
             for (const auto field : {"gainDb","pan","muted","locked","enabled","hidden","solo"})
                 compare(before,after,field);
             if (before.contains("audio") && after.contains("audio"))
-                for (const auto field : {"gainDb","pan","muted","fadeInFrames","fadeOutFrames"})
+                for (const auto field : {"gainDb","pan","muted","fadeInFrames","fadeOutFrames","channel","audioStreamIndex","duck"})
                     compare(before.at("audio"),after.at("audio"),field);
             if (before.contains("transform") && after.contains("transform"))
                 for (const auto field : {"fadeIn","fadeOut","opacity","scale","rotationDeg","x","y"})
@@ -167,6 +173,11 @@ static void ensureBin(sqlite3* db) {
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, markers TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sequence_captions (
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, cues TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sequence_mix (
+            sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE,
+            master_db REAL NOT NULL, adjustments TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS clip_routing (
+            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_visual (
             clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_speed (
@@ -589,6 +600,12 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     auto rev = prepare(db, "SELECT MAX(revision) FROM revision");
     check(sqlite3_step(rev.get()), db, "revision");
     seq.revision = sqlite3_column_int64(rev.get(), 0);
+    auto mix=prepare(db,"SELECT master_db, adjustments FROM sequence_mix WHERE sequence_id=?");
+    bindText(mix.get(),1,sequenceId);
+    if (sqlite3_step(mix.get())==SQLITE_ROW) {
+        seq.masterGainDb=sqlite3_column_double(mix.get(),0);
+        seq.adjustments=nlohmann::json::parse(columnText(mix.get(),1)).get<std::vector<Adjustment>>();
+    }
     auto marks=prepare(db,"SELECT markers FROM sequence_markers WHERE sequence_id=?");
     bindText(marks.get(),1,sequenceId);
     if (sqlite3_step(marks.get())==SQLITE_ROW)
@@ -622,7 +639,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         auto clips = prepare(db,
                              "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                              "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id),(SELECT params FROM clip_routing r WHERE r.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;
@@ -649,6 +666,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             if (sqlite3_column_type(clips.get(), 16) != SQLITE_NULL) c.linkGroupId = columnText(clips.get(), 16);
             c.pictureOnly = sqlite3_column_int(clips.get(), 18) != 0;
             c.audio.pan=sqlite3_column_double(clips.get(),20);
+            if (sqlite3_column_type(clips.get(),23)!=SQLITE_NULL)
+                c.audio=audioFromJson(nlohmann::json::parse(columnText(clips.get(),23)));
             if (sqlite3_column_type(clips.get(),19)!=SQLITE_NULL) c.groupId=columnText(clips.get(),19);
             c.enabled = sqlite3_column_int(clips.get(), 17) != 0;
             t.clips.push_back(std::move(c));
@@ -660,6 +679,11 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
+    auto mix=prepare(db,"INSERT OR REPLACE INTO sequence_mix VALUES(?,?,?)");
+    bindText(mix.get(),1,seq.sequenceId);
+    sqlite3_bind_double(mix.get(),2,seq.masterGainDb);
+    bindText(mix.get(),3,nlohmann::json(seq.adjustments).dump());
+    check(sqlite3_step(mix.get()),db,"save mix and adjustment layers");
     auto marks=prepare(db,"INSERT OR REPLACE INTO sequence_markers VALUES(?,?)");
     bindText(marks.get(),1,seq.sequenceId);
     bindText(marks.get(),2,nlohmann::json(seq.markers).dump());
@@ -734,6 +758,12 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
             bindInt64(insClip.get(), 19, c.enabled ? 1 : 0);
             check(sqlite3_step(insClip.get()), db, "insert clip");
             persistPan(c.clipId,c.audio.pan,false);
+            if (c.audio.audioStreamIndex || c.audio.channel!="stereo" || !c.audio.duck.empty()) {
+                auto route=prepare(db,"INSERT INTO clip_routing VALUES(?,?)");
+                bindText(route.get(),1,c.clipId);
+                bindText(route.get(),2,toJson(c.audio).dump());
+                check(sqlite3_step(route.get()),db,"save audio routing");
+            }
             if (c.transform!=Transform{}) {
                 auto fx=prepare(db,"INSERT INTO clip_visual VALUES(?,?)");
                 bindText(fx.get(),1,c.clipId);
@@ -795,6 +825,15 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
                 (asset->kind==MediaKind::Image && (audio || clip.linkGroupId || (old && old->linkGroupId))) ||
                 (asset->kind==MediaKind::Video && audio && !asset->hasAudio))
                 return OperationError{-1,"media_kind_mismatch","素材与轨道不匹配，请检查轨道或解除音画关联"};
+#ifdef MANDUO_MEDIA_PROBE
+            if ((clip.audio.audioStreamIndex!=0 || clip.audio.channel!="stereo") &&
+                (!old || old->assetVersionId!=clip.assetVersionId || old->audio.channel!=clip.audio.channel ||
+                 old->audio.audioStreamIndex!=clip.audio.audioStreamIndex)) {
+                if (!asset->hasAudio || !asset->originalPath || media::streamNumber(
+                    media::probeAudioStreams(pathFromUtf8(*asset->originalPath)),clip.audio)<0)
+                    return OperationError{-1,"invalid_audio_route","请重新选择原片音流或声道"};
+            }
+#endif
             if (asset->kind==MediaKind::Image) continue;
             const auto limit=asset->frames(after.frameRate);
             try {

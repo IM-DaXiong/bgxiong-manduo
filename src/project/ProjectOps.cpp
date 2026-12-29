@@ -1,5 +1,6 @@
 ﻿#include "ProjectStore.h"
 #include "SourceIdentity.h"
+#include "Cube.h"
 #include "media/MediaProbe.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
@@ -43,6 +44,17 @@ std::string padIndex(int i, int width = 5) {
 }
 
 }  // namespace
+
+VisualEffects importCube(const std::filesystem::path& file) {
+    std::ifstream input(file,std::ios::binary);
+    if (!input) throw std::runtime_error("找不到 LUT，请重新选择 .cube 文件");
+    VisualEffects effects;
+    effects.cube.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
+    effects.cubeSha=sha256Bytes(effects.cube);
+    if (input.bad() || effects.cube.empty() || !Cube{}.parse(effects))
+        throw std::runtime_error("LUT 不完整或格式错误，请选择有效的 3D .cube");
+    return effects;
+}
 
 void ProjectStore::checkpoint() {
     std::lock_guard lock(*mutex_);

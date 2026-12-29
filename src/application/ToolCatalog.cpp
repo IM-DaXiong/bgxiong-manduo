@@ -1198,13 +1198,22 @@ Json handle(const Json& request, ServerState& state) {
             {{"type", "object"},
              {"properties", {{"kind", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}}}},
             true);
-        add("manduo_patch_captions", "Safely apply partial caption/title edits (update/insert/delete) at expectedRevision while preserving untouched cues, styles, and titles.",
+        Json patchCue = Json::object();
+        for (const auto& op : editSchema.at("properties").at("operations").at("items").at("oneOf")) {
+            const auto& fields=op.at("properties");
+            if (fields.at("op").value("const","")=="setCaptions")
+                patchCue=fields.at("cues").at("items");
+        }
+        patchCue.erase("required");
+        patchCue["properties"]["action"]={{"enum",Json::array({"update","delete","insert"})}};
+        patchCue["properties"]["index"]={{"type","integer"},{"minimum",0}};
+        add("manduo_patch_captions", "Atomic cue edits at expectedRevision. Update (default) or delete by stable id or zero-based index. Insert requires begin/end in project frames [begin,end) and text; omit id to generate it. Only supplied fields change. Example patches: [{\"id\":\"cue-1\",\"begin\":20,\"end\":30,\"color\":\"#FFEEDD\"}].",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}},
-               {"patches", {{"type", "array"}, {"items", {{"type", "object"}}}}}}},
+               {"patches", {{"type", "array"}, {"minItems",1}, {"items", patchCue}}}}},
              {"required", Json::array({"expectedRevision", "requestId", "patches"})}},
             false);
         add("manduo_plan_decisions", "Translate decisions.schema.json into a real nested-SourceTime EditBatch using exact rational math (no 30s cutoff) with decisionId->clipId bindings and an instance-scoped planRef. Preview and commit link source audio by default. Set pictureOnly=true per decision for a separate mix.",
@@ -1299,7 +1308,8 @@ Json handle(const Json& request, ServerState& state) {
               {{"assetVersionId", {{"type", "string"}}},
                {"startSec", {{"type", "number"}}},
                {"durationSec", {{"type", "number"}}},
-               {"audioStreamIndex", {{"type", "integer"}}}}},
+               {"audioStreamIndex", {{"type", "integer"},{"description","Absolute streamIndex from asset detail"}}},
+               {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}},
              {"required", Json::array({"assetVersionId"})}},
             true);
         add("manduo_analyze_source_audio", "Analyze source audio waveform, peaks, RMS, silence, speech activity and noise floor.",
@@ -1309,7 +1319,8 @@ Json handle(const Json& request, ServerState& state) {
                {"startSec", {{"type", "number"}}},
                {"durationSec", {{"type", "number"}}},
                {"buckets", {{"type", "integer"}}},
-               {"audioStreamIndex", {{"type", "integer"}}}}},
+               {"audioStreamIndex", {{"type", "integer"},{"description","Absolute streamIndex from asset detail"}}},
+               {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}},
              {"required", Json::array({"assetVersionId"})}},
             true);
         add("manduo_review_program_frames", "Render composite program frames (and optional contact sheet) keyed by sequence revision.",
@@ -1331,10 +1342,18 @@ Json handle(const Json& request, ServerState& state) {
             true);
         add("manduo_asr_models", "List BGXiong local ASR models, isDefault and canPrepare without loading a model.",
             emptyObjectSchema(), true);
-        add("manduo_transcribe_source", "T10: Extract a selected audio stream & range and run user-initiated Any2Text ASR, saving transcript/segments to analysis.",
+        add("manduo_transcribe_source", "Any2Text ASR. Supply assetVersionId for source analysis, optionally with zero-based audioStreamIndex, channel and seconds. For a read-only timeline draft supply scope, clipId and expectedRevision. The clip selects one audible track and its recorded channel settings. Range requires project frames [beginFrame,endFrame). Retry with retryClipIds from failures. Review returned cues and merge with existing captions via setCaptions before committing.",
             {{"type", "object"},
              {"properties",
               {{"assetVersionId", {{"type", "string"}}},
+               {"scope", {{"enum",Json::array({"clip","range","track"})}}},
+               {"clipId", {{"type","string"}}},
+               {"sequenceId", {{"type","string"}}},
+               {"expectedRevision", {{"type","integer"}}},
+               {"beginFrame", {{"type","integer"},{"minimum",0}}},
+               {"endFrame", {{"type","integer"},{"minimum",1}}},
+               {"retryClipIds", {{"type","array"},{"items",{{"type","string"}}},{"minItems",1}}},
+               {"channel", {{"enum",Json::array({"stereo","left","right"})}}},
                {"audioStreamIndex", {{"type", "integer"}, {"minimum", 0}}},
                {"startSec", {{"type", "number"}, {"minimum", 0}}},
                {"durationSec", {{"type", "number"}, {"minimum", 0}}},
@@ -1344,7 +1363,8 @@ Json handle(const Json& request, ServerState& state) {
                {"asrArgs", {{"type", "array"}, {"items", {{"type", "string"}}}}},
                {"saveToAnalysis", {{"type", "boolean"}}},
                {"cancelBeforeWrite", {{"type", "boolean"}}}}},
-             {"required", Json::array({"assetVersionId"})}},
+             {"oneOf",Json::array({{{"required",Json::array({"assetVersionId"})}},
+                                   {{"required",Json::array({"clipId","scope","expectedRevision"})}}})}},
             false);
         add("manduo_revise_transcript", "T10: Apply manual text/speaker revision to a persisted speech_transcript analysis record while preserving originalText.",
             {{"type", "object"},
@@ -1430,14 +1450,16 @@ Json handle(const Json& request, ServerState& state) {
                {"note", {{"type", "string"}}}}},
              {"required", Json::array({"action"})}},
             false);
-        add("manduo_duck_audio", "T16: Duck music track clips overlapping dialogue track with fade-in/out and bypass parameter preservation.",
+        add("manduo_duck_audio", "Detect active dialogue on the selected stream/channel. Preview or apply a separate music envelope in dB. Set bypass=true to remove it without editing manual gain keys.",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"dialogueTrackId", {{"type", "string"}}},
                {"musicTrackId", {{"type", "string"}}},
-               {"duckGainDb", {{"type", "number"}}},
-               {"fadeFrames", {{"type", "integer"}}},
+               {"musicClipId", {{"type","string"}}},
+               {"bypass", {{"type","boolean"}}},
+               {"duckGainDb", {{"type", "number"},{"minimum",-48},{"maximum",0}}},
+               {"fadeFrames", {{"type", "integer"},{"minimum",1},{"maximum",300}}},
                {"previewOnly", {{"type", "boolean"}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}}}}},
@@ -2820,50 +2842,38 @@ Json handle(const Json& request, ServerState& state) {
                 } else {
                     auto cues = seq.captions;
                     const auto& patches = arguments.at("patches");
+                    if (!patches.is_array() || patches.empty()) throw std::invalid_argument("caption patches required");
                     int updated = 0, inserted = 0, deleted = 0;
                     std::vector<size_t> toDelete;
                     for (const auto& patch : patches) {
                         const auto action = patch.value("action", "update");
-                        if (action == "update") {
-                            const int idx = patch.value("index", -1);
-                            if (idx >= 0 && static_cast<size_t>(idx) < cues.size()) {
-                                auto& c = cues[idx];
-                                if (patch.contains("text")) c.text = patch["text"].get<std::string>();
-                                if (patch.contains("begin")) c.begin = patch["begin"].get<int64_t>();
-                                if (patch.contains("end")) c.end = patch["end"].get<int64_t>();
-                                if (patch.contains("language")) c.language = patch["language"].get<std::string>();
-                                if (patch.contains("visible")) c.visible = patch["visible"].get<bool>();
-                                if (patch.contains("title")) c.title = patch["title"].get<bool>();
-                                if (patch.contains("font")) c.font = patch["font"].get<std::string>();
-                                if (patch.contains("size")) c.size = patch["size"].get<int>();
-                                if (patch.contains("y")) c.y = patch["y"].get<int>();
-                                updated++;
-                            }
-                        } else if (action == "insert") {
-                            manduo::Cue c;
-                            c.begin = patch.at("begin").get<int64_t>();
-                            c.end = patch.at("end").get<int64_t>();
-                            c.text = patch.at("text").get<std::string>();
-                            c.language = patch.value("language", "zh");
-                            c.visible = patch.value("visible", true);
-                            c.title = patch.value("title", false);
-                            cues.push_back(std::move(c));
+                        if (action == "insert") {
+                            if (!patch.contains("begin") || !patch.contains("end") || !patch.contains("text"))
+                                throw std::invalid_argument("insert needs begin, end and text");
+                            cues.push_back(patch.get<manduo::Cue>());
                             inserted++;
-                        } else if (action == "delete") {
-                            const int idx = patch.value("index", -1);
-                            if (idx >= 0 && static_cast<size_t>(idx) < cues.size()) toDelete.push_back(static_cast<size_t>(idx));
+                            continue;
                         }
+                        auto idx=patch.value("index", -1);
+                        if (patch.contains("id")) {
+                            const auto cueId=patch.at("id").get<std::string>();
+                            auto it=std::find_if(cues.begin(),cues.end(),[&](const auto& c){return c.id==cueId;});
+                            if (cueId.empty() || it==cues.end() || (patch.contains("index") && idx!=it-cues.begin()))
+                                throw std::invalid_argument("caption id not found or stale index");
+                            idx=int(it-cues.begin());
+                        }
+                        if (idx<0 || size_t(idx)>=cues.size()) throw std::invalid_argument("caption index not found");
+                        if (action=="delete") {toDelete.push_back(size_t(idx));continue;}
+                        if (action!="update") throw std::invalid_argument("unknown caption edit");
+                        Json changed=cues[idx];
+                        changed.update(patch);
+                        cues[idx]=changed.get<manduo::Cue>();
+                        updated++;
                     }
                     std::sort(toDelete.rbegin(), toDelete.rend());
                     toDelete.erase(std::unique(toDelete.begin(), toDelete.end()), toDelete.end());
                     for (auto idx : toDelete) { cues.erase(cues.begin() + idx); deleted++; }
-                    Json cuesJson = Json::array();
-                    for (const auto& c : cues) {
-                        cuesJson.push_back({{"begin", c.begin}, {"end", c.end}, {"text", c.text},
-                                            {"language", c.language}, {"font", c.font}, {"title", c.title},
-                                            {"background", c.background}, {"visible", c.visible},
-                                            {"size", c.size}, {"y", c.y}, {"spacing", c.spacing}, {"outline", c.outline}});
-                    }
+                    Json cuesJson = cues;
                     Json batchJson = {
                         {"requestId", reqId},
                         {"projectId", store.projectId()},
@@ -3254,11 +3264,12 @@ Json handle(const Json& request, ServerState& state) {
                     const double startSec = arguments.value("startSec", 0.0);
                     const double durSec = arguments.value("durationSec", 5.0);
                     const int streamIdx = arguments.value("audioStreamIndex", -1);
+                    const auto channel=arguments.value("channel",std::string{"stereo"});
                     const auto key = manduo::project::sha256Bytes(assetId + "|" + std::to_string(startSec) + "|" +
-                                                                  std::to_string(durSec) + "|" + std::to_string(streamIdx)).substr(0, 12);
+                                                                  std::to_string(durSec) + "|" + std::to_string(streamIdx)+"|"+channel).substr(0, 12);
                     const auto wavPath = store.root() / "cache" / "review" / ("src-audio-" + key + ".wav");
                     auto res = manduo::media::readSourceAudioWav(resolveAssetPath(store, *rec), wavPath,
-                                                                   assetId, startSec, durSec, streamIdx);
+                                                                   assetId, startSec, durSec, streamIdx,channel);
                     const auto jid = recordJob(store, "source_audio", res.value("ok", false) ? "succeeded" : "failed",
                                                store.currentRevision(), arguments, res);
                     res["jobId"] = jid;
@@ -3275,7 +3286,7 @@ Json handle(const Json& request, ServerState& state) {
                                                                    arguments.value("startSec", 0.0),
                                                                    arguments.value("durationSec", 0.0),
                                                                    arguments.value("buckets", 64),
-                                                                   arguments.value("audioStreamIndex", -1));
+                                                                   arguments.value("audioStreamIndex", -1),arguments.value("channel",std::string{"stereo"}));
                     const auto jid = recordJob(store, "source_audio_analysis", res.value("ok", false) ? "succeeded" : "failed",
                                                store.currentRevision(), arguments, res);
                     res["jobId"] = jid;
@@ -3368,8 +3379,9 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_transcribe_source") {
                 auto& store = requireSession(state)->store();
                 manduo::application::SpeechAnalysisOptions opts;
-                opts.assetVersionId = arguments.at("assetVersionId").get<std::string>();
+                opts.assetVersionId = arguments.value("assetVersionId","");
                 opts.audioStreamIndex = arguments.value("audioStreamIndex", 0);
+                opts.channel = arguments.value("channel","stereo");
                 opts.startSec = arguments.value("startSec", 0.0);
                 opts.durationSec = arguments.value("durationSec", 0.0);
                 opts.language = arguments.value("language", "zh");
@@ -3380,7 +3392,13 @@ Json handle(const Json& request, ServerState& state) {
                 }
                 opts.saveToAnalysis = arguments.value("saveToAnalysis", true);
                 opts.cancelBeforeWrite = arguments.value("cancelBeforeWrite", false);
-                result = okCall(manduo::application::runSpeechAnalysis(store, opts, &state.cancelled));
+                if (arguments.contains("scope")) {
+                    if (arguments.contains("assetVersionId") || arguments.contains("channel") ||
+                        arguments.contains("audioStreamIndex") || arguments.contains("startSec") ||
+                        arguments.contains("durationSec") || (arguments.contains("retryClipIds") && arguments.at("retryClipIds").empty()))
+                        throw std::invalid_argument("timeline transcription uses the clip route, frame range and nonempty retry IDs");
+                    result=okCall(manduo::application::timelineSpeech(store,arguments,opts,&state.cancelled));
+                } else result = okCall(manduo::application::runSpeechAnalysis(store, opts, &state.cancelled));
             } else if (name == "manduo_revise_transcript") {
                 auto& store = requireSession(state)->store();
                 result = okCall(manduo::application::reviseSpeechSegment(
@@ -3484,6 +3502,8 @@ Json handle(const Json& request, ServerState& state) {
                 req.dialogueTrackId = arguments.value("dialogueTrackId", "A1");
                 req.musicTrackId = arguments.value("musicTrackId", "A2");
                 req.duckGainDb = arguments.value("duckGainDb", -12.0);
+                req.musicClipId = arguments.value("musicClipId", "");
+                req.bypass = arguments.value("bypass",false);
                 req.fadeFrames = arguments.value("fadeFrames", int64_t{6});
                 req.previewOnly = arguments.value("previewOnly", false);
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});

@@ -317,7 +317,7 @@ ApplicationWindow {
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset)) &&
                      (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
-                     !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
+                     !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !soundRoutes.visible && !mixer.visible && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
             autoRepeat: !ripple && !deletion
             sequences: root.actionBindings[modelData.id] || []
@@ -671,7 +671,7 @@ ApplicationWindow {
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
-                bottomItem: MdTimeline { id: timelineSurface; english: motion.english; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
+                bottomItem: MdTimeline { id: timelineSurface; onChooseAudio: soundRoutes.showChoices(false); english: motion.english; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
             }
 
             MdBin {
@@ -749,6 +749,7 @@ ApplicationWindow {
                     }
                     leftItem: MdMonitor {
                         id: sourceView
+                        onChooseAudio: soundRoutes.showChoices(true)
                         english: motion.english
                         objectName: "sourceMonitor"
                         anchors.fill: parent
@@ -763,6 +764,8 @@ ApplicationWindow {
                     }
                     rightItem: MdMonitor {
                         id: programView
+                        reviewWindow: root
+                        onChooseAudio: soundRoutes.showChoices(false)
                         objectName: "programMonitor"
                         timelineEnd: timelineSurface.lastFrame - 1
                         frameRate: timelineSurface.frameRate
@@ -868,6 +871,13 @@ ApplicationWindow {
                 Text { text: backend.formatSummary; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }
                 MdButton {
+                    objectName: "openMixer"
+                    flat: true
+                    text: qsTr("混音台")
+                    enabled: !!backend.projectPath
+                    onClicked: mixer.open()
+                }
+                MdButton {
                     id: footerKeys
                     objectName: "footerKeys"
                     flat: true
@@ -880,6 +890,59 @@ ApplicationWindow {
         }
     }
 
+    MdMixer { id: mixer }
+    MdDialog {
+        id: soundRoutes
+        objectName: "audioRoutes"
+        anchors.centerIn: parent
+        property bool sourceMode: false
+        property var dataSet: ({})
+        property bool loading: false
+        property int generation: 0
+        heading: sourceMode ? qsTr("原片音流与声道") : qsTr("片段音流与声道")
+        width: Math.min(410,root.width*.95)
+        function showChoices(source) {
+            dataSet = {}
+            sourceMode = source
+            loading = true
+            open()
+            const serial=++generation
+            Qt.callLater(function(){
+                if (generation!==serial || !visible) return
+                dataSet=backend.audioChoices(source)
+                loading=false
+            })
+        }
+        contentItem: ColumnLayout {
+            spacing: 6
+            Text {
+                visible: !routeList.count
+                color: backend.displaySkin.text
+                text: soundRoutes.loading ? qsTr("正在读取音流…") : qsTr("没有可用音流，请选择带声素材或音频片段")
+            }
+            ListView {
+                id:routeList
+                Layout.fillWidth:true
+                Layout.preferredHeight: Math.min(320,count*36)
+                clip:true
+                model:soundRoutes.dataSet.choices || []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: MdButton {
+                    required property var modelData
+                    width:ListView.view.width-10
+                    height:36
+                    text:(modelData.selected?"✓  ":"")+modelData.label
+                    flat:!modelData.selected
+                    onClicked: {
+                        const opts=soundRoutes.dataSet
+                        if (backend.chooseAudioRoute(soundRoutes.sourceMode,opts.owner,opts.revision,
+                                                   modelData.ordinal,modelData.channel)) soundRoutes.close()
+                        else soundRoutes.showChoices(soundRoutes.sourceMode)
+                    }
+                }
+            }
+        }
+    }
     MdDialog {
         id: keysDialog
         objectName: "keysDialog"

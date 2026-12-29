@@ -1,6 +1,9 @@
 #include "ClipProcess.h"
 #include "common/PathUtf8.h"
 #include "media/MediaProbe.h"
+#include "media/AudioEnvelope.h"
+#include "domain/SpeedMap.h"
+#include "project/JsonCodec.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <chrono>
@@ -277,73 +280,127 @@ nlohmann::json processClipHeadless(project::ProjectStore& store, const ClipProce
     return out;
 }
 
-nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioDuckRequest& req) {
-    const auto seq = store.loadSequence(req.sequenceId);
+nlohmann::json planDucking(project::ProjectStore& store,const Sequence& seq,const AudioDuckRequest& req,
+                           std::vector<Command>& commands,const std::atomic_bool* cancel) try {
     const auto* dlgTrack = findTrack(seq, req.dialogueTrackId);
     const auto* musTrack = findTrack(seq, req.musicTrackId);
-    if (!dlgTrack || !musTrack) {
+    if (!musTrack || musTrack->kind!=TrackKind::Audio || (!req.bypass &&
+        (!dlgTrack || dlgTrack==musTrack || dlgTrack->kind!=TrackKind::Audio))) {
         return {{"ok", false}, {"code", "track_not_found"}, {"message", "dialogue or music track not found"}};
     }
     if (musTrack->locked) {
         return {{"ok", false}, {"code", "track_locked"}, {"message", "music track is locked"}};
     }
-
-    EditBatch batch;
-    batch.projectId = store.projectId();
-    batch.sequenceId = req.sequenceId;
-    batch.expectedRevision = (req.expectedRevision >= 0) ? req.expectedRevision : seq.revision;
-    batch.requestId = req.requestId.empty() ? ("duck-" + req.musicTrackId + "-r" + std::to_string(batch.expectedRevision)) : req.requestId;
-
-    nlohmann::json bypassParams = nlohmann::json::array();
-    nlohmann::json affected = nlohmann::json::array();
-
-    for (const auto& mc : musTrack->clips) {
-        bool overlapsDialogue = false;
-        for (const auto& dc : dlgTrack->clips) {
-            if (mc.timeline.overlaps(dc.timeline)) { overlapsDialogue = true; break; }
+    if (req.expectedRevision>=0 && seq.revision!=req.expectedRevision)
+        return {{"ok",false},{"code","revision_conflict"},{"message","工程已变更，请重新预演"}};
+    if (!std::isfinite(req.duckGainDb) || req.duckGainDb< -48 || req.duckGainDb>0 ||
+        req.fadeFrames<1 || req.fadeFrames>300)
+        return {{"ok",false},{"code","invalid_duck"},{"message","请检查避让深度和缓变帧数"}};
+    auto target=[&](const Clip& c){return req.musicClipId.empty() || c.clipId==req.musicClipId;};
+    if (std::none_of(musTrack->clips.begin(),musTrack->clips.end(),target) && !req.musicClipId.empty())
+        return {{"ok",false},{"code","clip_not_found"},{"message","请选择配乐片段"}};
+    bool solo=false;
+    for (const auto* tracks:{&seq.audioTracks,&seq.videoTracks}) for(const auto& t:*tracks) solo|=t.solo;
+    std::vector<HalfOpenRange> active;
+    if (!req.bypass && !dlgTrack->muted && (!solo || dlgTrack->solo)) for (const auto& c:dlgTrack->clips) {
+        if (!c.enabled || c.audio.muted || c.pictureOnly || std::none_of(musTrack->clips.begin(),musTrack->clips.end(),
+            [&](const Clip& m){return target(m) && c.timeline.overlaps(m.timeline);})) continue;
+        const auto rec=store.getAsset(c.assetVersionId);
+        if (!rec || !rec->originalPath) return {{"ok",false},{"code","media_offline"},{"message","请重连对白原件"}};
+        const auto file=pathFromUtf8(*rec->originalPath);
+        const auto streams=media::probeAudioStreams(file);
+        const auto stream=std::find_if(streams.begin(),streams.end(),[&](const auto& s){return s.ordinal==c.audio.audioStreamIndex;});
+        if (stream==streams.end()) return {{"ok",false},{"code","audio_stream_unavailable"},{"message","请检查对白音流"}};
+        const int channel=c.audio.channel=="left"?0:c.audio.channel=="right"?1:-1;
+        const auto levels=media::dialogueLevels(file,c.sourceStart,c.sourceEnd,seq.frameRate,stream->streamIndex,channel,cancel);
+        if (levels.empty()) return {{"ok",false},{"code","audio_decode_failed"},{"message","未能读取对白音频"}};
+        const auto start=ticksToProjectFrameDouble(c.sourceStart.pts,c.sourceStart.timeBase,seq.frameRate);
+        const auto end=ticksToProjectFrameDouble(c.sourceEnd.pts,c.sourceEnd.timeBase,seq.frameRate);
+        const SpeedMap map(c.speed,start,end);
+        for (int64_t i=0;i<c.timeline.duration();++i) {
+            if (cancel && cancel->load()) return {{"ok",false},{"code","cancelled"}};
+            const auto source=map.sourceAtTimeline(i+.5);
+            const auto pos=int64_t(std::floor(source-start));
+            if (pos<0 || size_t(pos)>=levels.size()) continue;
+            const auto gain=dlgTrack->gainDb+c.audio.gainDb+motionAt(c.transform,source).gainDb;
+            // -48 dBFS frame RMS gate on the user's dialogue channel.
+            if (levels[size_t(pos)]*std::pow(10.,gain/20.)<.0039810717) continue;
+            const auto t=c.timeline.begin+i;
+            if (!active.empty() && t<=active.back().end+2*req.fadeFrames) active.back().end=t+1;
+            else active.push_back({t,t+1});
         }
-        if (!overlapsDialogue) continue;
+    }
+    auto bypassParams=nlohmann::json::array(),affected=nlohmann::json::array();
+    auto envelopes=nlohmann::json::object(),spans=nlohmann::json::array();
+    for (const auto& r:active) spans.push_back(toJson(r));
+    for (const auto& mc:musTrack->clips) {
+        if (!target(mc)) continue;
+        auto next=mc.audio;
+        auto& points=next.duck;
+        points.clear();
+        const auto length=mc.timeline.duration();
+        auto add=[&](int64_t frame,double db) {
+            if (points.empty() || points.back().frame<frame) points.push_back({frame,db});
+        };
+        for (const auto& span:active) if (auto overlap=mc.timeline.intersection(span)) {
+            const auto a=overlap->begin-mc.timeline.begin,b=overlap->end-mc.timeline.begin;
+            if (a>0) {add(0,0);add(std::max<int64_t>(0,a-req.fadeFrames),0);}
+            add(a,req.duckGainDb);
+            add(b,req.duckGainDb);
+            if (b<length) add(std::min(length,b+req.fadeFrames),0);
+        }
+        if (!points.empty()) add(length,0);
+        if (points.empty() && mc.audio.duck.empty()) continue;
+        envelopes[mc.clipId]=points;
         bypassParams.push_back({
             {"clipId", mc.clipId},
+            {"previousDuck",mc.audio.duck},
             {"previousGainDb", mc.audio.gainDb},
             {"previousFadeInFrames", mc.audio.fadeInFrames},
             {"previousFadeOutFrames", mc.audio.fadeOutFrames}
         });
-        AudioParams next = mc.audio;
-        next.gainDb = req.duckGainDb;
-        next.fadeInFrames = std::max(next.fadeInFrames, req.fadeFrames);
-        next.fadeOutFrames = std::max(next.fadeOutFrames, req.fadeFrames);
-        batch.operations.emplace_back(SetAudioParams{mc.clipId, next});
+        if (next!=mc.audio) commands.emplace_back(SetAudioParams{mc.clipId,next});
         affected.push_back(mc.clipId);
     }
+    return {{"ok",true},{"duckedClips",affected},{"envelopes",envelopes},{"activeRanges",spans},
+            {"bypassParams",bypassParams},{"previewOnly",req.previewOnly},{"revision",seq.revision},
+            {"unchangedRevision",seq.revision}};
+} catch(const std::exception& e) {
+    return {{"ok",false},{"code","dialogue_analysis_failed"},{"message",e.what()}};
+}
 
-    if (batch.operations.empty()) {
-        return {{"ok", true}, {"duckedClips", nlohmann::json::array()}, {"message", "no music clips overlap dialogue"}};
-    }
+nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioDuckRequest& req) {
+    const auto seq=store.loadSequence(req.sequenceId);
+    EditBatch batch;
+    batch.projectId=store.projectId();
+    batch.sequenceId=req.sequenceId;
+    batch.expectedRevision=seq.revision;
+    batch.requestId=req.requestId.empty()?("duck-"+req.musicTrackId+"-r"+std::to_string(seq.revision)):req.requestId;
+    auto out=planDucking(store,seq,req,batch.operations);
+    if (!out.at("ok").get<bool>() || batch.operations.empty()) return out;
 
     if (req.previewOnly) {
-        const auto pr = store.preview(batch); nlohmann::json out = {{"ok", pr.ok}, {"unchangedRevision", pr.unchangedRevision}}; if (pr.error) out["error"] = {{"code", pr.error->code}, {"message", pr.error->message}};
-        out["duckedClips"] = affected;
-        out["bypassParams"] = bypassParams;
-        out["previewOnly"] = true;
+        const auto pr=store.preview(batch);
+        out["ok"]=pr.ok;
+        if (pr.error) out["error"]={{"code",pr.error->code},{"message",pr.error->message}};
         return out;
     }
 
     auto comm = store.commit(batch);
+    const auto* musTrack=findTrack(seq,req.musicTrackId);
     if (comm.ok && !musTrack->clips.empty()) {
         project::AnalysisRecord rec;
         rec.analysisId = "duck-" + batch.requestId;
         rec.assetVersionId = musTrack->clips.front().assetVersionId;
         rec.kind = "audio_duck_bypass";
-        rec.algorithmVersion = "manduo-duck-v1";
+        rec.algorithmVersion = "manduo-duck-v2";
         rec.confidence = 1.0;
-        rec.payload = nlohmann::json{{"bypassParams", bypassParams}, {"duckGainDb", req.duckGainDb}}.dump();
+        rec.payload = nlohmann::json{{"bypassParams", out.at("bypassParams")}, {"duckGainDb", req.duckGainDb}}.dump();
         store.upsertAnalysis(rec);
     }
-    nlohmann::json out = {{"ok", comm.ok}, {"revision", comm.newRevision}, {"receiptId", comm.receiptId}, {"undoToken", comm.undoToken}}; if (comm.error) out["error"] = {{"code", comm.error->code}, {"message", comm.error->message}};
-    out["duckedClips"] = affected;
-    out["bypassParams"] = bypassParams;
-    out["previewOnly"] = false;
+    out.erase("unchangedRevision");
+    out.update({{"ok",comm.ok},{"revision",comm.newRevision},{"receiptId",comm.receiptId},{"undoToken",comm.undoToken}});
+    if (comm.error) out["error"]={{"code",comm.error->code},{"message",comm.error->message}};
     return out;
 }
 
@@ -366,8 +423,8 @@ nlohmann::json exportCaptionsSidecar(const project::ProjectStore& store, const C
     int skippedTitles = 0;
 
     for (const auto& c : cues) {
-        if (c.title) { ++skippedTitles; continue; }
-        if (!c.visible || c.text.empty() || c.end <= c.begin) continue;
+        if (!c.isSubtitle()) { ++skippedTitles; continue; }
+        if (c.text.empty() || c.end <= c.begin) continue;
         if (!req.languageFilter.empty() && c.language != req.languageFilter) continue;
         int64_t b = c.begin;
         int64_t e = c.end;
@@ -378,7 +435,7 @@ nlohmann::json exportCaptionsSidecar(const project::ProjectStore& store, const C
             if (e <= b) continue;
         }
         std::string txt = c.text;
-        for (size_t pos = 0; (pos = txt.find("\n\n", pos)) != std::string::npos; pos += 3) {
+        for (size_t pos = 0; (pos = txt.find("\n\n", pos)) != std::string::npos; pos += 2) {
             txt.replace(pos, 2, "\n \n");
         }
         oss << (++exported) << "\n"

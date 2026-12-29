@@ -28,6 +28,8 @@ J flatten(const Sequence& seq) {
         out["track/"+id]=std::move(track);
     }
     out["captions"]=doc.at("captions");
+    out["masterGainDb"]=seq.masterGainDb;
+    out["adjustments"]=doc.at("adjustments");
     for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m;
     return out;
 }
@@ -71,6 +73,8 @@ J operationDelta(const Sequence& before,const Sequence& after) {
 Sequence unflatten(const Sequence& original,const J& flat) {
     J doc=toJson(original);
     doc["captions"]=flat.at("captions");
+    doc["masterGainDb"]=flat.at("masterGainDb");
+    doc["adjustments"]=flat.at("adjustments");
     doc["markers"]=J::array();
     std::map<std::string,J> tracks;
     std::map<int64_t,J> markers;

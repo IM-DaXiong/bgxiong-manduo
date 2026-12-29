@@ -1,5 +1,6 @@
 // Default: 4k.mp4 from test_scrub_latency.py. With --hd: 1920x1080 24 fps counter.
 #include "media/MonitorReader.h"
+#include "media/AudioEnvelope.h"
 #include "ui/workspace/MonitorPictures.h"
 #include "ui/workspace/ThumbnailSchedule.h"
 #include <future>
@@ -87,6 +88,43 @@ static int scheduling() {
 int main(int argc,char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
     if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
+    // Two seconds of MP4 video plus 48 kHz AAC, left channel only.
+    if (argc==3 && std::string_view(argv[2])=="--stereo") {
+        int samples=0;
+        double left=0,right=0;
+        const bool ok=media::streamMonitorStereo(argv[1],{74,{1,50}},[&](const float* data,int n) {
+            samples+=n;
+            for (int i=0;i<n;++i) {
+                left+=std::abs(data[i*2]);
+                right+=std::abs(data[i*2+1]);
+            }
+            return true;
+        });
+        std::cout<<"stereo "<<ok<<" samples "<<samples<<" L "<<left<<" R "<<right<<"\n";
+        if (!ok || samples!=71040 || left<100 || right>left*.01) return 32;
+        int blocks=0;
+        if (media::streamMonitorStereo(argv[1],{74,{1,50}},[&](const float*,int) {
+                ++blocks;return false;
+            }) || blocks!=1) return 33;
+        return 0;
+    }
+    // 4K50 colour bars. Compare all rows, including each conversion seam,
+    // against the existing single-image, unscaled colour conversion.
+    if (argc==3 && std::string_view(argv[2])=="--native-colour") {
+        media::MonitorReader native(media::MonitorReader::Mode::Native),still;
+        const auto live=[] {return false;};
+        auto a=native.source(argv[1],{50,1},1,0,live);
+        auto b=still.source(argv[1],{50,1},1,0,live);
+        if (a.size()!=QSize(3840,2160) || b.size()!=a.size()) return 34;
+        int peak=0;
+        for (int y=0;y<a.height();++y) for(int x=32;x<a.width();x+=64) {
+            const auto left=a.pixel(x,y),right=b.pixel(x,y);
+            for (auto component:{16,8,0})
+                peak=std::max(peak,std::abs(int((left>>component)&255)-int((right>>component)&255)));
+        }
+        std::cout<<"4K native colour peak RGB difference "<<peak<<"\n";
+        return peak<=3 ? 0 : 35;
+    }
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
     const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
     if (argc!=2 && !hd && !portrait) return 2;
@@ -176,6 +214,23 @@ int main(int argc,char** argv) {
     for(int n:{75,44,71,31,60,119,2}) {
         auto draft=playback.source(path,{24,1},n,384,live);
         if (draft.width()!=384 || number(draft)!=n) return 22;
+    }
+    media::MonitorReader nativeReader(media::MonitorReader::Mode::Native);
+    QImage old;
+    for(int n=0;n<120;++n) {
+        nativeReader.recycle(std::move(old));
+        old=nativeReader.source(path,{24,1},n,0,live,native);
+        if (old.size()!=native || old.format()!=QImage::Format_RGB32 || number(old)!=n) {
+            std::cerr<<"native frame "<<n<<" got "<<number(old)<<" at "<<old.width()<<"\n";return 29;
+        }
+    }
+    for (int n:{75,44,71,31,60,119,2}) {
+        auto exact=nativeReader.source(path,{24,1},n,0,live,native);
+        if (exact.size()!=native || number(exact)!=n) return 30;
+    }
+    for (int n:{16,23,24}) {
+        auto frame=nativeReader.program(seq,paths,n,0,live);
+        if (frame.size()!=native || number(frame)!=(n==16?16:n+48)) return 31;
     }
     if (!get(48).isNull()) return 8;
     media::MonitorReader ahead(media::MonitorReader::Mode::ReadAhead);

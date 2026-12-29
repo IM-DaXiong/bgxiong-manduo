@@ -17,12 +17,17 @@ class MonitorBuffer {
         std::condition_variable wake;
         std::atomic_bool cancelled{};
         std::atomic_uint epoch{};
-        MonitorPictures pictures{true}; // reserve opening frames for replay
+        // The serial worker can resume at the idle prefetch boundary
+        // without seeking back through a GOP when Play is pressed.
+        std::unique_ptr<Reader> warm;
+        explicit State(bool composite=false):pictures(true,composite) {}
+        MonitorPictures pictures;
+        std::shared_ptr<Reader::History> history;
         QCache<int,QImage> seeks{160*1024}; // KiB
         int head=-1, failed=-1, readyThrough=-1;
         bool running=false, playing=false, suspended=false;
     };
-    std::shared_ptr<State> state_=std::make_shared<State>();
+    std::shared_ptr<State> state_;
     std::filesystem::path file_;
     manduo::Rational rate_{};
 
@@ -35,28 +40,44 @@ class MonitorBuffer {
         cache.insert(index,new QImage(image),int((image.sizeInBytes()+1023)/1024));
     }
 public:
+    MonitorBuffer(bool composite=false):state_(std::make_shared<State>(composite)) {}
     ~MonitorBuffer() { cancel(*state_); }
     void select(const std::filesystem::path& file,manduo::Rational rate) {
         if (file_==file && rate_==rate) return;
         cancel(*state_);
         state_=std::make_shared<State>();
+        state_->history=Reader::makeHistory();
         file_=file;
         rate_=rate;
     }
-    void suspend() {
+    auto history() const { return state_->history; }
+    void suspend(bool inactive=false) {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         s.suspended=true;
+        if (inactive) {
+            s.readyThrough=-1;
+            auto old=s.pictures.releaseTail();
+            auto history=s.history ? std::exchange(s.history,Reader::makeHistory()) : nullptr;
+            if (!old.empty() || history)
+                (void)QtConcurrent::run([old=std::move(old),history=std::move(history)]{});
+        }
         ++s.epoch;
         s.wake.notify_one();
     }
     // Let the initial burst of decoding and texture conversion finish before
     // starting the device. The ordinary playing watermark also covers replay.
-    bool ready(int n,int end) const {
+    bool waitingFor(int frame) const {
+        auto& s=*state_;
+        std::lock_guard lock(s.mutex);
+        return s.running && !s.suspended && s.playing && s.failed<0 &&
+               frame>=s.head && frame-s.head<=2 && s.pictures.lookup(frame).isNull();
+    }
+    bool ready(int n,int end,bool composite) const {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         if (!s.running || s.suspended) return true;
-        const int limit=std::min(end,n+std::min(64,s.pictures.lead()));
+        const int limit=std::min(end,n+std::min(composite ? 18 : 6,s.pictures.lead()));
         for (int i=n;i<limit;++i)
             if (s.pictures.lookup(i).isNull()) return false;
         return true;
@@ -89,7 +110,9 @@ public:
         (void)QtConcurrent::run([state=state_,end,fetch=std::move(fetch)] {
             auto& s=*state;
             try {
-                Reader reader(Reader::Mode::Playback);
+                auto owner=std::move(s.warm);
+                if (!owner) owner=std::make_unique<Reader>(Reader::Mode::Native);
+                auto& reader=*owner;
                 int next=-1;
                 unsigned revision=0;
                 std::unique_lock guard(s.mutex);
@@ -100,38 +123,35 @@ public:
                     }
                     const auto obsolete=[&]{return s.cancelled || revision!=s.epoch.load();};
                     const int ahead=next-s.head;
-                    if (next>=end || ahead>=768) {
+                    if (next>=end) {
                         if (next>=end && ahead<=s.pictures.lead()) s.readyThrough=end;
                         break;
                     }
                     // Let the reader sleep near the front of a playing GOP
                     // instead of reopening and seeking on each refill.
-                    // Leave room between the idle and playing watermarks.
-                    // When play starts with a primed head, avoid a second GPU
-                    // seek in the same instant as the audio device opens.
-                    if (s.playing && ahead>=std::min(64,s.pictures.lead())) {
+                    // Release the pool thread once an idle window is ready.
+                    if (ahead>=std::min(s.playing?64:6,s.pictures.lead())) {
+                        if (!s.playing) {
+                            s.warm=std::move(owner);
+                            break;
+                        }
                         const int head=s.head;
                         if (!s.wake.wait_for(guard,std::chrono::milliseconds(500),
                                 [&]{return obsolete() || s.head!=head;})) break;
                         continue;
                     }
-                    const bool small=ahead>=s.pictures.lead();
-                    if (!s.pictures.lookup(next).isNull() || (small && s.seeks.contains(next))) {
+                    if (!s.pictures.lookup(next).isNull()) {
                         ++next;
                         continue;
                     }
                     guard.unlock();
-                    auto image=fetch(reader,next,small?384:960,obsolete);
-                    auto thumb=small || image.isNull() ? image :
+                    auto image=fetch(reader,next,0,obsolete);
+                    auto thumb=image.isNull() ? image :
                         image.scaled(384,384,Qt::KeepAspectRatio,Qt::FastTransformation);
-                    // Qt can upload this format without converting every RGB24
-                    // image on the presentation thread.
-                    if (!small && !image.isNull())
-                        image=image.convertToFormat(QImage::Format_RGB32);
                     guard.lock();
                     if (obsolete()) continue;
                     if (image.isNull()) { s.failed=next; break; }
-                    if (!small) s.pictures.insert(next,image);
+                    reader.recycle(s.pictures.insert(next,image));
                     store(s.seeks,next,thumb);
                     ++next;
                 }

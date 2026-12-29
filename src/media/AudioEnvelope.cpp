@@ -23,7 +23,7 @@ namespace {
 template<class T> T sample(const uint8_t* p) {T value;std::memcpy(&value,p,sizeof(T));return value;}
 
 template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int* streamIndex=nullptr,int requestedStream=-1,
-                                   SourceTime start={}, SourceTime end={}) {
+                                   SourceTime start={}, SourceTime end={}, bool monitor=false) {
     AVFormatContext* raw=nullptr;
     AVDictionary* options=nullptr;
     av_dict_set(&options,"protocol_whitelist","file",0);
@@ -32,7 +32,20 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
     if (rc<0) return false;
     auto close=[](AVFormatContext* c){avformat_close_input(&c);};
     std::unique_ptr<AVFormatContext,decltype(close)> context(raw,close);
-    if (avformat_find_stream_info(raw,nullptr)<0) return false;
+    if (monitor) {
+        // MP4 sample tables already describe the audio format. Full stream
+        // discovery can decode the large first AVC picture on every open.
+        if (!raw->iformat || !strstr(raw->iformat->name,"mp4") || raw->nb_streams!=2) return false;
+        const auto* video=raw->streams[0];
+        const auto* sound=raw->streams[1];
+        const auto* p=sound->codecpar;
+        if (video->codecpar->codec_type!=AVMEDIA_TYPE_VIDEO ||
+            video->start_time!=0 || sound->start_time!=0 ||
+            p->codec_type!=AVMEDIA_TYPE_AUDIO || p->codec_id!=AV_CODEC_ID_AAC ||
+            p->sample_rate!=48000 || p->ch_layout.nb_channels!=2 || !p->extradata_size)
+            return false;
+        requestedStream=1;
+    } else if (avformat_find_stream_info(raw,nullptr)<0) return false;
     const AVCodec* codec=nullptr;
     int stream=av_find_best_stream(raw,AVMEDIA_TYPE_AUDIO,requestedStream,-1,&codec,0);
     if (requestedStream>=0 && stream!=requestedStream) return false;
@@ -246,6 +259,20 @@ struct Summary {
         return true;
     }
 };
+}
+
+bool streamMonitorStereo(const std::filesystem::path& file,SourceTime end,
+                         const std::function<bool(const float*,int)>& consume) {
+    float pcm[1024*2];
+    int n=0;
+    const bool ok=decode(file,[&](float sample,int rate,int channels,int) {
+        if (rate!=48000 || channels!=2) return false;
+        pcm[n++]=sample;
+        if (n<2048) return true;
+        n=0;
+        return consume(pcm,1024);
+    },nullptr,-1,SourceTime{0,end.timeBase},end,true);
+    return ok && (!n || consume(pcm,n/2));
 }
 
 std::vector<float> alignmentEnvelope(const std::filesystem::path& path, int windowMs,

@@ -162,7 +162,7 @@ J schema(bool music) {
     J actions=J::array({"rules","mix","release","audition","inspect","review","select","adopt","candidates","preview","commit"});
     for(const auto& [name,tool]:music?musicActions:speech) actions.push_back(name);
     J props={{"action",{{"enum",actions}}},
-        {"params",{{"type","object"},{"description","Creator arguments. For generate use selection/input/sources for music, kind=tts and input.target.kind=artifact for narration."}}},
+        {"params",{{"type","object"},{"description",music?"Use selection/input/sources. In bound ACE-Step generation omit quality.plannerModel for automatic local planning (0.6B first). Only send planning=false or a specific plannerModel when requested.":"For narration use kind=tts and input.target.kind=artifact."}}},
         {"reviews",{{"type","array"},{"description","Each candidate's original reference, reason and heardRangesMs [{startMs,endMs,evidenceRef}] from delivered review audio."},{"items",{{"type","object"}}}}},
         {"gainDb",{{"type","number"}}}};
     for(const char* k:{"runId","sequenceId","cueId","attemptId","requestKey","taskId","outputId","sha256","planRef","segmentId",
@@ -226,7 +226,7 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
        (p.size()!=3 || !p.contains("selection") || !p.at("selection").is_object() ||
         !p.contains("input") || !p.at("input").is_object() ||
         !p.contains("sources") || !p.at("sources").is_array())) return fail("invalid_music_parameter");
-    if(action=="preflight" && music) return submitMusic(s,p,a.value("requestKey",""),true);
+    if(action=="preflight" && music) return submitMusic(s,p,a.value("requestKey",""),true,cancel);
     if((action=="preflight" || action=="quote" || action=="generate") && !music && !artifact(p)) return fail("artifact_only");
     if(action=="generate" && !music && p.value("billingClass","")!="localFree" && p.value("grantId","").empty())
         return fail("speech_grant_required");
@@ -304,7 +304,7 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
             if(!s.record("accepted",p.at("taskId").get<std::string>()))return fail("audio_submission_unknown");
             return s.capture(imported);
         }
-        if(music) return submitMusic(s,p,key,false);
+        if(music) return submitMusic(s,p,key,false,cancel);
         auto response=call(item->second,p);
         if(!response.value("ok",false))
             return action=="generate" && refusedBeforeDispatch(response)?s.refuse(response):response;

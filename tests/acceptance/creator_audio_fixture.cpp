@@ -30,6 +30,15 @@ int main(int argc,char** argv) {
         key=method+":"+source.at("sha256").get<std::string>();
         if(input.contains("cursor"))key+=":"+input.at("cursor").get<std::string>();
     }
+    if((method=="music.model.describe" || method=="music.models.list") && input.contains("cursor"))
+        key+=":"+input.at("cursor").get<std::string>();
+    if(method=="music.preflight") {
+        const auto model=J::json_pointer("/input/quality/plannerModel");
+        if(input.contains(model) && input.at(model).is_string()) {
+            const auto specific=method+":"+input.at(model).get<std::string>();
+            if(answers.contains(specific))key=specific;
+        }
+    }
     if(!answers.contains(key)) {std::cout<<R"({"ok":false,"code":"fixture_key_unknown"})";return 1;}
     const auto& reply=answers.at(key);
     std::cout<<reply.dump();

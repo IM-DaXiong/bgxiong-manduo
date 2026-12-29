@@ -858,7 +858,7 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_capabilities", "List compile-time and runtime capabilities and the optional BGXiong motion template workflow.", emptyObjectSchema(), true);
 #ifdef MANDUO_MOTION_CARDS
-        add("manduo_music","Local music generation. Read rules, discover models, describe and preflight, then generate with a stable requestKey. For a bound run use sequenceId, runId, cueId, attemptId. Read status, inspect, review each WAV, mix, select, preview and commit in this session before run_finish.",
+        add("manduo_music","Local music generation. Read rules, discover models, describe and preflight, then generate with a stable requestKey. Bound ACE-Step generation defaults to local planning, preferring installed 0.6B. Omit plannerModel. A missing describe default alone is not a blocker. Check preflight readiness and plannerModel. Never install automatically. For a bound run use sequenceId, runId, cueId, attemptId. Read status, inspect, review each WAV, mix, select, preview and commit in this session before run_finish.",
             manduo::application::musicSchema(),false);
         add("manduo_speech","BGXiong TTS. Read rules, discover models and voices, preflight and quote before submitting an artifact. Use taskId and sha256 to audition. In a run use cueId and attemptId, review, mix and select before preview. Commit with the same session and previewRef before run_finish.",
             manduo::application::speechSchema(),false);

@@ -1,5 +1,7 @@
 #include "Grounding.h"
 #include <QtEndian>
+#include <QRegularExpression>
+#include <map>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -92,6 +94,100 @@ J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& revi
     return {{"accepted",true},{"localized",false},{"kind",review.at("kind")},{"select",choice},{"frame",w.frames[peak]},
             {"firstFrame",w.frames[first]},{"endFrame",w.frames[last]+1},{"lines",J::array({text})}};
 }
+// A disagreement is a reason to look again, never a positive finding.
+bool participantSeen(const J& observations,const EvidenceWindow& w,const J& rules) {
+    const QRegularExpression cue(QString::fromStdString(rules.at("participant").get<string>()));
+    if(!cue.isValid())throw std::runtime_error("交互复核规则无效");
+    for(const auto& o:observations) {
+        if(o.at("frame")<w.frames.front() || o.at("frame")>w.frames.back())continue;
+        if(o.at("holder")=="shared" || o.at("holder")=="other" ||
+           cue.match(QString::fromStdString(o.at("visible").get<string>())).hasMatch())return true;
+    }
+    return false;
+}
+
+J groundExchange(const EvidenceWindow& w,const J& observations,const J& contact,const J& sequence,
+                 const J& support,const J& scene,const J& rules) {
+    auto reject=[](const string& reason)->J {return {{"accepted",false},{"issues",J::array({reason})}};};
+    if(w.frames.size()!=5 || w.evidence.at("cutBefore").size()!=5 ||
+       !std::is_sorted(w.frames.begin(),w.frames.end()) ||
+       std::adjacent_find(w.frames.begin(),w.frames.end())!=w.frames.end() ||
+       std::any_of(w.evidence.at("cutBefore").begin(),w.evidence.at("cutBefore").end(),
+                   [](const J& cut){return cut!=false;}))return reject("交接区间不连续");
+    const int moment=sequence.at("moment").get<int>()-1;
+    if(sequence.at("kind")!="transfer" || moment<1 || moment>3 ||
+       !participantSeen(observations,w,rules))return reject("未见双方在区间内交接");
+    if(contact.at("before")==contact.at("after") && contact.at("relation")!="transfer")
+        return reject("缺少支撑方改变的线索");
+    for(auto key:{"same","touch","release","receive"})
+        if(support.at(key)!="yes")return reject("同一物品、双方接触或接稳松手未核实");
+    // The interaction classifier may describe contents, material or a
+    // container. Speak only the object independently named on BOTH sides.
+    std::map<string,std::pair<int,int>> counts;
+    const int frame=w.frames.at(moment);
+    const auto& ignored=rules.at("noItem");
+    for(const auto& o:observations) {
+        const int f=o.at("frame");
+        if(f<w.frames.front() || f>w.frames.back() || f==frame || (o.at("holder")!="main" && o.at("holder")!="other"))continue;
+        const auto item=o.at("item").get<string>();
+        if(std::find(ignored.begin(),ignored.end(),item)!=ignored.end() || !eligible(item,rules))continue;
+        auto& pair=counts[item];
+        ++(f<frame?pair.first:pair.second);
+    }
+    int best=0;
+    string item;
+    for(const auto& [name,hits]:counts) {
+        if(!hits.first || !hits.second)continue;
+        const int score=hits.first+hits.second;
+        if(score==best)item.clear();
+        if(score>best){item=name;best=score;}
+    }
+    // Require the independent local name to occur in a full-frame reading.
+    const auto local=sequence.at("item").get<string>();
+    bool named=local==item;
+    for(const auto& o:observations)
+        if(o.at("frame")>=w.frames.front() && o.at("frame")<=w.frames.back() && o.at("item")==local)named=true;
+    for(const auto key:{"before","after","fact","core"})
+        if(scene.at(key).get<string>().find(local)!=string::npos)named=true;
+    if(!named || !eligible(local,rules) || std::find(ignored.begin(),ignored.end(),local)!=ignored.end())
+        return reject("局部物品与独立观察不符");
+    const auto verb=rules.at("receiveVerb").get<string>();
+    if(item.empty() || verb.empty() || !eligible(verb+item,rules) ||
+       QString::fromStdString(verb+item).size()>10)return reject("交接两端没有一致的物品");
+    return {{"accepted",true},{"localized",true},{"kind","interaction"},{"action",verb},
+        {"lines",J::array({verb+item})},{"frame",frame},{"firstFrame",w.frames.at(1)},{"endFrame",w.frames.at(3)+1}};
+}
+
+// Intersect the independent observations before seeing the review vote.
+// Preserve newly visible shared phrases even if a critic accepts an abridgement.
+J resultEvidence(const J& target,const J& boundary,const J& proposal) {
+    J required=J::array(),options=J::array();
+    auto asText=[](const J& j){return QString::fromStdString(j.get<string>());};
+    if(target.is_string()) {
+        const auto hint=asText(target),after=asText(proposal.at("after"));
+        const auto observed=asText(boundary.at("after")),before=asText(boundary.at("before"));
+        const auto text=asText(proposal.at("text"));
+        for(int i=0;i+1<after.size();++i) {
+            if(!after[i].isLetter() || !after[i+1].isLetter())continue;
+            const auto pair=after.mid(i,2);
+            if(hint.contains(pair) && observed.contains(pair) && !before.contains(pair) &&
+               !text.contains(pair))required.push_back(pair.toStdString());
+        }
+        if(!required.empty()) {
+            for(const auto& observation:{observed,after}) {
+                for(const auto& clause:observation.split(QRegularExpression("[，。；,;]"),Qt::SkipEmptyParts)) {
+                    if(clause.size()>10 || clause.size()<3 ||
+                       std::any_of(required.begin(),required.end(),[&](const J& part){return !clause.contains(asText(part));}))
+                        continue;
+                    const auto s=clause.toStdString();
+                    if(std::find(options.begin(),options.end(),s)==options.end())options.push_back(s);
+                }
+            }
+        }
+    }
+    return {{"missing",required},{"options",options}};
+}
+
 // Narrative importance belongs to the change. Physical evidence belongs
 // to the instant. A frame showing only a consequence cannot prove its cause.
 J groundTransition(const EvidenceWindow& w,const string& channel,const J& proposal,const J& review,const J& rules) {

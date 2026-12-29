@@ -28,6 +28,61 @@ J policy() {
     check(rules.open(QIODevice::ReadOnly),"missing rules");
     return J::parse(rules.readAll().toStdString()).at("plot");
 }
+void exchangeGuards() {
+    const auto rules=policy();
+    EvidenceWindow w;
+    w.frames={2,12,20,28,38};
+    w.center=20;
+    w.evidence={{"cutBefore",{false,false,false,false,false}}};
+    J states=J::array();
+    for(int f:{5,10,18,22,30,36})states.push_back({{"holder","main"},{"item","画册"},
+        {"frame",f},{"visible",f==18?"前景可见另一只手握着画册":"单独持有画册"}});
+    J contact={{"before","左侧的人"},{"after","右侧的人"},{"relation","none"}};
+    J sequence={{"moment",3},{"kind","transfer"},{"item","画册"}};
+    J support={{"same","yes"},{"receive","yes"},{"release","yes"},{"touch","yes"}};
+    J scene={{"before","伸手"},{"after","接过画册"},{"core","拿着画册"},{"fact","拿着画册"}};
+    auto checkExchange=[&](){return groundExchange(w,states,contact,sequence,support,scene,rules);};
+    auto verified=checkExchange();
+    check(verified.at("accepted")==true && verified.at("firstFrame")==12 && verified.at("endFrame")==29 &&
+          verified.at("frame")==20 && verified.at("lines")==J::array({"接过画册"}),"interval evidence lost");
+    for(auto key:{"same","receive","release","touch"}) {
+        support[key]="no";
+        rejected(checkExchange(),"missing link accepted");
+        support[key]="yes";
+    }
+    for(auto kind:{"touch","single","unknown","drop"}) {
+        sequence["kind"]=kind;
+        rejected(checkExchange(),"non-transfer accepted");
+    }
+    sequence["kind"]="transfer";
+    sequence["item"]="扳手";
+    rejected(checkExchange(),"wrong local object accepted");
+    sequence["item"]="画册";
+    sequence["moment"]=5;
+    rejected(checkExchange(),"last state used as action");
+    sequence["moment"]=3;
+    w.evidence["cutBefore"][2]=true;
+    rejected(checkExchange(),"cross-shot transfer");
+    w.evidence["cutBefore"][2]=false;
+    std::reverse(w.frames.begin(),w.frames.end());
+    rejected(checkExchange(),"reversed evidence");
+    std::reverse(w.frames.begin(),w.frames.end());
+    states[2]["visible"]="独自拿着画册";
+    rejected(checkExchange(),"single holder");
+    states[2]["holder"]="shared";
+    for(auto& o:states)if(o.at("frame")>20)o["item"]="画笔";
+    rejected(checkExchange(),"substituted object");
+
+    const J boundary={{"before","桶在架上"},{"after","桶翻倒，涂料落在地板上"}};
+    J proposal={{"after","涂料落在地板上"},{"text","涂料流出"}};
+    auto audit=[&](){return resultEvidence("涂料落在地板上",boundary,proposal);};
+    const auto missing=audit();
+    check(!missing.at("missing").empty() && missing.at("options")==J::array({"涂料落在地板上"}),
+          "truncated outcome passed");
+    proposal["text"]=missing.at("options").front();
+    check(audit().at("missing").empty(),"repaired outcome refused");
+}
+
 void eventGuards() {
     EvidenceWindow w;
     w.center=40;
@@ -218,6 +273,7 @@ int main(int argc,char** argv) try {
     const auto args=app.arguments();
     if(args.size()==2 && args[1]=="--guards") {
         eventGuards();
+        exchangeGuards();
         timingGuards();
         std::cout<<"PASS event, narration and voiced timing guards"<<std::endl;
         return 0;

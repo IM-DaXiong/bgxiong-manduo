@@ -3,6 +3,7 @@ import hashlib
 from itertools import combinations, product
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -86,10 +87,10 @@ def verify_images(sent, window, request, rules, **extra):
         for pos, size in (("x", "width"), ("y", "height")):
             assert 0 <= window["crop"][pos] < 1 and 0 < window["crop"][size] <= 1
             assert window["crop"][pos] + window["crop"][size] <= 1.000001
-    if phase in ("boundary", "focus", "challenge"):
+    if phase in ("boundary", "focus", "challenge", "revise"):
         mid = window["centerIndex"]
         assert frames[mid-1:mid+2] == [window["center"]+d for d in (-1, 0, 1)]
-        indices = {"boundary": [0, len(frames)-1], "focus": [mid-1, mid, mid+1], "challenge": [mid]}[phase]
+        indices = {"boundary": [0, len(frames)-1], "focus": [mid-1, mid, mid+1], "challenge": [mid], "revise": [mid-1, mid, mid+1]}[phase]
         fields["shown"] = [i+1 for i in indices]
     expected = [dict(frame=frames[i], ms=window["timesMs"][i], sha256=hashes[i], view=view)
                 for i in indices]
@@ -204,7 +205,74 @@ def verify_transition(gate, proposal, verdict, rules):
     assert not any(word in "".join(text.split()) for word in rules["exclude"])
 
 
+def verify_exchanges(events, observations, request, rules, pairs, positions):
+    exchanges = {g["segment"]: g for g in events("exchangeGate")}
+    assert len(exchanges) == len(events("exchangeGate"))
+    for phase in ("sequence", "support"):
+        assert {n for p, n in pairs if p == phase} == exchanges.keys()
+    for k, states in observations.items():
+        contact = pairs["contact", k][1]
+        detail = pairs["contact", k][0]["window"]
+        frames = detail["frames"]
+        active = [o for o in states if frames[0] <= o["frame"] <= frames[-1]]
+        participant = any(o["holder"] in ("shared", "other") or re.search(rules["participant"], o["visible"])
+                          for o in active)
+        need = contact["relation"] == "transfer" or (contact["before"] != contact["after"] and participant)
+        assert (k in exchanges) == (need and len(frames) == 5 and not any(detail["cutBefore"]))
+        if k not in exchanges:
+            continue
+        gate = exchanges[k]
+        assert gate["round"] == -k and gate["window"] == detail
+        previous = positions[id(pairs["contact", k][0])]
+        for phase in ("sequence", "support"):
+            sent, answer = pairs[phase, k]
+            assert previous < positions[id(sent)] < positions[id(gate)]
+            previous = positions[id(sent)]
+            assert sent["window"] == detail and visual_context(sent, request, rules) == {}
+            assert sent["sources"] == [dict(frame=f, sha256=h) for f, h in zip(frames, detail["detailSha256"])]
+            image, = sent["images"]
+            assert image["view"] == "strip" and len(bytes.fromhex(image["sha256"])) == 32
+            assert image["label"] == ("F1 F2 F3 F4 F5" if phase == "sequence" else "")
+        sent, sequence = pairs["sequence", k]
+        support = pairs["support", k][1]
+        assert sent["images"][0]["sha256"] == image["sha256"]
+        result = gate["result"]
+        if not result["accepted"]:
+            assert result["issues"] and "lines" not in result
+            continue
+        assert participant and sequence["kind"] == "transfer" and 2 <= sequence["moment"] <= 4
+        assert all(support[key] == "yes" for key in ("same", "touch", "receive", "release"))
+        assert result["kind"] == "interaction" and result["localized"]
+        assert (result["firstFrame"], result["endFrame"]) == (frames[1], frames[3]+1)
+        point = result["frame"]
+        assert point == frames[sequence["moment"]-1]
+        assert result["action"] == rules["receiveVerb"]
+        text, = result["lines"]
+        assert text.startswith(result["action"]) and not any(s in text for s in rules["exclude"])
+        name = text[len(result["action"]):]
+        assert name and name not in rules["noItem"]
+        held = [o["frame"] for o in active if o["item"] == name and o["holder"] in ("main", "other")]
+        assert min(held) < point < max(held)
+        scene = pairs["inspect", k][1]
+        assert sequence["item"] not in rules["noItem"]
+        assert sequence["item"] in {s["item"] for s in active} or any(
+            sequence["item"] in scene[key] for key in ("before", "after", "fact", "core"))
+    return {k for k, g in exchanges.items() if g["result"]["accepted"]}
+
+
+def missing_result(target, boundary, proposed):
+    if not isinstance(target, str):
+        return []
+    after = proposed["after"]
+    return [part for i in range(len(after)-1) if (part := after[i:i+2]).isalpha()
+            and part in target and part in boundary["after"] and part not in boundary["before"]
+            and part not in proposed["text"]]
+
+
 def verify_nominations(events, observations, request, rules, pairs, positions):
+    confirmed = verify_exchanges(events, observations, request, rules, pairs, positions)
+    repairs = {r["round"]: r for r in events("resultRepair")}
+    assert len(repairs) == len(events("resultRepair")) and repairs.keys() == {n for p, n in pairs if p == "revise"}
     leads, checks = events("nomination"), events("frameGate")
     rounds = list(range(1, len(checks)+1))
     assert [g["round"] for g in checks] == rounds
@@ -214,7 +282,9 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
     assert len(corrections) == len(events("visualRepair"))
     for k in observations:
         required = {lead["channel"] for lead in leads if lead["segment"] == k and lead["required"]}
-        if pairs["check", k][1]["coverage"] == "missed":
+        if k in confirmed:
+            required.add("relation")
+        if k not in confirmed and pairs["check", k][1]["coverage"] == "missed":
             assert any(lead["segment"] == k for lead in leads)
         findings = pairs["discover", k][1]
         if pairs["contact", k][1]["relation"] == "transfer":
@@ -298,6 +368,21 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
             previous = positions[id(gate)]
             question = dict(proof, correction=correction) if correction else proof
             verify_images(focus, window, request, rules, **question)
+            if channel == "effect" and proposal["stage"] == "active":
+                missing = missing_result(lead["target"], boundary, proposal)
+                if n in repairs:
+                    patch = repairs.pop(n)
+                    rewrite, update = pairs["revise", n]
+                    assert positions[id(focus)] < positions[id(rewrite)] < positions[id(patch)] < positions[id(challenge)]
+                    assert patch["previous"] == proposal and patch["frame"] == frame and patch["patch"] == update
+                    evidence = patch["evidence"]
+                    assert missing and missing == evidence["missing"]
+                    assert update["text"] in evidence["options"]
+                    assert update["text"] in re.split("[，。；,;]", boundary["after"] + "," + proposal["after"])
+                    verify_images(rewrite, window, request, rules, original=proposal, evidence=evidence)
+                    proposal = dict(proposal, **update)
+                if gate["result"]["accepted"]:
+                    assert not missing_result(lead["target"], boundary, proposal)
             verify_images(challenge, window, request, rules, **proof, proposal=proposal)
             verify_transition(gate, proposal, verdict, rules)
             if gate["result"]["accepted"]:
@@ -306,7 +391,7 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
                 correction = dict(issues=gate["result"]["issues"], diagnosis=verdict["reason"])
                 if lead["required"] and not passed:
                     assert verdict["coverage"] == "disproved"
-    assert handled == rounds and not corrections
+    assert handled == rounds and not corrections and not repairs
 
 
 def verify_story(log, events, request, pairs):
@@ -369,7 +454,8 @@ def verify_story(log, events, request, pairs):
     assert cursor == media["frames"]
     verify_nominations(events, observations, request, rules, pairs, positions)
 
-    approved = {g["round"]: g for g in events("frameGate") if g["result"]["accepted"]}
+    checked = sorted(events("frameGate") + events("exchangeGate"), key=lambda g: positions[id(g)])
+    approved = {g["round"]: g for g in checked if g["result"]["accepted"]}
     duplicates = {d["round"]: d for d in events("sameOccurrence")}
     assert len(duplicates) == len(events("sameOccurrence")) and duplicates.keys() <= approved.keys()
     unique = [g for n, g in approved.items() if n not in duplicates]
@@ -548,7 +634,7 @@ def verify(root):
     trace = [r["event"] for r in log if r["event"] in ("plotInput", "plotDecision")]
     assert trace == ["plotInput", "plotDecision"] * len(pairs)
     assert all(p in ("scan", "inspect", "check", "state", "discover", "contact", "boundary",
-                     "focus", "challenge", "continuity", "rewrite", "fit")
+                     "focus", "challenge", "sequence", "support", "revise", "continuity", "rewrite", "fit")
                for p, _ in pairs)
     valid, schedule = verify_story(log, events, request, pairs)
     verify_schedule(schedule, valid, request["media"])

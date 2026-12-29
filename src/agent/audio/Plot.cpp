@@ -3,6 +3,9 @@
 #include "Coverage.h"
 #include "LocalDirector.h"
 #include <QCryptographicHash>
+#include <QBuffer>
+#include <QPainter>
+#include <QImage>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -32,6 +35,42 @@ struct Audit {
     const J& rules;
     const std::function<bool()>& cancel;
     const std::function<void(string,const J&)>& log;
+
+    J strip(LocalDirector& model,const string& phase,int id,const EvidenceWindow& w,const J& schema) const {
+        // Put all five views on one image plane. This keeps the same scale
+        // and coordinate system and avoids ambiguous multi-image references.
+        QImage sheet;
+        J sources=J::array();
+        for(int i=0;i<5;++i) {
+            const auto& jpeg=w.details.at(i);
+            const auto digest=sha(jpeg);
+            if(w.evidence.at("detailSha256").at(i)!=digest)throw std::runtime_error("交接取证摘要不一致");
+            const auto part=QImage::fromData(jpeg,"JPEG");
+            if(part.isNull() || part.width()!=part.height())throw std::runtime_error("交接局部解码失败");
+            if(!i) {
+                sheet=QImage(5*part.width()+8,part.height(),QImage::Format_RGB32);
+                sheet.fill(Qt::black);
+            }
+            if(part.height()!=sheet.height())throw std::runtime_error("局部取证范围不一致");
+            QPainter painter(&sheet);
+            painter.drawImage(i*(part.width()+2),0,part);
+            sources.push_back({{"frame",w.frames.at(i)},{"sha256",digest}});
+        }
+        QBuffer bytes;
+        if(!bytes.open(QIODevice::WriteOnly) || !sheet.save(&bytes,"JPEG",95))
+            throw std::runtime_error("无法生成交接序列");
+        const auto prompt=QString::fromStdString(rules.at("common").get<string>()+"\n"+
+            rules.at(phase).get<string>()+"\n{}\nJSON Schema\n"+schema.dump());
+        const QString label=phase=="sequence"?"F1 F2 F3 F4 F5":"";
+        log("plotInput",{{"phase",phase},{"round",id},{"model",model.modelName().toStdString()},
+            {"window",w.evidence},{"prompt",prompt.toStdString()},{"sources",sources},
+            {"images",J::array({J{{"sha256",sha(bytes.data())},{"view","strip"},{"label",label.toStdString()}}})}});
+        if(cancel())throw std::runtime_error("已停止");
+        const auto decision=model.complete(prompt,schema,{bytes.data()},{},310,{label});
+        log("plotDecision",{{"phase",phase},{"round",id},{"result",decision}});
+        if(cancel())throw std::runtime_error("已停止");
+        return decision;
+    }
 
     // Each frame is sent as its own image. A detail is a second view of
     // the same timestamp. It must not change the numbering of later frames.
@@ -63,7 +102,7 @@ struct Audit {
             // Never ask a model to recover an index from a seven-image set.
             QList<int> shown;
             if(phase=="boundary")shown={0,last};
-            if(phase=="focus")shown={mid-1,mid,mid+1};
+            if(phase=="focus" || phase=="revise")shown={mid-1,mid,mid+1};
             if(phase=="challenge")shown={mid};
             if(!shown.isEmpty()) {
                 context["shown"]=J::array();
@@ -331,16 +370,43 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
         const auto contactSchema=fields({{"before",words(34)},{"after",words(34)},{"contact",words(42)},
             {"relation",choices({"transfer","single","none","unclear"})},{"change",words(24)}});
         const auto contact=audit.ask(judge,"contact",id,J::object(),contactSchema,&detail,{},295);
-        const auto candidates=leads(pool,observations,found,pass.wide,pass.close,contact,film);
+        const bool declared=contact.at("relation")=="transfer";
+        const bool conflict=contact.at("before")!=contact.at("after") && participantSeen(observations,detail,plotRules);
+        const auto& cuts=detail.evidence.at("cutBefore");
+        bool exchange=false;
+        if((declared || conflict) && detail.frames.size()==5 &&
+           std::all_of(cuts.begin(),cuts.end(),[](const J& c){return c==false;})) {
+            progress(QString("正在复查第 %1 段的交接过程").arg(id));
+            const J sequence=audit.strip(judge,"sequence",id,detail,fields({
+                {"item",words(12)},{"kind",choices({"single","touch","drop","transfer","unknown"})},
+                {"moment",choices({0,1,2,3,4,5})},{"reason",words(60)}}));
+            const auto yn=choices({"yes","no","unclear"});
+            const J support=audit.strip(judge,"support",id,detail,fields({{"account",words(60)},{"item",words(15)},
+                {"receive",yn},{"release",yn},{"same",yn},{"touch",yn}}));
+            const auto checked=groundExchange(detail,observations,contact,sequence,support,pass.close,plotRules);
+            // Distinct namespace for interval and single-frame attempts.
+            const J gate={{"segment",id},{"round",-id},{"window",detail.evidence},{"result",checked}};
+            log("exchangeGate",gate);
+            if(checked.at("accepted")==true) {
+                exchange=true;
+                auto event=gate;
+                event.update({{"eventId",events.size()+1},{"strength",w.evidence.at("strength")}});
+                events.push_back(event);
+            } else if(!declared && (sequence.at("kind")=="transfer" ||
+                       (support.at("receive")=="yes" && support.at("release")=="yes")))unresolved.push_back(id);
+        }
+        auto contactLead=contact;
+        if(exchange)contactLead["relation"]="resolved";
+        const auto candidates=leads(pool,observations,found,pass.wide,pass.close,contactLead,film);
         auto missing=[&](const string& channel){
             return std::none_of(candidates.begin(),candidates.end(),[&](const Lead& l){
                 return l.channel==channel && l.required;
             });
         };
         if((missing("effect") && (major(pass.wide) || major(pass.close) || !found.at("effects").empty())) ||
-           (missing("relation") && (pass.wide.at("kind")=="interaction" || pass.close.at("kind")=="interaction" ||
+           (!exchange && missing("relation") && (pass.wide.at("kind")=="interaction" || pass.close.at("kind")=="interaction" ||
                                     !found.at("relations").empty() || contact.at("relation")=="transfer")) ||
-           (candidates.empty() && pass.review.at("coverage")=="missed"))
+           (!exchange && candidates.empty() && pass.review.at("coverage")=="missed"))
             unresolved.push_back(id);
         for(const auto& lead:candidates) {
             // A sparse pool can contain exactly one direct observation.
@@ -392,14 +458,27 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
                     question["correction"]=correction;
                     log("visualRepair",{{"segment",id},{"round",attemptId},{"previous",correction},{"frame",frame}});
                 }
-                const auto proposed=audit.ask(judge,"focus",attemptId,question,focusSchema(),&cut,{},330);
+                auto proposed=audit.ask(judge,"focus",attemptId,question,focusSchema(),&cut,{},330);
+                J omitted=J::array();
+                if(lead.channel=="effect" && proposed.at("stage")=="active") {
+                    const auto proof=resultEvidence(lead.target,boundary,proposed);
+                    omitted=proof.at("missing");
+                    if(!omitted.empty() && !proof.at("options").empty()) {
+                        const auto patch=audit.ask(judge,"revise",attemptId,{{"original",proposed},{"evidence",proof}},
+                            fields({{"text",choices(proof.at("options"))},{"verb",words(5)}}),&cut,{},140);
+                        log("resultRepair",{{"round",attemptId},{"frame",frame},{"previous",proposed},{"evidence",proof},{"patch",patch}});
+                        proposed.update(patch);
+                        omitted=resultEvidence(lead.target,boundary,proposed).at("missing");
+                    }
+                }
                 const auto challenge=audit.ask(judge,"challenge",attemptId,{{"channel",lead.channel},
                     {"proposal",proposed},{"target",lead.target},{"observations",neighbors},{"boundary",boundary}},challengeSchema(),&cut,{},355);
                 auto result=groundTransition(cut,lead.channel,proposed,challenge,plotRules);
+                if(!omitted.empty())result={{"accepted",false},{"issues",J::array({"短句遗漏独立证实的结果"})}};
                 log("frameGate",{{"round",attemptId},{"segment",id},{"channel",lead.channel},
                                  {"window",cut.evidence},{"result",result}});
                 if(result.at("accepted")!=true) {
-                    if(challenge.at("coverage")=="disproved")++disproved;
+                    if(omitted.empty() && challenge.at("coverage")=="disproved")++disproved;
                     correction={{"issues",result.at("issues")},{"diagnosis",challenge.at("reason")}};
                     continue;
                 }

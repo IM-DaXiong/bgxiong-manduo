@@ -7,6 +7,7 @@
 #endif
 #include <chrono>
 #include <unordered_map>
+#include <regex>
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include <cstdlib>
@@ -360,6 +361,35 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     return store;
 }
 
+// A live insertion holds BEGIN IMMEDIATE through its final integrity check.
+// Only uncommitted media with the writer's matching stage link is reclaimed.
+static void recoverAudioStage(sqlite3* db,const std::filesystem::path& root) {
+    namespace fs=std::filesystem;
+    auto stage=root/".audio-stage";
+    if(!fs::is_directory(stage) || fs::is_empty(stage))return;
+    const auto base=fs::canonical(root);
+    if(fs::canonical(stage)!=base/".audio-stage" || fs::weakly_canonical(base/"media")!=base/"media")return;
+    Transaction tx(db);
+    static const std::regex pattern(R"(^[a-zA-Z0-9]{6}-((?:music|tts)-([0-9a-f]{64})[.](?:wav|mp3|flac|ogg|m4a|aac|opus))$)");
+    for(const auto& item:fs::directory_iterator(base/".audio-stage")) {
+        std::smatch match;
+        auto name=pathToUtf8(item.path().filename());
+        if(!std::regex_match(name,match,pattern) || !fs::is_regular_file(item.symlink_status()))continue;
+        const auto rel="media/"+match[1].str();
+        const auto dest=base/rel;
+        auto q=prepare(db,"SELECT 1 FROM media_object WHERE relative_path=? OR sha256=? LIMIT 1");
+        bindText(q.get(),1,rel);bindText(q.get(),2,match[2].str());
+        const auto rc=sqlite3_step(q.get());
+        check(rc,db,"recover audio insertion");
+        if(rc==SQLITE_DONE && fs::is_regular_file(fs::symlink_status(dest)) && fs::canonical(dest)==dest &&
+            fs::equivalent(dest,item.path()) && sha256File(dest)==match[2].str())
+            fs::remove(dest);
+        std::error_code ec;
+        fs::remove(item.path(),ec);
+    }
+    tx.commit();
+}
+
 ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     const auto dbPath = directory / "project.manduo";
     if (!std::filesystem::exists(dbPath)) throw std::runtime_error("missing project.manduo in " + directory.string());
@@ -489,6 +519,26 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         }
 
         manduo::application::ensureRoughCutSchema(store.db_.get());
+        if (version < 7) {
+            auto db=store.db_.get();
+            auto old=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_music_link'");
+            const auto exists=sqlite3_step(old.get());
+            check(exists,db,"inspect old music links");
+            old.reset();
+            if (exists==SQLITE_ROW) {
+                check(sqlite3_exec(db,
+                    "INSERT INTO roughcut_audio_link(run_id,cue_id,kind,attempt_id,request_key,fingerprint,"
+                    "host_task_id,state,origin,updated_at) SELECT run_id,'legacy','music','legacy',request_key,"
+                    "'',host_task_id,state,'legacy',updated_at FROM roughcut_music_link",
+                    nullptr,nullptr,nullptr),db,"migrate music links");
+                auto compare=prepare(db,"SELECT (SELECT count(*) FROM roughcut_music_link)="
+                    "(SELECT count(*) FROM roughcut_audio_link WHERE origin='legacy')");
+                if (sqlite3_step(compare.get())!=SQLITE_ROW || sqlite3_column_int(compare.get(),0)!=1)
+                    throw std::runtime_error("music link migration incomplete");
+                compare.reset();
+                check(sqlite3_exec(db,"DROP TABLE roughcut_music_link",nullptr,nullptr,nullptr),db,"retire old music links");
+            }
+        }
         ensureBin(store.db_.get());
         // Rebuild FTS index using layered projection inside migration transaction
         check(sqlite3_exec(store.db_.get(), "DELETE FROM asset_fts; DELETE FROM short_token;", nullptr, nullptr, nullptr),
@@ -522,6 +572,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         ensureBin(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
     }
+    recoverAudioStage(store.db_.get(),store.root_);
     return store;
 }
 

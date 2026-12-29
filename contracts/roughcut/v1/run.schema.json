@@ -2,6 +2,36 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "manduo://contracts/roughcut/v1/run.schema.json",
   "title": "RoughCutRun",
+  "description": "The run_status response may include audioLinks beside run. Resume with audioOffset=nextOffset and audioLimit 1 to 50. A null nextOffset ends pagination.",
+  "$defs": {
+    "audioLinks": {
+      "type": "object",
+      "required": ["items","nextOffset"],
+      "properties": {
+        "nextOffset": { "type": ["integer","null"], "minimum": 0 },
+        "items": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/audioLink" } }
+      }
+    },
+    "audioLink": {
+      "type": "object",
+      "required": ["cueId","kind","attemptId","requestKey","state","outputs","choiceRevision","origin"],
+      "properties": {
+        "cueId": { "type": "string" },
+        "kind": { "enum": ["music","speech"] },
+        "attemptId": { "type": "string" },
+        "requestKey": { "type": "string" },
+        "taskId": { "type": "string" },
+        "planRef": { "type": "string" },
+        "changeSetId": { "type": "string" },
+        "origin": { "enum": ["creator","adopted","legacy"] },
+        "state": { "type": "string" },
+        "outputs": { "type": "array" },
+        "choiceRevision": { "type": "integer", "minimum": 0 },
+        "selection": { "type": "object", "required": ["source","reviews","reviewer"] },
+        "placement": { "type": "object", "required": ["requestId","receiptId","clipId","assetVersionId","trackId","begin","end","revision","source"] }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "required": ["runId", "projectId", "sequenceId", "status", "revision", "skill"],

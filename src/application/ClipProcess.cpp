@@ -1,4 +1,7 @@
 #include "ClipProcess.h"
+#include "RoughCutRun.h"
+#include "project/JsonCodec.h"
+#include <set>
 #include "common/PathUtf8.h"
 #include "media/MediaProbe.h"
 #include "project/Sha256.h"
@@ -278,44 +281,100 @@ nlohmann::json processClipHeadless(project::ProjectStore& store, const ClipProce
 }
 
 nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioDuckRequest& req) {
+    using J=nlohmann::json;
+    auto refuse=[](const std::string& code){return J{{"ok",false},{"code",code}};};
     const auto seq = store.loadSequence(req.sequenceId);
-    const auto* dlgTrack = findTrack(seq, req.dialogueTrackId);
-    const auto* musTrack = findTrack(seq, req.musicTrackId);
-    if (!dlgTrack || !musTrack) {
-        return {{"ok", false}, {"code", "track_not_found"}, {"message", "dialogue or music track not found"}};
-    }
-    if (musTrack->locked) {
-        return {{"ok", false}, {"code", "track_locked"}, {"message", "music track is locked"}};
-    }
-
+    const auto* dialogue=findTrack(seq,req.dialogueTrackId);
+    const auto* music=findTrack(seq,req.musicTrackId);
+    if(!dialogue || !music || dialogue==music || music->kind!=TrackKind::Audio || dialogue->kind!=TrackKind::Audio)
+        return refuse("track_not_found");
+    if(music->locked)return refuse("track_locked");
+    if(req.fadeFrames<0 || !std::isfinite(req.duckGainDb) || req.duckGainDb>0 || req.duckGainDb < -96)
+        return refuse("invalid_duck_level");
+    RoughCutRun runs(store);
+    auto active=runs.activeForSequence(req.sequenceId);
+    if(active ? active->runId!=req.runId || !runs.isWritable(req.runId) : !req.runId.empty())
+        return refuse("managed_write_refused");
+    if(active && (req.expectedRevision<0 || req.requestId.empty() ||
+       (!runs.workspaceId(req.runId).empty() && !runs.confirmed(req.runId))))return refuse("managed_write_refused");
     EditBatch batch;
-    batch.projectId = store.projectId();
-    batch.sequenceId = req.sequenceId;
-    batch.expectedRevision = (req.expectedRevision >= 0) ? req.expectedRevision : seq.revision;
-    batch.requestId = req.requestId.empty() ? ("duck-" + req.musicTrackId + "-r" + std::to_string(batch.expectedRevision)) : req.requestId;
-
-    nlohmann::json bypassParams = nlohmann::json::array();
-    nlohmann::json affected = nlohmann::json::array();
-
-    for (const auto& mc : musTrack->clips) {
-        bool overlapsDialogue = false;
-        for (const auto& dc : dlgTrack->clips) {
-            if (mc.timeline.overlaps(dc.timeline)) { overlapsDialogue = true; break; }
+    batch.projectId=store.projectId();
+    batch.sequenceId=req.sequenceId;
+    if(active)batch.runId=req.runId;
+    batch.expectedRevision=req.expectedRevision<0?seq.revision:req.expectedRevision;
+    batch.requestId=req.requestId.empty()?"duck-"+req.musicTrackId+"-r"+std::to_string(batch.expectedRevision):req.requestId;
+    std::set<Id> beds,voices;
+    if(active) {
+        auto links=project::prepare(store.raw(),"SELECT kind,json_extract(placement,'$.clipId') FROM roughcut_audio_link "
+                                  "WHERE run_id=? AND placement IS NOT NULL");
+        project::bindText(links.get(),1,req.runId);
+        while(sqlite3_step(links.get())==SQLITE_ROW)
+            (project::columnText(links.get(),0)=="music"?beds:voices).insert(project::columnText(links.get(),1));
+    }
+    J bypassParams=J::array(),affected=J::array(),regions=J::array();
+    for(const auto& mc:music->clips) {
+        if(!mc.enabled || mc.audio.muted || dialogue->muted || music->muted)continue;
+        const auto begin=mc.timeline.begin,last=mc.timeline.end-1;
+        const auto fade=std::clamp<int64_t>(req.fadeFrames,1,last-begin+1);
+        std::vector<std::pair<int64_t,int64_t>> spans;
+        for(const auto& dc:dialogue->clips) {
+            if(!dc.enabled || dc.audio.muted || !mc.timeline.overlaps(dc.timeline))continue;
+            if(active && (!beds.contains(mc.clipId) || !voices.contains(dc.clipId)))return refuse("duck_target_mismatch");
+            const auto left=std::max(begin,dc.timeline.begin),right=std::min(last,dc.timeline.end-1);
+            spans.emplace_back(left,right);
         }
-        if (!overlapsDialogue) continue;
-        bypassParams.push_back({
-            {"clipId", mc.clipId},
-            {"previousGainDb", mc.audio.gainDb},
-            {"previousFadeInFrames", mc.audio.fadeInFrames},
-            {"previousFadeOutFrames", mc.audio.fadeOutFrames}
-        });
-        AudioParams next = mc.audio;
-        next.gainDb = req.duckGainDb;
-        next.fadeInFrames = std::max(next.fadeInFrames, req.fadeFrames);
-        next.fadeOutFrames = std::max(next.fadeOutFrames, req.fadeFrames);
-        batch.operations.emplace_back(SetAudioParams{mc.clipId, next});
+        if(spans.empty())continue;
+        if(mc.speed && !mc.speed->keys.empty())return refuse("duck_speed_requires_review");
+        std::sort(spans.begin(),spans.end());
+        std::vector<std::pair<int64_t,int64_t>> merged;
+        for(auto [a,b]:spans) {
+            if(!merged.empty() && a-merged.back().second<=1)merged.back().second=std::max(merged.back().second,b);
+            else merged.emplace_back(a,b);
+        }
+        const auto origin=ticksToProjectFrame(mc.sourceStart.pts,mc.sourceStart.timeBase,seq.frameRate);
+        std::set<int64_t> frames;
+        for(auto [a,b]:merged) {
+            regions.push_back({{"clipId",mc.clipId},{"begin",a},{"end",b+1}});
+            frames.insert(a);frames.insert(b);
+            if(a>begin)frames.insert(std::max(begin,a-fade));
+            if(b<last)frames.insert(b+std::min(fade,last-b));
+        }
+        // Keep a finite recovery point between overlapping fade ramps.
+        for(size_t i=1;i<merged.size();++i) {
+            const auto l=merged[i-1].second,r=merged[i].first;
+            if(r-l<2*fade) {
+                frames.insert(l+(r-l)/2);frames.insert(r-(r-l)/2);
+            }
+        }
+        Transform fx=mc.transform;
+        for(const auto& key:fx.keys) {
+            if(key.easing!="linear" || (!key.curve.empty() && key.curve!="linear") || !key.propCurves.empty())
+                return refuse("duck_curve_requires_review");
+            if(key.frame>=origin && key.frame-origin<=last-begin)frames.insert(begin+(key.frame-origin));
+        }
+        for(const auto f:frames) {
+            const auto frame=origin+(f-begin);
+            const auto it=std::lower_bound(fx.keys.begin(),fx.keys.end(),frame,
+                [](const auto& k,int64_t t){return k.frame<t;});
+            auto k=motionAt(mc.transform,frame);
+            int64_t distance=fade;
+            for(auto [l,r]:merged)distance=std::min(distance,f<l?l-f:f>r?f-r:int64_t{0});
+            k.frame=frame;
+            k.gainDb+=req.duckGainDb*(1.-double(distance)/double(fade));
+            if(k.gainDb< -96 || k.gainDb>24)return refuse("invalid_duck_level");
+            if(it!=fx.keys.end() && it->frame==frame)it->gainDb=k.gainDb;
+            else fx.keys.insert(it,k);
+        }
+        bypassParams.push_back({{"clipId",mc.clipId},{"previousGainDb",mc.audio.gainDb},
+            {"previousFadeInFrames",mc.audio.fadeInFrames},{"previousFadeOutFrames",mc.audio.fadeOutFrames},
+            {"previousTransform",manduo::toJson(mc.transform)}});
+        batch.operations.emplace_back(SetTransform{mc.clipId,fx});
         affected.push_back(mc.clipId);
     }
+    const auto preview="duck-"+project::sha256Bytes(J::array({pathToUtf8(store.root()),batch.projectId,req.runId,
+        req.sequenceId,batch.expectedRevision,batch.requestId,req.musicTrackId,req.dialogueTrackId,
+        req.duckGainDb,req.fadeFrames,regions,bypassParams}).dump());
+    if(active && !req.previewOnly && preview!=req.previewRef)return refuse("stale_preview");
 
     if (batch.operations.empty()) {
         return {{"ok", true}, {"duckedClips", nlohmann::json::array()}, {"message", "no music clips overlap dialogue"}};
@@ -325,15 +384,17 @@ nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioD
         const auto pr = store.preview(batch); nlohmann::json out = {{"ok", pr.ok}, {"unchangedRevision", pr.unchangedRevision}}; if (pr.error) out["error"] = {{"code", pr.error->code}, {"message", pr.error->message}};
         out["duckedClips"] = affected;
         out["bypassParams"] = bypassParams;
+        out["regions"]=regions;
+        if(pr.ok)out["previewRef"]=preview;
         out["previewOnly"] = true;
         return out;
     }
 
     auto comm = store.commit(batch);
-    if (comm.ok && !musTrack->clips.empty()) {
+    if (comm.ok && !active && !music->clips.empty()) {
         project::AnalysisRecord rec;
         rec.analysisId = "duck-" + batch.requestId;
-        rec.assetVersionId = musTrack->clips.front().assetVersionId;
+        rec.assetVersionId = music->clips.front().assetVersionId;
         rec.kind = "audio_duck_bypass";
         rec.algorithmVersion = "manduo-duck-v1";
         rec.confidence = 1.0;

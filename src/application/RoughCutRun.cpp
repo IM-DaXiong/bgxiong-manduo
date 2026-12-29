@@ -571,6 +571,25 @@ nlohmann::json RoughCutRun::finish(const std::string& runId, bool failed, const 
     if (isTerminal(snap->status)) return {{"ok",true},{"run",toJson(*snap)},{"idempotent",true}};
     if (!failed && !workspaceId(runId).empty() && snap->revision!=store_.currentRevision())
         return err("revision_conflict","project changed before completion");
+    if(!failed) {
+        auto pending=prepare(store_.raw(),"SELECT cue_id FROM roughcut_audio_link WHERE run_id=? AND origin!='legacy' "
+            "AND state!='batch' GROUP BY cue_id,kind HAVING max(state IN ('intent','prepared','accepted')) "
+            "OR max(selection IS NOT NULL AND placement IS NOT NULL AND state='committed')=0 LIMIT 1");
+        bindText(pending.get(),1,runId);
+        if(sqlite3_step(pending.get())==SQLITE_ROW)return err("audio_incomplete","Review and place every pending audio cue first");
+        auto placed=prepare(store_.raw(),"SELECT placement FROM roughcut_audio_link WHERE run_id=? AND origin!='legacy' "
+            "AND selection IS NOT NULL AND state='committed'");
+        bindText(placed.get(),1,runId);
+        const auto sequence=store_.loadSequence(snap->sequenceId);
+        while(sqlite3_step(placed.get())==SQLITE_ROW) {
+            const auto receipt=nlohmann::json::parse(columnText(placed.get(),0));
+            const auto* clip=findClip(sequence,receipt.at("clipId").get<std::string>());
+            const auto* track=findTrack(sequence,receipt.at("trackId").get<std::string>());
+            if(!track || track->muted || !clip || !clip->enabled || clip->audio.muted || clip->trackId!=track->trackId ||
+               clip->assetVersionId!=receipt.at("assetVersionId").get<std::string>() ||
+               clip->timeline.begin!=receipt.at("begin").get<int64_t>() || clip->timeline.end!=receipt.at("end").get<int64_t>())return err("audio_placement_changed","Verify audio placements before finishing");
+        }
+    }
     auto upd = prepare(store_.raw(),
                        "UPDATE roughcut_run SET status=?, revision=?, error=?, updated_at=? WHERE run_id=? "
                        "AND status IN ('running','waiting','stopping')");
@@ -618,45 +637,35 @@ void RoughCutRun::clearSubscription(const std::string& windowId) {
     check(sqlite3_step(stmt.get()), store_.raw(), "clear subscription");
 }
 
-nlohmann::json RoughCutRun::rememberMusicIntent(const std::string& runId, const std::string& requestKey,
-                                                const std::optional<std::string>& hostTaskId) {
-    auto snap = load(runId);
-    if (!snap) return err("unknown_run", "run not found");
-    if (requestKey.empty()) return err("invalid_request_key", "requestKey is required");
-    auto existing = prepare(store_.raw(), "SELECT request_key, host_task_id, state FROM roughcut_music_link WHERE run_id=?");
-    bindText(existing.get(), 1, runId);
-    if (sqlite3_step(existing.get()) == SQLITE_ROW) {
-        const auto key = columnText(existing.get(), 0);
-        if (key != requestKey) return err("request_key_conflict", "this run already has a different music request key");
-        if (hostTaskId && sqlite3_column_type(existing.get(), 1) == SQLITE_NULL) {
-            auto upd = prepare(store_.raw(), "UPDATE roughcut_music_link SET host_task_id=?, updated_at=? WHERE run_id=?");
-            bindText(upd.get(), 1, *hostTaskId);
-            bindText(upd.get(), 2, nowIso());
-            bindText(upd.get(), 3, runId);
-            check(sqlite3_step(upd.get()), store_.raw(), "fill music host task");
+nlohmann::json RoughCutRun::audioPage(const std::string& runId,int offset,int limit) const {
+    using J=nlohmann::json;
+    auto db=store_.raw();
+    auto q=prepare(db,"SELECT cue_id,kind,attempt_id,request_key,host_task_id,change_set_id,plan_ref,state,"
+        "outputs,choice_revision,selection,placement,origin,updated_at FROM roughcut_audio_link WHERE run_id=? "
+        "ORDER BY rowid LIMIT ? OFFSET ?");
+    bindText(q.get(),1,runId);
+    bindInt64(q.get(),2,limit+1);
+    bindInt64(q.get(),3,offset);
+    J result={{"items",J::array()},{"nextOffset",nullptr}};
+    while(true) {
+        const auto rc=sqlite3_step(q.get());
+        check(rc,db,"read audio links");
+        if(rc==SQLITE_DONE) break;
+        if(result["items"].size()>=static_cast<size_t>(limit)) {result["nextOffset"]=offset+limit;break;}
+        J item;
+        int i=0;
+        for(const char* key:{"cueId","kind","attemptId","requestKey","taskId","changeSetId","planRef","state",
+                            "outputs","choiceRevision","selection","placement","origin","updatedAt"}) {
+            if(sqlite3_column_type(q.get(),i)!=SQLITE_NULL) {
+                if(i==9) item[key]=sqlite3_column_int64(q.get(),i);
+                else if(i==8 || i==10 || i==11) item[key]=J::parse(columnText(q.get(),i));
+                else item[key]=columnText(q.get(),i);
+            }
+            ++i;
         }
-        return musicLink(runId);
+        result["items"].push_back(item);
     }
-    auto ins = prepare(store_.raw(),
-                       "INSERT INTO roughcut_music_link(run_id,request_key,host_task_id,state,updated_at) VALUES(?,?,?,?,?)");
-    bindText(ins.get(), 1, runId);
-    bindText(ins.get(), 2, requestKey);
-    if (hostTaskId) bindText(ins.get(), 3, *hostTaskId);
-    else sqlite3_bind_null(ins.get(), 3);
-    bindText(ins.get(), 4, "intent");
-    bindText(ins.get(), 5, nowIso());
-    check(sqlite3_step(ins.get()), store_.raw(), "insert music link");
-    return musicLink(runId);
-}
-
-nlohmann::json RoughCutRun::musicLink(const std::string& runId) const {
-    auto stmt = prepare(store_.raw(), "SELECT request_key, host_task_id, state FROM roughcut_music_link WHERE run_id=?");
-    bindText(stmt.get(), 1, runId);
-    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return {{"ok", true}, {"link", nullptr}};
-    nlohmann::json link = {{"runId", runId}, {"requestKey", columnText(stmt.get(), 0)}, {"state", columnText(stmt.get(), 2)}};
-    if (sqlite3_column_type(stmt.get(), 1) != SQLITE_NULL) link["hostTaskId"] = columnText(stmt.get(), 1);
-    else link["hostTaskId"] = nullptr;
-    return {{"ok", true}, {"link", link}};
+    return result;
 }
 
 }  // namespace manduo::application

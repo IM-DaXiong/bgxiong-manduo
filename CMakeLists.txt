@@ -170,7 +170,8 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
   find_library(MD_swscale NAMES swscale HINTS "${_media_root}/lib" REQUIRED)
   target_link_libraries(manduo_media PUBLIC manduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}" "${MD_swscale}")
   if(MANDUO_HAVE_QT)
-    target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp src/application/CreatorProcess.cpp src/application/SpeechAttach.cpp)
+    target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp src/application/CreatorProcess.cpp src/application/SpeechAttach.cpp
+      src/application/CreatorAudio.cpp src/application/AudioChoice.cpp src/application/MusicCreator.cpp)
     target_compile_definitions(manduo_tools PRIVATE MANDUO_MOTION_CARDS MANDUO_CAPTIONS QT_NO_KEYWORDS)
     target_link_libraries(manduo_tools PRIVATE Qt6::Gui Qt6::Network)
     target_link_libraries(manduo_media PRIVATE Qt6::Gui)
@@ -272,3 +273,10 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
 endif()
 
 install(DIRECTORY contracts/roughcut DESTINATION contracts)
+
+# Test-only executable for controlled Creator protocol replies (never packaged).
+add_executable(manduo-audio-fixture EXCLUDE_FROM_ALL tests/acceptance/creator_audio_fixture.cpp)
+target_link_libraries(manduo-audio-fixture PRIVATE nlohmann_json::nlohmann_json)
+if(MSVC)
+  target_compile_options(manduo-audio-fixture PRIVATE /utf-8)
+endif()

@@ -1,5 +1,5 @@
 {
-  "description": "Receipt projection. Read durable, ordered visual changes with run_status using afterEventSeq, changeOffset and changeLimit.",
+  "description": "Receipt projection. Read durable, ordered visual changes with run_status using afterEventSeq, changeOffset and changeLimit. Audio placement receipts are linked from run_status.audioLinks by requestId, receiptId, and source. Media bytes are delivered only through authorized read or review actions.",
   "type": "string",
   "enum": ["summary", "full"]
 }

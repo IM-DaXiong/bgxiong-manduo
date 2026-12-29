@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_roughcut_plan import plan_inserts
-from test_roughcut_music import music_attach_plan
+from test_roughcut_music import mcp_cases
 
 def main():
     handoff = (ROOT / "docs" / "dev" / "reports" / "20261205-roughcut-handoff.md").read_text(encoding="utf-8")
@@ -19,15 +19,13 @@ def main():
     ]
     plan = plan_inserts(ranked)
     assert plan["ok"] and len(plan["operations"]) == 2
-    music = music_attach_plan({"ok": True, "mediaPath": "bgm.wav", "durationSec": 5}, plan["timelineEnd"])
-    assert music["attached"]
-    stopped = music_attach_plan({"ok": True, "stopped": True, "mediaPath": "bgm.wav"}, plan["timelineEnd"])
-    assert stopped["attached"] is False
+    music = mcp_cases(Path(sys.argv[1]), Path(sys.argv[2]))
+    assert music["short"] == 30 and music["trimmed"] == 90 and music["stoppedLate"] is False
     report = {
         "ok": True,
         "videoOps": len(plan["operations"]),
         "timelineEnd": plan["timelineEnd"],
-        "musicAttached": music["attached"],
+        "musicAttached": music["videoKept"],
         "stoppedKeepsHostHistory": True,
     }
     out = Path(os.environ.get("MANDUO_HANDOFF_OUT", str(ROOT / "docs" / "dev" / "reports")))

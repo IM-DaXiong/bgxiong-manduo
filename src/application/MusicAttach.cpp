@@ -3,6 +3,7 @@
 #include "RoughCutRun.h"
 #include "common/PathUtf8.h"
 #include "project/JsonCodec.h"
+#include "project/Sha256.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -25,59 +26,6 @@ nlohmann::json timeBaseFor(const Rational& rate) {
 }
 
 }  // namespace
-
-nlohmann::json musicAttachPlan(const nlohmann::json& musicResult,
-                               int timelineEndFrames,
-                               int fps,
-                               const std::string& trackId) {
-    if (!musicResult.value("ok", false)) {
-        return {{"ok", false}, {"error", {{"code", "music_failed"}, {"message", musicResult.value("error", "music failed")}}}};
-    }
-    if (musicResult.value("cancelled", false) || musicResult.value("stopped", false)) {
-        return {{"ok", true}, {"attached", false}, {"reason", "run_stopped_keep_host_history"}};
-    }
-    const auto path = musicResult.value("mediaPath", "");
-    const auto assetId = musicResult.value("assetVersionId", musicResult.value("historyId", "music-1"));
-    if (path.empty()) {
-        return {{"ok", false}, {"error", {{"code", "music_missing_file"}, {"message", "no mediaPath"}}}};
-    }
-    if (!musicResult.contains("durationSec") && !musicResult.contains("durationFrames")) {
-        return {{"ok", false}, {"error", {{"code", "duration_unknown"}, {"message", "durationSec or durationFrames is required"}}}};
-    }
-    int frames = musicResult.value("durationFrames", 0);
-    if (frames <= 0) {
-        const double durSec = musicResult.value("durationSec", 0.0);
-        frames = durSec > 0 ? static_cast<int>(std::llround(durSec * fps)) : 0;
-    }
-    if (frames <= 0) {
-        return {{"ok", false}, {"error", {{"code", "duration_unknown"}, {"message", "duration is not positive"}}}};
-    }
-    const int covered = timelineEndFrames > 0 ? std::min(frames, timelineEndFrames) : frames;
-    const bool trimmed = timelineEndFrames > 0 && frames > timelineEndFrames;
-    const bool shortfall = timelineEndFrames > 0 && frames < timelineEndFrames;
-    const auto clipId = musicResult.value("clipId", "mus-plan");
-    const nlohmann::json tb = {{"num", 1}, {"den", fps > 0 ? fps : 24}};
-    nlohmann::json ops = nlohmann::json::array();
-    ops.push_back({{"op", "addTrack"}, {"trackId", trackId}, {"kind", "audio"}});
-    ops.push_back({{"op", "insertClip"},
-                   {"trackId", trackId},
-                   {"clipId", clipId},
-                   {"assetVersionId", assetId},
-                   {"timeline", {{"begin", 0}, {"end", covered}}},
-                   {"sourceStart", {{"pts", 0}, {"timeBase", tb}}},
-                   {"sourceEnd", {{"pts", covered}, {"timeBase", tb}}}});
-    ops.push_back({{"op", "setAudioParams"},
-                   {"clipId", clipId},
-                   {"audio", {{"gainDb", musicResult.value("gainDb", -6.0)}, {"fadeInFrames", 0}, {"fadeOutFrames", 0}, {"muted", false}}}});
-    return {{"ok", true},
-            {"attached", false},
-            {"planned", true},
-            {"operations", ops},
-            {"frames", covered},
-            {"trimmed", trimmed},
-            {"shortfall", shortfall},
-            {"coverage", {{"timelineEnd", timelineEndFrames}, {"musicFrames", frames}, {"coveredFrames", covered}}}};
-}
 
 nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& args) {
     const auto runId = args.value("runId", "");
@@ -146,6 +94,8 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
     const int64_t covered = timelineEnd > 0 ? std::min(frames, timelineEnd) : frames;
     const auto assetId = args.value("assetVersionId", "music-" + requestId);
     const auto existingAsset = store.getAsset(assetId);
+    project::SoundInsertion sound;
+    if (existingAsset) sound.asset=*existingAsset;
     if (!existingAsset || !existingAsset->hasAudio || !existingAsset->kind || existingAsset->durationTicks < frames) {
         project::AssetVersionRecord rec = existingAsset ? *existingAsset : project::AssetVersionRecord{};
         rec.assetVersionId = assetId;
@@ -165,14 +115,15 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
             rec.timeBase = Rational{seq.frameRate.den, seq.frameRate.num};
             rec.durationTicks = frames;
         }
-        store.upsertAsset(rec);
+        sound.asset=std::move(rec);
     }
     const auto clipId = clipIdFor(requestId);
     nlohmann::json ops = nlohmann::json::array();
     if (!existing) ops.push_back({{"op", "addTrack"}, {"trackId", trackId}, {"kind", "audio"}});
     if (args.contains("replaceClipId") && args["replaceClipId"].is_string()) {
         const auto replaceId = args["replaceClipId"].get<std::string>();
-        if (!findClip(seq, replaceId)) {
+        if (!existing || existing->kind!=TrackKind::Audio ||
+            std::none_of(existing->clips.begin(),existing->clips.end(),[&](const auto& c){return c.clipId==replaceId;})) {
             return {{"ok", false}, {"attached", false}, {"error", {{"code", "replace_target_missing"}, {"message", "replaceClipId is not on the sequence"}}}};
         }
         ops.push_back({{"op", "deleteClip"}, {"clipId", replaceId}});
@@ -200,7 +151,12 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
                             {"expectedRevision", seq.revision},
                             {"runId", runId},
                             {"operations", ops}};
-    const auto committed = store.commit(manduo::batchFromJson(batch));
+    sound.proof=project::sha256Bytes(args.dump());
+    sound.stage=[](sqlite3*) {};
+    sound.checkBeforeCommit=[&] {
+        if (!std::filesystem::is_regular_file(mediaFsPath)) throw std::runtime_error("music_missing_file");
+    };
+    const auto committed = store.commit(manduo::batchFromJson(batch),&sound);
     if (!committed.ok) {
         nlohmann::json error = {{"code", committed.error ? committed.error->code : "commit_failed"},
                                 {"message", committed.error ? committed.error->message : "commit failed"}};

@@ -35,6 +35,8 @@ struct TransitionRequest {
 nlohmann::json addTransitionHeadless(project::ProjectStore& store, const TransitionRequest& req);
 
 struct AudioDuckRequest {
+    std::string runId;
+    std::string previewRef;
     std::string sequenceId{"seq-1"};
     std::string dialogueTrackId{"A1"};
     std::string musicTrackId{"A2"};

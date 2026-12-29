@@ -101,6 +101,7 @@ int main(int argc, char** argv) {
             listing["visualDirectory"]={{"firstStep","Call manduo_begin_editing immediately before preparing a visual edit"},{"start","Use manduo_import_directory.runStart with manduo_run_start"},
                 {"resume","manduo_run_status with bind=true on the original project"},
                 {"shot","batch: run_status(bind), run_observe, preview_edit(batch.runId), commit_edit(usePreviousRef=true)"},
+                {"audio","manduo_music / manduo_speech when available. Read rules, models, describe and preflight. Quote speech. Generate once, query status, inspect and review every candidate, audition a mix, select. In one batch bind the run, preview and commit with usePreviousRef=true. CLI WAV bytes are at resource.blob."},
                 {"finish","dump_sequence, run_finish, run_status"}};
             listing["maintenanceOnly"]={"seed-index"};
             return emitResult(listing);

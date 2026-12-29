@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as temp:
         old_db.rename(db)
     with closing(sqlite3.connect(db)) as d:
         version=d.execute("select schema_version from project").fetchone()[0]
-        assert version<6
+        assert version<7
         d.executescript("CREATE TRIGGER stop_upgrade BEFORE UPDATE OF schema_version ON project BEGIN SELECT RAISE(ABORT,'migration-interrupted');END;")
         original=d.execute("select type,name,sql from sqlite_master order by type,name").fetchall()
     assert b"migration-interrupted" in call(new,"open",root,fail=True)
@@ -41,13 +41,42 @@ with tempfile.TemporaryDirectory() as temp:
                 old_db.rename(db)
     reopen_old()
     call(new,"open",root)
-    assert b"unsupported schema_version 6" in reopen_old(fail=True)
+    assert b"unsupported schema_version 7" in reopen_old(fail=True)
     call(new,"open",root)
-    copies=list(root.glob("pre-v6-*.manduo"))
+    copies=list(root.glob("pre-v7-*.manduo"))
     assert len(copies)==2
     for i,backup in enumerate(copies):
         dest=base/str(i)
         dest.mkdir()
         shutil.copyfile(backup,dest/old_db.name)
         call(old,"open",dest)
-    print("PASS v%d -> interrupted rollback -> v6, old rejection, two old backups reopened"%version)
+    print("PASS v%d -> interrupted rollback -> v7, old rejection, two old backups reopened"%version)
+
+    # The old build created the rough-cut tables lazily. Verify both layouts
+    # as well as a populated one using the real old run and its original DDL.
+    if version==6:
+        import json
+        for variant in ("absent","empty","legacy"):
+            work=base/variant
+            call(old,"create",work,"original","old")
+            file=work/old_db.name
+            start=base/(variant+".json")
+            start.write_text(json.dumps(dict(sequenceId="seq-1",skillId="old",skillVersion="0",skillDigest="d")))
+            p=subprocess.run([old,"call","manduo_run_start",work,start],capture_output=True,timeout=30)
+            assert p.returncode==0,(p.stdout,p.stderr)
+            rid=json.loads(p.stdout)["run"]["runId"]
+            row=(rid,"request-original","accepted-task","intent","2026-12-27")
+            with closing(sqlite3.connect(file)) as d:
+                if variant=="absent":d.execute("drop table roughcut_music_link")
+                if variant=="legacy":d.execute("insert into roughcut_music_link values(?,?,?,?,?)",row)
+                d.commit()
+            if file.name!=db.name:
+                file=file.rename(work/db.name)
+            call(new,"open",work)
+            with closing(sqlite3.connect(file)) as d:
+                assert not d.execute("select 1 from sqlite_master where name='roughcut_music_link'").fetchall()
+                actual=d.execute("select run_id,request_key,host_task_id,state,updated_at,origin,selection,placement from roughcut_audio_link").fetchall()
+                assert actual==([(*row,"legacy",None,None)] if variant=="legacy" else []),actual
+                assert not d.execute("pragma foreign_key_check").fetchall()
+            assert len(list(work.glob("pre-v7-*.manduo")))==1
+        print("PASS legacy music links absent, empty and populated")

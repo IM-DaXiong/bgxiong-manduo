@@ -38,6 +38,8 @@ Json creatorProcess(QStringList cmd, const std::string& input,bool raw) {
         return failure("motion_outcome_unknown");
     }
     auto response = Json::parse(process.readAllStandardOutput().toStdString(), nullptr, false);
+    if (response.is_object() && response.contains("structuredContent") && !response.at("structuredContent").is_object())
+        return failure("motion_host_invalid_reply");
     if (!raw && response.is_object() && response.contains("structuredContent"))
         response = response.at("structuredContent").get<Json>();
     if (!response.is_object()) return failure("motion_host_invalid_reply");

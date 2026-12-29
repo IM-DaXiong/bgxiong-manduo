@@ -52,6 +52,30 @@ with tempfile.TemporaryDirectory() as temp:
         call(old,"open",dest)
     print("PASS v%d -> interrupted rollback -> v7, old rejection, two old backups reopened"%version)
 
+    # Independent development builds assigned different shapes to v7. An
+    # incompatible layout must be rejected before any journal or schema write.
+    for variant in ("missing","partial","routing","mix","legacy-table","foreign"):
+        work=base/("v7-"+variant)
+        call(new,"create",work,"standalone","test")
+        f=work/"project.manduo"
+        with closing(sqlite3.connect(f)) as d:
+            d.execute("pragma journal_mode=delete").fetchall()
+            if variant in ("missing","foreign"):d.execute("drop table roughcut_audio_link")
+            if variant=="partial":d.execute("alter table roughcut_audio_link drop column evidence")
+            if variant in ("legacy-table","foreign"):
+                d.execute("create table roughcut_music_link(run_id text primary key,request_key text not null,host_task_id text,state text not null,updated_at text not null)")
+            if variant in ("routing","foreign"):
+                d.execute("create table clip_routing(clip_id text primary key references clip(clip_id) on delete cascade,params text not null)")
+            if variant in ("mix","foreign"):
+                d.execute("create table sequence_mix(sequence_id text primary key references sequence(sequence_id) on delete cascade,master_db real not null,adjustments text not null)")
+                d.execute("insert into sequence_mix values('seq-1',-7.5,'[]')")
+            d.commit()
+        before=f.read_bytes()
+        refused=call(new,"open",work,fail=True)
+        assert b"incompatible_schema_v7" in refused,(variant,refused[-400:])
+        assert f.read_bytes()==before and not list(work.glob("project.manduo-*"))
+    print("PASS six unrecognized v7 layouts refused before changing bytes, journal or tables")
+
     # The old build created the rough-cut tables lazily. Verify both layouts
     # as well as a populated one using the real old run and its original DDL.
     if version==6:

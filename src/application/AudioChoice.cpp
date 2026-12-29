@@ -187,7 +187,7 @@ bool reviewed(const J& record,const J& review) {
     const auto& delivered=record.at("delivered");
     bool last=false;
     std::string series;
-    int64_t offset=0;
+    int64_t offset=0,duration=0;
     for(auto& range:review.at("heardRangesMs")) {
         const auto start=range.is_array()?range.at(0):range.at("startMs");
         const auto end=range.is_array()?range.at(1):range.at("endMs");
@@ -195,13 +195,20 @@ bool reviewed(const J& record,const J& review) {
         auto hit=std::find_if(delivered.begin(),delivered.end(),[&](const auto& v){
             return v.at("evidenceRef")==token && v.at("startMs")==start && v.at("endMs")==end;
         });
-        if(hit==delivered.end() || last || hit->value("offsetMs",int64_t{0})!=offset) return false;
-        if(series.empty()) series=hit->value("series","");
-        if(hit->value("series","")!=series) return false;
-        offset+=end.get<int64_t>()-start.get<int64_t>();
+        // offsetMs is relative to the requested window. It cannot prove that
+        // the delivered windows span the original. Require absolute continuity.
+        if(hit==delivered.end() || last || hit->value("offsetMs",int64_t{-1})!=offset ||
+           !start.is_number_integer() || !end.is_number_integer() || start!=offset || end<=start)return false;
+        if(!offset) {
+            series=hit->value("series","");
+            duration=hit->value("durationMs",int64_t{0});
+        }
+        if(duration<=0 || series.empty() || hit->value("series","")!=series ||
+           hit->value("durationMs",int64_t{0})!=duration || end>duration)return false;
+        offset=end.get<int64_t>();
         last=hit->value("last",false);
     }
-    return last;
+    return last && offset==duration;
 }
 }
 J choice(Scope& s,const J& args,const J& ref,const std::atomic<bool>& cancel) {
@@ -231,7 +238,10 @@ J choice(Scope& s,const J& args,const J& ref,const std::atomic<bool>& cancel) {
                                                 QByteArray::AbortOnBase64DecodingErrors);
         if(bytes.size()<44 || !bytes.startsWith("RIFF") || d.at("sha256")!=ref.at("sha256") ||
            d.at("previewBytes")!=bytes.size() || d.at("previewSha256")!=sha256Bytes(bytes.toStdString()) ||
-           d.value("reviewState","")!="awaitingListener" || d.at("source")!=ref || d.at("startMs")>=d.at("endMs"))
+           d.value("reviewState","")!="awaitingListener" || d.at("source")!=ref ||
+           !d.at("durationMs").is_number_integer() || !d.at("startMs").is_number_integer() ||
+           !d.at("endMs").is_number_integer() || d.at("startMs")<0 || d.at("startMs")>=d.at("endMs") ||
+           d.at("endMs")>d.at("durationMs"))
             return fail("invalid_review");
         if(s.managed()) {
             Transaction tx(s.db);
@@ -242,6 +252,7 @@ J choice(Scope& s,const J& args,const J& ref,const std::atomic<bool>& cancel) {
                 {"last",!d.contains("nextCursor") || d.at("nextCursor").is_null() || d.at("nextCursor")==""}};
             p.erase("cursor");
             evidence["series"]=sha256Bytes(p.dump());
+            evidence["durationMs"]=d.at("durationMs");
             evidence["offsetMs"]=d.value("coverage",J::object()).value("offsetMs",int64_t{0});
             J& received=row.at("evidence");
             if(std::find(received.begin(),received.end(),evidence)==received.end()) received.push_back(evidence);

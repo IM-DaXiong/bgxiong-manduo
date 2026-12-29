@@ -390,12 +390,33 @@ static void recoverAudioStage(sqlite3* db,const std::filesystem::path& root) {
     tx.commit();
 }
 
+// Two development builds assigned v7 to different layouts. Never create the
+// missing tables on a foreign v7. Replacing its clips would cascade-delete
+// routing, and its mix settings cannot be represented by this build.
+static void requireCompatibleAudioLayout(sqlite3* db) {
+    auto version=prepare(db,"SELECT schema_version FROM project LIMIT 1");
+    const auto rc=sqlite3_step(version.get());
+    check(rc,db,"check project layout");
+    if(rc!=SQLITE_ROW || sqlite3_column_int(version.get(),0)!=7)return;
+    auto match=prepare(db,
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roughcut_audio_link') "
+        "AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name IN ('clip_routing','sequence_mix','roughcut_music_link')) "
+        "AND (SELECT count(*) FROM pragma_table_info('roughcut_audio_link') WHERE name IN ("
+        "'run_id','cue_id','kind','attempt_id','request_key','fingerprint','host_task_id','change_set_id',"
+        "'plan_ref','state','outputs','evidence','choice_revision','selection','placement','origin','updated_at'))=17");
+    const auto step=sqlite3_step(match.get());
+    check(step,db,"check audio layout");
+    if(step!=SQLITE_ROW || !sqlite3_column_int(match.get(),0))
+        throw std::runtime_error("incompatible_schema_v7: 工程由另一版剪辑台创建，请用原版本打开");
+}
+
 ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     const auto dbPath = directory / "project.manduo";
     if (!std::filesystem::exists(dbPath)) throw std::runtime_error("missing project.manduo in " + directory.string());
     ProjectStore store;
     store.root_ = std::filesystem::absolute(directory);
-    store.db_ = openDb(pathToUtf8(dbPath));
+    store.db_ = openDb(pathToUtf8(dbPath),true,requireCompatibleAudioLayout);
     auto stmt = prepare(store.db_.get(), "SELECT project_id, schema_version FROM project LIMIT 1");
     const auto rc = sqlite3_step(stmt.get());
     check(rc, store.db_.get(), "read project");
@@ -706,6 +727,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
+    // A second editor can have added its own v7 layout since we opened.
+    requireCompatibleAudioLayout(db);
     auto marks=prepare(db,"INSERT OR REPLACE INTO sequence_markers VALUES(?,?)");
     bindText(marks.get(),1,seq.sequenceId);
     bindText(marks.get(),2,nlohmann::json(seq.markers).dump());

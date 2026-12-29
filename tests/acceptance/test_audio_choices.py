@@ -100,6 +100,46 @@ def test_pair(build,root):
     for kind,ref in [("music",a),("music",b),("speech",c)]:
         delivered=batch(step(kind,"review",**ref))[0]
         assert digest(base64.b64decode(delivered["resource"]["blob"]))==ref["sha256"]
+    # An excerpt has offset 0 and no next page. Neither is evidence that it
+    # covered the entire original. Test the short narrations and music alike.
+    saved=(root/"answers.json").read_text(encoding="utf8")
+    answers=json.loads(saved)
+    def window(kind,ref,token,start,end,offset,*,total=500,more=False,params=None):
+        key="audio.candidate.review:"+ref["sha256"]
+        original=json.loads(saved)[key]
+        if params and "cursor" in params:key+=":"+params["cursor"]
+        row=json.loads(json.dumps(original))
+        answers[key]=row
+        blob=base64.b64decode(original["content"][0]["resource"]["blob"])
+        buf=io.BytesIO()
+        with wave.open(buf,"wb") as f:
+            f.setparams((1,2,16000,0,"NONE",""))
+            f.writeframes(blob[44+start*32:44+end*32])
+        preview=buf.getvalue()
+        row["content"][0]["resource"]["blob"]=base64.b64encode(preview).decode()
+        row["structuredContent"]["data"].update(startMs=start,endMs=end,durationMs=total,evidenceRef=token,
+            previewSha256=digest(preview),previewBytes=len(preview),nextCursor="next" if more else None,
+            coverage=dict(offsetMs=offset,windowMs=end-start))
+        (root/"answers.json").write_text(json.dumps(answers),encoding="utf8")
+        delivery=batch(step(kind,"review",**ref,params=params or {}))[0]
+        assert delivery["data"]["evidenceRef"]==token
+        return dict(startMs=start,endMs=end,evidenceRef=token)
+    def reviews_with(ranges):
+        return step("music","select",**b,choiceRevision=mc,reviews=[dict(review(a),heardRangesMs=ranges),review(b)])
+    excerpt=window("music",a,"excerpt",1,100,0,params=dict(startMs=1,endMs=100))
+    assert batch(reviews_with([excerpt]),ok=False)[-1]["code"]=="awaitingChoice"
+    short=window("speech",c,"prefix",0,100,0,params=dict(endMs=100))
+    bad_voice=step("speech","select",**c,choiceRevision=sc,reviews=[dict(review(c),heardRangesMs=[short])])
+    assert batch(bad_voice,ok=False)[-1]["code"]=="awaitingChoice"
+    head=window("music",a,"head",0,250,0,more=True)
+    tail=window("music",a,"tail",250,500,250,params=dict(cursor="next"))
+    for invalid in ([head],[tail],[tail,head],[head,head,tail],
+                    [head,window("music",a,"drift",250,500,250,total=501)],
+                    [head,window("music",a,"gap",251,500,250)],
+                    [head,window("music",a,"series",250,500,250,params=dict(brief="changed"))]):
+        assert batch(reviews_with(invalid),ok=False)[-1]["code"]=="awaitingChoice"
+    choose_b=reviews_with([head,tail])
+    (root/"answers.json").write_text(saved,encoding="utf8")
     mixed=batch(step("music","mix",**b,begin=1,expectedRevision=0))[0]
     assert mixed["timelineChanged"] is False and mixed["mixEnd"]==16 and mixed["nextMixBegin"] is None
     wav=base64.b64decode(mixed["resource"]["blob"])
@@ -146,6 +186,20 @@ def test_pair(build,root):
         assert tool(bind)["ok"]
         preview=tool(step("speech","preview",**speech_placement))
         assert preview["ok"],preview
+        # A foreign v7 application may have opened this same project between
+        # preview and commit. Its cascading routing table must remain intact.
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("create table clip_routing(clip_id text primary key references clip(clip_id) on delete cascade,params text not null)")
+            con.execute("insert into clip_routing values(?,?)",(committed[-1]["clipId"],'{"channel":"left"}'))
+            con.commit()
+        blocked=tool(step("speech","commit",**speech_placement,previewRef=preview["previewRef"]))
+        assert not blocked["ok"],blocked
+        with closing(sqlite3.connect(db)) as con:
+            assert con.execute("select params from clip_routing").fetchall()==[('{"channel":"left"}',)]
+            assert con.execute("select max(revision) from revision").fetchone()[0]==1
+            con.execute("drop table clip_routing")
+            con.commit()
+        preview=tool(step("speech","preview",**speech_placement))
         result=tool(step("speech","commit",**speech_placement,previewRef=preview["previewRef"]))
         assert result["revision"]==2,result
         duck=dict(runId=rid,sequenceId=seq,expectedRevision=2,requestId="duck",musicTrackId="score-track",

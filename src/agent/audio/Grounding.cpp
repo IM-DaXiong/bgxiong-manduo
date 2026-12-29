@@ -113,7 +113,7 @@ J groundTransition(const EvidenceWindow& w,const string& channel,const J& propos
         require(review.at(key)=="confirmed",string(key)+" 不能确认");
     require(review.at("qualifier")=="confirmed" || review.at("qualifier")=="absent","额外描述未核实");
     const auto& text=proposal.at("text");
-    const auto verb=proposal.at("action").get<string>();
+    const auto verb=proposal.at("verb").get<string>();
     require(eligible(text,rules) && !verb.empty() && text.get<string>().find(verb)!=string::npos,
             "短句缺少原文动作或包含推断");
     if(!issues.empty())return {{"accepted",false},{"issues",issues}};

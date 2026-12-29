@@ -123,7 +123,7 @@ void eventGuards() {
     sequence.center=53;
     sequence.evidence={{"cutBefore",{false,false,false,false,false}}};
     J phrase={{"before","物体还在传送带上"},{"after","物体离开传送带"},{"stage","active"},
-              {"text","夹爪提起零件"},{"action","提起"}};
+              {"text","夹爪提起零件"},{"verb","提起"}};
     auto audit=proof;
     audit.update({{"transition","changed"},{"kind","motion"},{"object","confirmed"},{"claim","visible"},
                   {"coverage","covered"},{"time","confirmed"},{"action","confirmed"},{"subject","confirmed"}});

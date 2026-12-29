@@ -78,8 +78,21 @@ def verify_images(sent, window, request, rules, **extra):
         fields["translation"] = window["translation"]
     fields.update(extra)
     frames = window["frames"]
-    expected = [dict(frame=f, ms=t, sha256=h, view="full")
-                for f, t, h in zip(frames, window["timesMs"], window["frameSha256"])]
+    phase = sent["phase"]
+    view, hashes, indices = "full", window["frameSha256"], range(len(frames))
+    if phase == "contact":
+        view, hashes = "detail", window["detailSha256"]
+        fields["crop"] = window["crop"]
+        for pos, size in (("x", "width"), ("y", "height")):
+            assert 0 <= window["crop"][pos] < 1 and 0 < window["crop"][size] <= 1
+            assert window["crop"][pos] + window["crop"][size] <= 1.000001
+    if phase in ("boundary", "focus", "challenge"):
+        mid = window["centerIndex"]
+        assert frames[mid-1:mid+2] == [window["center"]+d for d in (-1, 0, 1)]
+        indices = {"boundary": [0, len(frames)-1], "focus": [mid-1, mid, mid+1], "challenge": [mid]}[phase]
+        fields["shown"] = [i+1 for i in indices]
+    expected = [dict(frame=frames[i], ms=window["timesMs"][i], sha256=hashes[i], view=view)
+                for i in indices]
     assert sent["images"] == expected, (sent["phase"], sent["round"])
     assert payload == fields, (sent["phase"], sent["round"])
 
@@ -171,6 +184,7 @@ def verify_states(story, wide, location, request, rules, pairs, positions):
 
 def verify_transition(gate, proposal, verdict, rules):
     window, result = gate["window"], gate["result"]
+    assert set(proposal) == {"before", "after", "visible", "stage", "text", "verb"}
     if not result["accepted"]:
         assert result["issues"]
         return
@@ -185,7 +199,7 @@ def verify_transition(gate, proposal, verdict, rules):
     assert result["kind"] in (("interaction",) if gate["channel"] == "relation" else ("result", "reveal"))
     assert result["frame"] == result["firstFrame"] == frame == result["endFrame"]-1
     text, = result["lines"]
-    assert text == proposal["text"] and result["action"] == proposal["action"]
+    assert text == proposal["text"] and result["action"] == proposal["verb"]
     assert result["action"] and result["action"] in text
     assert not any(word in "".join(text.split()) for word in rules["exclude"])
 
@@ -194,7 +208,7 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
     leads, checks = events("nomination"), events("frameGate")
     rounds = list(range(1, len(checks)+1))
     assert [g["round"] for g in checks] == rounds
-    for phase in ("focus", "challenge"):
+    for phase in ("boundary", "focus", "challenge"):
         assert [r for p, r in pairs if p == phase] == rounds
     corrections = {r["round"]: r for r in events("visualRepair")}
     assert len(corrections) == len(events("visualRepair"))
@@ -203,6 +217,8 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
         if pairs["check", k][1]["coverage"] == "missed":
             assert any(lead["segment"] == k for lead in leads)
         findings = pairs["discover", k][1]
+        if pairs["contact", k][1]["relation"] == "transfer":
+            assert "relation" in required
         for channel in ("relation", "effect"):
             if findings[channel+"s"]:
                 assert channel in required
@@ -212,13 +228,16 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
     media = request["media"]
     seconds = media["frames"]*media["frameRate"]["den"]/media["frameRate"]["num"]
     radius = int(1.3*media["frames"]/seconds+.5)
+    shift = max(1, int(.12*media["frames"]/seconds+.5))
     handled = []
     for lead, following in zip(leads, leads[1:] + events("plotSchedule")):
         k, channel, indices = lead["segment"], lead["channel"], lead["indices"]
         states = observations[k]
         assert channel in ("relation", "effect") and 1 <= len(indices) <= 3
-        assert len(set(indices)) == len(indices) and lead["target"]
-        assert positions[id(pairs["discover", k][0])] < positions[id(lead)]
+        centers = lead["centers"]
+        assert len(indices) == len(centers) == len(set(centers)) and lead["target"]
+        assert centers[0] == states[indices[0]-1]["frame"]
+        assert positions[id(pairs["contact", k][0])] < positions[id(lead)]
         if isinstance(lead["target"], dict):
             start, stop = lead["target"]["from"], lead["target"]["to"]
             assert channel == "relation" and start in states and stop in states
@@ -228,11 +247,18 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
             assert not any(o["cutBefore"] for o in states[start["index"]:stop["index"]])
         else:
             proposed = [item["change"] for item in pairs["discover", k][1][channel+"s"]]
+            contact = pairs["contact", k][1]
+            if channel == "relation" and contact["relation"] == "transfer":
+                proposed.append(contact["change"])
             proposed.extend(pairs[phase, k][1]["fact"] for phase in ("scan", "inspect"))
             proposed.extend(o["visible"] for o in states if o["phase"] == "active")
             assert lead["target"] in proposed
-        for index in indices:
-            assert 1 < index < len(states) and not any(s["cutBefore"] for s in states[index-1:index+1])
+        for index, center in zip(indices, centers):
+            assert 1 <= index <= len(states) and not any(s["cutBefore"] for s in states[index-1:index+1])
+            assert 0 < center < media["frames"] - 1
+            assert center >= states[0]["frame"] if index == 1 else center > states[index-2]["frame"]
+            assert center <= states[-1]["frame"] if index == len(states) else center < states[index]["frame"]
+            assert abs(center-states[index-1]["frame"]) <= shift
             if channel == "effect":
                 assert states[index-1]["phase"] != "trace"
         attempts = [g for g in checks if positions[id(lead)] < positions[id(g)] < positions[id(following)]]
@@ -247,19 +273,28 @@ def verify_nominations(events, observations, request, rules, pairs, positions):
             assert (gate["segment"], gate["channel"]) == (k, channel)
             verify_window(window, media)
             frame = window["center"]
-            assert frame == states[indices[i]-1]["frame"]
+            assert frame == centers[i]
             begin, end = window["shotBegin"], window["shotEnd"]
+            assert begin <= states[indices[i]-1]["frame"] < end
             assert 0 <= begin <= window["frames"][0] and window["frames"][-1] < end <= media["frames"]
+            # Frame boundaries can collapse samples, but no attempt may reach across a cut.
+            span = max(2, int((1.1 if i else .78)*media["frames"]/seconds+.5))
+            neighbors = {max(begin, min(end-1, frame + sign*gap))
+                         for gap in (1, max(2, span//3), span) for sign in (-1, 1)}
+            assert window["frames"] == sorted(neighbors | {frame})
             assert not any(window["cutBefore"])
+            edges, boundary = pairs["boundary", n]
             focus, proposal = pairs["focus", n]
             challenge, verdict = pairs["challenge", n]
             nearby = [o for o in states if begin <= o["frame"] < end and abs(o["frame"]-frame) <= radius]
-            proof = dict(channel=channel, observations=nearby, target=lead["target"])
+            assert set(boundary) == {"before", "after", "change"} and all(boundary.values())
+            verify_images(edges, window, request, rules, channel=channel)
+            proof = dict(channel=channel, observations=nearby, target=lead["target"], boundary=boundary)
             if correction is not None:
                 repair = corrections.pop(n)
-                assert previous < positions[id(repair)] < positions[id(focus)]
+                assert positions[id(edges)] < positions[id(repair)] < positions[id(focus)]
                 assert repair["segment"] == k and repair["frame"] == frame and repair["previous"] == correction
-            assert previous < positions[id(focus)] < positions[id(challenge)] < positions[id(gate)]
+            assert previous < positions[id(edges)] < positions[id(focus)] < positions[id(challenge)] < positions[id(gate)]
             previous = positions[id(gate)]
             question = dict(proof, correction=correction) if correction else proof
             verify_images(focus, window, request, rules, **question)
@@ -287,7 +322,8 @@ def verify_story(log, events, request, pairs):
     ids = list(range(1, len(windows)+1))
     assert ids and [s["eventId"] for s in segments] == ids
     assert len(locations) == len(events("localization")) and locations.keys() <= set(ids)
-    assert {r for p, r in pairs if p == "discover"} == locations.keys()
+    for phase in ("discover", "contact"):
+        assert {r for p, r in pairs if p == phase} == locations.keys()
     assert {r//100 for p, r in pairs if p == "state"} == locations.keys()
     for phase in ("scan", "inspect", "check"):
         assert [r for p, r in pairs if p == phase] == ids
@@ -325,6 +361,11 @@ def verify_story(log, events, request, pairs):
         if k in locations:
             assert positions[id(gate)] < positions[id(locations[k])]
             observations[k] = verify_states(story, wide, locations[k], request, rules, pairs, positions)
+            contact, finding = pairs["contact", k]
+            assert positions[id(pairs["discover", k][0])] < positions[id(contact)] < positions[id(schedule)]
+            verify_images(contact, window, request, rules)
+            assert set(finding) == {"before", "after", "contact", "relation", "change"} and all(finding.values())
+            assert finding["relation"] in ("transfer", "single", "none", "unclear")
     assert cursor == media["frames"]
     verify_nominations(events, observations, request, rules, pairs, positions)
 
@@ -506,7 +547,8 @@ def verify(root):
     assert len(pairs) == len(visual)
     trace = [r["event"] for r in log if r["event"] in ("plotInput", "plotDecision")]
     assert trace == ["plotInput", "plotDecision"] * len(pairs)
-    assert all(p in ("scan", "inspect", "check", "state", "discover", "focus", "challenge", "continuity", "rewrite", "fit")
+    assert all(p in ("scan", "inspect", "check", "state", "discover", "contact", "boundary",
+                     "focus", "challenge", "continuity", "rewrite", "fit")
                for p, _ in pairs)
     valid, schedule = verify_story(log, events, request, pairs)
     verify_schedule(schedule, valid, request["media"])

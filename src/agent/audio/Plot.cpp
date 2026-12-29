@@ -36,7 +36,7 @@ struct Audit {
     // Each frame is sent as its own image. A detail is a second view of
     // the same timestamp. It must not change the numbering of later frames.
     J ask(LocalDirector& model,string phase,int round,J context,const J& schema,
-          const EvidenceWindow* w,const J& evidence,int tokens,bool details=false) const {
+          const EvidenceWindow* w,const J& evidence,int tokens) const {
         if(cancel())throw std::runtime_error("已停止");
         QList<QByteArray> images;
         QStringList labels;
@@ -58,10 +58,28 @@ struct Audit {
                 labels.append(QString("\nF%1 %2ms #%3 %4\n").arg(i+1).arg(ms).arg(w->frames[i])
                               .arg(crop?"detail":"full"));
             };
-            for(int i=0;i<w->frames.size();++i)add(i,w->fullFrames.at(i),false);
-            if(details && w->details.size()==w->frames.size()) {
-                for(int i:{0,int(w->frames.size()/2),int(w->frames.size()-1)})add(i,w->details.at(i),true);
-                context["detail"]=true;
+            const int mid=proof.at("centerIndex"),last=int(w->frames.size())-1;
+            // Show the endpoints separately from the decisive instant.
+            // Never ask a model to recover an index from a seven-image set.
+            QList<int> shown;
+            if(phase=="boundary")shown={0,last};
+            if(phase=="focus")shown={mid-1,mid,mid+1};
+            if(phase=="challenge")shown={mid};
+            if(!shown.isEmpty()) {
+                context["shown"]=J::array();
+                for(int i:shown) {
+                    add(i,w->fullFrames.at(i),false);
+                    context["shown"].push_back(i+1);
+                }
+            } else if(phase=="contact") {
+                context["crop"]=proof.at("crop");
+                for(int i=0;i<=last;++i) {
+                    if(proof.at("detailSha256").at(i)!=sha(w->details.at(i)))
+                        throw std::runtime_error("局部交互画面与原帧不符");
+                    add(i,w->details.at(i),true);
+                }
+            } else {
+                for(int i=0;i<=last;++i)add(i,w->fullFrames.at(i),false);
             }
         }
         auto rule=[&](const string& key){return QString::fromStdString(rules.at(key).get<string>());};
@@ -130,7 +148,7 @@ struct Lead {
 // Time order and shot boundaries are properties of the decoded source, not
 // answers the model can override. Independently nominate missed transitions.
 std::vector<Lead> leads(const EvidenceWindow& pool,const J& observations,const J& findings,
-                        const J& wide,const J& close,const Film& film) {
+                        const J& wide,const J& close,const J& contact,const Film& film) {
     const int n=int(observations.size());
     auto same=[&](int a,int b) {
         if(a>b)std::swap(a,b);
@@ -145,7 +163,8 @@ std::vector<Lead> leads(const EvidenceWindow& pool,const J& observations,const J
         if(!same(selected,selected))return;
         Lead lead{channel,{},target,required};
         auto offer=[&](int k) {
-            if(!same(k,selected) || !same(k-1,k+1) ||
+            if(!same(k,selected) || !same(std::max(1,k-1),std::min(n,k+1)) ||
+               frame(k)<=0 || frame(k)>=film.frames-1 ||
                std::find(lead.indices.begin(),lead.indices.end(),k)!=lead.indices.end())return;
             if(channel=="effect" && get(k,"phase")=="trace")return;
             lead.indices.push_back(k);
@@ -180,6 +199,11 @@ std::vector<Lead> leads(const EvidenceWindow& pool,const J& observations,const J
         }
         result.push_back(std::move(lead));
     };
+    if(contact.at("relation")=="transfer") {
+        int point=1;
+        for(int k=2;k<=n;++k)if(std::abs(frame(k)-pool.center)<std::abs(frame(point)-pool.center))point=k;
+        add("relation",point,point+1,contact.at("change"),true);
+    }
     for(const auto& k:{"relations","effects"})
         for(const auto& item:findings.at(k))
             add(string(k)=="relations"?"relation":"effect",item.at("index"),item.at("other"),item.at("change"),true);
@@ -196,7 +220,9 @@ std::vector<Lead> leads(const EvidenceWindow& pool,const J& observations,const J
             }
             held=i;
         }
-        if(get(i,"phase")=="active" && (!same(i-1,i) || get(i-1,"phase")!="active"))
+        if(get(i,"phase")=="active" && frame(i)>=pool.evidence.at("coreBegin").get<int>() &&
+           frame(i)<pool.evidence.at("coreEnd").get<int>() &&
+           (!same(i-1,i) || get(i-1,"phase")!="active" || frame(i-1)<pool.evidence.at("coreBegin").get<int>()))
             add("effect",i,i+1,observations.at(i-1).at("visible"),false);
     }
     // A wide view can catch an event between two isolated observations.
@@ -219,7 +245,7 @@ std::vector<Lead> leads(const EvidenceWindow& pool,const J& observations,const J
 }
 J focusSchema() {
     return fields({{"before",words(31)},{"after",words(31)},{"visible",words(38)},
-             {"stage",choices({"active","before","after","unclear"})},{"text",words(10)},{"action",words(5)}});
+             {"stage",choices({"active","before","after","unclear"})},{"text",words(10)},{"verb",words(5)}});
 }
 J challengeSchema() {
     const auto test=choices({"confirmed","contradicted","uncertain"});
@@ -300,7 +326,12 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
             observations.push_back(s);
         }
         const auto found=discover(pool,observations,pass.wide,id,audit,judge);
-        const auto candidates=leads(pool,observations,found,pass.wide,pass.close,film);
+        // Infer the change of controller independently of whole-frame
+        // identity labels. Follow a fixed crop, never a re-centred object.
+        const auto contactSchema=fields({{"before",words(34)},{"after",words(34)},{"contact",words(42)},
+            {"relation",choices({"transfer","single","none","unclear"})},{"change",words(24)}});
+        const auto contact=audit.ask(judge,"contact",id,J::object(),contactSchema,&detail,{},295);
+        const auto candidates=leads(pool,observations,found,pass.wide,pass.close,contact,film);
         auto missing=[&](const string& channel){
             return std::none_of(candidates.begin(),candidates.end(),[&](const Lead& l){
                 return l.channel==channel && l.required;
@@ -308,17 +339,41 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
         };
         if((missing("effect") && (major(pass.wide) || major(pass.close) || !found.at("effects").empty())) ||
            (missing("relation") && (pass.wide.at("kind")=="interaction" || pass.close.at("kind")=="interaction" ||
-                                    !found.at("relations").empty())) ||
+                                    !found.at("relations").empty() || contact.at("relation")=="transfer")) ||
            (candidates.empty() && pass.review.at("coverage")=="missed"))
             unresolved.push_back(id);
         for(const auto& lead:candidates) {
-            log("nomination",{{"segment",id},{"channel",lead.channel},{"indices",lead.indices},
+            // A sparse pool can contain exactly one direct observation.
+            // Get independent, nearby source frames in the same shot to
+            // repair wording or timing instead of drifting into a trace.
+            std::vector<int> indices,instants;
+            auto addInstant=[&](int index,int offset) {
+                const int original=pool.frames.at(index-1),frame=original+offset;
+                if(instants.size()>=3 || std::find(instants.begin(),instants.end(),frame)!=instants.end())return;
+                // Segment edges have real neighbours in the original; sample
+                // inward for retries and recheck the shot on the decoded strip.
+                if(frame<=0 || frame>=film.frames-1 ||
+                   (index==1?offset<0:frame<=pool.frames.at(index-2)) ||
+                   (index==pool.frames.size()?offset>0:frame>=pool.frames.at(index)))return;
+                indices.push_back(index);
+                instants.push_back(frame);
+            };
+            const int first=lead.indices.front();
+            addInstant(first,0);
+            for(int index:lead.indices) {
+                const auto& seen=observations.at(index-1);
+                if(lead.channel=="effect" && seen.at("phase")=="active")addInstant(index,0);
+            }
+            const int nearby=std::max(1,film.at(.12));
+            addInstant(first,nearby);
+            addInstant(first,-nearby);
+            for(int index:lead.indices)addInstant(index,0);
+            log("nomination",{{"segment",id},{"channel",lead.channel},{"indices",indices},{"centers",instants},
                               {"target",lead.target},{"required",lead.required}});
             bool proved=false;
             int disproved=0,examined=0;
             J correction;
-            for(int index:lead.indices) {
-                const int frame=pool.frames.at(index-1);
+            for(int frame:instants) {
                 const bool repair=examined>0;
                 auto cut=film.transitionWindow(source,frame,repair?1.1:.78);
                 const auto mid=cut.frames.indexOf(frame);
@@ -330,14 +385,16 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
                 progress(QString(repair?"正在按独立复核意见返修第 %1 段":"正在核对第 %1 段的连续画面").arg(id));
                 ++attemptId;
                 ++examined;
-                J question={{"channel",lead.channel},{"observations",neighbors},{"target",lead.target}};
+                const auto boundary=audit.ask(judge,"boundary",attemptId,{{"channel",lead.channel}},
+                    fields({{"before",words(34)},{"after",words(34)},{"change",words(45)}}),&cut,{},240);
+                J question={{"channel",lead.channel},{"observations",neighbors},{"target",lead.target},{"boundary",boundary}};
                 if(repair) {
                     question["correction"]=correction;
                     log("visualRepair",{{"segment",id},{"round",attemptId},{"previous",correction},{"frame",frame}});
                 }
                 const auto proposed=audit.ask(judge,"focus",attemptId,question,focusSchema(),&cut,{},330);
                 const auto challenge=audit.ask(judge,"challenge",attemptId,{{"channel",lead.channel},
-                    {"proposal",proposed},{"target",lead.target},{"observations",neighbors}},challengeSchema(),&cut,{},355);
+                    {"proposal",proposed},{"target",lead.target},{"observations",neighbors},{"boundary",boundary}},challengeSchema(),&cut,{},355);
                 auto result=groundTransition(cut,lead.channel,proposed,challenge,plotRules);
                 log("frameGate",{{"round",attemptId},{"segment",id},{"channel",lead.channel},
                                  {"window",cut.evidence},{"result",result}});

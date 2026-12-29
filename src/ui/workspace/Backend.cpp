@@ -1373,7 +1373,7 @@ void Backend::step(int frames) {
 }
 
 bool Backend::setMarker(int frame,const QString& name,const QString& binding,const QString& clipId) {
-    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString(),{},binding.toStdString(),clipId.toStdString()}},"Marker");
+    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString(),{},binding.toStdString(),clipId.toStdString()}},tr("已设置标记"));
 }
 
 void Backend::setPlayhead(int frame) {
@@ -2054,7 +2054,7 @@ bool Backend::setMarkIn() {
     if (markOut_ <= markIn_) markOut_ = sourceLength_;
     emit marksChanged();
     if (playing_ && activeMonitor_=="source" && monitor_[0].loop==2) applyShuttleTimer();
-    refresh(QStringLiteral("In mark at source frame %1").arg(markIn_));
+    refresh(tr("已标记入点 · 第 %1 帧").arg(markIn_+1));
     return true;
 }
 
@@ -2065,7 +2065,7 @@ bool Backend::setMarkOut() {
     if (markIn_ >= markOut_) markIn_ = 0;
     emit marksChanged();
     if (playing_ && activeMonitor_=="source" && monitor_[0].loop==2) applyShuttleTimer();
-    refresh(QStringLiteral("Out mark at source frame %1").arg(markOut_));
+    refresh(tr("已标记出点 · 选中 %1 帧").arg(markOut_-markIn_));
     return true;
 }
 
@@ -2163,8 +2163,10 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
     const auto dbMs=traceTimer.restart();
     if (result.ok && finishingTimelineGesture && !liveGain) rebuildEngine(true);
     const auto engineMs=traceTimer.restart();
-    refresh(result.ok ? (label + " revision " + QString::number(result.newRevision))
-                      : QString::fromStdString(result.error ? result.error->message : "edit failed"));
+    if (result.ok) refresh(label);
+    else if (result.error && result.error->code=="collision" && result.error->message.starts_with("ordinary insert"))
+        refresh(tr("目标位置已有片段，请移到空白处或使用覆盖"));
+    else refresh(result.error ? QString::fromStdString(result.error->message) : tr("编辑失败，请刷新后重试"));
     if (result.ok && !finishingTimelineGesture) rebuildEngine();
     if (qEnvironmentVariableIsSet("MANDUO_PROFILE_GESTURE")) qWarning()<<"gesture-ms"<<label<<dbMs<<engineMs<<traceTimer.elapsed();
     return result.ok;
@@ -2210,13 +2212,13 @@ bool Backend::deleteSelected() {
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
-        refresh("No clip selected or under playhead");
+        refresh(tr("请先选择片段或将播放头移到片段上"));
         return false;
     }
     const auto id = target->clipId;
     std::vector<manduo::Command> ops;
     for (const auto& c : linkGroupCopies(seq, *target)) ops.emplace_back(manduo::DeleteClip{c.clipId});
-    const bool ok = commitOps(std::move(ops), "Delete");
+    const bool ok = commitOps(std::move(ops), tr("已删除片段"));
     if (ok && selectedClipId_.toStdString() == id) {
         selectedClips_.clear();
         selectedClipId_.clear();
@@ -2231,7 +2233,7 @@ bool Backend::rippleDeleteSelected() {
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
-        refresh("No clip selected or under playhead");
+        refresh(tr("请先选择片段或将播放头移到片段上"));
         return false;
     }
     chooseClip(QString::fromStdString(target->clipId),false,false);
@@ -2334,12 +2336,12 @@ bool Backend::trimSelected(int newBegin, int newEnd, const QString& clipId, int 
     }
     const auto* target = clipId.isEmpty() ? resolveTargetClip(seq) : manduo::findClip(seq, clipId.toStdString());
     if (!target) {
-        refresh("No clip to trim");
+        refresh(tr("请先选择要修剪的片段"));
         return false;
     }
     manduo::HalfOpenRange next{newBegin, newEnd};
     if (!next.valid() || next.empty()) {
-        refresh("Invalid trim range");
+        refresh(tr("请检查修剪范围"));
         return false;
     }
     const auto deltaIn = next.begin - target->timeline.begin;
@@ -2357,7 +2359,7 @@ bool Backend::trimSelected(int newBegin, int newEnd, const QString& clipId, int 
         if (start.pts<0 || end.pts<=start.pts) {refresh(tr("原片余量不足"));return false;}
         ops.emplace_back(manduo::TrimClip{c.clipId,rng,start,end});
     }
-    return commitOps(std::move(ops), "Trim", &seq);
+    return commitOps(std::move(ops), tr("已修剪片段"), &seq);
 }
 
 bool Backend::trimInToPlayhead() { 
@@ -2563,7 +2565,7 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
-        refresh("No clip to move");
+        refresh(tr("请先选择要移动的片段"));
         return false;
     }
     const auto trackId = toTrackId.isEmpty() ? target->trackId : toTrackId.toStdString();
@@ -2580,7 +2582,7 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
         }
         ops.emplace_back(manduo::MoveClip{c.clipId, destTrack, destBegin});
     }
-    return commitOps(std::move(ops), "Move", &seq);
+    return commitOps(std::move(ops), tr("已移动片段"), &seq);
 }
 
 QVariantMap Backend::previewRangeEdit(const QString& action) {
@@ -2765,14 +2767,14 @@ bool Backend::placeDrop(const manduo::Sequence& seq,const QString& track,const Q
     return true;
 }
 
-bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
+bool Backend::placeFromMarks(bool overwrite,bool push,bool preview,bool append) {
     if (variable_ && pts_.empty()) {
         refresh(QStringLiteral("等待素材画面索引完成后重试"));
         return false;
     }
     if (!session_) return false;
     if (markOut_ <= markIn_) {
-        refresh("Set source In/Out marks first (I / O)");
+        refresh(tr("请先在素材监视器标记入点和出点"));
         return false;
     }
     auto& store = session_->store();
@@ -2784,7 +2786,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
         if (!hits.empty()) assetId = hits.front().assetVersionId;
     }
     if (assetId.empty()) {
-        refresh("No source asset selected");
+        refresh(tr("请先选择素材"));
         return false;
     }
     const auto asset=store.getAsset(assetId);
@@ -2801,11 +2803,19 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
     const auto srcStart = sourceBoundary(markIn_,false);
     const auto srcEnd = sourceBoundary(markOut_,true);
     const auto dur=markedDuration(seq.frameRate,srcStart,srcEnd);
-    if (dur <= 0 || dur > INT_MAX - playhead_) return false;
-    manduo::HalfOpenRange timeline{playhead_, playhead_ + dur};
+    int64_t at=playhead_;
+    if (append) {
+        at=0;
+        for (const auto& c:dest->clips) at=std::max(at,c.timeline.end);
+        if (!audio) for (const auto& ref:seq.nested) at=std::max(at,ref.end);
+    }
+    if (dur<=0 || dur>INT_MAX-at) {refresh(tr("请检查素材选区和插入位置"));return false;}
+    manduo::HalfOpenRange timeline{at,at+dur};
     auto place=[&](std::vector<manduo::Command> operations,const QString& label) {
         addSourceRoute(operations,seq);
-        return commitOps(std::move(operations),label,&seq);
+        const bool ok=commitOps(std::move(operations),append ? tr("已追加到轨尾") : label,&seq);
+        if (ok && append) setPlayhead(int(at));
+        return ok;
     };
     const auto clipId = newClipId(overwrite ? "ow" : "ins");
     const auto audioTarget=std::find_if(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& t){return t.target;});
@@ -2831,7 +2841,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
             const auto group = newClipId("link");
             return place({manduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group},
                               manduo::InsertClip{track.trackId,newClipId("ins-a"),assetId,timeline,srcStart,srcEnd,group}},
-                             "Insert linked source");
+                             tr("已插入画面和原声"));
         }
         refresh(QStringLiteral("没有可用的音轨，请添加音轨或清空目标区间"));
         return false;
@@ -2839,15 +2849,16 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
     if (overwrite) {
         return place({manduo::OverwriteClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt,
                           false,asset && asset->kind==manduo::project::MediaKind::Video && asset->hasAudio}},
-                         "Overwrite");
+                         tr("已覆盖选区"));
     }
     return place({manduo::InsertClip{dest->trackId, clipId, assetId, timeline, srcStart, srcEnd, std::nullopt}},
-                     "Insert");
+                     tr("已插入素材"));
 }
 
 
 
 bool Backend::insertFromMarks() { return placeFromMarks(false); }
+bool Backend::appendFromMarks() { return placeFromMarks(false,false,false,true); }
 bool Backend::overwriteFromMarks() { return placeFromMarks(true); }
 
 bool Backend::replaceSelected(const QString& component) {
@@ -2857,25 +2868,25 @@ bool Backend::replaceSelected(const QString& component) {
     }
     if (!session_) return false;
     if (markOut_ <= markIn_) {
-        refresh("Set source In/Out marks first (I / O)");
+        refresh(tr("请先在素材监视器标记入点和出点"));
         return false;
     }
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
-        refresh("No clip to replace");
+        refresh(tr("请先选择要换条的片段"));
         return false;
     }
     std::string assetId = selectedAssetId_.toStdString();
     if (assetId.empty()) {
-        refresh("No replacement asset selected");
+        refresh(tr("请先选择替换素材"));
         return false;
     }
     const auto needed=target->speed ? manduo::ticksToProjectFrame(target->sourceEnd.pts-target->sourceStart.pts,
         target->sourceStart.timeBase,seq.frameRate) : target->timeline.duration();
     const auto replacement=session_->store().getAsset(assetId);
     if ((!replacement || replacement->kind!=manduo::project::MediaKind::Image) && (markOut_ - markIn_) * seq.frameRate.toDouble() + 1e-9 < needed * sourceFps()) {
-        refresh("Replacement source range is shorter than the clip; reselect In/Out");
+        refresh(tr("替换素材选区过短，请重新标记入点和出点"));
         return false;
     }
     const auto srcStart = sourceBoundary(markIn_,false);
@@ -3338,7 +3349,7 @@ bool Backend::setClipTransform(double scale, double rotationDeg, double x, doubl
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
-        refresh("Select a video clip first");
+        refresh(tr("请先选择视频片段"));
         return false;
     }
     auto t=target->transform;
@@ -3389,7 +3400,7 @@ bool Backend::setClipGain(double gainDb) {
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
     if (!target) {
-        refresh("Select an audio clip first");
+        refresh(tr("请先选择音频片段"));
         return false;
     }
     auto audio = target->audio;
@@ -4037,13 +4048,13 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
     if (!assetId.isEmpty() && assetId != selectedAssetId_) selectAsset(assetId);
     auto& store = session_->store();
     if (store.sequenceIds().empty()) {
-        refresh("No sequence");
+        refresh(tr("请先选择序列"));
         return false;
     }
     auto seq = store.loadSequence(store.sequenceIds().front());
     std::string id = selectedAssetId_.toStdString();
     if (id.empty()) {
-        refresh("No source asset selected");
+        refresh(tr("请先选择素材"));
         return false;
     }
     int dur = duration;
@@ -5277,7 +5288,7 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
 bool Backend::importFiles(const QStringList& paths) {
     try {
     if (!session_) {
-        refresh("Open or create a project before importing media");
+        refresh(tr("请先打开或新建工程"));
         return false;
     }
     auto& store = session_->store();
@@ -5946,7 +5957,7 @@ bool Backend::dropOnTimeline(const QString& assetId, int atFrame, const QString&
 bool Backend::importAndDropUrls(const QVariant& urls, int atFrame, const QString& trackId) {
     const auto paths = urlsToPaths(urls);
     if (paths.isEmpty()) {
-        refresh("Drop did not contain local files");
+        refresh(tr("请拖入本地素材文件"));
         return false;
     }
     try {
@@ -5966,7 +5977,7 @@ bool Backend::arrangeByShot() {
     }
     auto& store = session_->store();
     if (store.sequenceIds().empty()) {
-        refresh("No sequence");
+        refresh(tr("请先选择序列"));
         return false;
     }
     auto seq = store.loadSequence(store.sequenceIds().front());
@@ -7502,10 +7513,10 @@ QString Backend::renderWarnings() const {
     manduo::Sequence seq;
     try { seq=store.renderSequence(store.resolveSequence()); }
     catch (const std::exception& e) {return QString::fromUtf8(e.what());}
-    QStringList empty,muted,missing,fonts;
+    QStringList muted,missing,fonts;
     for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*tracks) {
         const auto name=QString::fromStdString(track.name.empty()?track.trackId:track.name);
-        if (track.clips.empty()) {empty<<name;continue;}
+        if (track.clips.empty()) continue;
         if (track.muted) muted<<name;
         for (const auto& clip:track.clips) {
             if (!clip.enabled) continue;
@@ -7526,7 +7537,7 @@ QString Backend::renderWarnings() const {
         list.removeDuplicates();
         warnings<<title+" "+list.mid(0,4).join("、")+(list.size()>4?QString(" 等 %1 项").arg(list.size()):QString{});
     };
-    append("离线",missing);append("缺少字体，将使用替代字体",fonts);append("静音",muted);append("空轨",empty);
+    append("离线",missing);append("缺少字体，将使用替代字体",fonts);append("静音",muted);
     return warnings.join("  ·  ");
 }
 

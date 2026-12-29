@@ -200,6 +200,7 @@ ApplicationWindow {
         property var sequence: ({})
         property bool marked: false
         property string warnings: ""
+        property string deliveryMessage: ""
         property int sizeOption: 0
         property int channels: 0
         property int rate: 0
@@ -262,6 +263,8 @@ ApplicationWindow {
             return s
         }
         onOpened: {
+            deliveryMessage=""
+            warnings=""
             sequence=JSON.parse(backend.sequenceJson||"{}")
             presets=backend.deliveryPresets()
             if (!probing) { probing=true; backend.probeDeliveryCodecs() }
@@ -440,13 +443,23 @@ ApplicationWindow {
                 }
             }
             RowLayout {
-                Text { Layout.fillWidth: true; color: backend.displaySkin.textMuted; elide: Text.ElideRight; text: backend.statusText }
+                Text {
+                    Layout.fillWidth:true
+                    color:backend.displaySkin.textMuted
+                    elide:Text.ElideRight
+                    text:renderDialog.deliveryMessage
+                    textFormat:Text.PlainText
+                }
                 MdButton {
                     id: addJob
                     text: "选择位置并导出"
                     enabled: (!renderDialog.marked || renderDialog.format==="png" || backend.programOut>backend.programIn) &&
                              renderDialog.valid && (!renderDialog.movie || (!renderDialog.probing && renderDialog.supported.includes(renderDialog.codec)))
-                    onClicked: backend.exportMediaPrompt(renderDialog.format,renderDialog.marked,renderDialog.settings())
+                    onClicked: {
+                        let before=backend.statusText
+                        let started=backend.exportMediaPrompt(renderDialog.format,renderDialog.marked,renderDialog.settings())
+                        renderDialog.deliveryMessage=!started && backend.statusText!==before ? backend.statusText : ""
+                    }
                 }
             }
         }
@@ -751,7 +764,7 @@ ApplicationWindow {
                     Text {
                         objectName: "workspaceStatus"
                         anchors.fill: parent
-                        text: workspaceFlow.summary || backend.syncProgress || backend.statusText
+                        text: workspaceFlow.summary || backend.syncProgress || ""
                         textFormat: Text.PlainText
                         color: backend.displaySkin.textMuted
                         font.pixelSize: 12
@@ -1065,6 +1078,7 @@ ApplicationWindow {
                             }
                         }
                         Text {
+                            visible:backend.markOut>backend.markIn && actionBar.width>=820
                             text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut-1).slice(3)
                             color: backend.displaySkin.textMuted
                             font.pixelSize: 12
@@ -1073,9 +1087,18 @@ ApplicationWindow {
                         MdButton {
                             objectName: "mdButton"
                             actionId: "edit.insert"
-                            text: "＋ 加入主轨"
+                            text: "插入"
                             pixelSize: 12
+                            tooltipText:"在播放头插入选区"
+                            enabled:!!backend.selectedAssetId && backend.markOut>backend.markIn
                             onClicked: backend.invokeAction("edit.insert")
+                        }
+                        MdButton {
+                            objectName:"appendSource"
+                            text:"追加到轨尾"
+                            pixelSize:12
+                            enabled:!!backend.selectedAssetId && backend.markOut>backend.markIn
+                            onClicked:backend.appendFromMarks()
                         }
                         MdButton {
                             objectName: "mdButton"
@@ -1111,7 +1134,14 @@ ApplicationWindow {
                     spacing: 6
                     Layout.alignment: Qt.AlignVCenter
                     Rectangle { width: 6; height: 6; radius: 3; color: backend.displaySkin.dot; anchors.verticalCenter: parent.verticalCenter }
-                    Text { text: backend.statusText || "就绪"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
+                    Text {
+                        text:backend.statusText || "就绪"
+                        width:Math.min(implicitWidth,root.width*.42)
+                        elide:Text.ElideMiddle
+                        textFormat:Text.PlainText
+                        color:backend.displaySkin.textMuted
+                        font.pixelSize:12
+                    }
                 }
                 Text { text: backend.formatSummary; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }

@@ -217,6 +217,17 @@ Rectangle {
     }
     onSpeedRowChanged: if (!speedRow) speedClipId = ""
     onSequenceProjectChanged: closeSpeedLane()
+    // Only follow a new selection. Repeated state notifications must not
+    // undo manual scrolling, especially while dragging or adjusting gain.
+    readonly property string focusClip: backend.selectedClipId
+    onFocusClipChanged: if (focusClip) Qt.callLater(revealSelectedTrack)
+    function revealSelectedTrack() {
+        if (!focusClip || clipCaptured || speedRow || backend.selectedClips.length>1) return
+        const clip=JSON.parse(backend.selectedClipJson || "{}")
+        if (clip.clipId!==focusClip) return
+        const pane=audioTracks.some(t=>t.trackId===clip.trackId)?audioPane:videoPane
+        pane.revealTrack(clip.trackId)
+    }
     Connections {
         target: backend
         function onSelectionChanged() {
@@ -943,7 +954,7 @@ Rectangle {
     Connections {
         target:backend
         function onAdjustmentSelected(trackId) {
-            Qt.callLater(videoPane.revealAdjustment,trackId)
+            Qt.callLater(videoPane.revealTrack,trackId)
         }
     }
     function resizeTrack(trackId, height) {
@@ -2074,12 +2085,13 @@ Rectangle {
         readonly property real maxY: Math.max(0, contentHeight - height)
 
         function panTo(y) { contentY = Math.max(0, Math.min(maxY, y)) }
-        function revealAdjustment(trackId) {
+        function revealTrack(trackId) {
             rows.forceLayout()
             const row=trackItem(trackId)
             if (!row) return
-            if (row.y<contentY) panTo(row.y)
-            else if (row.y+row.height>contentY+height) panTo(row.y+row.height-height)
+            const top=row.mapToItem(pane,0,0).y
+            if (top<0 || row.height>height) panTo(contentY+top)
+            else if (top+row.height>height) panTo(contentY+top+row.height-height)
         }
         function revealSpeed() {
             if (!hasSpeed) return
@@ -2091,7 +2103,12 @@ Rectangle {
         onMaxYChanged: {
             if (hasSpeed) Qt.callLater(revealSpeed)
             else if (video) contentY = maxY
-            else panTo(contentY)
+            else {
+                panTo(contentY)
+                // A caption lane or a taller toolbar can shrink this viewport
+                // after the initial selection has been revealed.
+                if (root.focusClip) Qt.callLater(root.revealSelectedTrack)
+            }
         }
         function trackItem(id) {
             for (const row of rows.children) if (row.modelData && row.modelData.trackId===id) return row

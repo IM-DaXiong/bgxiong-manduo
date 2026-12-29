@@ -4183,6 +4183,7 @@ int main(int argc, char* argv[]) {
                 settle();return true;
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+#include "RealCutSelfTest.inc"
 #include "MixSelfTest.inc"
 #include "SequencesSelfTest.inc"
 #include "BinProxySelfTest.inc"

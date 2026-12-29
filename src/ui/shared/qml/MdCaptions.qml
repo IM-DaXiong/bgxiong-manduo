@@ -416,6 +416,7 @@ MdDialog {
             MdButton { text:"取消"; onClicked:dlg.close() }
             MdButton {
                 id:confirmCaptions
+                objectName:"confirmRealCaptions"
                 text:"确定"
                 primary:true
                 enabled:dlg.ownsDraft && !backend.recognizing

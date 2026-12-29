@@ -1,6 +1,11 @@
 #include "Agent.h"
 #include "LocalDirector.h"
 #include "Film.h"
+#include "Voice.h"
+#include "Plot.h"
+#include "Balance.h"
+#include "application/CreatorAudio.h"
+#include <optional>
 #include "Takes.h"
 #include "application/ToolCatalog.h"
 #include "project/Sha256.h"
@@ -92,11 +97,18 @@ J scores(const J& plan,double duration) {
     }
     return list;
 }
-J speeches(const J& plan,const J& line,const int (&seeds)[2]) {
+J speeches(const J& plan,const J& line,const J& reference,const J& prior) {
     J list=J::array();
     for(int i=0;i<2;++i) {
-        J input={{"target",{{"kind","artifact"}}},{"mode","voice_design"},{"seed",std::to_string(seeds[i])},
-            {"voiceDesign",{{"controlPrompt",plan.at(i?"voiceB":"voiceA")}}}};
+        J input={{"target",{{"kind","artifact"}}},{"seed",std::to_string(seed())}};
+        if(reference.is_object()) {
+            input["mode"]="reference_clone";
+            input["reference"]=reference;
+        } else {
+            const bool designB=prior.empty()?i==1:prior.front().at("winner")=="B";
+            input["mode"]="voice_design";
+            input["voiceDesign"]={{"controlPrompt",plan.at(designB?"voiceB":"voiceA")}};
+        }
         list.push_back({{"kind","tts"},{"billingClass","localFree"},{"prompt",line.at("text")},{"input",input}});
     }
     return list;
@@ -243,7 +255,193 @@ struct Judgement {
     }
 };
 
-J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
+// Only the accepted, newly synthesized first line can become a reference.
+// The handle belongs to the current Creator identity and is never persisted here.
+J prepareAnchor(Run& run,const J& ref,const J& line,const ListeningClip& recording) {
+    J params={{"localOnly",true},{"mode","reference_clone"}};
+    bool supported=false;
+    for(int page=0;page<50;++page) {
+        const auto result=run.call("speech",{{"action","models"},{"params",params}}).at("data");
+        for(const auto& row:result.at("items")) {
+            const auto& caps=row.at("capabilities");
+            const auto state=row.value("readiness","");
+            if((state=="installed" || state=="environmentPresent") && row.at("billingClass")=="localFree" &&
+                caps.value("supportsReferenceClone",false) && caps.value("supportsSeed",false))supported=true;
+        }
+        if(supported || result.value("nextCursor",J()).is_null() || result.at("nextCursor")=="")break;
+        params["cursor"]=result.at("nextCursor");
+    }
+    if(!supported || recording.seconds<1 || recording.seconds>60) {
+        run.log("anchor",{{"source",ref},{"mode","voice_design"},{"supportsClone",supported}});
+        return nullptr;
+    }
+    run.guard();
+    const auto response=application::audio::call("speech.reference.prepare",
+        {{"taskId",ref.at("taskId")},{"promptText",line.at("text")},{"allowDiarizationDownload",false}});
+    run.guard();
+    if(!response.value("ok",false)) {
+        run.log("anchorError",{{"code",response.value("code","")},{"detail",response.value("error",J::object()).value("code","")}});
+        throw std::runtime_error("未能准备首句的本机合成音色");
+    }
+    const auto& prepared=response.at("data");
+    expect(prepared.at("sourceSha256")==ref.at("sha256") && prepared.at("hasTranscript")==true &&
+           !value(prepared.at("referenceRef")).isEmpty() && value(prepared.at("sha256")).size()==64,
+           "首句合成音色校验失败");
+    run.log("anchor",{{"source",ref},{"mode","reference_clone"},{"preparedSha256",prepared.at("sha256")},
+        {"durationMs",prepared.at("durationMs")},{"warnings",prepared.at("qualityWarnings")}});
+    return {{"ref",prepared.at("referenceRef")},{"promptText",line.at("text")}};
+}
+
+void narrate(Run& run,Judgement& director,Takes& takes,Film& film,const J& plan,const J& context,
+             const QString& data,J& selections,QList<Stem>& speech) {
+    int cursor=0;
+    J prior=J::array(),reference;
+    for(const auto& line:plan.at("lines")) {
+        const auto number=prior.size()+1;
+        const auto key=QString("voice%1").arg(number);
+        J cue,notes=J::array();
+        for(int attempt=0;attempt<2;++attempt) {
+            run.progress(attempt?"正在重新合成并核对音色":"正在合成第 "+QString::number(number)+" 句旁白");
+            auto batch=takes.generate("speech",key,speeches(plan,line,reference,prior),attempt);
+            cue=takes.review(batch,cue);
+            J fresh=cue;
+            if(attempt)fresh["items"].erase(fresh["items"].begin(),fresh["items"].begin()+2);
+            auto voices=listen(film,fresh);
+            run.progress(prior.empty()?"正在比较两种音色和吐字":"正在比对首句声纹并复听");
+            J criteria=context;
+            criteria.update({{"script",line.at("text")},{"previous",prior},{"attempt",attempt+1}});
+            J match={{"eligible",J::array({true,true})}};
+            auto sounds=voices;
+            const string phase=prior.empty()?"voice":"follow";
+            if(prior.empty()) {
+                criteria.update({{"A",plan.at("voiceA")},{"B",plan.at("voiceB")}});
+            } else {
+                const auto& anchor=speech.front().clip;
+                match=compareVoices(data,anchor,voices,director.rules.at("voiceMatch"),run.cancelled);
+                run.log("speaker",{{"cue",key.toStdString()},{"attempt",attempt+1},{"anchor",anchor.evidence()},
+                    {"candidates",J::array({voices[0].evidence(),voices[1].evidence()})},{"match",match}});
+                criteria["match"]=match;
+                sounds.prepend(anchor);
+            }
+            J allowed=J::array();
+            for(int i=0;i<2;++i) {
+                const bool fits=cursor+int(std::ceil(voices[i].seconds*film.frames/film.duration()))<=film.frames;
+                if(fits && match.at("eligible").at(i)==true)allowed.push_back(i?"B":"A");
+            }
+            allowed.push_back("reject");
+            criteria["allowed"]=allowed;
+            auto schema=choiceSchema(director.rules,phase);
+            schema["properties"]["winner"]=oneOf(allowed);
+            const auto verdict=director.ask(phase,criteria,schema,sounds);
+            for(const auto& reason:reasons(verdict))notes.push_back(reason);
+            const auto& opinion=verdict.at(verdict.at("winner")=="A"?"reasonA":"reasonB");
+            if(verdict.at("winner")=="reject" || opinion.at("发音")=="明显漏字或错读" ||
+               opinion.at("发音")=="无法辨清" || (!prior.empty() && opinion.at("同一说话人")!="一致")) {
+                run.log("voiceRejected",{{"cue",key.toStdString()},{"attempt",attempt+1},
+                    {"allowed",allowed},{"verdict",verdict}});
+                expect(!attempt,"返修后的旁白仍不满足声线、吐字或时长要求");
+                continue;
+            }
+            const int pick=winner(verdict);
+            const auto& voice=voices.at(pick);
+            const auto& ref=fresh.at("items").at(pick).at("ref");
+            const int last=film.frames-int(std::ceil(voice.seconds*film.frames/film.duration()));
+            expect(cursor<=last && match.at("eligible").at(pick)==true,"未通过人声复核");
+            const int begin=std::clamp(int(std::round(line.at("startPct").get<int>()*film.frames/100.)),cursor,last);
+            const double gain=voice.gain(plan.at("voiceRms").get<double>());
+            const J placement={{"trackId","A2"},{"begin",begin},{"gainDb",gain}};
+            const auto placed=takes.apply(cue,attempt*2+pick,notes,placement,run.revision);
+            run.receipt("voice",placed);
+            expect(placed.at("end")<=film.frames && placed.at("sha256")==ref.at("sha256"),"旁白入轨异常");
+            cursor=placed.at("end").get<int>()+film.at(.2);
+            selections.push_back(placed);
+            speech.append(Stem{voice,begin*film.duration()/film.frames,gain});
+            if(prior.empty() && plan.at("lines").size()>1)reference=prepareAnchor(run,ref,line,voice);
+            prior.push_back({{"text",line.at("text")},{"winner",verdict.at("winner")}});
+            break;
+        }
+    }
+}
+
+struct Mix {
+    QList<Stem> speech;
+    std::optional<Stem> original;
+    Stem bed{};
+    J rules;
+
+    J measure(const Stem& music) const {
+        return balance(speech,original?&*original:nullptr,music,rules);
+    }
+
+    // Both previews must use the same original. Never make an already quiet
+    // source louder just because one of the beds has spare headroom.
+    void preview(Run& run,QList<Stem>& beds) {
+        double delta=0;
+        for(int i=0;i<beds.size();++i) {
+            auto report=measure(beds[i]);
+            run.log("balance",{{"phase","beforePreview"},{"index",i},{"report",report}});
+            delta=std::min(delta,report.at("sourceDeltaDb").get<double>());
+            beds[i].gainDb+=report.at("musicDeltaDb").get<double>();
+        }
+        if(original && delta<0) {
+            run.progress("正在降低原声以避让旁白和配乐");
+            run.edit("protect-original",J::array({{{"op","setTrackGain"},{"trackId","A1"},{"gainDb",delta}}}));
+            original->gainDb+=delta;
+        }
+        for(int i=0;i<beds.size();++i) {
+            auto report=measure(beds[i]);
+            run.log("balance",{{"phase","preview"},{"index",i},{"report",report}});
+            expect(report.at("ok")==true,"预演前仍有声音遮蔽");
+        }
+    }
+
+    // Rebuild the effective gains from the committed sequence. Measure the
+    // un-ducked bed as an upper bound so even short gaps cannot mask a line.
+    J check(Run& run,const Film& film,const J& selections) {
+        for(int pass=0;pass<2;++pass) {
+            const auto seq=run.call("dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");
+            expect(seq.at("revision")==run.revision,"混音复查前工程已变化");
+            J gains=J::object();
+            auto read=[&](const string& id,Stem& stem,const J& receipt) {
+                for(const auto& track:seq.at("audioTracks"))if(track.at("trackId")==id) {
+                    gains[id]=track.at("gainDb");
+                    for(const auto& clip:track.at("clips"))if(clip.at("clipId")==receipt.at("clipId")) {
+                        const auto& audio=clip.at("audio");
+                        expect(track.at("muted")==false && track.at("solo")==false && clip.at("enabled")==true &&
+                            audio.at("muted")==false && clip.at("assetVersionId")==receipt.at("assetVersionId") &&
+                            clip.at("timeline").at("begin")==receipt.at("begin") && clip.at("timeline").at("end")==receipt.at("end") &&
+                            clip.at("sourceStart").at("pts")==0,"待复听音轨已变化");
+                        if(id=="A3") {
+                            expect(!audio.at("duck").empty(),"配乐未执行自动避让");
+                            for(const auto& point:audio.at("duck"))expect(point.at("db")<=0,"无效的配乐避让电平");
+                        }
+                        stem.gainDb=audio.at("gainDb").get<double>()+gains.at(id).get<double>();
+                        stem.startSec=receipt.at("begin").get<int>()*film.duration()/film.frames;
+                        return;
+                    }
+                }
+                throw std::runtime_error("未找到待复听音轨");
+            };
+            if(original)read("A1",*original,{{"clipId","original-sound"},{"assetVersionId","original"},{"begin",0},{"end",film.frames}});
+            for(int i=0;i<speech.size();++i)read("A2",speech[i],selections.at(i));
+            read("A3",bed,selections.back());
+            auto report=measure(bed);
+            run.log("balance",{{"phase","timeline"},{"trackGainDb",gains},{"report",report}});
+            if(report.at("ok")==true)return gains;
+            expect(!pass,"实际音轨返修后仍有遮蔽");
+            run.progress("正在按实际轨道音量修正遮蔽");
+            J edits=J::array();
+            for(auto [id,field]:{std::pair{"A1","sourceDeltaDb"},std::pair{"A3","musicDeltaDb"}}) {
+                const double delta=report.at(field).get<double>();
+                if(delta<0)edits.push_back({{"op","setTrackGain"},{"trackId",id},{"gainDb",gains.at(id).get<double>()+delta}});
+            }
+            run.edit("protect-"+std::to_string(run.revision),edits);
+        }
+        throw std::runtime_error("音轨复查未完成");
+    }
+};
+
+J assemble(Run& run,Judgement& director,Film& film,const J& plan,const QString& data,Mix& mix) {
     auto progress=[&](QString m){run.progress(m);};
     Takes takes(run.catalog,QString::fromStdString(run.id),run.output,run.cancelled,progress);
     J selections=J::array();
@@ -255,38 +453,21 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
     const J first=director.ask("music",context,choiceSchema(director.rules,"music"),beds);
     winner(first);
 
-    int cursor=0;
-    const int seeds[]={seed(),seed()};
-    J prior=J::array();
-    for(const auto& line:plan.at("lines")) {
-        const auto key=QString("voice%1").arg(prior.size()+1);
-        run.progress("正在合成第 "+QString::number(prior.size()+1)+" 句旁白");
-        auto cue=takes.review(takes.generate("speech",key,speeches(plan,line,seeds)));
-        auto voices=listen(film,cue);
-        run.progress("正在比较两种音色和吐字");
-        J criteria=context;
-        criteria.update({{"script",line.at("text")},{"previous",prior},{"A",plan.at("voiceA")},{"B",plan.at("voiceB")}});
-        const auto assessment=director.ask("voice",criteria,choiceSchema(director.rules,"voice"),voices);
-        const int pick=winner(assessment);
-        const auto& voice=voices.at(pick);
-        const int last=film.frames-int(std::ceil(voice.seconds*film.frames/film.duration()));
-        expect(cursor<=last,"所选旁白超出剩余时长，已保留完整音频");
-        const int begin=std::clamp(int(std::round(line.at("startPct").get<int>()*film.frames/100.)),cursor,last);
-        const J placement={{"trackId","A2"},{"begin",begin},{"gainDb",voice.gain(plan.at("voiceRms").get<double>())}};
-        const auto placed=takes.apply(cue,pick,reasons(assessment),placement,run.revision);
-        run.receipt("voice",placed);
-        expect(placed.at("end")<=film.frames,"旁白越过画面结尾");
-        cursor=placed.at("end").get<int>()+film.at(.2);
-        selections.push_back(placed);
-        prior.push_back({{"text",line.at("text")},{"winner",assessment.at("winner")}});
+    narrate(run,director,takes,film,plan,context,data,selections,mix.speech);
+    QList<Stem> bedsForMix;
+    for(const auto& bed:beds) {
+        Stem stem{bed,0.,bed.gain(plan.at("musicRms").get<double>())};
+        stem.clip.seconds=std::min(stem.clip.seconds,film.duration());
+        bedsForMix.append(stem);
     }
-
+    run.progress("正在检测原声和配乐是否盖住旁白");
+    mix.preview(run,bedsForMix);
     SoundPair mixes;
     J positions=J::array();
     for(int i=0;i<2;++i) {
         run.progress(i?"正在预演第二套混音":"正在预演第一套混音");
         J placement={{"trackId","A3"},{"begin",0},{"end",film.frames},{"allowTrim",true},
-            {"fadeOutFrames",film.at(1.)},{"gainDb",beds.at(i).gain(plan.at("musicRms").get<double>())}};
+            {"fadeOutFrames",film.at(1.)},{"gainDb",bedsForMix.at(i).gainDb}};
         auto files=takes.mix(score.at("items").at(i),placement,run.revision);
         mixes.append(film.listen(files));
         positions.push_back(placement);
@@ -298,7 +479,9 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
     int pick=winner(result);
     J placement=positions.at(pick);
     const double delta=result.at("musicDeltaDb").get<double>();
-    placement["gainDb"]=beds.at(pick).gain(plan.at("musicRms").get<double>()+delta);
+    mix.bed=bedsForMix.at(pick);
+    mix.bed.gainDb+=delta;
+    placement["gainDb"]=mix.bed.gainDb;
     J rationale=J::array();
     for(const auto key:{"reasonA","reasonB"})
         rationale.push_back(describe(first.at(key))+" "+describe(result.at(key)));
@@ -309,9 +492,10 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
     return selections;
 }
 
-J render(Run& run,Film& film,Judgement& director,const J& plan) {
+J render(Run& run,Film& film,Judgement& director,const J& plan,Mix& mix,const J& selections) {
     const auto& meta=film.metadata;
     for(int pass=0;pass<2;++pass) {
+        const auto gains=mix.check(run,film,selections);
         run.progress(pass?"正在渲染调整后的版本":"正在渲染并检查音画");
         const auto draft=run.output+QString("/试听-%1.mp4").arg(pass+1);
         const auto verification=run.call("export_job",{{"outputPath",draft.toStdString()},{"kbps",meta.at("kbps")},
@@ -329,7 +513,12 @@ J render(Run& run,Film& film,Judgement& director,const J& plan) {
         expect(sound.peak> -55 && std::abs(sound.seconds-film.duration())<0.23,"导出声音缺失或时长异常");
         auto final=director.ask("final",{{"scene",plan.at("scene")},{"lines",plan.at("lines")},
             {"actualAudio",sound.evidence()},{"round",pass+1}},checkSchema(director.rules),{sound});
-        if(final.at("verdict")=="pass" && verified.at("audioPeakDb").get<double>()< -0.1) {
+        const auto& note=final.at("note");
+        const bool sourceLoud=film.hasSound && note.at("原声")=="过响";
+        const bool musicLoud=note.at("音乐")=="压住旁白";
+        expect(note.at("人声")!="缺失" && note.at("音乐")!="缺失" && note.at("失真")!="明显" &&
+               note.at("结尾")!="缺失","成片声音或结尾不完整，已保留试听文件");
+        if(final.at("verdict")=="pass" && !sourceLoud && !musicLoud && verified.at("audioPeakDb").get<double>()< -0.1) {
             return {{"draft",draft.toStdString()},{"sha256",verified.at("sha256")}};
         }
         expect(!pass && final.at("verdict")!="reject","成片复听未通过，已保留试听文件与工程");
@@ -337,8 +526,10 @@ J render(Run& run,Film& film,Judgement& director,const J& plan) {
         J edits=J::array();
         for(auto [track,field]:{std::pair{"A1","sourceDeltaDb"},std::pair{"A2","voiceDeltaDb"},std::pair{"A3","musicDeltaDb"}}) {
             int db=final.at(field).get<int>();
+            if((sourceLoud && string(track)=="A1") || (musicLoud && string(track)=="A3"))
+                db=std::min(db,director.rules.at("maskingRepairDb").get<int>());
             if(db && (film.hasSound || string(track)!="A1"))
-                edits.push_back({{"op","setTrackGain"},{"trackId",track},{"gainDb",db}});
+                edits.push_back({{"op","setTrackGain"},{"trackId",track},{"gainDb",gains.at(track).get<double>()+db}});
         }
         if(verified.at("audioPeakDb").get<double>()>= -0.1)
             edits.push_back({{"op","setMasterGain"},{"gainDb",-4}});
@@ -361,17 +552,34 @@ J process(Run& run,const QString& data,const QString& source) {
     SoundPair original;
     if(film.hasSound)original.append(film.listen({source}));
     run.progress("正在加载本机视听模型");
-    LocalDirector model(data,run.cancelled);
-    Judgement director{run,model,J::parse(rules.toStdString()),image};
+    const auto policy=J::parse(rules.toStdString());
     run.start(film,source,fingerprint);
     run.progress("正在规划旁白、音色与配乐");
     const J context={{"durationSec",film.duration()},{"sourceAudio",film.hasSound}};
-    const auto plan=director.ask("plan",context,planSchema(film.duration()),original,1200);
+    const J schema=planSchema(film.duration());
+    // Keep only one local vision server resident, including on lower-memory machines.
+    J draft;
+    {
+        LocalDirector planning(data,run.cancelled);
+        Judgement author{run,planning,policy,image};
+        draft=author.ask("plan",context,schema,original,1200);
+    }
+    auto plot=policy.at("plot");
+    plot["brief"]=run.brief.toStdString();
+    const auto plan=reviewPlot(data,film,source,draft,schema,plot,run.cancelled,
+        [&](QString m){run.progress(m);},[&](string event,const J& info){run.log(event,info);});
+    run.log("approvedPlan",plan);
     expect(value(plan.at("scoreA"))!=value(plan.at("scoreB")) && value(plan.at("voiceA"))!=value(plan.at("voiceB")),
         "创意方案未形成两版不同的候选");
     run.sourceTracks(film,plan);
-    const auto selections=assemble(run,director,film,plan);
-    auto rendered=render(run,film,director,plan);
+    run.progress("正在加载本机听评模型");
+    LocalDirector model(data,run.cancelled);
+    Judgement director{run,model,policy,image};
+    Mix mix;
+    if(film.hasSound)mix.original=Stem{original.front(),0.,plan.at("sourceDb").get<double>()};
+    mix.rules=director.rules.at("balance");
+    const auto selections=assemble(run,director,film,plan,data,mix);
+    auto rendered=render(run,film,director,plan,mix,selections);
     run.guard();
     expect(hash==project::sha256File(pathFromUtf8(source.toStdString())),"原始文件已变化");
     auto sequence=run.call("dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");

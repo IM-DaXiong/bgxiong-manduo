@@ -19,5 +19,9 @@ function Test-ManduoPayload([string]$Payload) {
         (Get-FileHash -LiteralPath (Join-Path $Payload 'director.zh-CN.json')).Hash -ne $r.directorSha256) {
         throw 'Manduo audio director rules digest mismatch.'
     }
+    if ($r.speakerSha256 -and
+        (Get-FileHash -LiteralPath (Join-Path $Payload 'speaker.py')).Hash -ne $r.speakerSha256) {
+        throw 'Manduo speaker verification digest mismatch.'
+    }
     return $r
 }

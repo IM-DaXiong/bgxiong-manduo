@@ -153,7 +153,7 @@ try {
 
     $exe = Join-Path $payload 'manduo-app.exe'
     $required = @(Get-ChildItem -LiteralPath $payload -Recurse -File |
-        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json', 'motion-flow.json', 'manduo-prepare-v1.flag', 'director.zh-CN.json') } |
+        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json', 'motion-flow.json', 'manduo-prepare-v1.flag', 'director.zh-CN.json', 'speaker.py') } |
         ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') })
     $receipt = [ordered]@{
         schemaVersion = 1
@@ -167,6 +167,7 @@ try {
         executableSha256 = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
         requiredFiles = $required
         creatorBinding = $creatorBinding
+        speakerSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'speaker.py')).Hash
         directorSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'director.zh-CN.json')).Hash
     }
     [IO.File]::WriteAllText((Join-Path $payload 'manduo.build.json'), ($receipt | ConvertTo-Json))

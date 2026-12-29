@@ -14,6 +14,12 @@ struct ListeningClip {
     J evidence() const;
 };
 
+struct PlotFrame {
+    int frame;             // zero-based decoded source frame
+    QByteArray jpeg;
+    QString sampling;
+};
+
 class Film {
 public:
     Film(const QString& data,const QString& source,std::function<bool()> cancel);
@@ -23,6 +29,7 @@ public:
     int at(double seconds) const;
     double duration() const;
     QByteArray storyboard(const QString& path);
+    QList<PlotFrame> plotFrames(const QString& path);
     ListeningClip listen(const QStringList& files);
 private:
     QString bin_;

@@ -3585,6 +3585,7 @@ int main(int argc, char* argv[]) {
             std::cout<<"PASS project file, directory and ordinary media routing"<<std::endl;
             return 0;
         }
+#include "ScrubCadenceSelfTest.inc"
         if (arguments.contains("--self-test-playback-cadence")) {
             if (!backend.createProject(QDir(testRoot).filePath("cadence"),"cadence","QA",1920,1080,24,1)) return 440;
             int end=0;

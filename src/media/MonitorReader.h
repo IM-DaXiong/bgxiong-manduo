@@ -8,6 +8,7 @@ class MonitorReader {
 public:
     MonitorReader();
     ~MonitorReader();
+    static bool supportsSize(int width,int height);
     QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,
                   const std::function<bool()>& obsolete, QSize required = {});
     QImage program(const Sequence&, const MediaInputs&, int frame, int limit,

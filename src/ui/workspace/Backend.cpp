@@ -1541,7 +1541,7 @@ void Backend::renderPendingScrub() {
             const auto obsolete=[&]{return graph->generation[program].load()!=epoch;};
             if (obsolete()) return {};
             QImage image;
-            if (program && std::max(graph->sequence.width,graph->sequence.height)>=3840)
+            if (program && manduo::media::MonitorReader::supportsSize(graph->sequence.width,graph->sequence.height))
                 image=graph->reader.program(graph->sequence,graph->paths,frame,previewLimit,obsolete);
             else if (!program && randomAccess)
                 image=graph->reader.source(source,rate,frame,previewLimit,obsolete);

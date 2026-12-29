@@ -24,12 +24,14 @@ struct Scope {
     int64_t revision() const;
     J begin(const std::string& key,const std::string& digest,const std::string& origin);
     bool record(const std::string& state,const std::string& task={},const std::string& change={},const std::string& plan={});
+    J refuse(J response);
     J capture(const J& response);
     J adoptPlan(const std::string& key,const J& ref);
     bool selected(const J& ref,int64_t revision) const;
 };
 J readArtifact(Scope&,const J& args,const J& ref,QTemporaryFile&,const std::atomic<bool>&);
 J call(const std::string& method,const J& params,bool raw=false,bool music=false);
+bool refusedBeforeDispatch(const J& result);
 J schema(bool music);
 J bridge(Session&,const J&,const std::atomic<bool>& cancel,bool music);
 J refOf(const J& args,bool music);

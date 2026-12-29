@@ -31,5 +31,8 @@ int main(int argc,char** argv) {
         if(input.contains("cursor"))key+=":"+input.at("cursor").get<std::string>();
     }
     if(!answers.contains(key)) {std::cout<<R"({"ok":false,"code":"fixture_key_unknown"})";return 1;}
-    std::cout<<answers.at(key).dump();
+    const auto& reply=answers.at(key);
+    std::cout<<reply.dump();
+    // The Creator CLI preserves a typed refusal on stdout even on nonzero exit.
+    if(reply.contains("structuredContent") && !reply.at("structuredContent").value("ok",true))return 1;
 }

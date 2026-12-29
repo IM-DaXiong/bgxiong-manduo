@@ -65,10 +65,39 @@ J call(const std::string& method,const J& args,bool raw,bool music) {
     auto out=creatorProcess({"call",QString::fromStdString(method),"--file","-"},args.dump(),raw);
     if(out.contains("code") && out.at("code").is_string()) {
         const auto error=out.at("code").get<std::string>();
-        if(error.starts_with("motion_")) return fail((music?"music_":"speech_")+error.substr(7));
+        if(error.starts_with("motion_")) {
+            // A nonzero CLI exit may wrap a typed Creator rejection. Preserve
+            // error.code and any contradictory task/receipt data for inspection.
+            const auto code=(music?"music_":"speech_")+error.substr(7);
+            if(raw || (method!="generation.submit" && method!="audio.change.prepare")) return fail(code);
+            out["code"]=code;
+            out["ok"]=false;
+            out["timelineChanged"]=false;
+        }
     }
     return out;
 }
+
+bool refusedBeforeDispatch(const J& r) {
+    // Transport failures, generic generation failures and ambiguous outcomes
+    // cannot release an intent. Only recognize the host's pre-dispatch errors.
+    if(!r.contains("ok") || r.at("ok")!=false || r.contains("data") ||
+       r.contains("taskId") || r.contains("aiTaskId") || r.contains("jobId") || r.contains("planRef") ||
+       r.contains("changeSetId") || r.contains("receipt")) return false;
+    const auto outer=r.value("code","");
+    if(outer=="music_host_unbound" || outer=="speech_host_unbound") return true;
+    if(!outer.empty() && outer!="music_host_call_failed" && outer!="speech_host_call_failed") return false;
+    if(!r.contains("error") || !r.at("error").is_object()) return false;
+    const auto& error=r.at("error");
+    if(error.contains("detail") && !error.at("detail").empty()) return false;
+    static const std::set<std::string> refused={
+        "INVALID_ACTION_FIELDS","INVALID_RESOURCE_REF","COST_GRANT_REQUIRED","COST_GRANT_NOT_HOST_ISSUED",
+        "COST_GRANT_BINDING_MISMATCH","COST_GRANT_EXPIRED","TTS_FIELD_UNSUPPORTED",
+        "TTS_REFERENCE_REQUIRED","TTS_REFERENCE_TRANSCRIPT_REQUIRED","TTS_INSTALLATION_MISSING",
+        "TTS_INSTALLATION_REPAIR","TTS_OPTION_UNSUPPORTED","TTS_SPEECH_SELECTION_REJECTED"};
+    return refused.contains(error.value("code",""));
+}
+
 namespace {
 const std::map<std::string,std::string> speech={
     {"models","speech.models.list"},{"describe","speech.model.describe"},{"voices","speech.voices.list"},
@@ -175,6 +204,11 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
         catch(const std::runtime_error&) {return fail("sequence_required");}
     }
     if(!s.live()) return fail("managed_write_refused");
+    // Validate the local music contract before reserving any request key.
+    if(music && (action=="preflight" || action=="generate") &&
+       (p.size()!=3 || !p.contains("selection") || !p.at("selection").is_object() ||
+        !p.contains("input") || !p.at("input").is_object() ||
+        !p.contains("sources") || !p.at("sources").is_array())) return fail("invalid_music_parameter");
     if(action=="preflight" && music) return submitMusic(s,p,a.value("requestKey",""),true);
     if((action=="preflight" || action=="quote" || action=="generate") && !music && !artifact(p)) return fail("artifact_only");
     if(action=="generate" && !music && p.value("billingClass","")!="localFree" && p.value("grantId","").empty())
@@ -197,6 +231,8 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
             if(!music && previous.contains("planRef"))return call("speech.plan.get",{{"planRef",previous.at("planRef")}});
             if(previous.contains("taskId")) p["taskId"]=previous.at("taskId");
             else if(music && previous.contains("changeSetId")) return recoverMusic(s,previous.at("changeSetId").get<std::string>());
+            else if(previous.at("state")=="failed") return {{"ok",true},{"data",{{"status","failed"},
+                {"submitted",false},{"requestKey",previous.at("requestKey")}}}};
             else return fail("audio_submission_unknown");
         }
         auto current=fetchTask(s,p,false);
@@ -246,14 +282,15 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
                 return existing;
             }
         }
-        if(!s.live() || cancel)return fail("managed_write_refused");
+        if(!s.live() || cancel)return s.refuse(fail("managed_write_refused"));
         if(adopt) {
             if(!s.record("accepted",p.at("taskId").get<std::string>()))return fail("audio_submission_unknown");
             return s.capture(imported);
         }
         if(music) return submitMusic(s,p,key,false);
         auto response=call(item->second,p);
-        if(!response.value("ok",false))return response;
+        if(!response.value("ok",false))
+            return action=="generate" && refusedBeforeDispatch(response)?s.refuse(response):response;
         auto& data=response.at("data");
         const auto plan=p.value("planRef","");
         if(!data.contains("taskId") && data.contains("aiTaskId"))data["taskId"]=data.at("aiTaskId");

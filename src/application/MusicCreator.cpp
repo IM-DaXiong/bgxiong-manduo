@@ -22,8 +22,6 @@ J recoverMusic(Scope& scope,const std::string& change) {
     return accept(scope,call("change.status",{{"changeSetId",change}},false,true),change);
 }
 J submitMusic(Scope& scope,J p,const std::string& key,bool preflight) {
-    for(auto& [name,v]:p.items())
-        if(name!="selection" && name!="input" && name!="sources") return fail("invalid_music_parameter");
     p["admission"]="queue";
     if(!key.empty()) p["requestKey"]=key;
     if(scope.managed()) {
@@ -37,8 +35,8 @@ J submitMusic(Scope& scope,J p,const std::string& key,bool preflight) {
     p["actionId"]="music";
     const J context={{"schemaVersion",4},{"mode","execute"},{"hostIdempotencyKey",key}};
     auto prepared=call("audio.change.prepare",{{"actions",J::array({p})},{"callContext",context}},false,true);
-    if(!prepared.value("ok",false)) return prepared;
-    if(!prepared.at("data").value("readyToApply",true))return fail("music_prepare_blocked");
+    if(!prepared.value("ok",false)) return refusedBeforeDispatch(prepared)?scope.refuse(prepared):prepared;
+    if(!prepared.at("data").value("readyToApply",true))return scope.refuse(fail("music_prepare_blocked"));
     auto change=prepared.at("data").at("changeSetId").get<std::string>();
     if(change.empty() || !scope.record("prepared","",change)) return fail("audio_submission_unknown");
     if(!scope.live()) return fail("managed_write_refused");

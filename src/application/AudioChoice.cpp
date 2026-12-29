@@ -91,6 +91,11 @@ J Scope::begin(const std::string& key,const std::string& digest,const std::strin
             return {{"ok",true},{"replayed",true},{"data",prev}};
         }
         if(prev.contains("changeSetId")) return {{"recover",prev.at("changeSetId")}};
+        if(prev.at("state")=="failed") {
+            auto denied=fail("audio_submission_refused");
+            denied.update({{"replayed",true},{"submitted",false},{"requestKey",key}});
+            return denied;
+        }
         return fail("audio_submission_unknown");
     }
     auto q=prepare(db,"INSERT OR IGNORE INTO roughcut_audio_link(run_id,cue_id,kind,attempt_id,request_key,fingerprint,origin,state)"
@@ -101,6 +106,20 @@ J Scope::begin(const std::string& key,const std::string& digest,const std::strin
     invalidate(*this);
     tx.commit();
     return nullptr;
+}
+
+// Settle only our unsubmitted reservation. Never erase a racing receipt or
+// reuse its key. A corrected request must have a new attempt and key.
+J Scope::refuse(J response) {
+    if(!managed()) return response;
+    auto q=prepare(db,"UPDATE roughcut_audio_link SET state='failed',updated_at=CURRENT_TIMESTAMP "
+        "WHERE run_id=?1 AND cue_id=?2 AND kind=?3 AND attempt_id=?4 AND state='intent' "
+        "AND host_task_id IS NULL AND change_set_id IS NULL AND plan_ref IS NULL");
+    bind(q.get());
+    check(sqlite3_step(q.get()),db,"record refused audio submission");
+    if(sqlite3_changes(db)!=1) return fail("audio_submission_unknown");
+    response["submitted"]=false;
+    return response;
 }
 
 bool Scope::record(const std::string& state,const std::string& task,const std::string& change,const std::string& plan) {

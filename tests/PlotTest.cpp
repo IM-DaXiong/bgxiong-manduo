@@ -11,6 +11,23 @@ int main(int argc,char** argv) try {
     QCoreApplication app(argc,argv);
     const auto args=app.arguments();
     if(args.size()!=3)return 2;
+    if(args[1]=="--clauses") {
+        QFile input(args[2]);
+        if(!input.open(QIODevice::ReadOnly))return 6;
+        const auto data=J::parse(input.readAll().toStdString());
+        if(!data.is_array() || data.empty())return 7;
+        for(const auto& observation:data) {
+            auto lines=observedLines(observation);
+            for(const auto& line:lines) {
+                const auto field=line.at("field").get<std::string>();
+                const auto phrase=line.at("text").get<std::string>();
+                if((field!="motion" && field!="outcome") || observation.at(field).get<std::string>().find(phrase)==std::string::npos)
+                    throw std::runtime_error("ungrounded line");
+            }
+        }
+        std::cout<<"PASS intact clauses "<<data.size()<<std::endl;
+        return 0;
+    }
     const auto cancel=[](){return false;};
     Film film(args[1],args[2],cancel);
     QFile rules(app.applicationDirPath()+"/director.zh-CN.json");

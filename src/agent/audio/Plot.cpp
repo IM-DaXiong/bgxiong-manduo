@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QBuffer>
 #include <QPainter>
+#include <QRegularExpression>
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -59,7 +60,11 @@ J observationSchema(const J& ids) {
     });
 }
 
-J auditSchema(const J& ids,size_t lines) {
+string coverage(const J& observation) {
+    return observation.at("turn").get<string>()+"已呼应";
+}
+
+J auditSchema(const J& ids,size_t lines,const J& observation) {
     const J match=choices({"贴合","遗漏","冲突","无依据"});
     const J line=objectSchema({{"frame",choices(ids)},{"reason",shortText(42)},
                               {"status",choices({"有据","无依据","冲突","空泛","时机不当"})}});
@@ -67,17 +72,25 @@ J auditSchema(const J& ids,size_t lines) {
         {"action",match},{"ending",match},
         {"lines",{{"type","array"},{"minItems",lines},{"maxItems",lines},{"items",line}}},
         {"music",choices({"节奏情绪贴合","节奏情绪冲突","遗漏关键变化","缺少节奏依据"})},{"note",shortText(96)},{"scene",match},
-        {"turn",choices({"已呼应","无转折","遗漏","误读"})},
+        {"turn",choices({coverage(observation),"遗漏","误读"})},
         {"verdict",choices({"pass","repair","uncertain"})}
     });
 }
 
-J storyIssues(const J& observation,const J& check,const J& draft) {
+J storyIssues(const J& observation,const J& anchors,const J& check,const J& draft) {
     J issues=J::array();
     for(const char* key:{"scene","action","ending"})
         if(check.at(key)!="贴合")issues.push_back(string(key)+" "+check.at(key).get<string>());
-    const char* expected=observation.at("turn")=="有转折"?"已呼应":"无转折";
-    if(check.at("turn")!=expected)issues.push_back("转折未准确呼应盲审画面");
+    if(check.at("turn")!=coverage(observation))issues.push_back("未准确呼应盲审确认的画面变化");
+    // Never accept an action mentioned only in a critic's explanation.
+    bool linked=false;
+    for(const auto& phrase:anchors) {
+        const auto sentence=phrase.at("text").get<string>();
+        if(draft.at("scene").get<string>().find(sentence)==string::npos)continue;
+        for(const auto& line:draft.at("lines"))
+            if(line.at("text").get<string>().find(sentence)!=string::npos)linked=true;
+    }
+    if(!linked)issues.push_back("旁白正文和场景摘要未共同体现独立审片确认的关键动作或状态");
     int previous=-1;
     for(size_t i=0;i<draft.at("lines").size();++i) {
         const auto& line=draft.at("lines").at(i);
@@ -89,6 +102,27 @@ J storyIssues(const J& observation,const J& check,const J& draft) {
     }
     return issues;
 }
+}
+
+// Source only whole clauses from the blind reader. In particular, never ask
+// a writer to split or regenerate a predicate, and never truncate a word.
+J observedLines(const J& observation) {
+    J lines=J::array();
+    std::set<string> unique;
+    static const QRegularExpression boundary(QStringLiteral("[，,。！？!?；;、\\n]+"));
+    for(const auto field:{"motion","outcome"}) {
+        const auto sentence=QString::fromStdString(observation.at(field).get<string>()).trimmed();
+        auto clauses=sentence.split(boundary,Qt::SkipEmptyParts);
+        if(sentence.size()<=18)clauses={sentence};
+        for(const auto& part:clauses) {
+            auto clause=part.trimmed();
+            if(clause.size()<3 || clause.size()>18)continue;
+            const auto text=clause.toStdString();
+            if(unique.insert(text).second)lines.push_back({{"field",field},{"text",text}});
+        }
+    }
+    if(lines.empty())throw std::runtime_error("盲审未形成完整可朗读的动作或结果短句");
+    return lines;
 }
 
 J reviewPlot(const QString& data,Film& film,const QString& source,const J& initialPlan,
@@ -157,6 +191,12 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
     auto summary=evidence;
     summary.erase("frames");
 
+    const auto scene=summary.at("motion").get<string>()+" "+summary.at("outcome").get<string>();
+    const auto anchors=observedLines(summary);
+    J options=J::array();
+    for(const auto& line:anchors)options.push_back(line.at("text"));
+    log("plotFocus",{{"scene",scene},{"anchors",anchors}});
+
     // Only creative fields can be replaced. Keep the sound director's voice,
     // source level and all other settings from the audible planning pass.
     J draft=J::object(),editable=J::object();
@@ -164,13 +204,20 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
         draft[key]=initialPlan.at(key);
         editable[key]=planSchema.at("properties").at(key);
     }
-    const auto repairSchema=objectSchema(editable);
+    const auto count=draft.at("lines").size();
+    const auto ordinary=editable.at("lines").at("items");
+    auto keyLine=ordinary;
+    keyLine["properties"]["text"]=choices(options);
+    J repairFields={{"idea",editable.at("idea")},{"keyLine",keyLine},
+                    {"scoreA",editable.at("scoreA")},{"scoreB",editable.at("scoreB")}};
+    if(count>1)repairFields["otherLines"]={{"type","array"},{"items",ordinary},{"minItems",count-1},{"maxItems",count-1}};
+    const auto repairSchema=objectSchema(repairFields);
     int round=0;
     for(;;) {
         progress(round?"正在复审返修后的旁白与配乐":"正在逐句核对旁白与画面");
         J context={{"durationSec",film.duration()},{"timeSec",times},{"observation",summary},{"draft",draft}};
-        const auto check=ask("check",round,context,auditSchema(ids,draft.at("lines").size()),all,620);
-        auto issues=storyIssues(evidence,check,draft);
+        const auto check=ask("check",round,context,auditSchema(ids,draft.at("lines").size(),evidence),all,620);
+        auto issues=storyIssues(evidence,anchors,check,draft);
         const bool storyOk=issues.empty();
         const bool musicOk=check.at("music")=="节奏情绪贴合" && draft.at("scoreA")!=draft.at("scoreB");
         if(!musicOk)issues.push_back("配乐需要两版不同且贴合的方案 "+check.at("music").get<string>());
@@ -196,7 +243,19 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
             auto scoreSchema=objectSchema({{"scoreA",editable.at("scoreA")},{"scoreB",editable.at("scoreB")}});
             rewrite.update(ask("rescore",++round,context,scoreSchema,{},680));
         } else {
-            rewrite=ask("rewrite",++round,context,repairSchema,{},1000);
+            context.erase("draft");
+            context.erase("check");
+            context["issues"]=issues;
+            if(check.at("verdict")!="pass" && context["issues"].back()==check.at("note"))
+                context["issues"].erase(context["issues"].end()-1);
+            context["scene"]=scene;
+            context["otherLineCount"]=count-1;
+            const auto made=ask("rewrite",++round,context,repairSchema,{},1000);
+            auto lines=made.value("otherLines",J::array());
+            lines.push_back(made.at("keyLine"));
+            std::stable_sort(lines.begin(),lines.end(),[](const J& a,const J& b){return a.at("startPct")<b.at("startPct");});
+            rewrite={{"scene",scene},{"idea",made.at("idea")},{"lines",lines},
+                     {"scoreA",made.at("scoreA")},{"scoreB",made.at("scoreB")}};
         }
         if(rewrite==draft)throw std::runtime_error("画面返修没有更新方案，已保留审稿记录");
         draft=rewrite;

@@ -70,11 +70,25 @@ def verify(root):
     assert all(not g["passed"] and g["issues"] for g in gates[:-1])
     rewrites = [v for v in checked if v["phase"] in ("rewrite","rescore")]
     assert len(rewrites) == len(gates)-1
+    focus, = events("plotFocus")
+    observed = checked[0]["result"]
+    assert focus["scene"] == observed["motion"]+" "+observed["outcome"]
+    assert focus["anchors"] and all(a["field"] in ("motion","outcome") and
+              a["text"] in observed[a["field"]] and 3<=len(a["text"])<=18 for a in focus["anchors"])
+    assert any(a["text"] in approved["scene"] and
+               any(a["text"] in line["text"] for line in approved["lines"]) for a in focus["anchors"])
     final_plan = decision[0]["result"].copy()
     for edit in rewrites:
         if edit["phase"]=="rescore":
             assert set(edit["result"])=={"scoreA","scoreB"}
-        final_plan.update(edit["result"])
+            final_plan.update(edit["result"])
+        else:
+            made = edit["result"]
+            assert made["keyLine"]["text"] in [a["text"] for a in focus["anchors"]]
+            lines = sorted(made.get("otherLines", [])+[made["keyLine"]], key=lambda v:v["startPct"])
+            assert len(lines)==len(final_plan["lines"])
+            final_plan.update(scene=focus["scene"],idea=made["idea"],lines=lines,
+                              scoreA=made["scoreA"],scoreB=made["scoreB"])
     assert final_plan == approved and checked[-1]["result"]["music"]=="节奏情绪贴合"
     assert all(d["context"]["lines"] == approved["lines"] for d in inputs[1:])
     follow = [(i,d) for i,d in zip(inputs,decision) if i["phase"]=="follow"]

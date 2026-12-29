@@ -4227,7 +4227,7 @@ static QString nativePickFolder(const wchar_t* title)
     return out;
 }
 
-static QStringList nativeOpenMediaFiles()
+static QStringList nativeOpenMediaFiles(bool singleVideo=false)
 {
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
@@ -4239,6 +4239,11 @@ static QStringList nativeOpenMediaFiles()
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrTitle = L"\u5bfc\u5165\u7d20\u6750";
+    if (singleVideo) {
+        ofn.lpstrTitle = L"选择视频";
+        ofn.lpstrFilter = L"视频文件\0*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi\0所有文件\0*.*\0";
+        ofn.Flags &= ~OFN_ALLOWMULTISELECT;
+    }
     if (!GetOpenFileNameW(&ofn)) {
         if (ofn.hwndOwner)
             SetForegroundWindow(ofn.hwndOwner);
@@ -4264,7 +4269,7 @@ static QStringList nativeOpenMediaFiles()
 }
 #else
 static QString nativePickFolder(const wchar_t*) { return {}; }
-static QStringList nativeOpenMediaFiles() { return {}; }
+static QStringList nativeOpenMediaFiles(bool=false) { return {}; }
 #endif
 
 
@@ -4704,6 +4709,19 @@ bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& dir
 bool Backend::createWithFormat(int width,int height,int num,int den) {
     if (num<=0 || den<=0 || double(num)/den>240) return false;
     return beginUserDirectoryAction(SwitchPurpose::CreateDir,{},true,width,height,num,den);
+}
+
+QString Backend::pickAudioVideo()
+{
+    return nativeOpenMediaFiles(true).value(0);
+}
+
+QString Backend::pickAudioDestination()
+{
+    const auto parent = nativePickFolder(L"选择新工程的上级目录");
+    if (parent.isEmpty()) return {};
+    return QDir(parent).filePath(QStringLiteral("智能配音配乐-") +
+        QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"));
 }
 
 void Backend::createFromVideo() {

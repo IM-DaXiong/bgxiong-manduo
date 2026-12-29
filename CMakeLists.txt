@@ -178,7 +178,13 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     target_link_libraries(manduo_media PRIVATE Qt6::Gui)
     add_executable(manduo-monitor-test EXCLUDE_FROM_ALL tests/unit/test_monitor_reader.cpp)
     target_link_libraries(manduo-monitor-test PRIVATE manduo_media Qt6::Gui)
-    target_link_libraries(manduo-cli PRIVATE Qt6::Gui)
+    target_link_libraries(manduo-cli PRIVATE Qt6::Gui Qt6::Network)
+    configure_file(src/agent/audio/director.zh-CN.json director.zh-CN.json COPYONLY)
+    install(FILES src/agent/audio/director.zh-CN.json DESTINATION .)
+    target_sources(manduo-cli PRIVATE src/agent/audio/Takes.cpp src/agent/audio/Film.cpp src/agent/audio/LocalDirector.cpp src/agent/audio/Agent.cpp)
+    if(MSVC)
+      target_compile_options(manduo-cli PRIVATE /bigobj)
+    endif()
     target_compile_definitions(manduo-cli PRIVATE MANDUO_CAPTIONS QT_NO_KEYWORDS)
     target_link_libraries(manduo-mcp PRIVATE Qt6::Gui Qt6::Network)
     target_compile_definitions(manduo-mcp PRIVATE MANDUO_CAPTIONS QT_NO_KEYWORDS)
@@ -217,7 +223,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
   if(QT_KNOWN_POLICY_QTP0001)
     qt_policy(SET QTP0001 NEW)
   endif()
-  qt_add_executable(manduo-app src/ui/workspace/ProxyQueue.cpp src/ui/workspace/ProxyQueue.h src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp
+  qt_add_executable(manduo-app src/ui/workspace/ProxyQueue.cpp src/ui/workspace/ProxyQueue.h src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp src/ui/workspace/AutoAudio.cpp src/ui/workspace/AutoAudio.h
     src/ui/workspace/ProjectLibrary.cpp src/ui/workspace/CanvasSyncCache.cpp src/ui/workspace/AgentRunMonitor.cpp)
   target_include_directories(manduo-app PRIVATE src/ui/workspace)
   configure_file(assets/motion-flow.json motion-flow.json COPYONLY)

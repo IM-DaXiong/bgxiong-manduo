@@ -1,7 +1,9 @@
 param(
     [string]$Build = '',
     [string]$MediaPrefix = '',
-    [string]$MediaDependencyRoot = ''
+    [string]$MediaDependencyRoot = '',
+    [string]$CreatorCli = '',
+    [string]$CreatorDataRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,6 +51,22 @@ function Find-RepoFile {
     $found = @(Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -like $Pattern })
     if ($found.Count -ne 1) { throw "Expected exactly one file matching $Pattern in $Directory, found $($found.Count)." }
     return $found[0]
+}
+# Only the developer publishing this generation can bind a standalone GUI to
+# a Creator domain. Do not infer the data folder from a project or user session.
+$creatorBinding = $null
+if ($CreatorCli -or $CreatorDataRoot) {
+    if ($CreatorCli -notmatch '^(?:[a-z]:[\\/]|\\\\)' -or
+        $CreatorDataRoot -notmatch '^(?:[a-z]:[\\/]|\\\\)' -or
+        (Split-Path -Leaf $CreatorCli) -ne 'bgx.exe' -or
+        -not (Test-Path -LiteralPath $CreatorCli -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $CreatorDataRoot -PathType Container)) {
+        throw 'Pass absolute -CreatorCli (bgx.exe) and -CreatorDataRoot paths from the same trusted host.'
+    }
+    $creatorBinding = [ordered]@{
+        cli = (Resolve-Path -LiteralPath $CreatorCli).ProviderPath
+        dataRoot = (Resolve-Path -LiteralPath $CreatorDataRoot).ProviderPath
+    }
 }
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Build) { $Build = Join-Path $repo 'build/windows-msvc-x64-release' }
@@ -135,7 +153,7 @@ try {
 
     $exe = Join-Path $payload 'manduo-app.exe'
     $required = @(Get-ChildItem -LiteralPath $payload -Recurse -File |
-        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json', 'motion-flow.json', 'manduo-prepare-v1.flag') } |
+        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json', 'motion-flow.json', 'manduo-prepare-v1.flag', 'director.zh-CN.json') } |
         ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') })
     $receipt = [ordered]@{
         schemaVersion = 1
@@ -148,8 +166,12 @@ try {
         sourceDirty = $dirty
         executableSha256 = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
         requiredFiles = $required
+        creatorBinding = $creatorBinding
+        directorSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'director.zh-CN.json')).Hash
     }
     [IO.File]::WriteAllText((Join-Path $payload 'manduo.build.json'), ($receipt | ConvertTo-Json))
+    . (Join-Path $PSScriptRoot 'verify-payload.ps1')
+    Test-ManduoPayload $payload | Out-Null
     $launcher = Find-RepoFile $repo 'bgxiong-manduo-*.cmd'
     Copy-Item -LiteralPath $launcher.FullName, (Join-Path $PSScriptRoot 'launch-dev.ps1'), (Join-Path $PSScriptRoot 'verify-payload.ps1') -Destination $root -Force
 

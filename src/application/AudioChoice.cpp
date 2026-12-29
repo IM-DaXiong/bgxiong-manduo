@@ -1,4 +1,5 @@
 #include "AudioChoice.h"
+#include "agent/audio/Takes.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <QByteArray>
@@ -307,12 +308,13 @@ J choice(Scope& s,const J& args,const J& ref,const std::atomic<bool>& cancel) {
     }
     invalidate(s);
     const auto revision=s.revision();
-    J selected={{"source",ref},{"reviews",decisions},{"reviewer","externalListener"}};
+    const auto reviewer=agent::Takes::internalSelection(args)?"internalAgent":"externalListener";
+    J selected={{"source",ref},{"reviews",decisions},{"reviewer",reviewer}};
     auto q=prepare(s.db,"UPDATE roughcut_audio_link SET selection=?5,state='selected',updated_at=CURRENT_TIMESTAMP"
         " WHERE run_id=?1 AND cue_id=?2 AND kind=?3 AND attempt_id=?4");
     s.bind(q.get());bindText(q.get(),5,selected.dump());check(sqlite3_step(q.get()),s.db,"select audio");
     tx.commit();
-    return {{"ok",true},{"choiceRevision",revision},{"selected",ref},{"reviewer","externalListener"}};
+    return {{"ok",true},{"choiceRevision",revision},{"selected",ref},{"reviewer",reviewer}};
 }
 
 // Build an ephemeral copy of the actual program graph, with an extra sound

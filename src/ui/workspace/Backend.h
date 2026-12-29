@@ -278,6 +278,8 @@ public:
     bool importing() const { return bool(importCancel_); }
     Q_INVOKABLE void cancelImport();
     Q_INVOKABLE bool queueImport(const QVariant& urls, int atFrame=-1, const QString& trackId={});
+    Q_INVOKABLE QString pickAudioVideo();
+    Q_INVOKABLE QString pickAudioDestination();
     Q_INVOKABLE bool importPrompt();
     Q_INVOKABLE bool importDirectoryPrompt();
     Q_INVOKABLE bool importDirectory(const QString& directory, bool byAgent=false);

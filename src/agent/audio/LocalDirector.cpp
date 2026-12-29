@@ -1,0 +1,282 @@
+#include "LocalDirector.h"
+#include <QCoreApplication>
+#include <QDeadlineTimer>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QTcpServer>
+#include <QThread>
+#include <QTimer>
+#include <QUuid>
+#include <algorithm>
+#include <stdexcept>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+
+namespace manduo::agent {
+namespace {
+using Json = nlohmann::json;
+
+Json readSettings(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly) || f.size() > 4*1024*1024)
+        throw std::runtime_error("无法读取比格熊本机模型或运行时登记");
+    auto data = Json::parse(f.readAll().toStdString(), nullptr, false);
+    if (data.is_discarded()) throw std::runtime_error("比格熊本机模型或运行时登记格式错误");
+    return data;
+}
+
+QString activeServer(const QDir& data) {
+    const QDir base(data.filePath("runtimes"));
+    const auto active = readSettings(base.filePath("active.json"));
+    const auto version = QString::fromStdString(active.value("llama", std::string{}));
+    static const QRegularExpression valid("^[A-Za-z0-9][A-Za-z0-9_.-]*$");
+    if (!valid.match(version).hasMatch()) throw std::runtime_error("未启用本机多模态运行时");
+    QString name = "llama/" + version + "/llama-server";
+#ifdef Q_OS_WIN
+    name += ".exe";
+#endif
+    const QFileInfo server(base.filePath(name));
+    if (!server.isFile() || !server.isExecutable() ||
+        QDir(data.canonicalPath()).relativeFilePath(server.canonicalFilePath()) != "runtimes/" + name)
+        throw std::runtime_error("本机多模态运行时未就绪，请检查比格熊本地模型设置");
+    return server.canonicalFilePath();
+}
+
+struct Model { QString name, weights, projection; };
+
+Model findModel(const QDir& data) {
+    const auto records = readSettings(data.filePath("local_model_configs.json"));
+    if (!records.is_array()) throw std::runtime_error("本机模型登记格式错误");
+    for (const auto& row : records) {
+        if (!row.is_object() || row.value("modelType", Json{}) != "text_generation") continue;
+        auto get = [&](const char* field) {
+            const auto value = row.value(field, Json{});
+            return value.is_string() ? QString::fromStdString(value.get<std::string>()) : QString{};
+        };
+        const QFileInfo main(get("modelPath")), proj(get("mmprojPath"));
+        if (!main.isAbsolute() || !main.isFile() || !proj.isAbsolute() || !proj.isFile()) continue;
+        QFile model(main.absoluteFilePath()), projector(proj.absoluteFilePath());
+        if (!model.open(QIODevice::ReadOnly) || model.read(4) != "GGUF" ||
+            !projector.open(QIODevice::ReadOnly)) continue;
+        // A vision-only projection cannot listen to a take. GGUF type 7 is BOOL.
+        // Check bounded metadata here, then require the loaded runtime's /props.
+        const auto header = projector.read(1024*1024);
+        const auto enabled = QByteArray::fromHex("0700000001");
+        if (!header.startsWith("GGUF") || !header.contains("clip.has_audio_encoder" + enabled) ||
+            !header.contains("clip.has_vision_encoder" + enabled)) continue;
+        auto name = get("name");
+        return {name.isEmpty() ? main.completeBaseName() : name, main.canonicalFilePath(), proj.canonicalFilePath()};
+    }
+    throw std::runtime_error("请在比格熊本地模型中配置同时支持画面和音频的模型及配套投影");
+}
+
+// The local server constrains decoding. Independently enforce our contract on
+// the returned JSON because not every schema keyword constrains every backend.
+bool conforms(const Json& v, const Json& rule) {
+    if (rule.contains("enum") && std::find(rule.at("enum").begin(),rule.at("enum").end(),v)==rule.at("enum").end())
+        return false;
+    const auto type = rule.value("type", "");
+    if (type == "object") {
+        if (!v.is_object()) return false;
+        if (rule.contains("required"))
+            for (const auto& field : rule.at("required"))
+                if (!v.contains(field.get<std::string>())) return false;
+        const auto& props = rule.at("properties");
+        for (const auto& [key, value] : v.items()) {
+            if (!props.contains(key)) {
+                if (!rule.value("additionalProperties", true)) return false;
+            } else if (!conforms(value, props.at(key))) return false;
+        }
+        return true;
+    }
+    if (type == "array") {
+        if (!v.is_array() || v.size() < rule.value("minItems", size_t{0}) ||
+            v.size() > rule.value("maxItems", v.size())) return false;
+        for (const auto& item : v)
+            if (!conforms(item, rule.at("items"))) return false;
+        return true;
+    }
+    if (type == "string") {
+        if (!v.is_string()) return false;
+        const auto length = QString::fromStdString(v.get<std::string>()).toUcs4().size();
+        return length >= rule.value("minLength", 0) && length <= rule.value("maxLength", length);
+    }
+    if (type == "boolean") return v.is_boolean();
+    if (type == "integer" || type == "number") {
+        return (type == "integer" ? v.is_number_integer() : v.is_number()) &&
+               (!rule.contains("minimum") || v >= rule.at("minimum")) &&
+               (!rule.contains("maximum") || v <= rule.at("maximum"));
+    }
+    return type.empty() && rule.contains("enum");
+}
+}
+
+struct LocalDirector::State {
+    explicit State(std::function<bool()> stop) : cancelled(std::move(stop)) {
+        http.setProxy(QNetworkProxy::NoProxy);
+    }
+    ~State() {
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(5000);
+        }
+#ifdef Q_OS_WIN
+        if (job) CloseHandle(job);
+#endif
+    }
+    std::function<bool()> cancelled;
+    Model model;
+    QNetworkAccessManager http;
+    QProcess process;
+    QString base, alias;
+    QByteArray key;
+#ifdef Q_OS_WIN
+    HANDLE job{};
+#endif
+
+    void check() const {
+        if (cancelled && cancelled()) throw std::runtime_error("cancelled");
+    }
+
+    Json request(const QString& path, const QByteArray& body, int timeout, bool loading = false) {
+        check();
+        if (process.state() == QProcess::NotRunning) throw std::runtime_error("本机多模态服务已退出");
+        QNetworkRequest req{QUrl(base + path)};
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        req.setRawHeader("Authorization", "Bearer " + key);
+        req.setRawHeader("Content-Type", "application/json");
+        std::unique_ptr<QNetworkReply> reply(body.isEmpty() ? http.get(req) : http.post(req, body));
+        QEventLoop loop;
+        QTimer poll;
+        QDeadlineTimer deadline(timeout);
+        QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (deadline.hasExpired() || (cancelled && cancelled()) || process.state()==QProcess::NotRunning)
+                loop.quit();
+        });
+        poll.start(100);
+        if (!reply->isFinished()) loop.exec(QEventLoop::ExcludeUserInputEvents);
+        if (!reply->isFinished()) reply->abort();
+        check();
+        const auto code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (loading && (code == 0 || code == 503)) return nullptr;
+        if (deadline.hasExpired()) throw std::runtime_error("本机多模态模型响应超时");
+        if (code != 200 || reply->error()!=QNetworkReply::NoError)
+            throw std::runtime_error("本机多模态服务拒绝请求 HTTP " + std::to_string(code));
+        auto result = Json::parse(reply->readAll().toStdString(),nullptr,false);
+        if (!result.is_object()) throw std::runtime_error("本机多模态服务响应无效");
+        return result;
+    }
+
+    void start(const QString& dataRoot) {
+        check();
+        if (!QCoreApplication::instance() || !QFileInfo(dataRoot).isAbsolute() || !QFileInfo(dataRoot).isDir())
+            throw std::runtime_error("本地模型数据目录未绑定");
+        const QDir data(dataRoot);
+        const auto server = activeServer(data);
+        model = findModel(data);
+        QTcpServer port;
+        if (!port.listen(QHostAddress::LocalHost, 0)) throw std::runtime_error("无法预留本机端口");
+        const auto number = QString::number(port.serverPort());
+        base = "http://127.0.0.1:" + number;
+        alias = QUuid::createUuid().toString(QUuid::Id128);
+        key = QUuid::createUuid().toByteArray(QUuid::Id128);
+        auto env = QProcessEnvironment::systemEnvironment();
+        // Ignore ambient llama.cpp overrides, including remote model URLs,
+        // proxies, external API keys and alternative runtime configuration.
+        for (const auto& name : env.keys())
+            if (name.startsWith("LLAMA_", Qt::CaseInsensitive)) env.remove(name);
+        env.insert("LLAMA_API_KEY", QString::fromLatin1(key));
+        env.insert("HF_HUB_OFFLINE", "1");
+        env.insert("CUDA_VISIBLE_DEVICES", "-1");
+        process.setProcessEnvironment(env);
+        process.setWorkingDirectory(QFileInfo(server).absolutePath());
+        process.setStandardInputFile(QProcess::nullDevice());
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.setStandardErrorFile(QProcess::nullDevice());
+#ifdef Q_OS_WIN
+        process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* a) {
+            a->flags |= CREATE_NO_WINDOW;
+        });
+        // The desktop can also hard-stop the worker. Kill its server in that case.
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info)))
+            throw std::runtime_error("本地模型进程保护不可用");
+#endif
+        port.close();
+        process.start(server, {"--host", "127.0.0.1", "--port", number, "-m", model.weights,
+                              "--mmproj", model.projection, "--offline", "--no-mmproj-offload",
+                              "-ngl", "0", "-np", "1", "-c", "8192", "-t", "10", "--no-warmup",
+                              "--reasoning", "off", "--no-ui", "--alias", alias, "--jinja"});
+        if (!process.waitForStarted(5000)) throw std::runtime_error("本机多模态运行时无法启动");
+#ifdef Q_OS_WIN
+        HANDLE child = OpenProcess(PROCESS_SET_QUOTA|PROCESS_TERMINATE, FALSE, DWORD(process.processId()));
+        const bool owned = child && AssignProcessToJobObject(job, child);
+        if (child) CloseHandle(child);
+        if (!owned) throw std::runtime_error("无法托管本机多模态服务");
+#endif
+        QDeadlineTimer startup(120000);
+        for (;;) {
+            const auto health = request("/health", {}, 1000, true);
+            if (health.is_object() && health.value("status", "") == "ok") break;
+            if (startup.hasExpired()) throw std::runtime_error("本机多模态模型载入超时");
+            QThread::msleep(120);
+        }
+        const auto props = request("/props", {}, 5000);
+        const auto modes = props.value("modalities", Json::object());
+        if (props.value("model_alias", "") != alias.toStdString() ||
+            !modes.value("vision", false) || !modes.value("audio", false))
+            throw std::runtime_error("当前本机模型未能启用画面和音频理解");
+    }
+};
+
+LocalDirector::LocalDirector(const QString& dataRoot, std::function<bool()> cancelled)
+    : state_(std::make_unique<State>(std::move(cancelled))) {
+    state_->start(dataRoot);
+}
+
+LocalDirector::~LocalDirector() = default;
+QString LocalDirector::modelName() const { return state_->model.name; }
+
+Json LocalDirector::complete(const QString& prompt, const Json& schema, const QList<QByteArray>& images,
+                             const QList<QByteArray>& wav, int maxTokens) {
+    state_->check();
+    Json content = Json::array();
+    for (const auto& bytes : images) {
+        if (bytes.isEmpty()) throw std::runtime_error("空画面无法分析");
+        content.push_back({{"type","image_url"},{"image_url",{{"url","data:image/jpeg;base64," + bytes.toBase64().toStdString()}}}});
+    }
+    for (const auto& bytes : wav) {
+        if (!bytes.startsWith("RIFF") || bytes.mid(8,4)!="WAVE" || bytes.size()<=44)
+            throw std::runtime_error("音频无效，未执行听评");
+        content.push_back({{"type","input_audio"},{"input_audio",{{"format","wav"},{"data",bytes.toBase64().toStdString()}}}});
+    }
+    content.push_back({{"type","text"},{"text",prompt.toStdString()}});
+    const Json body = {
+        {"model",state_->alias.toStdString()},
+        {"messages",Json::array({{{"role","user"},{"content",content}}})},
+        {"response_format",{{"type","json_schema"},{"json_schema",{{"name","director"},{"strict",true},{"schema",schema}}}}},
+        {"temperature",0.2},{"max_tokens",maxTokens},{"stream",false}
+    };
+    const auto response = state_->request("/v1/chat/completions", QByteArray::fromStdString(body.dump()), 300000);
+    const auto& choice = response.at("choices").at(0);
+    if (choice.value("finish_reason","")!="stop")
+        throw std::runtime_error("本机模型答复不完整，无法继续");
+    auto result = Json::parse(choice.at("message").at("content").get<std::string>(), nullptr, false);
+    if (!result.is_object() || !conforms(result, schema))
+        throw std::runtime_error("本机模型未按约定格式返回结果，已停止后续操作");
+    return result;
+}
+}

@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "AutoAudio.h"
 #include "CanvasSyncCache.h"
 #include "CaptionAsr.h"
 #include <QDir>
@@ -2368,10 +2369,12 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const bool testAutoAudio = arguments.contains("--self-test-auto-audio");
+    if (testAutoAudio && (arguments.size() != 3 || arguments[1] != "--self-test-auto-audio")) return 2;
     const bool reopen = arguments.contains("--self-test-canvas-reopen");
     const QString testRoot = qEnvironmentVariable("MANDUO_TEST_ROOT");
     if (!testRoot.isEmpty() && (!QDir::isAbsolutePath(testRoot) || !QDir(testRoot).exists())) return 2;
-    if (reopen || selfTestCanvasSync || arguments.contains("--self-test-project-library") || !testRoot.isEmpty())
+    if (testAutoAudio || reopen || selfTestCanvasSync || arguments.contains("--self-test-project-library") || !testRoot.isEmpty())
         QStandardPaths::setTestModeEnabled(true);
     const bool prepareTrailer=arguments.contains("--prepare-trailer");
     if (prepareTrailer && arguments.size()!=2) return 2;
@@ -3357,6 +3360,7 @@ int main(int argc, char* argv[]) {
         if (ctx.file) std::cerr << " (" << ctx.file << ":" << ctx.line << ")";
         std::cerr << std::endl;
     });
+    AutoAudio audioTask;
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend));
     engine.addImportPath(QCoreApplication::applicationDirPath());
@@ -3365,6 +3369,7 @@ int main(int argc, char* argv[]) {
     engine.addImportPath(QStringLiteral("qrc:/"));
     engine.addImportPath(QStringLiteral("qrc:/qt/qml"));
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("audioTask", &audioTask);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      []() { std::cerr << "objectCreationFailed\n"; QCoreApplication::exit(2); }, Qt::DirectConnection);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreated, &app,
@@ -3391,6 +3396,10 @@ int main(int argc, char* argv[]) {
         if (prepareTrailer) beginTrailerPreparation(*window,backend);
         if (auto* body=window->findChild<QQuickItem*>("timelineBody"))
             window->installEventFilter(new TimelinePanFilter(body));
+    }
+    if (testAutoAudio) {
+        if (!audioTask.driveTest(engine.rootObjects().value(0), arguments.last())) return 2;
+        return app.exec();
     }
     if (!testRoot.isEmpty() && !engine.rootObjects().isEmpty()) {
         auto *win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());

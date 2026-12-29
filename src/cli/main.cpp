@@ -1,4 +1,8 @@
 #include "application/ToolCatalog.h"
+#if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
+#include "agent/audio/Agent.h"
+#include <QCoreApplication>
+#endif
 #include <csignal>
 #include <algorithm>
 #include "application/Session.h"
@@ -93,6 +97,13 @@ int main(int argc, char** argv) {
         ClearHandler cleanup;
         activeCatalog=&catalog;
         std::signal(SIGINT,interrupt);
+#if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
+        if(cmd=="auto-audio") {
+            if(argc!=2)return emitResult({{"ok",false},{"error","请通过标准输入提供单个任务"}});
+            QCoreApplication app(argc,argv);
+            return emitResult(manduo::agent::runAudio(catalog,Json::parse(slurp("-"),nullptr,false),cancelRecovery));
+        }
+#endif
         if(cmd=="tools" || cmd=="--help" || cmd=="help") {
             auto listing=catalog.list();
             listing["usage"]="call <manduo_tool> <project|-> <json-file|->; batch <project|-> <steps.json|->; tools";

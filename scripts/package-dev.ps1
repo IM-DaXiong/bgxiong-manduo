@@ -142,6 +142,9 @@ foreach ($name in @("manduo-cli.exe","manduo-mcp.exe","manduo-app.exe","manduo-m
     $copied += $name
   }
 }
+$director = Join-Path $Repo 'src\agent\audio\director.zh-CN.json'
+Copy-Item -LiteralPath $director -Destination $Dest -Force
+$copied += "director.zh-CN.json"
 $guideMatches = @(Get-ChildItem -LiteralPath (Join-Path $Repo "src\agent") -File -Filter "*.md")
 if ($guideMatches.Count -eq 1) { Copy-Item -LiteralPath $guideMatches[0].FullName -Destination $Dest -Force }
 

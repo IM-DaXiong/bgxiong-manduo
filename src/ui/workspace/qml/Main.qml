@@ -19,6 +19,123 @@ ApplicationWindow {
     MdExchange { id: exchangeDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdMulticam { id: multicamDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdProjectLibrary { id: projectLibrary }
+    // GUI acceptance uses the same action, fields and button as a user.
+    function driveAudioForm(request) {
+        audioAction.trigger()
+        audioSource.text = request.source
+        audioOutput.text = request.output
+        audioBrief.text = request.brief
+        if (audioDialog.visible && audioSubmit.enabled) audioSubmit.clicked()
+    }
+    MdDialog {
+        id: audioDialog
+        objectName: "autoAudioDialog"
+        heading: "智能配音配乐"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(610, root.width - 28)
+        readonly property bool done: audioTask.project.length > 0
+        onOpened: {
+            if (audioTask.running) audioStop.forceActiveFocus()
+            else if (audioSubmit.enabled) audioSubmit.forceActiveFocus()
+            else audioSource.forceActiveFocus()
+        }
+        component AudioPath: TextField {
+            Layout.fillWidth: true
+            enabled: !audioTask.running
+            selectByMouse: true
+            color: backend.displaySkin.text
+            placeholderTextColor: backend.displaySkin.textMuted
+            background: Rectangle { color:backend.displaySkin.bgSunken; radius:3 }
+        }
+        contentItem: ColumnLayout {
+            spacing: 12
+            GridLayout {
+                columns: 3
+                Layout.fillWidth: true
+                columnSpacing: 12
+                rowSpacing: 12
+                Text { text: "原片"; color: backend.displaySkin.text }
+                AudioPath { id: audioSource; objectName: "autoAudioSource"; placeholderText:"6 至 60 秒的视频文件" }
+                MdButton {
+                    text: "选择视频"
+                    enabled: !audioTask.running
+                    onClicked: {
+                        const selected = backend.pickAudioVideo()
+                        if (selected) audioSource.text = selected
+                    }
+                }
+                Text { text: "输出"; color: backend.displaySkin.text }
+                AudioPath { id: audioOutput; objectName: "autoAudioOutput"; placeholderText:"新的工程和成片目录" }
+                MdButton {
+                    text: "选择位置"
+                    enabled: !audioTask.running
+                    onClicked: {
+                        const folder = backend.pickAudioDestination()
+                        if (folder) audioOutput.text = folder
+                    }
+                }
+                Text { text: "剪辑要求"; color: backend.displaySkin.text; Layout.alignment: Qt.AlignTop }
+                ScrollView {
+                    Layout.columnSpan: 2
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 106
+                    TextArea {
+                        id: audioBrief
+                        objectName: "autoAudioBrief"
+                        enabled: !audioTask.running
+                        selectByMouse: true
+                        wrapMode: TextEdit.Wrap
+                        textFormat: TextEdit.PlainText
+                        color: backend.displaySkin.text
+                        placeholderText: "输入剪辑要求"
+                        placeholderTextColor: backend.displaySkin.textMuted
+                        background: Rectangle { color: backend.displaySkin.bgSunken; radius: 3 }
+                    }
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: audioTask.status
+                textFormat: Text.PlainText
+                color: backend.displaySkin.text
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                MdButton {
+                    id: audioStop
+                    visible: audioTask.running
+                    text: audioTask.stopping ? "正在停止" : "停止"
+                    enabled: !audioTask.stopping
+                    onClicked: audioTask.stop()
+                }
+                MdButton {
+                    visible: audioDialog.done
+                    text: "播放成片"
+                    onClicked: audioTask.viewFilm()
+                }
+                MdButton {
+                    visible: audioDialog.done
+                    primary: true
+                    text: "打开新工程"
+                    onClicked: {
+                        if (backend.openProjectPrompt(audioTask.project)) audioDialog.close()
+                    }
+                }
+                MdButton {
+                    id: audioSubmit
+                    objectName: "autoAudioStart"
+                    visible: !audioTask.running
+                    primary: !audioDialog.done
+                    text: "开始"
+                    enabled: !audioTask.running && !!audioSource.text.trim() && !!audioOutput.text.trim() && !!audioBrief.text.trim()
+                    onClicked: audioTask.start(audioSource.text, audioOutput.text, audioBrief.text)
+                }
+            }
+        }
+    }
     Connections {
         target:backend
         function onRecoveryInspected(original,points) {
@@ -671,6 +788,11 @@ ApplicationWindow {
                         property var points: []
                         onAboutToShow: { backend.refreshRecentProjects(); points = backend.recoveryPoints() }
                         Action { text: "新建工程"; onTriggered: projectFormat.open() }
+                        Action {
+                            id: audioAction
+                            text: audioTask.running ? "智能配音配乐 · 运行中" : "智能配音配乐…"
+                            onTriggered: audioDialog.open()
+                        }
                         Action { text: "更改帧率并另存"; enabled: !backend.canvasBusy && backend.projectPath.length>0; onTriggered: rateDialog.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
                         Action { text: "项目管理"; onTriggered: projectLibrary.open() }
@@ -1335,6 +1457,10 @@ ApplicationWindow {
     }
     onClosing: function(event) {
         event.accepted = false
+        if (audioTask.running) {
+            audioDialog.open()
+            return
+        }
         if (!closePhase && !canvasDialog.visible) checkClose()
     }
 

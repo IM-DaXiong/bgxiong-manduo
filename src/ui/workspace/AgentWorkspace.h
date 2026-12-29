@@ -115,6 +115,46 @@ class AgentWorkspace final : public QObject {
             }
         },Qt::SingleShotConnection);
     }
+    QSet<QLocalSocket*> timeline_;
+    std::weak_ptr<manduo::application::Session> timelineOwner_;
+    bool showingSequence(const std::string& seq) const {
+        const auto ids=editor_.session_->store().sequenceIds();
+        return !ids.empty() && (seq.empty() || ids.front()==seq);
+    }
+    void timeline(QLocalSocket* socket,const QJsonObject& request) {
+        auto session=editor_.session_;
+        const auto seq=request.value("sequenceId").toString().toStdString();
+        if (!session || request.value("projectId").toString()!=editor_.projectId() ||
+            QDir(request.value("path").toString())!=QDir(editor_.projectPath()) ||
+            !showingSequence(seq)) {
+            socket->disconnectFromServer();
+            return;
+        }
+        if (timelineOwner_.lock()!=session) {
+            timeline_.clear();
+            timelineOwner_=session;
+        }
+        timeline_.insert(socket);
+        emit editor_.agentTimelineActivity(true);
+        connect(socket,&QLocalSocket::disconnected,this,[this,socket,weak=std::weak_ptr(session),seq]{
+            if (!timeline_.remove(socket)) return;
+            const auto owner=weak.lock();
+            if (owner && owner==editor_.session_ && socket->canReadLine()) {
+                try {
+                    const auto id=QJsonDocument::fromJson(socket->readLine()).object().value("requestId").toString();
+                    const auto receipt=owner->store().loadReceipt(id.toStdString());
+                    if (receipt.is_object() && receipt.value("sequenceId","")==seq &&
+                        receipt.value("revision",qint64(-1))==owner->store().currentRevision() &&
+                        showingSequence(seq)) {
+                        editor_.agentMonitor_.poll();
+                        const auto data=QByteArray::fromStdString(receipt.at("changes").dump());
+                        emit editor_.agentTimelineCommitted(QJsonDocument::fromJson(data).toVariant().toList());
+                    }
+                } catch (const std::exception&) { qWarning()<<"[MANDUO_WORKSPACE] timeline receipt unavailable"; }
+            }
+            if (timeline_.isEmpty()) emit editor_.agentTimelineActivity(false);
+        });
+    }
     void activity(QLocalSocket* socket,const QJsonObject& request,bool analysis) {
         const auto path=editor_.projectPath(), project=editor_.projectId();
         if (path.isEmpty() || project!=request.value("projectId").toString() ||
@@ -217,6 +257,7 @@ class AgentWorkspace final : public QObject {
                 else if (op=="directory") startDirectory(socket,request.value("directory").toString(),request.value("importId").toString());
                 else if (op=="importStatus") reply(socket,imports_.value(request.value("importId").toString(),
                         QJsonObject{{"ok",false},{"code","unknown_import"}}));
+                else if (op=="timeline") timeline(socket,request);
                 else if (op=="analysis" || op=="assets") activity(socket,request,op=="analysis");
                 else reply(socket,{{"ok",false},{"code","invalid_operation"}});
             } catch (const std::exception& ex) {

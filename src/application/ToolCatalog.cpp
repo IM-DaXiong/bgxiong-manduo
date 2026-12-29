@@ -1819,6 +1819,11 @@ Json handle(const Json& request, ServerState& state) {
                                              {"message", "batch.operations must contain at least one edit."}});
                         } else {
                             prepareVisualEdit(state,b,false);
+#ifdef MANDUO_CAPTIONS
+                            // A window-bound run already publishes ordered preview and commit events.
+                            if (target.empty() && (!b.contains("runId") || Runs(store).workspaceId(b.at("runId")).empty()))
+                                activity.timeline(*session,b,ensureGui);
+#endif
                             Json changes = Json::array();
                             const auto preview = store.preview(agentEditBatch(store,b),nullptr,nullptr,&changes);
                             Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", Json::array()}};
@@ -1886,7 +1891,16 @@ Json handle(const Json& request, ServerState& state) {
                             result = blocked;
                         } else {
                             auto& store = session->store();
+#ifdef MANDUO_CAPTIONS
+                            if (target.empty() && (runId.empty() || Runs(store).workspaceId(runId).empty()))
+                                activity.timeline(*session,batchJson,ensureGui);
+#endif
                             Json fullOut = commitOut(store.commit(agentEditBatch(store, batchJson)));
+#ifdef MANDUO_CAPTIONS
+                            // Only fresh commits have changes. The editor reads its own durable receipt.
+                            if (fullOut.value("ok",false) && !fullOut.at("changes").empty())
+                                activity.report({{"requestId",batchJson.at("requestId")}});
+#endif
                             if (!runId.empty()) fullOut["runId"]=runId;
                             if (!runId.empty() && state.automaticRun==runId) {
                                 if (fullOut.value("ok",false)) {

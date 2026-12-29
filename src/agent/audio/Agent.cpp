@@ -49,13 +49,28 @@ J planSchema(double duration) {
         {"musicRms",oneOf({-24,-26,-28,-30})},{"duckDb",oneOf({-3,-5,-7,-9})},
         {"varietyA",oneOf({"low","medium","high"})},{"varietyB",oneOf({"low","medium","high"})}});
 }
-J choiceSchema(bool mix) {
-    J properties={{"reasonA",words},{"reasonB",words},{"winner",oneOf({"A","B","reject"})}};
-    if(mix)properties["musicDeltaDb"]=oneOf({-6,-4,-2,0,2,4});
+J opinion(const J& rules,const string& phase) {
+    J options=J::object();
+    for(const auto& [key,enums]:rules.at("criteria").at(phase).items())
+        options[key]=oneOf(enums);
+    expect(!options.empty(),"缺少听评标准");
+    return fields(options);
+}
+string describe(const J& response) {
+    string text;
+    for(const auto& [key,v]:response.items())
+        text+=key+"「"+v.get<string>()+"」";
+    return text;
+}
+J choiceSchema(const J& rules,const string& phase) {
+    const auto observation=opinion(rules,phase);
+    J properties={{"reasonA",observation},{"reasonB",observation},{"winner",oneOf({"A","B","reject"})}};
+    if(phase=="mix")properties["musicDeltaDb"]=oneOf({-6,-4,-2,0,2,4});
     return fields(properties);
 }
-J checkSchema() {
-    return fields({{"note",words},{"verdict",oneOf({"pass","adjust","reject"})},
+J checkSchema(const J& rules) {
+    const auto observation=opinion(rules,"final");
+    return fields({{"note",observation},{"verdict",oneOf({"pass","adjust","reject"})},
                    {"voiceDeltaDb",oneOf({-4,-2,0,2,4})},{"musicDeltaDb",oneOf({-6,-4,-2,0,2,4})},
                    {"sourceDeltaDb",oneOf({-6,-4,-2,0,2})}});
 }
@@ -63,7 +78,7 @@ int winner(const J& answer) {
     expect(answer.at("winner")=="A" || answer.at("winner")=="B","本轮两版均未通过听评，工程与候选已保留");
     return answer.at("winner")=="A"?0:1;
 }
-J reasons(const J& verdict) {return J::array({verdict.at("reasonA"),verdict.at("reasonB")});}
+J reasons(const J& verdict) {return J::array({describe(verdict.at("reasonA")),describe(verdict.at("reasonB"))});}
 int seed(){return int(QRandomGenerator::system()->bounded(1000000000u))+1;}
 J scores(const J& plan,double duration) {
     J list=J::array();
@@ -206,7 +221,7 @@ struct Judgement {
     LocalDirector& model;
     J rules;
     QByteArray image;
-    J ask(string phase,const J& context,const J& schema,const SoundPair& sounds,int tokens=450) {
+    J ask(string phase,const J& context,const J& schema,const SoundPair& sounds,int tokens=680) {
         run.guard();
         QList<QByteArray> clips;
         J evidence=J::array();
@@ -237,7 +252,7 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
     auto score=takes.review(takes.generate("music","score",scores(plan,film.duration())));
     auto beds=listen(film,score);
     run.progress("正在听两版配乐");
-    const J first=director.ask("music",context,choiceSchema(false),beds);
+    const J first=director.ask("music",context,choiceSchema(director.rules,"music"),beds);
     winner(first);
 
     int cursor=0;
@@ -251,7 +266,7 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
         run.progress("正在比较两种音色和吐字");
         J criteria=context;
         criteria.update({{"script",line.at("text")},{"previous",prior},{"A",plan.at("voiceA")},{"B",plan.at("voiceB")}});
-        const auto assessment=director.ask("voice",criteria,choiceSchema(false),voices);
+        const auto assessment=director.ask("voice",criteria,choiceSchema(director.rules,"voice"),voices);
         const int pick=winner(assessment);
         const auto& voice=voices.at(pick);
         const int last=film.frames-int(std::ceil(voice.seconds*film.frames/film.duration()));
@@ -279,14 +294,14 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan) {
     run.progress("正在对比完整混音");
     J mixInfo=context;
     mixInfo["duckDb"]=plan.at("duckDb");
-    const J result=director.ask("mix",mixInfo,choiceSchema(true),mixes);
+    const J result=director.ask("mix",mixInfo,choiceSchema(director.rules,"mix"),mixes);
     int pick=winner(result);
     J placement=positions.at(pick);
     const double delta=result.at("musicDeltaDb").get<double>();
     placement["gainDb"]=beds.at(pick).gain(plan.at("musicRms").get<double>()+delta);
     J rationale=J::array();
     for(const auto key:{"reasonA","reasonB"})
-        rationale.push_back(first.at(key).get<string>()+" "+result.at(key).get<string>());
+        rationale.push_back(describe(first.at(key))+" "+describe(result.at(key)));
     const auto applied=takes.apply(score,pick,rationale,placement,run.revision);
     run.receipt("score",applied);
     selections.push_back(applied);
@@ -313,7 +328,7 @@ J render(Run& run,Film& film,Judgement& director,const J& plan) {
         const auto sound=film.listen({draft});
         expect(sound.peak> -55 && std::abs(sound.seconds-film.duration())<0.23,"导出声音缺失或时长异常");
         auto final=director.ask("final",{{"scene",plan.at("scene")},{"lines",plan.at("lines")},
-            {"actualAudio",sound.evidence()},{"round",pass+1}},checkSchema(),{sound});
+            {"actualAudio",sound.evidence()},{"round",pass+1}},checkSchema(director.rules),{sound});
         if(final.at("verdict")=="pass" && verified.at("audioPeakDb").get<double>()< -0.1) {
             return {{"draft",draft.toStdString()},{"sha256",verified.at("sha256")}};
         }

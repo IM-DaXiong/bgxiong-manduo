@@ -264,19 +264,27 @@ Json LocalDirector::complete(const QString& prompt, const Json& schema, const QL
         content.push_back({{"type","input_audio"},{"input_audio",{{"format","wav"},{"data",bytes.toBase64().toStdString()}}}});
     }
     content.push_back({{"type","text"},{"text",prompt.toStdString()}});
-    const Json body = {
+    Json body = {
         {"model",state_->alias.toStdString()},
         {"messages",Json::array({{{"role","user"},{"content",content}}})},
         {"response_format",{{"type","json_schema"},{"json_schema",{{"name","director"},{"strict",true},{"schema",schema}}}}},
-        {"temperature",0.2},{"max_tokens",maxTokens},{"stream",false}
+        {"temperature",0.25},{"repeat_penalty",1.1},{"max_tokens",maxTokens},{"stream",false}
     };
-    const auto response = state_->request("/v1/chat/completions", QByteArray::fromStdString(body.dump()), 300000);
-    const auto& choice = response.at("choices").at(0);
-    if (choice.value("finish_reason","")!="stop")
-        throw std::runtime_error("本机模型答复不完整，无法继续");
-    auto result = Json::parse(choice.at("message").at("content").get<std::string>(), nullptr, false);
-    if (!result.is_object() || !conforms(result, schema))
-        throw std::runtime_error("本机模型未按约定格式返回结果，已停止后续操作");
-    return result;
+    // Only an incomplete local inference can be repeated. Never replay
+    // generation, selection or writes, nor reinterpret a completed verdict.
+    for (int attempt=0; attempt<2; ++attempt) {
+        const auto response = state_->request("/v1/chat/completions", QByteArray::fromStdString(body.dump()), 300000);
+        const auto& choice = response.at("choices").at(0);
+        auto result = Json::parse(choice.at("message").at("content").get<std::string>(), nullptr, false);
+        if (choice.value("finish_reason","")=="stop" && result.is_object() && conforms(result,schema))
+            return result;
+        if (attempt)break;
+        state_->check();
+        body["messages"][0]["content"].push_back({{"type","text"},
+            {"text","上一次未能返回完整结构。保持原始要求，只按已给出的合同返回紧凑 JSON，每项听评理由只写一个短句。"}});
+        body["temperature"]=0.35;
+        body["repeat_penalty"]=1.1;
+    }
+    throw std::runtime_error("本机模型两次未能返回完整有效结果，已保留原件并停止后续操作");
 }
 }

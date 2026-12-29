@@ -60,6 +60,12 @@ int main(int argc,char** argv) {
     auto get=[&](int n){return reader.program(seq,paths,n,960,live);};
     if (number(get(16))!=16 || number(get(23))!=71 || number(get(24))!=72) return 7;
     if (!get(48).isNull()) return 8;
+    media::MonitorReader ahead(media::MonitorReader::Mode::ReadAhead);
+    for (int i=0;i<48;++i) {
+        auto image=ahead.program(seq,paths,i,960,live);
+        if (image.size()!=QSize(960,540) || image!=get(i)) return 18;
+    }
+    if (!ahead.program(seq,paths,0,960,[]{return true;}).isNull()) return 19;
     // Cached source pictures must not include any previous program dissolve.
     if (number(reader.source(path,{24,1},23,960,live))!=23) return 14;
     if (reader.source(path,{24,1},23,640,live).width()!=640) return 15;

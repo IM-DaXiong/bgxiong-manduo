@@ -1612,7 +1612,7 @@ void Backend::renderPendingScrub() {
     const int previewLimit = draft && (program || largeCfr_) ? 960 : 0;
     scrubInFlight_ = true;
     auto* worker = new QFutureWatcher<QImage>(this);
-    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft] {
+    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft, frame] {
         const auto image = worker->result();
         worker->deleteLater();
         scrubInFlight_ = false;

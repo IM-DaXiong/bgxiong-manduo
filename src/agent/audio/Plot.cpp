@@ -98,12 +98,10 @@ int position(const EvidenceWindow& w,const J& seen) {
 }
 struct WindowPass {
     J wide,close,review,verified;
-    int round=0;
-    EvidenceWindow focus;
+
 };
 
-// A grouped reading may identify a change correctly and still point to a
-// neighbouring frame. Never schedule a key result at that unchecked index.
+// A still supplies an independent observation, never an approval.
 EvidenceWindow isolate(const EvidenceWindow& pool,int i) {
     EvidenceWindow single;
     single.center=pool.frames.at(i);
@@ -114,61 +112,124 @@ EvidenceWindow isolate(const EvidenceWindow& pool,int i) {
         {"frameSha256",J::array({pool.evidence.at("frameSha256").at(i)})},{"cutBefore",J::array({false})}};
     return single;
 }
-J exactSchema(const EvidenceWindow& single) {
-    J props=verdict(single).at("properties");
-    props["evidence"]=choices({"direct","aftermath","uncertain"});
-    return fields(props);
+J discover(const EvidenceWindow& pool,const J& observations,const J& overview,int segment,
+           const Audit& audit,LocalDirector& model) {
+    const auto index=indices(pool);
+    const auto candidate=fields({{"index",index},{"other",index},{"change",words(32)}});
+    const J list={{"type","array"},{"minItems",0},{"maxItems",3},{"items",candidate}};
+    return audit.ask(model,"discover",segment,{{"observations",observations},{"overview",overview}},
+                     fields({{"reason",words(64)},{"relations",list},{"effects",list}}),nullptr,{},500);
 }
+struct Lead {
+    string channel;
+    std::vector<int> indices;
+    J target;
+    bool required;
+};
 
-void localize(Film& film,const QString& source,const EvidenceWindow& story,int id,int budget,
-              WindowPass& pass,Audit& audit,LocalDirector& model,
-              const std::function<void(QString)>& progress) {
-    const auto pool=film.localizeFrames(source,story,budget);
-    const auto target=major(pass.wide)?pass.wide:pass.close;
-    audit.log("localization",{{"eventId",id},{"window",pool.evidence},{"target",target}});
-    J observations=J::array(),ids=J::array({0});
-    const auto singleSchema=fields({{"subject",words(18)},{"change",words(48)},{"kind",kind()},
-        {"peak",choices({1})},{"fact",words(19)},{"core",words(16)}});
-    for(int i=0;i<pool.frames.size();++i) {
-        progress(QString("正在逐帧查证第 %1 段 %2/%3").arg(id).arg(i+1).arg(pool.frames.size()));
-        const auto image=isolate(pool,i);
-        auto seen=audit.ask(model,"single",100*id+i+1,J::object(),singleSchema,&image,{},290);
-        seen["index"]=i+1;
-        observations.push_back(seen);
-        ids.push_back(i+1);
-    }
-    progress(QString("正在核对第 %1 段的发生时间").arg(id));
-    const auto ref=choices(ids);
-    const auto ranking=fields({{"reason",words(75)},{"first",ref},{"second",ref},{"third",ref}});
-    const auto order=audit.ask(model,"locate",id,{{"target",target},{"observations",observations}},
-                               ranking,nullptr,{},295);
-    std::set<int> seen;
-    pass.verified={{"accepted",false},{"issues",J::array({"关键变化没有单帧直接证据"})}};
-    for(const auto key:{"first","second","third"}) {
-        const int index=order.at(key);
-        if(!index || !seen.insert(index).second)continue;
-        const auto image=isolate(pool,index-1);
-        J observation=observations.at(index-1);
-        observation.erase("index");
-        const int round=100*id+index;
-        const auto vote=audit.ask(model,"confirm",round,{{"wide",target},{"close",observation}},
-                                  exactSchema(image),&image,{},380);
-        const auto result=groundEvent(image,target,observation,vote,audit.rules);
-        audit.log("frameGate",{{"eventId",id},{"round",round},{"result",result}});
-        if(result.at("accepted")==true) {
-            pass={target,observation,vote,result,round,image};
-            break;
+// Time order and shot boundaries are properties of the decoded source, not
+// answers the model can override. Independently nominate missed transitions.
+std::vector<Lead> leads(const EvidenceWindow& pool,const J& observations,const J& findings,
+                        const J& wide,const J& close,const Film& film) {
+    const int n=int(observations.size());
+    auto same=[&](int a,int b) {
+        if(a>b)std::swap(a,b);
+        if(a<1 || b>n)return false;
+        for(int j=a;j<b;++j)if(observations.at(j).at("cutBefore")==true)return false;
+        return true;
+    };
+    auto frame=[&](int index){return pool.frames.at(index-1);};
+    auto get=[&](int index,const char* key){return observations.at(index-1).at(key).get<string>();};
+    std::vector<Lead> result;
+    auto add=[&](string channel,int selected,int other,const J& target,bool required) {
+        if(!same(selected,selected))return;
+        Lead lead{channel,{},target,required};
+        auto offer=[&](int k) {
+            if(!same(k,selected) || !same(k-1,k+1) ||
+               std::find(lead.indices.begin(),lead.indices.end(),k)!=lead.indices.end())return;
+            if(channel=="effect" && get(k,"phase")=="trace")return;
+            lead.indices.push_back(k);
+        };
+        // A record of the process itself outranks a description of what
+        // remained. In a transfer favour the overlap or switch of holders.
+        auto direct=[&](int k) {
+            if(!same(k,selected))return false;
+            return channel=="effect"?get(k,"phase")=="active":get(k,"holder")=="shared";
+        };
+        if(direct(selected))offer(selected);
+        if(direct(other))offer(other);
+        for(int distance=1;distance<=2;++distance)
+            for(int k:{selected-distance,selected+distance})if(direct(k))offer(k);
+        offer(selected);
+        if(std::abs(other-selected)<=3)offer(other);
+        offer(selected-1);
+        offer(selected+1);
+        if(lead.indices.size()>3)lead.indices.resize(3);
+        if(lead.indices.empty())return;
+        for(auto& earlier:result) {
+            if(earlier.channel!=channel || !same(earlier.indices.front(),lead.indices.front()))continue;
+            if(earlier.indices.front()!=lead.indices.front()) {
+                // Only coalesce a second detector's support for the same
+                // candidate, not two independently named changes.
+                if(earlier.required && required)continue;
+                if(std::find(earlier.indices.begin(),earlier.indices.end(),lead.indices.front())==
+                   earlier.indices.end())continue;
+            }
+            earlier.required|=required;
+            return;
         }
+        result.push_back(std::move(lead));
+    };
+    for(const auto& k:{"relations","effects"})
+        for(const auto& item:findings.at(k))
+            add(string(k)=="relations"?"relation":"effect",item.at("index"),item.at("other"),item.at("change"),true);
+
+    int held=0;
+    for(int i=1;i<=n;++i) {
+        const auto holder=get(i,"holder");
+        if(!same(held,i))held=0;
+        if(holder=="main" || holder=="other") {
+            if(held && holder!=get(held,"holder") && frame(i)-frame(held)<=film.at(1.7)) {
+                int center=i;
+                for(int k=held+1;k<i;++k)if(get(k,"holder")=="shared")center=k;
+                add("relation",center,held,{{"from",observations.at(held-1)},{"to",observations.at(i-1)}},false);
+            }
+            held=i;
+        }
+        if(get(i,"phase")=="active" && (!same(i-1,i) || get(i-1,"phase")!="active"))
+            add("effect",i,i+1,observations.at(i-1).at("visible"),false);
     }
+    // A wide view can catch an event between two isolated observations.
+    for(const auto& view:{wide,close}) {
+        if(!major(view) && view.at("kind")!="interaction")continue;
+        const string channel=major(view)?"effect":"relation";
+        auto matched=std::find_if(result.begin(),result.end(),[&](const Lead& x){return x.channel==channel;});
+        if(matched!=result.end()) {
+            if(!matched->required) {
+                matched->target=view.at("fact");
+                matched->required=true;
+            }
+            continue;
+        }
+        int point=1;
+        for(int k=2;k<=n;++k)if(std::abs(frame(k)-pool.center)<std::abs(frame(point)-pool.center))point=k;
+        add(channel,point,point+1,view.at("fact"),true);
+    }
+    return result;
+}
+J focusSchema() {
+    return fields({{"before",words(31)},{"after",words(31)},{"visible",words(38)},
+             {"stage",choices({"active","before","after","unclear"})},{"text",words(10)},{"action",words(5)}});
+}
+J challengeSchema() {
+    const auto test=choices({"confirmed","contradicted","uncertain"});
+    return fields({{"reason",words(52)},{"transition",choices({"changed","same","unclear"})},
+        {"evidence",choices({"direct","before","aftermath","uncertain"})},
+        {"claim",choices({"visible","absence","inferred"})},{"subject",test},{"action",test},{"object",test},{"time",test},
+        {"qualifier",choices({"confirmed","absent","contradicted","uncertain"})},
+        {"coverage",choices({"covered","missed","disproved","uncertain"})}});
 }
 
-bool needsRepair(const WindowPass& pass) {
-    if(!pass.verified.at("accepted").get<bool>())return true;
-    if(pass.verified.contains("measurement"))return false;
-    return pass.review.at("coverage")=="missed" || pass.review.at("coverage")=="uncertain" ||
-        ((major(pass.wide) || major(pass.close)) && !major(pass.verified) &&
-         pass.review.at("coverage")!="disproved");
-}
 }
 
 J reviewPlot(const QString& data,Film& film,const QString& source,const J& initialPlan,
@@ -204,98 +265,128 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
         centers.append(major(pass.wide)?peak:w.center);
     }
     const auto windows=film.evidenceWindows(source,centers);
-    J events=J::array(),unresolved=J::array();
-    auto inspect=[&](int i,const EvidenceWindow& w,bool repair) {
-        auto& pass=passes[i];
-        pass.round=2*i+1+int(repair);
-        pass.focus=w;
-        pass.close=audit.ask(judge,"inspect",pass.round,J::object(),observation(w),&w,{},370,repair);
-        pass.review=audit.ask(judge,"check",pass.round,{{"wide",pass.wide},{"close",pass.close}},
-                              verdict(w),&w,{},385,repair);
-        pass.verified=groundEvent(w,pass.wide,pass.close,pass.review,plotRules);
-    };
-    for(int i=0;i<count;++i) {
-        progress(QString("正在复核变化、对象与时刻 %1/%2").arg(i+1).arg(count));
-        inspect(i,windows.at(i),false);
-    }
-    int keyCount=0;
-    for(const auto& pass:passes)if(major(pass.wide) || major(pass.close) ||
-        (pass.verified.at("accepted")==true && major(pass.verified)))++keyCount;
-    const int sampleBudget=std::clamp(80/std::max(1,keyCount),6,18);
-    // Re-open ambiguous observations at another scale. An unresolved high
-    // consequence change cannot silently become a low-stakes opening line.
+    J events=J::array(),unresolved=J::array(),minor=J::array();
+    int attemptId=0;
     for(int i=0;i<count;++i) {
         auto& pass=passes[i];
-        const auto& w=story[i];
-        const bool important=major(pass.wide) || major(pass.close);
-        const bool missing=pass.review.at("coverage")=="missed";
-        const bool poseOnly=pass.verified.value("kind","")=="pose" && w.evidence.at("strength")>0.;
-        const bool preliminaryKey=important || (pass.verified.at("accepted")==true && major(pass.verified));
-        const bool needsExact=preliminaryKey && !pass.verified.contains("measurement");
-        if(!needsExact && (needsRepair(pass) || poseOnly)) {
-            const int peak=position(w,pass.wide);
-            const int center=centers.at(i)==peak?w.center:peak;
-            const double radius=std::abs(center-centers.at(i))<film.at(.4)?1.75:.85;
-            log("visualRepair",{{"eventId",i+1},{"poseOnly",poseOnly},{"previous",pass.verified},{"center",center},
-                {"radiusSeconds",radius},{"reason",pass.review.at("reason")}});
-            progress(QString("正在补看第 %1 段及变化细节").arg(i+1));
-            const auto next=film.evidenceWindows(source,{center},radius);
-            inspect(i,next.front(),true);
+        const int id=i+1;
+        const auto& w=story.at(i);
+        const auto& detail=windows.at(i);
+        progress(QString("正在复核第 %1 段的前后变化").arg(id));
+        pass.close=audit.ask(judge,"inspect",id,J::object(),observation(detail),&detail,{},370);
+        pass.review=audit.ask(judge,"check",id,{{"wide",pass.wide},{"close",pass.close}},
+                              verdict(detail),&detail,{},385);
+        pass.verified=groundEvent(detail,pass.wide,pass.close,pass.review,plotRules);
+        const bool measured=pass.verified.contains("measurement");
+        J record={{"eventId",id},{"segment",id},{"strength",w.evidence.at("strength")},{"round",id},
+                  {"result",pass.verified},{"window",detail.evidence},{"measured",measured}};
+        log("segmentGate",record);
+        if(pass.verified.at("accepted")==true &&
+           (pass.verified.at("kind")=="motion" || pass.verified.at("kind")=="pose"))minor.push_back(record);
+        // A measured, coherent translation has no independent object event
+        // unless the wide view also reports one.
+        if(measured && pass.wide.at("kind")=="motion")continue;
+
+        const auto pool=film.localizeFrames(source,w,13);
+        log("localization",{{"eventId",id},{"window",pool.evidence}});
+        J observations=J::array();
+        const auto state=fields({{"item",words(15)},{"holder",choices({"main","other","shared","free","unclear"})},
+            {"phase",choices({"active","trace","stable","unclear"})},{"visible",words(42)}});
+        for(int j=0;j<pool.frames.size();++j) {
+            progress(QString("正在核实第 %1 段的物体关系 %2/%3").arg(id).arg(j+1).arg(pool.frames.size()));
+            const auto image=isolate(pool,j);
+            auto s=audit.ask(judge,"state",100*id+j+1,J::object(),state,&image,{},210);
+            s.update({{"index",j+1},{"frame",pool.frames.at(j)},{"cutBefore",pool.evidence.at("cutBefore").at(j)}});
+            observations.push_back(s);
         }
-        const bool locate=!pass.verified.contains("measurement") &&
-            (needsExact || major(pass.close) || (pass.verified.at("accepted")==true && major(pass.verified)));
-        J record={{"eventId",i+1},{"strength",w.evidence.at("strength")},{"round",pass.round},
-            {"result",pass.verified},{"window",pass.focus.evidence}};
-        auto segment=record;
-        segment["locate"]=locate;
-        if(locate)segment["target"]=major(pass.wide)?pass.wide:pass.close;
-        log("segmentGate",segment);
-        if(locate) {
-            localize(film,source,w,i+1,sampleBudget,pass,audit,judge,progress);
-            record.update({{"window",pass.focus.evidence},{"round",pass.round},{"result",pass.verified}});
-            if(pass.verified.at("accepted")!=true)unresolved.push_back(i+1);
-        } else if(missing && pass.review.at("coverage")!="disproved" &&
-                  !pass.verified.contains("measurement")) {
-            unresolved.push_back(i+1);
-        }
-        log("eventGate",record);
-        events.push_back(record);
-    }
-    const int limit=planSchema.at("properties").at("lines").at("maxItems");
-    const auto scheduleNow=[&](){return scheduleEvents(events,limit,film.at(3.5),film.frames/film.duration());};
-    auto schedule=scheduleNow();
-    // The union of alternatives may hide an omission: two separate peaks
-    // can have identical wording, so no individual option contains both.
-    if(schedule.at("coveredCount")<schedule.at("requiredCount")) {
-        const auto priority=schedule.at("priority");
-        for(const auto& number:priority) {
-            const int id=number.get<int>();
-            auto& event=events.at(id-1).at("result");
-            const auto& pass=passes.at(id-1);
-            const auto& w=pass.focus;
-            auto schema=w.frames.size()==1?exactSchema(w):verdict(w);
-            const auto& excluded=event.at("lines").front();
-            J candidates=J::array({"none"});
-            for(const auto key:{"fact","core"}) {
-                if(pass.wide.at(key)!=excluded)candidates.push_back(string("wide.")+key);
-                if(pass.close.at(key)!=excluded)candidates.push_back(string("close.")+key);
+        const auto found=discover(pool,observations,pass.wide,id,audit,judge);
+        const auto candidates=leads(pool,observations,found,pass.wide,pass.close,film);
+        auto missing=[&](const string& channel){
+            return std::none_of(candidates.begin(),candidates.end(),[&](const Lead& l){
+                return l.channel==channel && l.required;
+            });
+        };
+        if((missing("effect") && (major(pass.wide) || major(pass.close) || !found.at("effects").empty())) ||
+           (missing("relation") && (pass.wide.at("kind")=="interaction" || pass.close.at("kind")=="interaction" ||
+                                    !found.at("relations").empty())) ||
+           (candidates.empty() && pass.review.at("coverage")=="missed"))
+            unresolved.push_back(id);
+        for(const auto& lead:candidates) {
+            log("nomination",{{"segment",id},{"channel",lead.channel},{"indices",lead.indices},
+                              {"target",lead.target},{"required",lead.required}});
+            bool proved=false;
+            int disproved=0,examined=0;
+            J correction;
+            for(int index:lead.indices) {
+                const int frame=pool.frames.at(index-1);
+                const bool repair=examined>0;
+                auto cut=film.transitionWindow(source,frame,repair?1.1:.78);
+                const auto mid=cut.frames.indexOf(frame);
+                if(mid<=0 || mid+1>=cut.frames.size())continue;
+                J neighbors=J::array();
+                for(const auto& o:observations)
+                    if(o.at("frame")>=cut.evidence.at("shotBegin") && o.at("frame")<cut.evidence.at("shotEnd") &&
+                       std::abs(o.at("frame").get<int>()-frame)<=film.at(1.3))neighbors.push_back(o);
+                progress(QString(repair?"正在按独立复核意见返修第 %1 段":"正在核对第 %1 段的连续画面").arg(id));
+                ++attemptId;
+                ++examined;
+                J question={{"channel",lead.channel},{"observations",neighbors},{"target",lead.target}};
+                if(repair) {
+                    question["correction"]=correction;
+                    log("visualRepair",{{"segment",id},{"round",attemptId},{"previous",correction},{"frame",frame}});
+                }
+                const auto proposed=audit.ask(judge,"focus",attemptId,question,focusSchema(),&cut,{},330);
+                const auto challenge=audit.ask(judge,"challenge",attemptId,{{"channel",lead.channel},
+                    {"proposal",proposed},{"target",lead.target},{"observations",neighbors}},challengeSchema(),&cut,{},355);
+                auto result=groundTransition(cut,lead.channel,proposed,challenge,plotRules);
+                log("frameGate",{{"round",attemptId},{"segment",id},{"channel",lead.channel},
+                                 {"window",cut.evidence},{"result",result}});
+                if(result.at("accepted")!=true) {
+                    if(challenge.at("coverage")=="disproved")++disproved;
+                    correction={{"issues",result.at("issues")},{"diagnosis",challenge.at("reason")}};
+                    continue;
+                }
+                proved=true;
+                // Repeated nominations in adjacent overlapping margins may be
+                // the same occurrence. Never collapse two separated episodes.
+                bool duplicate=false;
+                for(const auto& prior:events) {
+                    const int earlier=prior.at("result").at("frame");
+                    if(prior.at("result").at("kind")!=result.at("kind") ||
+                       earlier<cut.evidence.at("shotBegin").get<int>() ||
+                       earlier>=cut.evidence.at("shotEnd").get<int>() ||
+                       std::abs(frame-earlier)>film.at(1.))continue;
+                    // A long action can straddle two bands. Require a separate
+                    // replay of both centres and intermediate frames
+                    // before treating them as one. Proximity is not proof.
+                    const auto replay=film.transitionWindow(source,earlier,
+                        std::max(.12,std::abs(frame-earlier)*film.duration()/film.frames));
+                    const auto match=choices({"same","different","unknown"});
+                    const auto comparison=fields({{"identity",match},{"change",match},
+                        {"trajectory",choices({"continuous","restart","unknown"})},{"reason",words(52)}});
+                    const auto prev=prior.at("round").get<int>();
+                    const auto verdict=audit.ask(judge,"continuity",attemptId*1000+prev,
+                        {{"a",prior.at("result")},{"b",result}},comparison,&replay,{},245);
+                    if(verdict.at("identity")=="same" && verdict.at("change")=="same" &&
+                       verdict.at("trajectory")=="continuous") {
+                        duplicate=true;
+                        log("sameOccurrence",{{"round",attemptId},{"prior",prior.at("eventId")}});
+                        break;
+                    }
+                }
+                if(!duplicate)
+                    events.push_back({{"eventId",events.size()+1},{"segment",id},{"round",attemptId},
+                        {"window",cut.evidence},{"strength",w.evidence.at("strength")},{"result",result}});
+                break;
             }
-            if(candidates.size()==1)continue;
-            schema["properties"]["select"]=choices(candidates);
-            progress(QString("正在复核第 %1 段的另一种说法").arg(id));
-            const auto vote=audit.ask(judge,"alternate",id,{{"wide",pass.wide},{"close",pass.close},
-                {"excluded",excluded}},schema,&w,{},385);
-            const auto other=groundEvent(w,pass.wide,pass.close,vote,plotRules);
-            log("alternateGate",{{"eventId",id},{"result",other}});
-            if(other.at("accepted")==true && other.at("kind")==event.at("kind") &&
-               other.at("firstFrame")==event.at("firstFrame") && other.at("endFrame")==event.at("endFrame") &&
-               other.at("frame")==event.at("frame")) {
-                event["lines"].push_back(other.at("lines").front());
-                schedule=scheduleNow();
-                if(schedule.at("coveredCount")==schedule.at("requiredCount"))break;
-            }
+            if(!proved && lead.required && (!examined || disproved!=examined))unresolved.push_back(id);
         }
     }
+    const bool critical=!events.empty();
+    if(!critical)events=minor;
+    for(const auto& record:events)log("eventGate",record);
+    const int limit=critical?int(events.size()):planSchema.at("properties").at("lines").at("maxItems").get<int>();
+    const auto schedule=scheduleEvents(events,limit,film.at(3.5),film.frames/film.duration());
     log("plotSchedule",schedule);
     const auto& options=schedule.at("options");
     J unsupported=J::array();
@@ -334,6 +425,10 @@ J reviewPlot(const QString& data,Film& film,const QString& source,const J& initi
         for(const auto& line:revised.at("lines"))scene.append(QString::fromStdString(line.at("text").get<string>()));
         revised["scene"]=scene.join("，").toStdString();
         for(const auto key:{"idea","scoreA","scoreB"})revised[key]=choice.at(key);
+        J actual=J::array();
+        for(const auto& line:revised.at("lines"))actual.push_back(line.at("eventId"));
+        if(critical && actual!=schedule.at("priority"))
+            throw std::runtime_error("复核选稿后仍有关键动作缺失或顺序不符");
         J issues=J::array();
         // These are alternatives, never two simultaneous layers. Each
         // review sees only one candidate and the approved visual cues.

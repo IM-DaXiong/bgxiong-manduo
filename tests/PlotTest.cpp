@@ -117,10 +117,36 @@ void eventGuards() {
     proof["first"]=proof["peak"]=proof["last"]=1;
     proof["evidence"]="direct";
     auto locate=[&](){return groundEvent(exact,wide,snapshot,proof,rules);};
-    const auto confirmed=locate();
-    check(confirmed.at("accepted")==true && confirmed.at("localized")==true &&
-          confirmed.at("firstFrame")==53 && confirmed.at("frame")==53 && confirmed.at("endFrame")==54,
-          "source timestamp inferred from a model index");
+    rejected(locate(),"a lone frame cannot time an event");
+    EvidenceWindow sequence;
+    sequence.frames={42,52,53,54,60};
+    sequence.center=53;
+    sequence.evidence={{"cutBefore",{false,false,false,false,false}}};
+    J phrase={{"before","物体还在传送带上"},{"after","物体离开传送带"},{"stage","active"},
+              {"text","夹爪提起零件"},{"action","提起"}};
+    auto audit=proof;
+    audit.update({{"transition","changed"},{"kind","motion"},{"object","confirmed"},{"claim","visible"},
+                  {"coverage","covered"},{"time","confirmed"},{"action","confirmed"},{"subject","confirmed"}});
+    auto classify=[&](){return groundTransition(sequence,"effect",phrase,audit,rules);};
+    check(classify().at("accepted")==true && classify().at("frame")==53,"active movement excluded by label");
+    audit["kind"]="result";
+    audit["evidence"]="aftermath";
+    rejected(classify(),"aftermath promoted to instantaneous evidence");
+    audit["evidence"]="direct";
+    audit["transition"]="same";
+    rejected(classify(),"unchanged reference accepted");
+    audit["transition"]="changed";
+    audit["coverage"]="missed";
+    rejected(classify(),"missing outcome");
+    audit["coverage"]="covered";
+    audit["object"]="uncertain";
+    rejected(classify(),"unsupported contact");
+    audit["object"]="confirmed";
+    sequence.evidence["cutBefore"][1]=true;
+    rejected(classify(),"transition across cut");
+    sequence.evidence["cutBefore"][1]=false;
+    sequence.frames[3]=55;
+    rejected(classify(),"missing next exposure");
     proof["evidence"]="aftermath";
     rejected(locate(),"aftermath is not an active event");
     proof["evidence"]="uncertain";
@@ -168,6 +194,22 @@ void timingGuards() {
     check(!timedStart(line,voice(-1),0,100,25),"silent narration");
     check(!timedStart(line,late,30,100,25) && !timedStart(line,early,80,100,25) &&
           !timedStart(head,voice(0),0,24,25),"previous clip conflict or timeline overflow");
+    auto words=early;
+    words.wav.replace(44+40*640,640,late.wav.mid(44+40*640,640));
+    J phrase=line;
+    phrase["text"]="展开，收回";
+    phrase["action"]="展开";
+    check(timedStart(phrase,words,0,100,25)==35,"first phrase shifted into the pause");
+    phrase["action"]="收回";
+    check(timedStart(phrase,words,0,100,25)==20 && !timedStart(phrase,words,30,100,25),
+          "an earlier unrelated syllable substituted for the last phrase");
+    phrase["action"]="走";
+    check(!timedStart(phrase,words,0,100,25),"absent anchor passed");
+    phrase.erase("action");
+    check(timedStart(phrase,words,0,100,25)==timedStart(line,words,0,100,25),"unanchored timing changed");
+    for(int i:{12,14})words.wav.replace(44+i*640,640,early.wav.mid(44+10*640,640));
+    phrase["action"]="收";
+    check(timedStart(phrase,words,0,100,25)==33,"phrase timing counted silence as speech");
 }
 } // namespace
 

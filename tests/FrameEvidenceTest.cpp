@@ -153,6 +153,13 @@ void exercise(const QString& data,const QString& ffmpeg,int width,int height,int
     }
     rejects([&]{film.localizeFrames(source,segments.front(),1);});
     rejects([&]{film.localizeFrames(source,{},6);});
+    const auto around=film.transitionWindow(source,first,.8);
+    check(around.frames.contains(first-1) && around.frames.contains(first+1) &&
+          around.frames.size()>=5,"missing immediate neighbours");
+    const auto before=film.transitionWindow(source,cut-1,.6);
+    const auto after=film.transitionWindow(source,cut,.6);
+    check(before.frames.back()==cut-1 && after.frames.front()==cut,"cross-cut continuity");
+    rejects([&]{film.transitionWindow(source,-1,.4);});
     const QList<int> ids{second,first,cut,0,count-1,first+film.at(.4)};
     const auto windows=film.evidenceWindows(source,ids);
     check(windows.size()==ids.size(),"missing windows");

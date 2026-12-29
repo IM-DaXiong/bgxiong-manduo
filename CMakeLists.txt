@@ -182,6 +182,12 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     configure_file(src/agent/audio/director.zh-CN.json director.zh-CN.json COPYONLY)
     configure_file(src/agent/audio/speaker.py speaker.py COPYONLY)
     install(FILES src/agent/audio/director.zh-CN.json src/agent/audio/speaker.py DESTINATION .)
+    add_executable(manduo-delivery-test EXCLUDE_FROM_ALL tests/DeliveryAuditTest.cpp src/agent/audio/DeliveryAudit.cpp src/agent/audio/Film.cpp)
+    target_link_libraries(manduo-delivery-test PRIVATE Qt6::Gui nlohmann_json::nlohmann_json)
+    target_include_directories(manduo-delivery-test PRIVATE src)
+    if(MSVC)
+      target_compile_options(manduo-delivery-test PRIVATE /utf-8 /bigobj)
+    endif()
     add_executable(manduo-evidence-test EXCLUDE_FROM_ALL tests/FrameEvidenceTest.cpp src/agent/audio/Film.cpp)
     target_link_libraries(manduo-evidence-test PRIVATE Qt6::Gui nlohmann_json::nlohmann_json)
     target_include_directories(manduo-evidence-test PRIVATE src)
@@ -208,7 +214,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     if(MSVC)
       target_compile_options(manduo-balance-test PRIVATE /utf-8 /bigobj)
     endif()
-    target_sources(manduo-cli PRIVATE src/agent/audio/Takes.cpp src/agent/audio/Film.cpp src/agent/audio/LocalDirector.cpp src/agent/audio/Agent.cpp
+    target_sources(manduo-cli PRIVATE src/agent/audio/DeliveryAudit.cpp src/agent/audio/Takes.cpp src/agent/audio/Film.cpp src/agent/audio/LocalDirector.cpp src/agent/audio/Agent.cpp
       src/agent/audio/Balance.cpp src/agent/audio/Voice.cpp src/agent/audio/Grounding.cpp src/agent/audio/Coverage.cpp src/agent/audio/Plot.cpp)
     if(MSVC)
       target_compile_options(manduo-cli PRIVATE /bigobj)

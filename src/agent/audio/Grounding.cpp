@@ -48,8 +48,8 @@ J measured(const EvidenceWindow& w,const J& wide,const J& close,const J& review,
 J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& review,const J& rules) {
     const auto& cuts=w.evidence.at("cutBefore");
     const int size=int(w.frames.size());
-    const bool single=size==1 && review.contains("evidence");
-    if((size<3 && !single) || cuts.size()!=size_t(size) || !std::is_sorted(w.frames.begin(),w.frames.end()) ||
+    if(size<3)return {{"accepted",false},{"issues",J::array({"缺少动作前后连续画面"})}};
+    if( cuts.size()!=size_t(size) || !std::is_sorted(w.frames.begin(),w.frames.end()) ||
        std::adjacent_find(w.frames.begin(),w.frames.end())!=w.frames.end() || !w.frames.contains(w.center))
         throw std::runtime_error("时序证据编号错误");
     auto critical=[](const J& x){return x.at("kind")=="result" || x.at("kind")=="reveal";};
@@ -60,7 +60,7 @@ J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& revi
     const bool rigid=wide.at("kind")=="motion" && t.contains("alignedError") &&
         t.at("alignedError")<2. && t.at("alignedError")<.10*t.at("fixedError").get<double>() &&
         review.at("coverage")!="missed";
-    if(!single && (rigid || (!critical(wide) && !critical(close) && !critical(review)))) {
+    if(rigid || (!critical(wide) && !critical(close) && !critical(review))) {
         auto verified=measured(w,wide,close,review,rules);
         if(!verified.is_null())return verified;
     }
@@ -88,14 +88,38 @@ J groundEvent(const EvidenceWindow& w,const J& wide,const J& close,const J& revi
     }
     require(eligible(text,rules),"没有可直接使用的有据短句");
     require(review.at("claim")=="visible","不可将变化小解释为没有发生动作");
-    if(single) {
-        require(review.at("evidence")=="direct" && review.at("coverage")=="covered" && critical(review),
-                "没有当时画面的直接证据，不能拿事后迹象代替");
-        require(cuts.front()==false && !w.evidence.contains("translation"),"单帧不能支持位移或切镜推断");
-    }
     if(!issues.empty())return {{"accepted",false},{"issues",issues}};
-    return {{"accepted",true},{"localized",single},{"kind",review.at("kind")},{"select",choice},{"frame",w.frames[peak]},
+    return {{"accepted",true},{"localized",false},{"kind",review.at("kind")},{"select",choice},{"frame",w.frames[peak]},
             {"firstFrame",w.frames[first]},{"endFrame",w.frames[last]+1},{"lines",J::array({text})}};
+}
+// Narrative importance belongs to the change. Physical evidence belongs
+// to the instant. A frame showing only a consequence cannot prove its cause.
+J groundTransition(const EvidenceWindow& w,const string& channel,const J& proposal,const J& review,const J& rules) {
+    J issues=J::array();
+    auto require=[&](bool ok,const string& why){if(!ok)issues.push_back(why);};
+    const auto mid=w.frames.indexOf(w.center);
+    require(mid>0 && mid+1<w.frames.size() && w.frames.at(mid-1)==w.center-1 && w.frames.at(mid+1)==w.center+1 &&
+            std::is_sorted(w.frames.begin(),w.frames.end()) &&
+            std::adjacent_find(w.frames.begin(),w.frames.end())==w.frames.end(),"中心时刻缺少相邻原帧");
+    const auto& cuts=w.evidence.at("cutBefore");
+    require(cuts.size()==size_t(w.frames.size()) && std::all_of(cuts.begin(),cuts.end(),
+            [](const J& cut){return cut==false;}),"不能跨镜头证明一次变化");
+    require(channel=="relation" || channel=="effect","无效事件类别");
+    require(proposal.at("stage")=="active" && review.at("evidence")=="direct","动作不在此刻发生");
+    require(proposal.at("before")!=proposal.at("after") && review.at("transition")=="changed","前后状态缺少可证变化");
+    require(review.at("coverage")=="covered","短句漏掉关键关系或受影响对象");
+    require(review.at("claim")=="visible","只可朗读直接可见的事实");
+    for(const auto key:{"subject","action","object","time"})
+        require(review.at(key)=="confirmed",string(key)+" 不能确认");
+    require(review.at("qualifier")=="confirmed" || review.at("qualifier")=="absent","额外描述未核实");
+    const auto& text=proposal.at("text");
+    const auto verb=proposal.at("action").get<string>();
+    require(eligible(text,rules) && !verb.empty() && text.get<string>().find(verb)!=string::npos,
+            "短句缺少原文动作或包含推断");
+    if(!issues.empty())return {{"accepted",false},{"issues",issues}};
+    return {{"accepted",true},{"localized",true},{"kind",channel=="relation"?"interaction":"result"},
+            {"action",verb},{"lines",J::array({text})},{"frame",w.center},
+            {"firstFrame",w.center},{"endFrame",w.center+1}};
 }
 bool coversEvent(const J& line,int begin,int end,int frames) {
     const int first=line.at("firstFrame"),point=line.at("frame"),stop=line.at("endFrame");
@@ -103,8 +127,8 @@ bool coversEvent(const J& line,int begin,int end,int frames) {
            begin>=0 && begin<=point && point<end && end<=frames;
 }
 
-// Locate the closest active 20 ms block to the middle of the utterance.
-// Silence before or after speech must not be mistaken for a matched event.
+// Estimate a phrase's position by character share of voiced time. Pauses
+// contribute no characters. Without an anchor retain the original placement.
 std::optional<int> timedStart(const J& line,const ListeningClip& voice,int cursor,int frames,double fps) {
     if(cursor<0 || !(fps>0) || voice.wav.size()<=44 || !(voice.seconds>0))return {};
     const int limit=frames-int(std::ceil(voice.seconds*fps));
@@ -124,14 +148,38 @@ std::optional<int> timedStart(const J& line,const ListeningClip& voice,int curso
     }
     if(energy.empty())return {};
     const auto threshold=std::max(1e-6,*std::max_element(energy.begin(),energy.end())*.01);
+    std::vector<int> voiced;
+    for(int i=0;i<int(energy.size());++i)if(energy[i]>=threshold)voiced.push_back(i);
+    if(voiced.empty())return {};
+    int begin=0,end=int(voiced.size());
+    double anchor=-1.;
+    if(line.contains("action") && !line.at("action").is_null() && line.at("action")!="") {
+        if(!line.at("action").is_string() || !line.contains("text") || !line.at("text").is_string())return {};
+        const auto text=QString::fromStdString(line.at("text").get<std::string>());
+        const auto action=QString::fromStdString(line.at("action").get<std::string>());
+        const auto pos=text.indexOf(action);
+        if(pos<0)return {};
+        auto letters=[](const QString& s) {
+            int n=0;
+            for(QChar c:s)if(!c.isSpace() && !c.isPunct() && !c.isLowSurrogate())++n;
+            return n;
+        };
+        const int before=letters(text.left(pos)),length=letters(action),total=letters(text);
+        if(!length || !total)return {};
+        const auto n=qint64(voiced.size());
+        begin=int(n*before/total);
+        end=int((n*(before+length)+total-1)/total);
+        anchor=n*(before+length*.5)/total;
+    }
     std::optional<int> result;
     double best=std::numeric_limits<double>::infinity();
-    for(int i=0;i<int(energy.size());++i) {
-        if(energy[i]<threshold)continue;
+    for(int j=begin;j<end;++j) {
+        const int i=voiced[j];
         const double time=(i+.5)*.02;
         const int start=std::clamp(point-int(std::lround(time*fps)),cursor,limit);
         const double distance=std::abs(start+time*fps-point);
-        const double cost=distance+std::abs(time-voice.seconds/2)*.1;
+        const double cost=distance+(anchor>=0 ? std::abs(j+.5-anchor)*.02*fps :
+                                               std::abs(time-voice.seconds/2)*.1);
         if(distance<=std::max(1.,fps*.08) && cost<best &&
            coversEvent(line,start,start+int(std::ceil(voice.seconds*fps)),frames)) {
             best=cost;

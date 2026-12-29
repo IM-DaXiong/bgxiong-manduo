@@ -404,6 +404,27 @@ QList<EvidenceWindow> Film::evidenceWindows(const QString& path,const QList<int>
     return result;
 }
 
+// Include the actual consecutive exposures around the proposed action.
+// Do not show the verifier any frame on the other side of a shot boundary.
+EvidenceWindow Film::transitionWindow(const QString& path,int frame,double radiusSeconds) {
+    if(scannedSource_!=path || frame<0 || frame>=frames || !std::isfinite(radiusSeconds) || radiusSeconds<=0.)
+        throw std::runtime_error("无效的连续帧候选");
+    const auto next=std::upper_bound(cuts_.cbegin(),cuts_.cend(),frame);
+    const int begin=next==cuts_.cbegin()?0:*(next-1);
+    const int end=next==cuts_.cend()?frames:*next;
+    const int radius=std::max(2,at(radiusSeconds));
+    std::set<int> positions{frame};
+    for(int gap:{1,std::max(2,radius/3),radius})
+        for(int sign:{-1,1})positions.insert(std::clamp(frame+gap*sign,begin,end-1));
+    QList<EvidenceWindow> result;
+    auto& w=result.emplaceBack();
+    w.frames=QList<int>(positions.begin(),positions.end());
+    w.center=frame;
+    w.evidence={{"shotBegin",begin},{"shotEnd",end}};
+    if(w.frames.size()>=3)populateWindows(path,result,640,false);
+    return w;
+}
+
 void Film::populateWindows(const QString& path,QList<EvidenceWindow>& result,int bound,bool details) {
     QList<int> indices;
     for(const auto& window:result)indices.append(window.frames);

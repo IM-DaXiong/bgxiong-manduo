@@ -35,6 +35,7 @@ public:
     QList<EvidenceWindow> storyWindows(const QString& path);
     EvidenceWindow localizeFrames(const QString& path,const EvidenceWindow& segment,int budget);
     QList<EvidenceWindow> evidenceWindows(const QString& path,const QList<int>& centers,double radiusSeconds=1.2);
+    EvidenceWindow transitionWindow(const QString& path,int frame,double radiusSeconds);
     ListeningClip listen(const QStringList& files);
 private:
     QString bin_;

@@ -4,6 +4,7 @@
 #include "Voice.h"
 #include "Plot.h"
 #include "Grounding.h"
+#include "DeliveryAudit.h"
 #include <array>
 #include "Balance.h"
 #include "application/CreatorAudio.h"
@@ -327,8 +328,12 @@ void narrate(Run& run,Judgement& director,Takes& takes,Film& film,const J& plan,
             }
             J allowed=J::array(),starts=J::array();
             std::array<std::optional<int>,2> aligned;
+            // Do not commit a long first take that already covers the next
+            // required action. Reserve the existing inter-cue pause as well.
+            const int deadline=number<plan.at("lines").size()?
+                plan.at("lines").at(number).at("frame").get<int>()-film.at(.2):film.frames;
             for(int i=0;i<2;++i) {
-                aligned[i]=timedStart(line,voices[i],cursor,film.frames,film.frames/film.duration());
+                aligned[i]=timedStart(line,voices[i],cursor,deadline,film.frames/film.duration());
                 starts.push_back(aligned[i]?J(*aligned[i]):J(nullptr));
                 if(aligned[i] && match.at("eligible").at(i)==true)allowed.push_back(i?"B":"A");
             }
@@ -503,7 +508,7 @@ J assemble(Run& run,Judgement& director,Film& film,const J& plan,const QString& 
     return selections;
 }
 
-J render(Run& run,Film& film,Judgement& director,const J& plan,Mix& mix,const J& selections) {
+J render(Run& run,Film& film,const QString& source,Judgement& director,const J& plan,Mix& mix,const J& selections) {
     const auto& meta=film.metadata;
     for(int pass=0;pass<2;++pass) {
         const auto gains=mix.check(run,film,selections,plan.at("lines"));
@@ -522,6 +527,13 @@ J render(Run& run,Film& film,Judgement& director,const J& plan,Mix& mix,const J&
         director.image=film.storyboard(draft);
         const auto sound=film.listen({draft});
         expect(sound.peak> -55 && std::abs(sound.seconds-film.duration())<0.23,"导出声音缺失或时长异常");
+        const auto audit=auditDelivery(film,source,draft,plan.at("lines"),mix.speech,sound);
+        run.log("deliveryAudit",audit);
+        if(audit.at("ok")!=true) {
+            expect(!pass,"重渲染后逐句时序或原画核验仍未通过，已保留试听文件与工程");
+            run.progress("正在从工程重新输出并核实错位的片段");
+            continue;
+        }
         auto final=director.ask("final",{{"scene",plan.at("scene")},{"lines",plan.at("lines")},
             {"actualAudio",sound.evidence()},{"round",pass+1}},checkSchema(director.rules),{sound});
         const auto& note=final.at("note");
@@ -590,7 +602,7 @@ J process(Run& run,const QString& data,const QString& source) {
     if(film.hasSound)mix.original=Stem{original.front(),0.,plan.at("sourceDb").get<double>()};
     mix.rules=director.rules.at("balance");
     const auto selections=assemble(run,director,film,plan,data,mix);
-    auto rendered=render(run,film,director,plan,mix,selections);
+    auto rendered=render(run,film,source,director,plan,mix,selections);
     run.guard();
     expect(hash==project::sha256File(pathFromUtf8(source.toStdString())),"原始文件已变化");
     auto sequence=run.call("dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");

@@ -220,6 +220,8 @@ static int runActionSelfTest(Backend& backend) {
         {"edit.split", "Ctrl+B"},
         {"edit.undo", "Ctrl+Z"},
         {"edit.redo", "Ctrl+Shift+Z"},
+        {"edit.redo", "Ctrl+Y"},
+        {"edit.timeline.range", "Alt+Z"},
         {"project.saveCanvas", "Ctrl+S"},
         {"edit.delete", "Backspace"},
         {"edit.rippleDelete", "Shift+Backspace"},
@@ -2737,7 +2739,9 @@ int main(int argc, char* argv[]) {
             std::cout<<backend.statusText().toStdString()<<std::endl;return 238;
         }
         const auto seq=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
-        if (seq["videoTracks"].toArray().size()!=3 || seq["audioTracks"].toArray().size()!=4 ||
+        if (seq["videoTracks"].toArray().size()!=2 || seq["audioTracks"].toArray().size()!=3 ||
+            first("videoTracks")["transform"].toObject()["transition"].toObject()["frames"].toInt()!=12 ||
+            first("audioTracks")["transform"].toObject()["transition"].toObject()["type"]!="audio" ||
             !backend.undo() || !backend.undo() || first("videoTracks")!=original) return 239;
         std::cout<<"PASS 12-frame dissolve, linked crossfade, insufficient handles, undo"<<std::endl;
         for (const auto& op:QStringList{"speed","reverse","freeze","denoise","normalize","cancel"}) {
@@ -4179,6 +4183,90 @@ int main(int argc, char* argv[]) {
                 settle();return true;
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+            if (arguments.contains("--self-test-cut4-actions")) {
+                if (!backend.openProject(QDir(layoutOut).filePath("drag"))) return 661;
+                auto map=[&]{return clipRanges(backend.sequenceJson());};
+                auto key=[&](int k,Qt::KeyboardModifiers mods) {
+                    root->forceActiveFocus();
+                    win->requestActivate();
+                    settle();
+                    for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                        QKeyEvent event(type,k,mods);
+                        QCoreApplication::sendEvent(win,&event);
+                    }
+                    settle();
+                };
+                backend.selectClip("a");
+                key(Qt::Key_C,Qt::ControlModifier);
+                backend.setPlayhead(210);
+                if (!backend.pasteToTrack("V2",false)) return 662;
+                const auto doc=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+                auto copy=doc["videoTracks"].toArray()[1].toObject()["clips"].toArray().first().toObject();
+                auto sound=doc["audioTracks"].toArray()[1].toObject()["clips"].toArray().last().toObject();
+                if (copy["linkGroupId"]!=sound["linkGroupId"] || copy["timeline"]!=sound["timeline"] || !backend.undo()) return 663;
+                backend.setPlayhead(125);
+                if (!backend.pasteToTrack("V1",true) || map()["b"].first!=250 || map()["music"].first!=100 || !backend.undo()) return 664;
+                backend.selectClip("b");
+                for (int n:{-8,12,0}) {
+                    auto rev=backend.revision();
+                    if (!backend.setSoundOffset("start",n,rev,true) || backend.revision()!=rev ||
+                        !backend.setSoundOffset("start",n,rev,false) || backend.soundOffset("start")!=n ||
+                        map()["a"].second!=125 || map()["b-source-audio"].first!=125+n) return 665;
+                }
+                backend.selectClip("a");
+                if (backend.transitionFrames(6)!=6 || backend.transitionFrames(12,"wipe")!=12) return 666;
+                const int rev=backend.revision();
+                key(Qt::Key_Z,Qt::ControlModifier);
+                if (backend.revision()!=rev+1) return 667;
+                key(Qt::Key_Z,Qt::ControlModifier|Qt::ShiftModifier);
+                if (backend.revision()!=rev+2) return 668;
+                if (!backend.undo()) return 669;
+                key(Qt::Key_Y,Qt::ControlModifier);
+                if (backend.revision()!=rev+4) return 670;
+                if (backend.changeShortcut("edit.timeline.range",0,"Ctrl+Shift+Z").isEmpty() ||
+                    backend.changeShortcut("edit.timeline.range",0,"Ctrl+Y").isEmpty() ||
+                    backend.changeShortcut("edit.timeline.range",0,"Alt+F4").isEmpty() ||
+                    !backend.changeShortcut("edit.timeline.range",0,"Alt+T").isEmpty()) return 671;
+                backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+                if (!backend.actionsJson().contains("Alt+T") || !backend.changeShortcut("edit.timeline.range",0,"").isEmpty() ||
+                    backend.actionsJson().contains("Alt+T") || !backend.changeShortcut("",-1,"").isEmpty() ||
+                    !backend.actionsJson().contains("Alt+Z")) return 672;
+                return 0;
+            }
+            if (arguments.contains("--self-test-cut4-precision")) {
+                if (!backend.openProject(QDir(layoutOut).filePath("drag"))) return 640;
+                auto* timeline=lookup(root,"timeline");
+                if (!timeline) return 641;
+                timeline->setProperty("pixelsPerFrame",2.);
+                timeline->setProperty("snapEnabled",false);
+                backend.setPlayhead(0);
+                settle();
+                if (!click(lookup(root,"timelineRippleButton")) || !timeline->property("rippleTrim").toBool()) return 642;
+                auto check=[&](int cut) {
+                    auto map=clipRanges(backend.sequenceJson());
+                    return map["a"].first==0 && map["a"].second==cut &&
+                        map["b"].first==cut && map["b"].second==cut+75 && map["c"].first==cut+100 &&
+                        map["music"].first==100 && map["music"].second==200 &&
+                        map["a-source-audio"].second==cut && map["b-source-audio"].first==cut;
+                };
+                for (bool left:{false,true}) {
+                    auto* item=lookup(root,"timelineClip.a");
+                    if (!item) return 643;
+                    const auto before=backend.revision();
+                    const double x=left?3:item->width()-3;
+                    if (!drag(item,x,x+50) || !waitUntil(backend,[&]{return backend.revision()!=before;},3000)) return left?645:644;
+                    if (!capture(left?"left.png":"right.png") || !check(left?100:150)) return left?647:646;
+                    if (!backend.undo() || !check(125)) return 648;
+                    settle();
+                }
+                backend.selectRange({"V1","A1"},0,125,false);
+                backend.setPlayhead(40);
+                if (!backend.splitAtPlayhead()) return 649;
+                auto map=clipRanges(backend.sequenceJson());
+                if (map["a"].second!=40 || map["a-source-audio"].second!=40 ||
+                    map["music"].first!=100 || !backend.undo() || !check(125)) return 650;
+                return 0;
+            }
             if (arguments.contains("--self-test-cut4-move")) {
                 if (!backend.openProject(QDir(layoutOut).filePath("hold"))) return 624;
                 backend.selectRange({"V1","A1"},0,125,false);

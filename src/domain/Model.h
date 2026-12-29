@@ -34,6 +34,14 @@ struct MotionKey {
     friend bool operator==(const MotionKey&,const MotionKey&)=default;
 };
 
+struct CutTransition {
+    Id id, incoming;
+    std::string type;
+    int64_t frames{};
+    bool still{};
+    friend bool operator==(const CutTransition&,const CutTransition&)=default;
+};
+
 struct Transform {
     double scale{1.0};
     double rotationDeg{0.0};
@@ -46,6 +54,8 @@ struct Transform {
     int fadeIn{},fadeOut{};
     std::string background;
     std::vector<MotionKey> keys;
+    CutTransition transition;
+    std::string blendPreview; // temporary render overlay, never serialized
     friend bool operator==(const Transform&, const Transform&) = default;
 };
 

@@ -34,9 +34,10 @@ inline void from_json(const nlohmann::json& j,PropertyCurve& p) {
        j.value("gainRangeBegin",int64_t{-1}),j.value("gainRangeEnd",int64_t{-1})};
 }
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing,curve,lastPreset,outHandle,inHandle,propCurves)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(CutTransition,id,incoming,type,frames,still)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
     cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,
-    fadeIn,fadeOut,background,keys)
+    fadeIn,fadeOut,background,keys,transition)
 inline nlohmann::json toJson(const Transform& t) {return nlohmann::json(t);}
 inline nlohmann::json toJson(const AudioParams& a) {
     return {{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted},{"pan",a.pan}};

@@ -28,7 +28,9 @@ struct TransitionRequest {
     int64_t durationFrames{12};
     int64_t expectedRevision{-1};
     std::string requestId;
+    std::string type{"dissolve"};
 };
+nlohmann::json planTransition(project::ProjectStore&,const Sequence&,const TransitionRequest&,std::vector<Command>&);
 
 /** T14 / B03: Headless dissolve/crossfade transition reusing Backend::transitionFrames
     headroom validation. Refuses insufficient headroom on either side without substituting a hard cut. */

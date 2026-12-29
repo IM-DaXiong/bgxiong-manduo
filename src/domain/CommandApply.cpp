@@ -311,18 +311,34 @@ ApplyOutcome applyReplace(Sequence seq, const ReplaceClip& cmd, int index) {
     auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
     if (!clip) return fail(std::move(o.sequence), o.error);
     if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
-    const auto before = clip->timeline;
-    // Keep landing, length, transform and independent audio; only swap the version and source window.
-    const auto duration = clip->timeline.duration();
-    clip->assetVersionId = cmd.assetVersionId;
-    clip->sourceStart = cmd.sourceStart;
-    clip->sourceEnd = cmd.sourceEnd;
-    const auto srcDurTicks = cmd.sourceEnd.pts - cmd.sourceStart.pts;
-    if (srcDurTicks <= 0) {
-        return fail(std::move(o.sequence), {index, "insufficient_source", "replacement source range is empty"});
-    }
-    (void)duration;
-    pushChange(o, "replaceClip", cmd.clipId, before, clip->timeline, clip->trackId);
+    if (cmd.sourceEnd.pts<=cmd.sourceStart.pts || cmd.sourceEnd.timeBase!=cmd.sourceStart.timeBase)
+        return fail(std::move(o.sequence),{index,"insufficient_source","请重新选择原片区间"});
+    const auto& mode=cmd.component;
+    if (!mode.empty() && mode!="av" && mode!="video" && mode!="audio")
+        return fail(std::move(o.sequence),{index,"invalid_component","请选择画面、声音或音画"});
+    bool hasVideo=false,hasAudio=false;
+    for (auto* lanes:{&o.sequence.videoTracks,&o.sequence.audioTracks}) for (auto& t:*lanes)
+        for (auto& c:t.clips) {
+            if (c.clipId!=cmd.clipId && (mode.empty() || !clip->linkGroupId || c.linkGroupId!=clip->linkGroupId)) continue;
+            if (t.locked) return fail(std::move(o.sequence),{index,"track_locked",t.trackId});
+            const bool video=t.kind==TrackKind::Video;
+            if (mode==(video?"audio":"video")) continue;
+            if ((video?hasVideo:hasAudio) || c.timeline!=clip->timeline)
+                return fail(std::move(o.sequence),{index,"invalid_membership","请先对齐音画剪点"});
+            (video?hasVideo:hasAudio)=true;
+            if (c.speed) {
+                const double offset=ticksToProjectFrameDouble(cmd.sourceStart.pts,cmd.sourceStart.timeBase,o.sequence.frameRate)
+                    -ticksToProjectFrameDouble(c.sourceStart.pts,c.sourceStart.timeBase,o.sequence.frameRate);
+                for (auto& key:c.speed->keys) key.source+=offset;
+            }
+            c.assetVersionId=cmd.assetVersionId;
+            c.sourceStart=cmd.sourceStart;
+            c.sourceEnd=cmd.sourceEnd;
+            if (video && !c.linkGroupId && mode=="video") c.pictureOnly=true;
+            pushChange(o,"replaceClip",c.clipId,c.timeline,c.timeline,t.trackId);
+        }
+    if ((!hasVideo && !hasAudio) || (mode=="av" && !(hasAudio && hasVideo)))
+        return fail(std::move(o.sequence),{index,"missing_component","所选片段没有对应的关联画面或声音"});
     o.ok = true;
     return o;
 }
@@ -384,6 +400,7 @@ ApplyOutcome applySplit(Sequence seq, const SplitClip& cmd, int index) {
     const auto offset = cmd.atTimelineFrame - clip->timeline.begin;
     Clip right = *clip;
     right.clipId = cmd.rightClipId;
+    clip->transform.transition={};
     if (right.linkGroupId)
         right.linkGroupId=*right.linkGroupId+"-split-"+std::to_string(o.sequence.revision)+"-"+std::to_string(cmd.atTimelineFrame);
     right.timeline = {cmd.atTimelineFrame, clip->timeline.end};
@@ -971,7 +988,22 @@ ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations
             if (i+1==operations.size())
                 for (auto it=cuts.rbegin();it!=cuts.rend();++it) rippleAnnotations(step.sequence,it->end,-it->duration());
         }
-        if (i+1==operations.size()) followClips(sequence,step.sequence,operations);
+        if (i+1==operations.size()) {
+            followClips(sequence,step.sequence,operations);
+            for (auto* lanes:{&step.sequence.videoTracks,&step.sequence.audioTracks})
+                for (auto& track:*lanes) for (auto& c:track.clips) {
+                    auto& fx=c.transform.transition;
+                    if (fx.id.empty()) continue;
+                    auto* next=findClip(step.sequence,fx.incoming);
+                    if (!next || next->trackId!=c.trackId || next->timeline.begin!=c.timeline.end) {
+                        fx={};
+                        continue;
+                    }
+                    if (fx.frames<=0 || fx.frames>c.timeline.duration() ||
+                        (!fx.still && ticksToProjectFrame(next->sourceStart.pts,next->sourceStart.timeBase,sequence.frameRate)<fx.frames))
+                        return fail(std::move(sequence),{i,"insufficient_headroom","请先缩短转场或调整源入点"});
+                }
+        }
         if (observe) observe(operations[i],all.sequence,step.sequence);
         all.sequence = std::move(step.sequence);
         all.changes.insert(all.changes.end(), step.changes.begin(), step.changes.end());

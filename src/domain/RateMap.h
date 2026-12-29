@@ -30,6 +30,9 @@ inline void convertRate(Sequence& seq,Rational rate,int64_t* begin=nullptr,int64
         c.audio.fadeOutFrames=fade(c.audio.fadeOutFrames);
         c.transform.fadeIn=int(fade(c.transform.fadeIn));
         c.transform.fadeOut=int(fade(c.transform.fadeOut));
+        auto& blend=c.transform.transition;
+        if (blend.frames && !(blend.frames=convert(blend.frames)))
+            throw RateError("short_transition","转场不足一帧");
         const double ratio=double(num)/den;
         auto scaleHandles=[&](auto& k) {
             k.outHandle.du*=ratio;

@@ -211,7 +211,18 @@ int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,i
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     const double fade=std::min(t.fadeIn?std::clamp(at/t.fadeIn,0.,1.):1.,
         t.fadeOut?std::clamp((layer->length-1-at)/t.fadeOut,0.,1.):1.);
-    p.setOpacity(k.opacity*fade);
+    double opacity=k.opacity*fade;
+    if (!t.blendPreview.empty()) {
+        const auto u=std::clamp(double(at)/std::max(1.,layer->length-1.),0.,1.);
+        if (t.blendPreview=="wipe") p.setClipRect(0,0,qRound(u*(*w)),*h);
+        else if (t.blendPreview=="black" || t.blendPreview=="white") {
+            const auto color=t.blendPreview=="black"?Qt::black:Qt::white;
+            p.setOpacity(std::min(1.,2*u));
+            p.fillRect(output.rect(),color);
+            opacity*=std::max(0.,2*u-1.);
+        } else opacity*=u;
+    }
+    p.setOpacity(opacity);
     QRectF rect(t.cropLeft*(*w),t.cropTop*(*h),(1-t.cropLeft-t.cropRight)*(*w),(1-t.cropTop-t.cropBottom)*(*h));
     if (rect.isEmpty()) return 1;
     const auto scale=k.scale*(t.fill?std::max(*w/rect.width(),*h/rect.height()):1.);
@@ -1522,7 +1533,7 @@ Engine::~Engine() {
     mlt_service_cache_purge(nullptr);
 }
 
-bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio,
+bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesystem::path>& extraAudio,
                         bool liveClipGains) {
     if (!ok_) return false;
     stopPreview();
@@ -1536,6 +1547,47 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
     if (profile_) {
         mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
         profile_ = nullptr;
+    }
+    // Expand transitions solely in this render snapshot, directly above
+    // their owner. Editing and undo never acquire helper tracks.
+    Sequence sequence=original;
+    for (auto* lanes:{&sequence.videoTracks,&sequence.audioTracks}) {
+        std::vector<Track> expanded;
+        for (auto& t:*lanes) {
+            Track layer;
+            layer.kind=t.kind;layer.trackId=t.trackId+"-transition";
+            layer.muted=t.muted;layer.hidden=t.hidden;layer.solo=t.solo;layer.pan=t.pan;layer.gainDb=t.gainDb;
+            for (auto& out:t.clips) {
+                const auto& fx=out.transform.transition;
+                if (fx.id.empty() || !out.enabled) continue;
+                const auto* next=findClip(original,fx.incoming);
+                if (!next || !next->enabled || next->trackId!=t.trackId || next->timeline.begin!=out.timeline.end ||
+                    fx.frames<1 || fx.frames>out.timeline.duration()) {error_="转场剪点或余量不再可用";return false;}
+                Clip overlay=*next;
+                overlay.clipId=fx.id+"-"+t.trackId;
+                overlay.trackId=layer.trackId;
+                overlay.timeline={out.timeline.end-fx.frames,out.timeline.end};
+                overlay.transform.transition={};
+                overlay.transform.fadeIn=overlay.transform.fadeOut=0;
+                overlay.transform.blendPreview=fx.type;
+                if (fx.still) {
+                    overlay.sourceStart={0,{sequence.frameRate.den,sequence.frameRate.num}};
+                    overlay.sourceEnd={fx.frames,overlay.sourceStart.timeBase};
+                } else {
+                    const auto tb=next->sourceStart.timeBase;
+                    overlay.sourceEnd=next->sourceStart;
+                    overlay.sourceStart.pts-=mulDivRound(fx.frames,sequence.frameRate.den*tb.den,sequence.frameRate.num*tb.num);
+                    if (overlay.sourceStart.pts<0) {error_="转场原片入点余量不足";return false;}
+                }
+                out.audio.fadeOutFrames=fx.frames;
+                overlay.audio.fadeInFrames=fx.frames;
+                overlay.audio.fadeOutFrames=0;
+                layer.clips.push_back(std::move(overlay));
+            }
+            expanded.push_back(std::move(t));
+            if (!layer.clips.empty()) expanded.push_back(std::move(layer));
+        }
+        *lanes=std::move(expanded);
     }
     const int width = sequence.width ? sequence.width : 1920;
     const int height = sequence.height ? sequence.height : 1080;

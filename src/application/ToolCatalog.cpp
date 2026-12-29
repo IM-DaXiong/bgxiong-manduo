@@ -1386,7 +1386,8 @@ Json handle(const Json& request, ServerState& state) {
                {"clipId", {{"type", "string"}}},
                {"mode", {{"type", "string"}}},
                {"deltaFrames", {{"type", "integer"}}},
-               {"edge", {{"type", "string"}}},
+               {"edge", {{"type", "string"},{"enum",{"start","end"}}}},
+               {"tracks", {{"type","array"},{"items",{{"type","string"}}}}},
                {"previewOnly", {{"type", "boolean"}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}}}},
@@ -1409,7 +1410,8 @@ Json handle(const Json& request, ServerState& state) {
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"outgoingClipId", {{"type", "string"}}},
-               {"durationFrames", {{"type", "integer"}, {"minimum", 1}}},
+               {"type", {{"enum",{"dissolve","black","white","wipe","audio","remove"}}}},
+               {"durationFrames", {{"type", "integer"}, {"minimum", 0}}},
                {"expectedRevision", {{"type", "integer"}}},
                {"requestId", {{"type", "string"}}}}},
              {"required", Json::array({"outgoingClipId", "durationFrames"})}},
@@ -3417,7 +3419,8 @@ Json handle(const Json& request, ServerState& state) {
                 req.clipId = arguments.at("clipId").get<std::string>();
                 req.mode = arguments.at("mode").get<std::string>();
                 req.deltaFrames = arguments.at("deltaFrames").get<int64_t>();
-                req.edge = arguments.value("edge", "start");
+                req.edge = arguments.value("edge", req.mode=="ripple"?"end":"start");
+                req.tracks=arguments.value("tracks",std::vector<manduo::Id>{});
                 req.previewOnly = arguments.value("previewOnly", false);
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
                 req.requestId = arguments.value("requestId", "");
@@ -3438,6 +3441,7 @@ Json handle(const Json& request, ServerState& state) {
                 manduo::application::TransitionRequest req;
                 req.sequenceId = arguments.value("sequenceId", "seq-1");
                 req.outgoingClipId = arguments.at("outgoingClipId").get<std::string>();
+                req.type=arguments.value("type","dissolve");
                 req.durationFrames = arguments.at("durationFrames").get<int64_t>();
                 req.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
                 req.requestId = arguments.value("requestId", "");

@@ -247,7 +247,7 @@ ApplicationWindow {
 
     readonly property bool shortcutOk: {
         var it = activeFocusItem
-        return !(it && (it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
+        return !Qt.inputMethod.composing && !(it && (it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
     }
 
     function tc(frame) {
@@ -825,9 +825,15 @@ ApplicationWindow {
                         MdButton {
                             objectName: "mdButton"
                             actionId: "edit.replace"
-                            text: "替换所选镜头"
+                            text: "换条 ▾"
                             pixelSize: 12
-                            onClicked: backend.invokeAction("edit.replace")
+                            onClicked: replaceMenu.popup()
+                            MdMenu {
+                                id: replaceMenu
+                                Action { text:"仅画面"; onTriggered:backend.replaceSelected("video") }
+                                Action { text:"仅声音"; onTriggered:backend.replaceSelected("audio") }
+                                Action { text:"音画一起"; onTriggered:backend.replaceSelected("av") }
+                            }
                         }
                     }
                 }
@@ -872,26 +878,47 @@ ApplicationWindow {
         objectName: "keysDialog"
         heading: "快捷键"
         anchors.centerIn: parent
-        width: Math.min(420, root.width * 0.95)
-        Column {
-            width: keysDialog.availableWidth
-            spacing: 8
-            Repeater {
-                model: [
-                    "滚轮　横向缩放时间线",
-                    "Shift＋滚轮　调整指针下的单条轨道高度",
-                    "拖动面板分界线调整布局，双击恢复默认。",
-                    "空格　播放或暂停（最近激活的监视器）",
-                    "← / →　逐帧　　J / K / L　倒放 / 停 / 正放（连按 1×/2×/4×）",
-                    "I / O　标记原素材入点和出点",
-                    "Ctrl+Shift+[ / ]　向前 / 向后波纹剪辑",
-                    "Ctrl+B　在播放头分割　　S　同一分割动作",
-                    "Backspace　普通删除　　Shift+Backspace　波纹删除",
-                    "E 插入　 D 覆盖　 R 换条",
-                    "Ctrl + Z / Ctrl + Shift + Z　撤销 / 重做",
-                    "双击媒体池节点可编辑文件别名。拖动片段两端可修剪。"
-                ]
-                Text { text: modelData; color: backend.displaySkin.textMuted; font.pixelSize: 14; wrapMode: Text.Wrap; width: keysDialog.availableWidth }
+        width: Math.min(550,root.width*.95)
+        height: Math.min(600,root.height*.9)
+        property string error: ""
+        function assign(id,slot,key) {error=backend.changeShortcut(id,slot,key)}
+        contentItem: ColumnLayout {
+            ListView {
+                Layout.fillWidth:true
+                Layout.fillHeight:true
+                clip:true
+                model: JSON.parse(backend.actionsJson).actions
+                delegate: RowLayout {
+                    required property var modelData
+                    width:ListView.view.width
+                    height:40
+                    id:entry
+                    Text { text:entry.modelData.label; color:backend.displaySkin.text; Layout.fillWidth:true; elide:Text.ElideRight }
+                    Repeater {
+                        model:Math.max(2,entry.modelData.sequences.length)
+                        Row {
+                            required property int index
+                            spacing:2
+                            TextField {
+                                width:130
+                                color:backend.displaySkin.text
+                                selectByMouse:true
+                                enabled:index<=entry.modelData.sequences.length
+                                text:entry.modelData.sequences[index] || ""
+                                onAccepted:keysDialog.assign(entry.modelData.id,index,text)
+                                background:Rectangle { color:backend.displaySkin.bgSunken; radius:4 }
+                            }
+                            MdButton { text:"×"; flat:true; enabled:index<entry.modelData.sequences.length
+                                onClicked:keysDialog.assign(entry.modelData.id,index,"") }
+                        }
+                    }
+                }
+                ScrollBar.vertical: ScrollBar {}
+            }
+            RowLayout {
+                Text { Layout.fillWidth:true; text:keysDialog.error; color:backend.displaySkin.text }
+                MdButton { text:"恢复默认"; onClicked:keysDialog.assign("",-1,"") }
+                MdButton { text:"完成"; onClicked:keysDialog.close() }
             }
         }
     }

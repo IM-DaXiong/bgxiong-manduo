@@ -1,3 +1,6 @@
+#include "application/ClipProcess.h"
+#include <QKeySequence>
+#include "application/PrecisionEdit.h"
 #include "domain/Placement.h"
 #include "application/EditRevert.h"
 #ifdef MANDUO_HAS_MEDIA
@@ -1453,12 +1456,16 @@ void Backend::selectRange(const QStringList& tracks,int begin,int end,bool addit
     emit selectionChanged();
 }
 
+bool Backend::pasteToTrack(const QString& id,bool push) {
+    return selectionEdit(push?"pastePush":"paste",0,id);
+}
+
 bool Backend::selectionEdit(const QString& action,int begin,const QString& track) {
     if (!session_) return false;
     if (action=="selectAll") {selectRange({},0,INT_MAX,false);return true;}
     auto& store=session_->store();
     const auto seq=store.loadSequence(store.sequenceIds().front());
-    const bool paste=action=="paste", move=action=="move";
+    const bool paste=action=="paste" || action=="pastePush", move=action=="move";
     std::vector<manduo::Clip> clips;
     std::unordered_set<std::string> chosen,groups,links;
     if (paste) clips=clipboard_;
@@ -1518,6 +1525,28 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
         if (move && !anchor) return false;
         const auto shift=move ? begin-anchor->timeline.begin : (paste ? playhead_:last)-first;
         if (first+shift<0 || last+shift>INT_MAX) {refresh(QStringLiteral("移动超出时间线范围"));return false;}
+        if (paste && !track.isEmpty()) {
+            const auto* dest=findTrack(seq,track.toStdString());
+            const manduo::Track* origin=nullptr;
+            for (const auto& c:clips) {
+                const auto* from=findTrack(seq,c.trackId);
+                if (dest && from && from->kind==dest->kind && (!origin || from->index<origin->index)) origin=from;
+            }
+            if (!origin) {refresh(tr("目标轨与剪贴板内容不匹配"));return false;}
+            std::set<manduo::Id> lanes;
+            for (auto& c:clips) {
+                auto* from=findTrack(seq,c.trackId);
+                if (!from) {refresh(tr("原轨已移除，请重新复制"));return false;}
+                const auto& tracks=from->kind==manduo::TrackKind::Video?seq.videoTracks:seq.audioTracks;
+                const int index=from->index+dest->index-origin->index;
+                const auto it=std::find_if(tracks.begin(),tracks.end(),[&](const auto& t){return t.index==index;});
+                if (it==tracks.end() || it->locked) {refresh(tr("请添加或解锁对应的音画目标轨"));return false;}
+                c.trackId=it->trackId;
+                lanes.insert(c.trackId);
+            }
+            if (action=="pastePush") ops.emplace_back(manduo::SpliceRange{{first+shift,last+shift},
+                std::vector<manduo::Id>(lanes.begin(),lanes.end()),newClipId("paste"),true});
+        }
         const auto prefix=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
         std::unordered_map<std::string,std::string> groupKeys,linkKeys;
         int serial=0;
@@ -1911,22 +1940,30 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
 bool Backend::splitAtPlayhead() {
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
-    const auto* target = resolveTargetClip(seq, nullptr, true);
-    if (!target || !target->timeline.contains(playhead_) || playhead_ == target->timeline.begin ||
-        playhead_ == target->timeline.end) {
-        refresh("No clip under playhead to split");
-        return false;
-    }
     std::vector<manduo::Command> ops;
-    for (const auto& c : linkGroupCopies(seq, *target)) {
-        if (!c.timeline.contains(playhead_) || playhead_ == c.timeline.begin || playhead_ == c.timeline.end) continue;
-        ops.emplace_back(manduo::SplitClip{c.clipId, playhead_, newClipId("split-" + c.clipId)});
-    }
-    if (ops.empty()) {
-        refresh("No clip under playhead to split");
-        return false;
-    }
-    return commitOps(std::move(ops), "Split");
+    std::set<manduo::Id> chosen;
+    bool skipped=false;
+    auto include=[&](const manduo::Clip& c) {
+        if (!c.timeline.contains(playhead_) || c.timeline.begin==playhead_) return;
+        const auto* t=manduo::findTrack(seq,c.trackId);
+        if (t->locked && !c.linkGroupId) {skipped=true;return;}
+        for (const auto& member:linkGroupCopies(seq,c))
+            if (member.timeline.contains(playhead_) && member.timeline.begin<playhead_ &&
+                chosen.insert(member.clipId).second)
+                ops.emplace_back(manduo::SplitClip{member.clipId,playhead_,newClipId("split-"+member.clipId)});
+    };
+    bool targeted=false;
+    for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*tracks)
+        if (selectedClips_.size()>1 || t.target) {
+            targeted=true;
+            for (const auto& c:t.clips)
+                if (selectedClips_.size()<=1 || selectedClips_.contains(QString::fromStdString(c.clipId))) include(c);
+        }
+    if (!targeted) if (const auto* target=resolveTargetClip(seq,nullptr,true)) include(*target);
+    if (ops.empty()) { refresh(skipped ? tr("目标轨已锁定") : tr("播放头未在片段内部"));return false; }
+    const bool ok=commitOps(std::move(ops),tr("分割"),&seq);
+    if (ok && skipped) refresh(tr("已分割，跳过锁定的独立轨道"));
+    return ok;
 }
 
 bool Backend::deleteSelected() {
@@ -2002,7 +2039,10 @@ QVariantMap Backend::finishTimelineGesture(const QVariantMap& draft, int expecte
     QScopedValueRollback<const GestureCheck*> guard(gestureCheck_, &check);
     bool ok=false;
     if (same && (edge=="in" || edge=="out")) {
-        ok=trimSelected(begin,end,id,expected,projectPath());
+        if (draft.value("ripple").toBool()) {
+            const int delta=edge=="in"?begin-int(clip->timeline.begin):end-int(clip->timeline.end);
+            ok=precisionEdit("ripple",delta,false,edge=="in"?"start":"end",id);
+        } else ok=trimSelected(begin,end,id,expected,projectPath());
     } else if (same && edge=="move" && selectedClipId_==id &&
                draft.value("selection").toStringList()==selectedClips_) {
         bool complete=true;
@@ -2117,70 +2157,30 @@ bool Backend::trimOutToPlayhead() {
 bool Backend::slipSelected(int delta) { return precisionEdit("slip",delta); }
 bool Backend::slideSelected(int delta) { return precisionEdit("slide",delta); }
 
-int Backend::transitionFrames(int duration) {
+int Backend::transitionFrames(int duration,const QString& type,int expected) {
+#ifdef MANDUO_HAS_MEDIA
     if (!session_) return 0;
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
+    if (expected>=0 && expected!=seq.revision) {refresh(tr("剪点已变化，请重新选择"));return 0;}
     const auto* target=resolveTargetClip(seq);
     if (!target) return 0;
-    const auto members=linkGroupCopies(seq,*target);
+    manduo::application::TransitionRequest req;
+    req.outgoingClipId=target->clipId;
+    req.durationFrames=duration;
+    req.type=type.toStdString();
     std::vector<manduo::Command> ops;
-    int64_t available=target->timeline.duration();
-    std::optional<manduo::Id> link;
-    if (members.size()>1) link=newClipId("transition");
-    const auto cut=target->timeline.end;
-    for (const auto& clip:members) {
-        const auto* track=findTrack(seq,clip.trackId);
-        if (!track || track->locked || clip.timeline!=target->timeline || !clip.enabled) return 0;
-        auto next=std::find_if(track->clips.begin(),track->clips.end(),[&](const auto& c){return c.timeline.begin==cut;});
-        if (next==track->clips.end() || !next->enabled) return 0;
-        const auto incoming=linkGroupCopies(seq,*next);
-        if (incoming.size()!=members.size() || std::any_of(incoming.begin(),incoming.end(),[&](const auto& peer){
-            return peer.timeline.begin!=cut || std::none_of(members.begin(),members.end(),[&](const auto& c){return c.trackId==peer.trackId;});
-        })) return 0;
-        const auto asset=store.getAsset(next->assetVersionId);
-        if (!asset) return 0;
-        const bool still=asset->kind==manduo::project::MediaKind::Image;
-        if (!still) {
-            if (next->speed && !next->speed->keys.empty()) {
-                const double uStart = manduo::ticksToProjectFrameDouble(next->sourceStart.pts, next->sourceStart.timeBase, seq.frameRate);
-                const int64_t headAvail = uStart > 0.0 ? manduo::SpeedMap(next->speed, 0.0, uStart).roundedDuration() : 0;
-                available = std::min(available, headAvail);
-            } else {
-                const auto source=manduo::ticksToProjectFrame(next->sourceStart.pts,next->sourceStart.timeBase,seq.frameRate);
-                available=std::min(available,source);
-                while (available>0 && sourceAtFrame(next->sourceStart,-available,seq.frameRate).pts<0) --available;
-            }
-        }
-        if (duration<=0) continue;
-        if (duration>available) return 0;
-        const auto v=track->kind==manduo::TrackKind::Video;
-        const auto layer=newClipId((v?"V-":"A-")+track->trackId+"-blend");
-        const auto id=layer+"-clip";
-        const auto start=still?sourceFromFrames(0,seq.frameRate):sourceAtFrame(next->sourceStart,-duration,seq.frameRate);
-        const auto end=still?sourceFromFrames(duration,seq.frameRate):next->sourceStart;
-        ops.emplace_back(manduo::AddTrack{layer,track->kind,-1});
-        ops.emplace_back(manduo::EditTrack{layer,"rename",v?"叠化":"交叉淡化"});
-        if (track->muted) ops.emplace_back(manduo::SetTrackMute{layer,true});
-        if (track->hidden && v) ops.emplace_back(manduo::EditTrack{layer,"hidden","1"});
-        if (track->solo) ops.emplace_back(manduo::EditTrack{layer,"solo","1"});
-        if (track->pan!=0) ops.emplace_back(manduo::EditTrack{layer,"pan",std::to_string(track->pan)});
-        if (track->gainDb!=0) ops.emplace_back(manduo::SetTrackGain{layer,track->gainDb});
-        ops.emplace_back(manduo::InsertClip{layer,id,next->assetVersionId,{cut-duration,cut},start,end,link});
-        ops.emplace_back(manduo::SetClipMembership{id,std::nullopt,link,next->pictureOnly,true});
-        auto image=next->transform;
-        image.fadeIn=duration;
-        image.fadeOut=0;
-        ops.emplace_back(manduo::SetTransform{id,image});
-        auto out=clip.audio,in=next->audio;
-        out.fadeOutFrames=duration;
-        in.fadeInFrames=duration;
-        in.fadeOutFrames=0;
-        ops.emplace_back(manduo::SetAudioParams{clip.clipId,out});
-        ops.emplace_back(manduo::SetAudioParams{id,in});
+    const auto plan=manduo::application::planTransition(store,seq,req,ops);
+    const int available=plan.value("availableFrames",0);
+    if (!plan.value("ok",false)) {
+        if (duration) refresh(tr("请检查剪点与锁轨，可用余量 %1 帧").arg(available));
+        return 0;
     }
-    if (!duration) return int(std::max<int64_t>(0,available));
-    return duration>0 && commitOps(std::move(ops),"Dissolve",&seq)?duration:0;
+    if (!duration && type!="remove") return available;
+    return commitOps(std::move(ops),tr("编辑转场"),&seq)?std::max(1,duration):0;
+#else
+    return 0;
+#endif
 }
 
 QVariantMap Backend::rollLimits() {
@@ -2213,63 +2213,68 @@ bool Backend::rollAt(const QString& clip,int rev,int delta,bool preview) {
     return precisionEdit("roll",delta,preview);
 }
 
-bool Backend::precisionEdit(const QString& mode,int delta,bool preview) {
+int Backend::soundOffset(const QString& edge) const {
+    if (!session_) return 0;
+    const auto& seq=viewSequence();
+    const auto* c=manduo::findClip(seq,selectedClipId_.toStdString());
+    if (!c || !c->linkGroupId) return 0;
+    const manduo::Clip* video=nullptr;
+    const manduo::Clip* audio=nullptr;
+    for (const auto* lanes:{&seq.videoTracks,&seq.audioTracks})
+        for (const auto& t:*lanes) for (const auto& peer:t.clips) if (peer.linkGroupId==c->linkGroupId)
+            (t.kind==manduo::TrackKind::Audio?audio:video)=&peer;
+    if (!audio || !video) return 0;
+    return int(edge=="start"?audio->timeline.begin-video->timeline.begin:audio->timeline.end-video->timeline.end);
+}
+
+bool Backend::setSoundOffset(const QString& edge,int frames,int expected,bool preview) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || expected!=revision()) {refresh(tr("剪点已变化，请重新选择"));return false;}
+    const int delta=frames-soundOffset(edge);
+    if (!delta) return false;
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    if (seq.revision!=expected) return false;
+    manduo::application::PrecisionEditRequest req;
+    req.mode="lj_cut"; req.edge=edge.toStdString(); req.deltaFrames=delta;
+    req.clipId=selectedClipId_.toStdString(); req.previewOnly=preview;
+    std::vector<manduo::Command> ops;
+    auto plan=manduo::application::planPrecisionEdit(store,seq,req,ops);
+    if (!plan.value("ok",false)) {refresh(tr("请检查声音余量、相邻剪点和关联轨锁定"));return false;}
+    if (preview) {
+        manduo::EditBatch batch;
+        batch.projectId=session_->projectId();batch.sequenceId=seq.sequenceId;batch.expectedRevision=expected;
+        batch.requestId=newClipId("sound");batch.operations=ops;
+        return store.preview(batch).ok;
+    }
+    return commitOps(std::move(ops),tr("调整声音剪点"),&seq);
+#else
+    return false;
+#endif
+}
+
+bool Backend::precisionEdit(const QString& mode,int delta,bool preview,const QString& edge,const QString& id) {
     if (!session_ || (!delta && !preview)) return false;
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
-    const auto* target=resolveTargetClip(seq);
+    const auto* target=id.isEmpty()?resolveTargetClip(seq):manduo::findClip(seq,id.toStdString());
     if (!target) {refresh("请选择要精剪的片段");return false;}
-    std::vector<manduo::Command> shrink,move,extend;
     const auto cut=target->timeline.end;
-    const auto members=linkGroupCopies(seq,*target);
-    std::set<manduo::Id> involved;
-    auto trim=[&](const manduo::Clip& c,int left,int right) {
-        const manduo::HalfOpenRange range{c.timeline.begin+left,c.timeline.end+right};
-        if (range.begin<0 || range.begin>=range.end) return false;
-        const auto start=sourceAtFrame(c.sourceStart,left,seq.frameRate);
-        const auto end=sourceAtFrame(c.sourceEnd,right,seq.frameRate);
-        if (start.pts<0 || end.pts<=start.pts) return false;
-        (left>0 || right<0 ? shrink:extend).emplace_back(manduo::TrimClip{c.clipId,range,start,end});
-        involved.insert(c.clipId);
-        return true;
-    };
+    std::vector<manduo::Command> shrink;
     auto boundary=[&]{refresh("已到剪点边界，请检查相邻片段、关联轨和源余量");return false;};
-    for (const auto& c:members) {
-        if (c.timeline!=target->timeline) return boundary();
-        involved.insert(c.clipId);
-        if (mode=="slip") {
-            const auto start=sourceAtFrame(c.sourceStart,delta,seq.frameRate);
-            const auto end=sourceAtFrame(c.sourceEnd,delta,seq.frameRate);
-            if (start.pts<0) return boundary();
-            move.emplace_back(manduo::TrimClip{c.clipId,c.timeline,start,end});
-            continue;
-        }
-        if (mode=="ripple") {
-            if (!trim(c,0,delta)) return boundary();
-            continue;
-        }
-        auto* track=findTrack(seq,c.trackId);
-        const manduo::Clip *prev=nullptr,*next=nullptr;
-        for (const auto& item:track->clips) {
-            if (item.timeline.end==c.timeline.begin) prev=&item;
-            if (item.timeline.begin==c.timeline.end) next=&item;
-        }
-        if (!next || !trim(*next,delta,0)) return boundary();
-        if (mode=="slide") {
-            if (!prev || !trim(*prev,0,delta)) return boundary();
-            move.emplace_back(manduo::MoveClip{c.clipId,c.trackId,c.timeline.begin+delta});
-        } else if (!trim(c,0,delta)) return boundary();
+#ifdef MANDUO_HAS_MEDIA
+    manduo::application::PrecisionEditRequest req;
+    req.mode=mode.toStdString();req.clipId=target->clipId;req.edge=edge.toStdString();
+    req.deltaFrames=delta;req.previewOnly=preview;
+    auto result=manduo::application::planPrecisionEdit(store,seq,req,shrink);
+    if (!result.value("ok",false)) {
+        if (mode=="ripple") refresh(QString::fromStdString(result.value("message","请检查剪点")));
+        else boundary();
+        return false;
     }
-    for (const auto& id:involved)
-        for (const auto& peer:linkGroupCopies(seq,*manduo::findClip(seq,id)))
-            if (!involved.contains(peer.clipId)) return boundary();
-    if (mode=="ripple") {
-        const auto from=std::min(cut,cut+delta);
-        const auto end=std::max(cut,cut+delta);
-        move.emplace_back(manduo::SpliceRange{{from,end},{},newClipId("ripple"),delta>0,delta<0});
-    }
-    shrink.insert(shrink.end(),move.begin(),move.end());
-    shrink.insert(shrink.end(),extend.begin(),extend.end());
+#else
+    return boundary();
+#endif
     if (preview) {
 #ifdef MANDUO_HAS_MEDIA
         if (!scrubGraph_ || trimStatus_=="busy") return false;
@@ -2617,7 +2622,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
 bool Backend::insertFromMarks() { return placeFromMarks(false); }
 bool Backend::overwriteFromMarks() { return placeFromMarks(true); }
 
-bool Backend::replaceSelected() {
+bool Backend::replaceSelected(const QString& component) {
     if (variable_ && pts_.empty()) {
         refresh(QStringLiteral("等待素材画面索引完成后重试"));
         return false;
@@ -2638,7 +2643,8 @@ bool Backend::replaceSelected() {
         refresh("No replacement asset selected");
         return false;
     }
-    const auto needed = target->timeline.duration();
+    const auto needed=target->speed ? manduo::ticksToProjectFrame(target->sourceEnd.pts-target->sourceStart.pts,
+        target->sourceStart.timeBase,seq.frameRate) : target->timeline.duration();
     const auto replacement=session_->store().getAsset(assetId);
     if ((!replacement || replacement->kind!=manduo::project::MediaKind::Image) && (markOut_ - markIn_) * seq.frameRate.toDouble() + 1e-9 < needed * sourceFps()) {
         refresh("Replacement source range is shorter than the clip; reselect In/Out");
@@ -2646,7 +2652,13 @@ bool Backend::replaceSelected() {
     }
     const auto srcStart = sourceBoundary(markIn_,false);
     const auto srcEnd = sourceAtFrame(srcStart,needed,seq.frameRate);
-    return commitOps({manduo::ReplaceClip{target->clipId, assetId, srcStart, srcEnd}}, "Replace");
+    const auto mode=component.isEmpty() ?
+        (manduo::findTrack(seq,target->trackId)->kind==manduo::TrackKind::Video?"video":"audio"):component.toStdString();
+    if (!replacement || (mode!="audio" && replacement->kind==manduo::project::MediaKind::Audio) ||
+        (mode!="video" && replacement->kind!=manduo::project::MediaKind::Audio && !replacement->hasAudio)) {
+        refresh(tr("原素材缺少所选画面或声音"));return false;
+    }
+    return commitOps({manduo::ReplaceClip{target->clipId,assetId,srcStart,srcEnd,mode}},tr("换条"),&seq);
 }
 
 int Backend::visualFrame() const {
@@ -3233,11 +3245,67 @@ void Backend::loadActionCatalog() {
     if (!path.isEmpty()) {
         QFile f(path);
         if (f.open(QIODevice::ReadOnly)) {
-            actionsJson_ = QString::fromUtf8(f.readAll());
+            auto catalog=QJsonDocument::fromJson(f.readAll()).object();
+            auto actions=catalog["actions"].toArray();
+            auto settings=appSettings();
+            for (int i=0;i<actions.size();++i) {
+                auto item=actions[i].toObject();
+                const auto key="shortcuts/"+item["id"].toString();
+                if (settings.contains(key)) {
+                    item["sequences"]=QJsonArray::fromStringList(settings.value(key).toStringList());
+                    actions[i]=item;
+                }
+            }
+            catalog["actions"]=actions;
+            actionsJson_=QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact));
+            emit actionsChanged();
             return;
         }
     }
     actionsJson_ = QStringLiteral("{\"schemaVersion\":1,\"actions\":[]}");
+}
+
+QString Backend::changeShortcut(const QString& id,int slot,const QString& text) {
+    auto settings=appSettings();
+    if (id.isEmpty() && slot==-1) {
+        settings.remove("shortcuts");
+    } else {
+        auto actions=QJsonDocument::fromJson(actionsJson_.toUtf8()).object()["actions"].toArray();
+        auto parse=[](QString value) {
+            value=value.trimmed();
+            if (value.endsWith("Del",Qt::CaseInsensitive)) value.chop(3),value+="Delete";
+            return QKeySequence::fromString(value,QKeySequence::PortableText);
+        };
+        auto seq=parse(text);
+        const auto normalized=seq.toString(QKeySequence::PortableText);
+        if (!text.trimmed().isEmpty() && (seq.count()!=1 || normalized.isEmpty() || seq[0].key()==Qt::Key_unknown))
+            return tr("请输入一个有效组合键");
+        if (QStringList{"Esc","Alt+F4","F11","Tab","Alt+Tab","Return","Enter","Ctrl+Alt+Delete"}.contains(normalized))
+            return tr("此键由系统或窗口保留");
+        QStringList own;
+        bool found=false;
+        for (const auto& value:actions) {
+            auto item=value.toObject();
+            const bool current=item["id"].toString()==id;
+            auto keys=item["sequences"].toArray();
+            if (current) found=true;
+            for (int i=0;i<keys.size();++i) {
+                auto key=keys[i].toString();
+                if (current) own.append(key);
+                if (!normalized.isEmpty() && (!current || i!=slot) && parse(key)==seq)
+                    return tr("该按键已用于「%1」").arg(item["label"].toString());
+            }
+        }
+        if (!found || slot<0 || slot>own.size()) return tr("请重新选择操作");
+        if (normalized.isEmpty()) { if (slot<own.size()) own.removeAt(slot); }
+        else if (slot==own.size()) own.append(normalized);
+        else own[slot]=normalized;
+        settings.setValue("shortcuts/"+id,own);
+    }
+    settings.sync();
+    if (settings.status()!=QSettings::NoError) return tr("无法写入快捷键设置");
+    loadActionCatalog();
+    return {};
 }
 
 QString Backend::actionsJson() const { return actionsJson_; }
@@ -3856,6 +3924,7 @@ QSettings Backend::appSettings() const {
 void Backend::setSettingsFileForTest(const QString& path) {
     settingsFileOverride_ = path;
     g_settingsFileOverride = path;
+    loadActionCatalog();
     loadRecentProjects();
 }
 

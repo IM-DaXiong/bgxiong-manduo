@@ -478,123 +478,65 @@ nlohmann::json inspectVisualPackaging(const project::ProjectStore& store, const 
 }
 
 
-nlohmann::json addTransitionHeadless(project::ProjectStore& store, const TransitionRequest& req) {
-    if (req.outgoingClipId.empty() || req.durationFrames <= 0) {
-        return {{"ok", false}, {"code", "invalid_arguments"},
-                {"message", "outgoingClipId must be non-empty and durationFrames > 0"}};
-    }
-    const auto seq = store.loadSequence(req.sequenceId);
-    const Track* targetTrack = nullptr;
-    const Clip* outgoing = nullptr;
-    for (const auto& t : seq.videoTracks) {
-        for (const auto& c : t.clips) {
-            if (c.clipId == req.outgoingClipId) { targetTrack = &t; outgoing = &c; break; }
-        }
-        if (outgoing) break;
-    }
-    if (!outgoing) {
-        for (const auto& t : seq.audioTracks) {
-            for (const auto& c : t.clips) {
-                if (c.clipId == req.outgoingClipId) { targetTrack = &t; outgoing = &c; break; }
+nlohmann::json planTransition(project::ProjectStore& store,const Sequence& seq,
+                              const TransitionRequest& req,std::vector<Command>& ops) {
+    using J=nlohmann::json;
+    const auto* focus=findClip(seq,req.outgoingClipId);
+    if (!focus) return {{"ok",false},{"code","clip_not_found"}};
+    const auto& type=req.type;
+    if (req.durationFrames<0 || (type!="dissolve" && type!="black" && type!="white" &&
+        type!="wipe" && type!="audio" && type!="remove"))
+        return {{"ok",false},{"code","invalid_arguments"}};
+    const auto cut=focus->timeline.end;
+    auto id=focus->transform.transition.id;
+    if (id.empty()) id="transition-"+focus->clipId+"-"+std::to_string(seq.revision);
+    int64_t available=focus->timeline.duration();
+    bool attached=false;
+    for (const auto* lanes:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*lanes)
+        for (const auto& c:track.clips) {
+            if (focus->clipId!=c.clipId && (!focus->linkGroupId || focus->linkGroupId!=c.linkGroupId)) continue;
+            if (track.locked || !c.enabled || c.timeline.end!=cut) return {{"ok",false},{"code","track_locked"}};
+            auto image=c.transform;
+            if (type=="remove" || (type=="audio" && track.kind==TrackKind::Video)) {
+                if (!image.transition.id.empty()) {
+                    image.transition={};
+                    ops.emplace_back(SetTransform{c.clipId,image});
+                }
+                continue;
             }
-            if (outgoing) break;
+            auto it=std::find_if(track.clips.begin(),track.clips.end(),[&](const auto& n){return n.enabled && n.timeline.begin==cut;});
+            if (it==track.clips.end()) return {{"ok",false},{"code","no_adjacent_clip"}};
+            auto asset=store.getAsset(it->assetVersionId);
+            if (!asset) return {{"ok",false},{"code","asset_not_found"}};
+            const bool still=asset->kind==project::MediaKind::Image;
+            available=std::min(available,c.timeline.duration());
+            if (!still) available=std::min(available,ticksToProjectFrame(it->sourceStart.pts,it->sourceStart.timeBase,seq.frameRate));
+            image.transition={id,it->clipId,track.kind==TrackKind::Audio?"audio":type,req.durationFrames,still};
+            ops.emplace_back(SetTransform{c.clipId,image});
+            attached=true;
         }
-    }
-    if (!outgoing || !targetTrack) {
-        return {{"ok", false}, {"code", "clip_not_found"}, {"message", "outgoing clip not found"}};
-    }
-    if (targetTrack->locked) {
-        return {{"ok", false}, {"code", "track_locked"}, {"message", "target track is locked"}};
-    }
-    if (!outgoing->enabled) {
-        return {{"ok", false}, {"code", "clip_disabled"}, {"message", "outgoing clip is disabled"}};
-    }
-    const int64_t cut = outgoing->timeline.end;
-    const Clip* incoming = nullptr;
-    for (const auto& c : targetTrack->clips) {
-        if (c.timeline.begin == cut && c.enabled) { incoming = &c; break; }
-    }
-    if (!incoming) {
-        return {{"ok", false}, {"code", "no_adjacent_clip"},
-                {"message", "no enabled incoming clip immediately adjacent at cut point"}};
-    }
-    const auto inAsset = store.getAsset(incoming->assetVersionId);
-    if (!inAsset) {
-        return {{"ok", false}, {"code", "asset_not_found"}, {"message", "incoming asset not found"}};
-    }
-    const bool still = (inAsset->kind == project::MediaKind::Image);
-    const int64_t outAvailable = outgoing->timeline.duration();
-    int64_t inAvailable = outAvailable;
-    if (!still) {
-        const auto inStartFrame = ticksToProjectFrame(incoming->sourceStart.pts, incoming->sourceStart.timeBase, seq.frameRate);
-        inAvailable = std::max<int64_t>(0, inStartFrame);
-    }
-    const int64_t available = std::min(outAvailable, inAvailable);
-    if (req.durationFrames > available) {
-        return {{"ok", false}, {"code", "insufficient_headroom"},
-                {"message", "insufficient transition headroom on outgoing or incoming clip; refusing hard-cut fallback"},
-                {"requestedFrames", req.durationFrames},
-                {"availableFrames", available},
-                {"outgoingDurationFrames", outAvailable},
-                {"incomingHeadroomFrames", inAvailable}};
-    }
-    const bool isVideo = (targetTrack->kind == TrackKind::Video);
-    const std::string layerId = (isVideo ? "V-" : "A-") + targetTrack->trackId + "-blend-" + std::to_string(cut);
-    const std::string blendClipId = layerId + "-clip";
-    const auto frameTb = Rational{seq.frameRate.den, seq.frameRate.num};
-    SourceTime startSt;
-    SourceTime endSt;
-    if (still) {
-        startSt = SourceTime{0, frameTb};
-        endSt = SourceTime{req.durationFrames, frameTb};
-    } else {
-        const auto inStartFrame = ticksToProjectFrame(incoming->sourceStart.pts, incoming->sourceStart.timeBase, seq.frameRate);
-        const int64_t newFrame = std::max<int64_t>(0, inStartFrame - req.durationFrames);
-        const auto tb = incoming->sourceStart.timeBase;
-        const int64_t deltaTicks = static_cast<int64_t>(std::llround(
-            double(newFrame) * double(seq.frameRate.den) * double(tb.den) /
-            std::max(1.0, double(seq.frameRate.num) * double(tb.num))));
-        startSt = SourceTime{std::max<int64_t>(0, deltaTicks), incoming->sourceStart.timeBase};
-        endSt = incoming->sourceStart;
-    }
+    if (ops.empty() || (!attached && type!="remove")) return {{"ok",false},{"code","no_component"}};
+    if (req.durationFrames>available && type!="remove")
+        return {{"ok",false},{"code","insufficient_headroom"},{"availableFrames",available},{"requestedFrames",req.durationFrames}};
+    return J{{"ok",true},{"transitionId",id},{"availableFrames",available},{"cutFrame",cut},{"durationFrames",req.durationFrames}};
+}
 
+nlohmann::json addTransitionHeadless(project::ProjectStore& store,const TransitionRequest& req) {
+    if (!req.durationFrames && req.type!="remove") return {{"ok",false},{"code","invalid_arguments"}};
+    const auto seq=store.loadSequence(req.sequenceId);
     EditBatch batch;
-    batch.projectId = store.projectId();
-    batch.sequenceId = seq.sequenceId;
-    batch.expectedRevision = req.expectedRevision >= 0 ? req.expectedRevision : seq.revision;
-    batch.requestId = req.requestId.empty() ? ("trans-" + req.outgoingClipId + "-" + std::to_string(seq.revision)) : req.requestId;
-    batch.operations.emplace_back(AddTrack{layerId, targetTrack->kind, -1});
-    batch.operations.emplace_back(EditTrack{layerId, "rename", isVideo ? "dissolve" : "crossfade"});
-    if (targetTrack->muted) batch.operations.emplace_back(SetTrackMute{layerId, true});
-    if (targetTrack->gainDb != 0) batch.operations.emplace_back(SetTrackGain{layerId, targetTrack->gainDb});
-    batch.operations.emplace_back(InsertClip{layerId, blendClipId, incoming->assetVersionId,
-                                             {cut - req.durationFrames, cut}, startSt, endSt, std::nullopt});
-    auto image = incoming->transform;
-    image.fadeIn = static_cast<int>(req.durationFrames);
-    image.fadeOut = 0;
-    batch.operations.emplace_back(SetTransform{blendClipId, image});
-    auto outAudio = outgoing->audio;
-    auto inAudio = incoming->audio;
-    outAudio.fadeOutFrames = static_cast<int>(req.durationFrames);
-    inAudio.fadeInFrames = static_cast<int>(req.durationFrames);
-    inAudio.fadeOutFrames = 0;
-    batch.operations.emplace_back(SetAudioParams{outgoing->clipId, outAudio});
-    batch.operations.emplace_back(SetAudioParams{blendClipId, inAudio});
-
-    const auto comm = store.commit(batch);
-    if (!comm.ok) {
-        return {{"ok", false},
-                {"code", comm.conflictCode ? *comm.conflictCode : (comm.error ? comm.error->code : "commit_failed")},
-                {"message", comm.error ? comm.error->message : "transition commit failed"}};
-    }
-    return {{"ok", true},
-            {"revision", comm.newRevision},
-            {"undoToken", comm.undoToken},
-            {"layerTrackId", layerId},
-            {"blendClipId", blendClipId},
-            {"cutFrame", cut},
-            {"durationFrames", req.durationFrames},
-            {"availableFrames", available}};
+    auto result=planTransition(store,seq,req,batch.operations);
+    if (!result.value("ok",false)) return result;
+    batch.projectId=store.projectId();
+    batch.sequenceId=req.sequenceId;
+    batch.expectedRevision=req.expectedRevision>=0?req.expectedRevision:seq.revision;
+    batch.requestId=req.requestId.empty()?"trans-"+req.outgoingClipId+"-"+std::to_string(seq.revision):req.requestId;
+    const auto comm=store.commit(batch);
+    if (!comm.ok) return {{"ok",false},{"code",comm.error?comm.error->code:"commit_failed"},
+                          {"message",comm.error?comm.error->message:"transition commit failed"}};
+    result["revision"]=comm.newRevision;
+    result["undoToken"]=comm.undoToken;
+    return result;
 }
 
 }  // namespace manduo::application

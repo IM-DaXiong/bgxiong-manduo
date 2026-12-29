@@ -93,7 +93,7 @@ class Backend : public QObject {
     Q_PROPERTY(QImage sourceFrame READ sourceFrame NOTIFY framesChanged)
     Q_PROPERTY(QString programFrameUrl READ programFrameUrl NOTIFY framesChanged)
     Q_PROPERTY(QString sourceFrameUrl READ sourceFrameUrl NOTIFY framesChanged)
-    Q_PROPERTY(QString actionsJson READ actionsJson CONSTANT)
+    Q_PROPERTY(QString actionsJson READ actionsJson NOTIFY actionsChanged)
     Q_PROPERTY(QString skinJson READ skinJson NOTIFY skinChanged)
     Q_PROPERTY(QString skinId READ skinId NOTIFY skinChanged)
     Q_PROPERTY(QVariantMap displaySkin READ displaySkin NOTIFY skinChanged)
@@ -125,7 +125,7 @@ public:
     Q_INVOKABLE bool beginVoice(const QString& name,int count,int delay,bool retake);
     Q_INVOKABLE bool endVoice(bool keep);
     bool processingClip() const {return bool(processing_);}
-    Q_INVOKABLE int transitionFrames(int duration=0);
+    Q_INVOKABLE int transitionFrames(int duration=0,const QString& type="dissolve",int expected=-1);
     Q_INVOKABLE bool processClip(const QString& action,double parameter=1,bool pitch=true);
     Q_INVOKABLE void cancelProcessing() { if (processing_) processing_->store(true); }
     Q_INVOKABLE void proxyAction(const QString& action);
@@ -238,7 +238,7 @@ public:
                                   int expectedRevision = -1, const QString& ownerPath = {});
     Q_INVOKABLE bool slipSelected(int deltaFrames);
     Q_INVOKABLE bool slideSelected(int deltaFrames);
-    bool precisionEdit(const QString& mode,int delta,bool preview=false);
+    bool precisionEdit(const QString& mode,int delta,bool preview=false,const QString& edge={},const QString& id={});
     Q_INVOKABLE QVariantMap rollLimits();
     Q_INVOKABLE bool rollAt(const QString& clip,int revision,int delta,bool preview);
     Q_PROPERTY(QString trimState READ trimState NOTIFY trimChanged)
@@ -298,7 +298,10 @@ public:
     qint64 playedSamples() const { return playedSamples_; }
     double sourceFps() const { return sourceRate_.toDouble(); }
     Q_INVOKABLE int sourceDurationFrames() const;
-    Q_INVOKABLE bool replaceSelected();
+    Q_INVOKABLE bool replaceSelected(const QString& component={});
+    Q_INVOKABLE bool pasteToTrack(const QString& id,bool push);
+    Q_INVOKABLE int soundOffset(const QString& edge) const;
+    Q_INVOKABLE bool setSoundOffset(const QString& edge,int frames,int expected,bool preview);
     Q_INVOKABLE bool addVideoTrack();
     Q_INVOKABLE bool addAudioTrack();
     Q_INVOKABLE bool unlinkSelected();
@@ -376,7 +379,9 @@ public:
     bool seedDragFixture(int total);
     Q_INVOKABLE QVariant layoutValue(const QString& key, const QVariant& fallback) const;
     Q_INVOKABLE void setLayoutValue(const QString& key, const QVariant& value);
+    Q_SIGNAL void actionsChanged();
     Q_INVOKABLE QString actionsJson() const;
+    Q_INVOKABLE QString changeShortcut(const QString& id,int slot,const QString& text);
     Q_INVOKABLE bool uiAnimationsEnabled() const;
     Q_INVOKABLE QString actionLabel(const QString& actionId) const;
     Q_INVOKABLE bool invokeAction(const QString& actionId);

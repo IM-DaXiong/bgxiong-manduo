@@ -37,6 +37,7 @@ struct ReplaceClip {
     Id assetVersionId;
     SourceTime sourceStart;
     SourceTime sourceEnd;
+    std::string component;
 };
 
 struct MoveClip {

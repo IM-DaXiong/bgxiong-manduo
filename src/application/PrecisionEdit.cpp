@@ -32,7 +32,7 @@ std::vector<Clip> linkGroupCopies(const Sequence& seq, const Clip& target) {
 
 }  // namespace
 
-nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionEditRequest& req) {
+nlohmann::json planPrecisionEdit(project::ProjectStore& store,const Sequence& seq,const PrecisionEditRequest& req,std::vector<Command>& ops) {
     if (req.mode != "roll" && req.mode != "slip" && req.mode != "slide" &&
         req.mode != "ripple" && req.mode != "lj_cut") {
         return {{"ok", false}, {"code", "invalid_mode"},
@@ -42,7 +42,6 @@ nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionE
         return {{"ok", false}, {"code", "zero_delta"}, {"message", "deltaFrames must be non-zero"}};
     }
 
-    const auto seq = store.loadSequence(req.sequenceId);
     const auto* target = findClip(seq, req.clipId);
     if (!target) {
         return {{"ok", false}, {"code", "clip_not_found"}, {"message", "target clip not found"}};
@@ -73,7 +72,40 @@ nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionE
         return {{"ok", false}, {"code", "precision_boundary"}, {"message", reason}};
     };
 
-    if (req.mode == "lj_cut") {
+    if (req.deltaFrames>INT32_MAX || req.deltaFrames<-INT32_MAX) return boundaryErr("剪点偏移过大");
+    if (req.mode=="ripple") {
+        const bool left=req.edge=="start";
+        if (!left && !req.edge.empty() && req.edge!="end") return boundaryErr("请选择左边或右边");
+        const auto delta=left ? -req.deltaFrames : req.deltaFrames;
+        const auto cut=target->timeline.end;
+        std::set<Id> lanes;
+        for (const auto& c:linkGroupCopies(seq,*target)) {
+            const auto* track=findTrack(seq,c.trackId);
+            if (!track || track->locked || c.timeline!=target->timeline || !lanes.insert(c.trackId).second)
+                return boundaryErr("请先解锁并对齐关联片段");
+            if (c.timeline.duration()+delta<1 || cut+delta>INT32_MAX) return boundaryErr("至少保留一帧");
+            auto start=c.sourceStart,end=c.sourceEnd;
+            if (left) start=sourceAtFrame(start,-delta,seq.frameRate);
+            else end=sourceAtFrame(end,delta,seq.frameRate);
+            if (start.pts<0 || end.pts<=start.pts) return boundaryErr("原片余量不足");
+            (delta<0?shrink:extend).emplace_back(TrimClip{c.clipId,{c.timeline.begin,cut+delta},start,end});
+        }
+        if (!req.tracks.empty() && std::set<Id>(req.tracks.begin(),req.tracks.end())!=lanes)
+            return boundaryErr("影响轨必须与选中片段及关联声音一致");
+        for (const auto& id:lanes) {
+            const auto* t=findTrack(seq,id);
+            std::vector<Command> moves;
+            for (const auto& c:t->clips) if (c.timeline.begin>=cut) {
+                if (c.timeline.end+delta>INT32_MAX) return boundaryErr("片段超出时间线");
+                if (c.linkGroupId) for (const auto& peer:linkGroupCopies(seq,c))
+                    if (!lanes.contains(peer.trackId) || peer.timeline.begin<cut)
+                        return boundaryErr("后续关联片段超出目标轨，请先调整关联");
+                moves.emplace_back(MoveClip{c.clipId,id,c.timeline.begin+delta});
+            }
+            if (delta>0) std::reverse(moves.begin(),moves.end());
+            move.insert(move.end(),moves.begin(),moves.end());
+        }
+    } else if (req.mode == "lj_cut") {
         // L/J-cut: adjust only the audio clip (or audio peer of a video clip) while keeping video fixed.
         const Clip* audioClip = nullptr;
         for (const auto& t : seq.audioTracks) {
@@ -90,41 +122,27 @@ nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionE
         if (!atrack || atrack->locked) {
             return boundaryErr("audio track is locked");
         }
-        const int64_t left = (req.edge == "start") ? req.deltaFrames : 0;
-        const int64_t right = (req.edge == "end") ? req.deltaFrames : 0;
-        if (left == 0 && right == 0) {
-            return boundaryErr("lj_cut edge must be start or end");
-        }
-        if (audioClip->linkGroupId && !audioClip->linkGroupId->empty()) {
-            shrink.emplace_back(UnlinkClip{audioClip->clipId});
-        }
-        // If extending into an adjacent audio clip on the same track, trim that neighbor on the audio track too (true L/J-cut).
-        if (left < 0) {
-            for (const auto& peer : atrack->clips) {
-                if (peer.timeline.end == audioClip->timeline.begin) {
-                    if (peer.linkGroupId && !peer.linkGroupId->empty()) {
-                        shrink.emplace_back(UnlinkClip{peer.clipId});
-                    }
-                    if (!trim(peer, 0, left)) {
-                        return boundaryErr("insufficient neighbor audio range for J-cut");
-                    }
-                    break;
-                }
+        const int64_t left = (req.edge.empty() || req.edge=="start") ? req.deltaFrames : 0;
+        const int64_t right = req.edge=="end" ? req.deltaFrames : 0;
+        if (!left && !right) return boundaryErr("请选择声音剪点");
+        auto checkLink=[&](const Clip& c) {
+            for (const auto& peer:linkGroupCopies(seq,c)) {
+                const auto* lane=findTrack(seq,peer.trackId);
+                if (!lane || lane->locked || peer.assetVersionId!=c.assetVersionId) return false;
+            }
+            return true;
+        };
+        if (!checkLink(*audioClip)) return boundaryErr("请先核对关联素材与锁定状态");
+        bool adjacent=false;
+        for (const auto& peer:atrack->clips) {
+            if ((left && peer.timeline.end==audioClip->timeline.begin) ||
+                (right && peer.timeline.begin==audioClip->timeline.end)) {
+                if (!checkLink(peer) || !trim(peer,right,left)) return boundaryErr("相邻原声余量不足或已锁定");
+                adjacent=true;
+                break;
             }
         }
-        if (right > 0) {
-            for (const auto& peer : atrack->clips) {
-                if (peer.timeline.begin == audioClip->timeline.end) {
-                    if (peer.linkGroupId && !peer.linkGroupId->empty()) {
-                        shrink.emplace_back(UnlinkClip{peer.clipId});
-                    }
-                    if (!trim(peer, right, 0)) {
-                        return boundaryErr("insufficient neighbor audio range for L-cut");
-                    }
-                    break;
-                }
-            }
-        }
+        if (!adjacent && audioClip->linkGroupId) return boundaryErr("请选择两个相邻原声之间的剪点");
         if (!trim(*audioClip, left, right)) {
             return boundaryErr("insufficient source headroom or invalid range for lj_cut");
         }
@@ -148,10 +166,6 @@ nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionE
                     if (end.pts > maxTicks) return boundaryErr("slip exceeds source end headroom");
                 }
                 move.emplace_back(TrimClip{c.clipId, c.timeline, start, end});
-                continue;
-            }
-            if (req.mode == "ripple") {
-                if (!trim(c, 0, req.deltaFrames)) return boundaryErr("ripple exceeds headroom or range");
                 continue;
             }
             const Clip* prev = nullptr;
@@ -186,18 +200,20 @@ nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionE
                 }
             }
         }
-        if (req.mode == "ripple") {
-            const int64_t from = std::min(cut, cut + req.deltaFrames);
-            const int64_t end = std::max(cut, cut + req.deltaFrames);
-            move.emplace_back(SpliceRange{{from, end}, {}, "ripple-" + req.clipId, req.deltaFrames > 0, req.deltaFrames < 0});
-        }
     }
 
-    std::vector<Command> ops;
     ops.insert(ops.end(), shrink.begin(), shrink.end());
     ops.insert(ops.end(), move.begin(), move.end());
     ops.insert(ops.end(), extend.begin(), extend.end());
 
+    return {{"ok",true}};
+}
+
+nlohmann::json applyPrecisionEdit(project::ProjectStore& store,const PrecisionEditRequest& req) {
+    const auto seq=store.loadSequence(req.sequenceId);
+    std::vector<Command> ops;
+    auto result=planPrecisionEdit(store,seq,req,ops);
+    if (!result.value("ok",false)) return result;
     EditBatch batch;
     batch.projectId = store.projectId();
     batch.sequenceId = req.sequenceId;

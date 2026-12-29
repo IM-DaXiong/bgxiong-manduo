@@ -105,7 +105,7 @@ Command commandFromJson(const nlohmann::json& j) {
     }
     if (op == "replaceClip") {
         return ReplaceClip{j.at("clipId").get<std::string>(), j.at("assetVersionId").get<std::string>(), st(j, "sourceStart"),
-                           st(j, "sourceEnd")};
+                           st(j, "sourceEnd"),j.contains("component") ? j.at("component").get<std::string>() : std::string{}};
     }
     if (op == "moveClip") {
         return MoveClip{j.at("clipId").get<std::string>(), j.at("toTrackId").get<std::string>(), j.at("toBegin").get<int64_t>()};
@@ -196,11 +196,13 @@ nlohmann::json commandToJson(const Command& command) {
                 if (cmd.pictureOnly) j["pictureOnly"]=true;
                 return j;
             } else if constexpr (std::is_same_v<T, ReplaceClip>) {
-                return {{"op", "replaceClip"},
+                nlohmann::json j={{"op", "replaceClip"},
                         {"clipId", cmd.clipId},
                         {"assetVersionId", cmd.assetVersionId},
                         {"sourceStart", toJson(cmd.sourceStart)},
                         {"sourceEnd", toJson(cmd.sourceEnd)}};
+                if (!cmd.component.empty()) j["component"]=cmd.component;
+                return j;
             } else if constexpr (std::is_same_v<T, MoveClip>) {
                 return {{"op", "moveClip"}, {"clipId", cmd.clipId}, {"toTrackId", cmd.toTrackId}, {"toBegin", cmd.toBegin}};
             } else if constexpr (std::is_same_v<T, SplitClip>) {

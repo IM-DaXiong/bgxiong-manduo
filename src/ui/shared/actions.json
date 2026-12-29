@@ -251,7 +251,7 @@
     {"id": "edit.timeline.previous", "label": "上一剪点", "sequences": ["Up"], "command": "timeline.previous"},
     {"id": "edit.timeline.next", "label": "下一剪点", "sequences": ["Down"], "command": "timeline.next"},
     {"id": "edit.timeline.fit", "label": "全览", "sequences": ["Shift+Z"], "command": "timeline.fit"},
-    {"id": "edit.timeline.range", "label": "选区缩放", "sequences": ["Ctrl+Shift+Z"], "command": "timeline.range"},
+    {"id": "edit.timeline.range", "label": "选区缩放", "sequences": ["Alt+Z"], "command": "timeline.range"},
     {"id": "edit.timeline.follow", "label": "播放跟随", "sequences": ["Alt+F"], "command": "timeline.follow"},
     {
       "id": "edit.slipBack",

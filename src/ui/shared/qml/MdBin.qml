@@ -830,7 +830,7 @@ Rectangle {
                             id: aliasLabel
                             visible: !aliasEdit.visible
                             width: parent.width
-                            elide: Text.ElideRight
+                            elide: Text.ElideMiddle
                             text: modelData.displayName || modelData.alias || ""
                             color: backend.displaySkin.text
                             font.pixelSize: 14
@@ -960,7 +960,7 @@ Rectangle {
                             visible: status === Image.Ready
                         }
                     }
-                    Text { width: parent.width; elide: Text.ElideRight; text: modelData.displayName || modelData.alias || ""; color: backend.displaySkin.text; font.pixelSize: 11 }
+                    Text { width: parent.width; elide: Text.ElideMiddle; text: modelData.displayName || modelData.alias || ""; color: backend.displaySkin.text; font.pixelSize: 11 }
                     Text { width: parent.width; text: modelData.versionLabel || ""; color: backend.displaySkin.textMuted; font.pixelSize: 10 }
                 }
                 AssetDragArea {
@@ -986,8 +986,8 @@ Rectangle {
             Item { Layout.fillWidth: true }
             MdButton { objectName: "importDirectory"; text: "目录"; visible: root.width >= 286; pixelSize: 12; implicitHeight: 22; enabled: !backend.importing && !backend.canvasBusy; onClicked: backend.importDirectoryPrompt() }
             MdButton { objectName: "mdButton"; actionId: "media.import"; text: backend.importing ? "取消导入" : "导入"; pixelSize: 12; implicitHeight: 22; onClicked: backend.importing ? backend.cancelImport() : backend.invokeAction("media.import") }
-            MdButton { objectName: "mdButton"; actionId: "media.syncCanvas"; text: "同步画布"; pixelSize: 12; implicitHeight: 22; enabled: backend.canvasLinked && !backend.canvasBusy; onClicked: backend.syncCanvas() }
-            MdButton { objectName: "arrangeByShotBtn"; actionId: "edit.arrangeByShot"; text: "按分镜铺轨"; pixelSize: 12; implicitHeight: 22; onClicked: backend.arrangeByShot() }
+            MdButton { objectName: "mdButton"; actionId: "media.syncCanvas"; visible: backend.canvasLinked; text: "同步画布"; pixelSize: 12; implicitHeight: 22; enabled: backend.canvasLinked && !backend.canvasBusy; onClicked: backend.syncCanvas() }
+            MdButton { objectName: "arrangeByShotBtn"; actionId: "edit.arrangeByShot"; text: root.width < 266 ? "铺轨" : "按分镜铺轨"; pixelSize: 12; implicitHeight: 22; onClicked: backend.arrangeByShot() }
         }
     }
 

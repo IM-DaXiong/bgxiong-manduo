@@ -655,7 +655,7 @@ ApplicationWindow {
                     id: projectCrumb
                     Layout.maximumWidth: Math.max(110, Math.min(310, root.width * 0.22))
                     elide: Text.ElideMiddle
-                    text: "工程  /  " + backend.projectName
+                    text: "工程 ▾  /  " + backend.projectName
                     color: backend.displaySkin.textMuted
                     font.pixelSize: 14
                     MouseArea {
@@ -776,13 +776,25 @@ ApplicationWindow {
                         clip: true
                     }
                 }
+                MdButton {
+                    visible: !backend.projectPath && !agentBar.visible
+                    text: "新建工程"
+                    onClicked: projectFormat.open()
+                }
+                MdButton {
+                    visible: !backend.projectPath && !agentBar.visible
+                    text: "打开工程"
+                    flat: true
+                    onClicked: backend.openProjectPrompt("")
+                }
                 MdButton { objectName: "projectLibraryButton"; text: "项目管理"; visible: root.width >= 1100; flat: true; pixelSize: 12; onClicked: projectLibrary.open() }
                 MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }
                 MdIconButton {
                     objectName: "headerSave"
                     actionId: "project.saveCanvas"
                     kind: "saveProject"
-                    tooltipText: "保存"
+                    tooltipText: "保存到画布"
+                    visible: backend.canvasLinked
                     enabled: backend.canSaveCanvas && !backend.canvasBusy
                     onClicked: backend.saveCanvas()
                 }
@@ -790,6 +802,13 @@ ApplicationWindow {
                     objectName: "headerExport"
                     kind: "exportProject"
                     tooltipText: "导出工程"
+                    contentItem: Text {
+                        text: "导出"
+                        font.pixelSize: 12
+                        color: backend.displaySkin.text
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
                     onClicked: exportMenu.popup()
                     MdMenu {
                         id: exportMenu
@@ -891,7 +910,7 @@ ApplicationWindow {
                 minRatio: 0.28
                 maxRatio: 0.82
                 minFirst: 240
-                minSecond: 165
+                minSecond: root.height < 720 ? 232 : 165
                 ratio: root.activeTimelineRatio
                 Connections {
                     target: root
@@ -1055,7 +1074,7 @@ ApplicationWindow {
                                 return backend.selectedAssetId ? backend.assetDisplayName(backend.selectedAssetId) : "未选素材"
                             }
                             Layout.maximumWidth: Math.max(38, actionBar.width / 4)
-                            elide: Text.ElideRight
+                            elide: Text.ElideMiddle
                             color: backend.displaySkin.text
                             font.pixelSize: 12
                         }
@@ -1078,7 +1097,7 @@ ApplicationWindow {
                             }
                         }
                         Text {
-                            visible:backend.markOut>backend.markIn && actionBar.width>=820
+                            visible:backend.markOut>backend.markIn && actionBar.width>=720
                             text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut-1).slice(3)
                             color: backend.displaySkin.textMuted
                             font.pixelSize: 12
@@ -1098,7 +1117,9 @@ ApplicationWindow {
                             text:"追加到轨尾"
                             pixelSize:12
                             enabled:!!backend.selectedAssetId && backend.markOut>backend.markIn
-                            onClicked:backend.appendFromMarks()
+                            onClicked: {
+                                if (backend.appendFromMarks()) Qt.callLater(timelineSurface.revealAppend)
+                            }
                         }
                         MdButton {
                             objectName: "mdButton"

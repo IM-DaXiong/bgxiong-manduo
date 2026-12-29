@@ -970,6 +970,12 @@ Rectangle {
         if (backend.agentWatching) backend.pauseAgentFollow(true)
         if (presentation.presenting) presentation.skip()
     }
+    function revealAppend() {
+        const x=xOf(backend.playhead)
+        const span=width-nameWidth
+        if (x<nameWidth || x>width-Math.min(160,span*.3))
+            panTo(backend.playhead*pixelsPerFrame-span*.2)
+    }
     function zoomAt(next, x) {
         takeOver()
         if (!saveZoom.running) stripScale = pixelsPerFrame
@@ -2491,6 +2497,30 @@ Rectangle {
                                         originRow: trackRow
                                     }
                                     Loader {
+                                        // Keep both the trim edge and the lower curve control reachable.
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 9
+                                        y: 1
+                                        active: !!clipRect.clipData.transform?.transition?.id &&
+                                                clipRect.width >= 56 && clipRect.height >= 36
+                                        sourceComponent: MdButton {
+                                            readonly property var fx: clipRect.clipData.transform?.transition
+                                            text: ({"dissolve":"叠化","white":"淡白","black":"淡黑","wipe":"擦除","audio":"交叉"})[fx?.type] || "转场"
+                                            tooltipText: text + " · " + (fx?.frames || 0) + " 帧"
+                                            pixelSize: 11
+                                            padding: 0
+                                            leftPadding: 3
+                                            rightPadding: 3
+                                            width: 34
+                                            height: 17
+                                            onClicked: {
+                                                const id=clipRect.clipData.clipId
+                                                backend.chooseClip(id,false,false)
+                                                if (backend.selectedClipId===id) dissolve.open()
+                                            }
+                                        }
+                                    }
+                                    Loader {
                                         id: gainOverlay
                                         anchors.fill: parent
                                         active: clipRect.audioClip
@@ -2662,12 +2692,31 @@ Rectangle {
                 readonly property bool singleRow: width >= editCluster.naturalWidth
                     + 2 * (Math.max(timelineTitle.width, zoomCluster.width) + gap)
 
-                Text {
+                Row {
                     id: timelineTitle
-                    text: "剪辑时间线"
-                    color: backend.displaySkin.text
-                    font.pixelSize: 16
-                    font.bold: true
+                    spacing: 4
+                    MdButton {
+                        text: "全览"
+                        flat: true
+                        pixelSize: 12
+                        enabled: root.lastFrame>0
+                        onClicked: backend.invokeAction("edit.timeline.fit")
+                    }
+                    MdButton {
+                        text: "字幕"
+                        flat: true
+                        pixelSize: 12
+                        enabled: !!backend.projectPath
+                        onClicked: root.editCaption(-1)
+                    }
+                    MdButton {
+                        text: "转场"
+                        flat: true
+                        pixelSize: 12
+                        enabled: !!backend.selectedClipId
+                        tooltipText: "选择前一个片段，在片尾添加转场"
+                        onClicked: dissolve.open()
+                    }
                     y: (headWrap.singleRow ? headWrap.height - height : headWrap.sideHeight - height) / 2
                         + (headWrap.singleRow ? 0 : 4)
                 }
@@ -2780,6 +2829,7 @@ Rectangle {
 
                         MdInspector {
                             id: clipProperties
+                            visible: !!backend.selectedClipId || root.height>=265
                             previewGainDb: root.activeGainLine ? root.activeGainLine.db : null
                             width: Math.min(implicitWidth, headWrap.width - snapButton.width - rippleSwitch.width - 8)
                             height: implicitHeight

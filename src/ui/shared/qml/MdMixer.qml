@@ -51,10 +51,13 @@ MdDialog {
         Accessible.role: Accessible.Slider
         Accessible.name: (channelId || "总线")+(parameter==="gain"?" 增益":" 声像")
         Accessible.description: String(shown)
-        function setValue(x) {
+        function valueAt(x) {
             const amount=Math.max(0,Math.min(1,(x-7)/Math.max(1,width-14)))
-            draft=Math.round((minimum+amount*(maximum-minimum))*100)/100
-            if (parameter==="gain") draft=Math.round(draft*10)/10
+            const value=Math.round((minimum+amount*(maximum-minimum))*100)/100
+            return parameter==="gain" ? Math.round(value*10)/10 : value
+        }
+        function setValue(x) {
+            draft=valueAt(x)
             mixer.edit(channelId,parameter,draft,revision,false)
         }
         function nudge(direction) {
@@ -98,9 +101,10 @@ MdDialog {
                 fader.setValue(mouse.x)
             }
             onPositionChanged: mouse=>{ if(pressed && fader.owner===fader.context) fader.setValue(mouse.x) }
-            onReleased: {
+            onReleased: mouse=>{
                 if (fader.owner!==fader.context) { backend.cancelMixerEdit(); return }
-                mixer.edit(fader.channelId,fader.parameter,fader.draft,fader.revision,true)
+                // The last move may have been coalesced before release.
+                mixer.edit(fader.channelId,fader.parameter,fader.valueAt(mouse.x),fader.revision,true)
             }
             onCanceled: backend.cancelMixerEdit()
         }

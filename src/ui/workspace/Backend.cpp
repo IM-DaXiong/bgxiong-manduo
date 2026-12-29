@@ -7249,7 +7249,10 @@ static QString nativeExportPath(bool video,const QString& format={})
     ofn.lpstrFilter = format=="mov"?L"ProRes (*.mov)\0*.mov\0":format=="srt"?L"SRT\0*.srt\0":format=="vtt"?L"WebVTT\0*.vtt\0":format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
-    ofn.lpstrTitle = L"\u5bfc\u51fa\u5de5\u7a0b";
+    ofn.hwndOwner = nativeDialogOwnerHwnd();
+    ofn.lpstrTitle = (format=="srt" || format=="vtt") ? L"导出字幕" :
+                     format=="png" ? L"导出当前帧" : format=="wav" ? L"导出音频" :
+                     video ? L"导出成片" : L"导出工程";
     ofn.lpstrDefExt = format=="mov"?L"mov":format=="srt"?L"srt":format=="vtt"?L"vtt":format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
     if (!GetSaveFileNameW(&ofn)) return {};
     return QString::fromWCharArray(buf.c_str());

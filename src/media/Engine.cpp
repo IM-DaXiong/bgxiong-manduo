@@ -1967,11 +1967,21 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     continue;
                 }
             }
+            // Audio routing has already probed this MP4. The ordinary loader
+            // opens, analyses and closes the entire movie, then repeats that
+            // work at first read. Keep the loader's conversion filters, but
+            // defer the one avformat open to the actual listening producer.
+            auto suffix=it->second.path.extension().u8string();
+            for (auto& c:suffix) if (c>=u8'A' && c<=u8'Z') c+=u8'a'-u8'A';
+            const bool deferredAudio=monitoring && playsSound && track.kind==TrackKind::Audio &&
+                (!clip.speed || clip.speed->keys.empty()) &&
+                suffix==u8".mp4";
+            const auto input=deferredAudio ? "avformat-novalidate:"+resource : resource;
             mlt_producer prod =
 #ifdef MANDUO_STILL_IMAGE
                 (it->second.kind=="image" || useProxy) ? pictureProducer(profile,it->second.path,it->second.proxy) :
 #endif
-                mlt_factory_producer(profile, "loader-nogl", resource.c_str());
+                mlt_factory_producer(profile, "loader-nogl", input.c_str());
             if (prod && !hwAccel_.empty()) {
                 mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "hwaccel", hwAccel_.c_str());
             }
@@ -2091,7 +2101,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                 mlt_playlist_blank(list, static_cast<mlt_position>(clip.timeline.begin - position - 1));
             const auto in = static_cast<mlt_position>(start);
             const auto out = static_cast<mlt_position>(end - 1);
-            if (still || (useProxy && !hasSpeed)) {
+            if (still || deferredAudio || (useProxy && !hasSpeed)) {
                 mlt_properties_set_position(properties,"length",out+1);
                 mlt_properties_set(properties,"eof","pause");
                 mlt_producer_set_in_and_out(prod,0,out);

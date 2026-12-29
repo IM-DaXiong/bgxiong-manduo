@@ -803,7 +803,15 @@ private:
     void tickPlayback();
     void updateSourceLength();
 #ifdef MANDUO_HAS_MEDIA
-    QPointer<QObject> audioPreparation_;
+    struct AudioPreparation;
+    AudioPreparation* audioPreparation_=nullptr;
+    QThreadPool listeningPool_;
+    QTimer prepareTimer_;
+    void discardAudioPreparation(bool replacing=false);
+    void prepareMonitorAudio(bool play);
+    void pollMonitorAudio(AudioPreparation* job);
+    manduo::Sequence listeningSequence(bool program,int end) const;
+    void queueMonitorAudio();
     std::unique_ptr<manduo::media::Engine> listener_;
     // Committed gains since the immutable scrub/preview graph was built.
     std::unordered_map<manduo::Id, double> programGainEdits_;

@@ -50,13 +50,13 @@ public:
         ++s.epoch;
         s.wake.notify_one();
     }
-    // Let the initial burst of decoding and texture conversion finish before
-    // starting the device. The ordinary playing watermark also covers replay.
+    // Start with a contiguous runway, not a full steady-state queue.
+    // The worker continues to fill the ordinary playing watermark.
     bool ready(int n,int end) const {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         if (!s.running || s.suspended) return true;
-        const int limit=std::min(end,n+std::min(64,s.pictures.lead()));
+        const int limit=std::min(end,n+std::min(12,s.pictures.lead()));
         for (int i=n;i<limit;++i)
             if (s.pictures.lookup(i).isNull()) return false;
         return true;

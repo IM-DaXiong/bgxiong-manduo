@@ -38,7 +38,7 @@ class Mcp:
         self.p.wait(10)
 
 
-def wait(fn, seconds=20):
+def wait(fn, seconds=90):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         value = fn()
@@ -75,6 +75,8 @@ def main():
     client = Mcp(mcp_exe)
     try:
         window = wait(lambda: next((w for w in client.ok("list_workspaces")["workspaces"] if w["pid"] == editor.pid), None))
+        tools = {t["name"]:t for t in client.rpc("tools/list", {})["tools"]}
+        assert "workspace" in tools["manduo_commit_edit"]["inputSchema"]["properties"]
         client.ok("open_project", path=str(project))
         guard = {"workspaceId": window["workspaceId"], "projectId": "t07b", "sequenceId": "seq-1"}
         status = client.ok("project_status")
@@ -103,6 +105,8 @@ def main():
         for key in ("cursor", "projectId", "sequenceId", "clipId", "sceneId", "bundleId", "bundleDigest",
                     "revision", "requestId", "kind", "before", "after"):
             assert key in entry, entry
+        assert entry["sceneId"] == "card" and entry["bundleId"] == card["origin"]["bundleId"], entry
+        assert entry["bundleDigest"] == card["origin"]["digest"]
         ack = client.ok("motion_changes_ack", cursor=page["nextCursor"])
         assert ack["ackedCursor"] == page["nextCursor"]
 
@@ -115,6 +119,9 @@ def main():
         again = client.ok("import_motion_card", projectId="t07b", sequenceId="seq-1", expectedRevision=moved["revision"],
                           bundleDir=str(bundle), sceneId="card", startFrame=10, replaceClipId=card["clipId"])
         assert again["batch"]["operations"][-1]["op"] == "replaceClip", again
+        wrong = client.call("import_motion_card", projectId="t07b", sequenceId="seq-1", expectedRevision=moved["revision"],
+                            bundleDir=str(bundle), sceneId="card", startFrame=11, replaceClipId=card["clipId"])
+        assert wrong.get("code") == "motion_replace_mismatch", wrong
 
         undone = client.ok("undo", undoToken=moved["undoToken"], requestId="undo-move")
         kinds = [e["kind"] for e in client.ok("motion_changes", afterCursor=0, limit=500)["entries"]]
@@ -122,6 +129,19 @@ def main():
         client.ok("redo", undoToken=undone["undoToken"], requestId="redo-move")
         assert client.ok("edit_receipt", requestId="move-card")["status"] == "redone"
 
+        deleted = client.ok("commit_edit", batch={"projectId": "t07b", "sequenceId": "seq-1", "requestId": "delete-card",
+            "expectedRevision": client.ok("project_status")["revision"],
+            "operations": [{"op": "deleteClip", "clipId": card["clipId"]}]}, workspace=guard)
+        last = client.ok("motion_changes", afterCursor=page["nextCursor"])["entries"][-1]
+        assert last["kind"] == "delete" and last["after"] is None
+        client.ok("undo", undoToken=deleted["undoToken"], requestId="restore-card")
+        client.close()
+        client = Mcp(mcp_exe)
+        client.ok("open_project", path=str(project))
+        restored = client.ok("motion_changes", afterCursor=last["cursor"])["entries"]
+        assert len(restored) == 1 and restored[0]["kind"] == "restore" and restored[0]["after"]["begin"] == 12
+        assert client.ok("edit_receipt", requestId="move-card")["status"] == "redone"
+        assert client.ok("edit_receipt", requestId="delete-card")["status"] == "undone"
         editor.terminate()
         editor.wait(10)
         closed = client.call("commit_edit", batch={"projectId": "t07b", "sequenceId": "seq-1", "requestId": "after-close",

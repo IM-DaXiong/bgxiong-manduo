@@ -882,7 +882,7 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or previewRef.",
             {{"type", "object"},
-             {"properties", {{"batch", slimBatchSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
+             {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", slimBatchSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
              {"additionalProperties", true}},
             false);
         add("manduo_undo", "Undo the last committed edit in this process.",
@@ -2061,7 +2061,7 @@ Json handle(const Json& request, ServerState& state) {
                                 throw std::runtime_error("managed_write_refused");
                             batchJson["runId"] = arguments.at("runId");
                         }
-                        prepareVisualEdit(state,batchJson,true);
+                        if (!arguments.contains("workspace")) prepareVisualEdit(state,batchJson,true);
                         const auto runId = batchJson.value("runId", "");
                         const auto sequenceId = batchJson.value("sequenceId", "");
                         Json guardFailure;
@@ -2086,6 +2086,8 @@ Json handle(const Json& request, ServerState& state) {
                                 else if (snap.value("busy", false) || snap.value("analyzing", false)) guardFailure = {{"ok",false},{"code","workspace_busy"}};
                             }
                         }
+#else
+                        if (arguments.contains("workspace")) guardFailure = {{"ok",false},{"code","workspace_closed"}};
 #endif
                         if (guardFailure.is_object()) {
                             result = okCall(guardFailure);

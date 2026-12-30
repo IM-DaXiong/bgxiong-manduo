@@ -1,5 +1,4 @@
 #include "application/MotionChangeLog.h"
-#include "application/MotionProjectClient.h"
 #include "project/JsonCodec.h"
 #include "project/ProjectStore.h"
 #include "project/Sqlite.h"
@@ -92,9 +91,10 @@ void bound(sqlite3* db) {
     // until the log passes the hard ceiling, which readMotionChanges reports as truncated.
     const int64_t floor = std::min(acked == INT64_MAX ? newest - 10 * kKeepNewest : acked, newest - kKeepNewest);
     if (floor <= 0) return;
-    auto del = prepare(db, "DELETE FROM motion_change WHERE cursor<=?");
+    auto del = prepare(db, "DELETE FROM motion_change WHERE cursor<=? AND cursor NOT IN (SELECT MAX(cursor) FROM motion_change GROUP BY sequence_id,clip_id)");
     bindInt64(del.get(), 1, floor);
     check(sqlite3_step(del.get()), db, "bound motion log");
+    setMeta(db, "retiredThrough", floor);
 }
 
 void append(sqlite3* db, const std::string& projectId, const std::string& sequenceId, const std::string& clipId,
@@ -190,15 +190,18 @@ void recordMotionChanges(sqlite3* db, const std::string& projectId, const Sequen
         append(db, projectId, after.sequenceId, id, b, a, revision, requestId, change, originOfRequest(requestId, kind));
         wrote = true;
     }
-    if (wrote) bound(db);
+    if (wrote) {
+        enqueueMotionPending(db, "refs-" + std::to_string(revision), "referenceSync", revision, {{"sequenceId", after.sequenceId}});
+        bound(db);
+    }
 }
 
 void reconcileMotionLog(project::ProjectStore& store) {
     auto* db = store.raw();
     ensureMotionSchema(db);
+    project::Transaction tx(db);
     const auto logged = loggedState(db);
     const auto revision = store.currentRevision();
-    project::Transaction tx(db);
     for (const auto& seqId : store.sequenceIds()) {
         const auto live = cardsOf(store.loadSequence(seqId));
         for (const auto& [id, card] : live) {
@@ -249,7 +252,7 @@ nlohmann::json readMotionChanges(project::ProjectStore& store, const Json& args)
     return {{"ok", true}, {"projectId", store.projectId()}, {"revision", store.currentRevision()}, {"entries", entries},
             {"nextCursor", entries.empty() ? std::max(after, next - 1) : entries.back().at("cursor").get<int64_t>()},
             {"hasMore", more}, {"ackedCursor", acked}, {"oldestCursor", oldestCursor ? oldestCursor : next},
-            {"truncated", oldestCursor > 0 && after < oldestCursor - 1}};
+            {"truncated", after < metaInt(db, "retiredThrough", 0)}};
 }
 
 nlohmann::json ackMotionChanges(project::ProjectStore& store, int64_t cursor, const std::string& consumer) {
@@ -301,7 +304,7 @@ nlohmann::json motionSyncState(project::ProjectStore& store) {
                       {"conflict", conflict}, {"lastError", error}}}};
 }
 
-nlohmann::json flushMotionPending(project::ProjectStore& store, bool online) {
+nlohmann::json flushMotionPending(project::ProjectStore& store, bool online, Json (*send)(project::ProjectStore&, const Json&)) {
     auto* db = store.raw();
     ensureMotionSchema(db);
     if (online) {
@@ -317,7 +320,7 @@ nlohmann::json flushMotionPending(project::ProjectStore& store, bool online) {
                 if (seqId.empty() || store.currentRevision() < 0) outcome = {{"ok", false}, {"code", "motion_sequence_changed"}};
                 else {
                     // Reuse the existing reconcile path; it is idempotent for an unchanged inventory.
-                    outcome = MotionProjectClient::request(store, {{"action", "motion.storage.reconcile"},
+                    outcome = send(store, {{"action", "motion.storage.reconcile"},
                         {"projectId", store.projectId()}, {"sequenceId", seqId},
                         {"expectedRevision", store.currentRevision()}, {"params", Json::object()}});
                 }

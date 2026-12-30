@@ -245,10 +245,13 @@ Json importMotionCard(project::ProjectStore& store, const Json& request, const J
             const bool sameInterval = clip.timeline.begin == start && clip.timeline.end == start + count;
             // A moved or trimmed card may be replaced only while it still plays
             // the whole card 1:1; the replacement then keeps its current position.
-            const bool wholeCard = clip.sourceStart.pts == 0 && clip.timeline.end - clip.timeline.begin == count &&
-                clip.sourceStart.timeBase.num * fps.den == clip.sourceStart.timeBase.den * fps.num &&
-                clip.sourceEnd.pts * clip.sourceEnd.timeBase.num * fps.den ==
-                    int64_t(count) * clip.sourceEnd.timeBase.den * fps.num;
+            // The original insertion frame is part of the generated card ID.
+            // Accept a moved whole card only from that original requested frame.
+            const bool wholeCard = replacement.starts_with("card-") && replacement.ends_with("-" + std::to_string(start)) &&
+                clip.sourceStart.pts == 0 && clip.timeline.end - clip.timeline.begin == count &&
+                clip.sourceEnd.pts == previous->durationTicks &&
+                clip.sourceEnd.timeBase.num == previous->timeBase.num &&
+                clip.sourceEnd.timeBase.den == previous->timeBase.den;
             checkCard(sameInterval || wholeCard, "motion_replace_mismatch");
             if (!sameInterval) {
                 replaceBegin = clip.timeline.begin;

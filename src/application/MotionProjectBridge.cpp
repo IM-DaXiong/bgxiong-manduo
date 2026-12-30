@@ -387,7 +387,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     if (action == "local.sync") {
         const bool online = !(qEnvironmentVariableIsSet("BGXIONG_CREATOR_READ_ONLY")
                               && qEnvironmentVariable("BGXIONG_CREATOR_READ_ONLY") != "0");
-        auto flushed = application::flushMotionPending(store, online);
+        auto flushed = application::flushMotionPending(store, online, &MotionProjectClient::request);
         flushed["timelineChanged"] = false;
         return flushed;
     }
@@ -595,8 +595,6 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         if (!store.preview(batch).ok) return failure("motion_preview_rejected");
         const auto edit=store.commit(batch);
         if (!edit.ok) return failure("motion_commit_rejected");
-        application::enqueueMotionPending(store.raw(), batch.requestId, "referenceSync", edit.newRevision,
-                                          {{"sequenceId", seqId}});
         result["timelineChanged"]=true;
         result["revision"]=edit.newRevision;
         result["undoToken"]=edit.undoToken;

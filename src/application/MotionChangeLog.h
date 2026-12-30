@@ -30,7 +30,8 @@ nlohmann::json motionSyncState(project::ProjectStore& store);
 // revision order and stops at the first failure.
 void enqueueMotionPending(sqlite3* db, const std::string& requestId, const std::string& kind, int64_t revision,
                           const nlohmann::json& payload);
-nlohmann::json flushMotionPending(project::ProjectStore& store, bool online);
+nlohmann::json flushMotionPending(project::ProjectStore& store, bool online,
+    nlohmann::json (*send)(project::ProjectStore&, const nlohmann::json&));
 
 // Read-only receipt lookup for uncertain commits.
 nlohmann::json lookupEditReceipt(project::ProjectStore& store, const std::string& requestId);

@@ -9,6 +9,8 @@
 #include "application/MusicAttach.h"
 #include "application/SfxAttach.h"
 #include "application/ProgramUpdate.h"
+#include "application/EditingSkills.h"
+#include "application/RuntimeRegistry.h"
 #include "guide.h"
 #include "contracts.h"
 #include "project/JsonCodec.h"
@@ -19,7 +21,10 @@
 #include "application/MotionCards.h"
 #include "application/MotionProjectClient.h"
 #include "media/MediaRead.h"
+#include "media/ContactBoard.h"
+#include "media/FrameConvert.h"
 #include "media/QualityCheck.h"
+#include "application/FolderTriage.h"
 #include "application/DeliveryCheck.h"
 #include "application/ExportJob.h"
 #include "application/SpeechAnalysis.h"
@@ -37,6 +42,7 @@
 #include <QGuiApplication>
 #include <QFontDatabase>
 #include <QLockFile>
+#include <QProcess>
 #include <QScopedValueRollback>
 #include <cstdlib>
 #endif
@@ -121,6 +127,83 @@ constexpr auto jobUri = "manduo://contracts/roughcut/v1/job.schema.json";
 constexpr auto decisionsUri = "manduo://contracts/roughcut/v1/decisions.schema.json";
 constexpr auto receiptViewUri = "manduo://contracts/roughcut/v1/receipt-view.schema.json";
 constexpr auto episodeReviewUri = "manduo://contracts/roughcut/v1/episode-review.schema.json";
+constexpr auto editingSkillUri = "manduo://contracts/roughcut/v1/editing-skill.schema.json";
+
+bool isPathWithinAllowedDirs(const std::filesystem::path& target, const std::vector<std::string>& allowedDirs) {
+    if (allowedDirs.empty()) return true;
+    std::error_code ec;
+    const auto canonTarget = std::filesystem::weakly_canonical(target, ec);
+    if (ec) return false;
+    std::string ts = manduo::pathToUtf8(canonTarget);
+#ifdef _WIN32
+    std::transform(ts.begin(), ts.end(), ts.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+#endif
+    for (const auto& dir : allowedDirs) {
+        const auto canonRoot = std::filesystem::weakly_canonical(manduo::pathFromUtf8(dir), ec);
+        if (ec) continue;
+        std::string rs = manduo::pathToUtf8(canonRoot);
+#ifdef _WIN32
+        std::transform(rs.begin(), rs.end(), rs.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+#endif
+        if (!rs.empty() && rs.back() != '/' && rs.back() != '\\') rs.push_back('/');
+        std::replace(ts.begin(), ts.end(), '\\', '/');
+        std::replace(rs.begin(), rs.end(), '\\', '/');
+        if (ts == rs.substr(0, rs.size() - 1) || ts.rfind(rs, 0) == 0) return true;
+    }
+    return false;
+}
+
+bool toolVisibleInProfile(const std::string& name, manduo::application::ToolProfile profile) {
+    using manduo::application::ToolProfile;
+    if (profile == ToolProfile::Full) return true;
+    static const std::unordered_set<std::string> kLite = {
+        "manduo_connection_status", "manduo_capabilities",
+        "manduo_triage_folder", "manduo_read_source_frames",
+        "manduo_analyze_source_audio", "manduo_asr_models", "manduo_transcribe_source",
+        "manduo_list_skills", "manduo_get_skill",
+        "manduo_create_project", "manduo_open_project", "manduo_import_assets",
+        "manduo_plan_decisions", "manduo_preview_edit", "manduo_commit_edit",
+        "manduo_review_program_frames", "manduo_export_job", "manduo_verify_delivery",
+        "manduo_open_in_editor"
+    };
+    if (profile == ToolProfile::Lite) return kLite.count(name) > 0;
+    // Standard adds core editing, inspection, transitions, speed, captions, multicam, QC.
+    static const std::unordered_set<std::string> kStandardExtra = {
+        "manduo_project_status", "manduo_dump_sequence", "manduo_list_assets", "manduo_asset_detail",
+        "manduo_list_folder", "manduo_undo", "manduo_redo", "manduo_sequence",
+        "manduo_precision_edit", "manduo_add_transition", "manduo_set_speed_curve",
+        "manduo_process_clip", "manduo_duck_audio", "manduo_patch_captions",
+        "manduo_export_captions", "manduo_quality_check", "manduo_suggest_reframe",
+        "manduo_read_source_audio", "manduo_index_events", "manduo_search_events",
+        "manduo_list_workspaces", "manduo_import_directory", "manduo_music", "manduo_speech",
+        "manduo_attach_music", "manduo_attach_sfx", "manduo_update_status"
+    };
+    return kLite.count(name) > 0 || kStandardExtra.count(name) > 0;
+}
+
+std::string base64Encode(const std::vector<uint8_t>& data) {
+    static const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < data.size()) {
+        const uint32_t v = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | uint32_t(data[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 63]);
+        out.push_back(kTbl[(v >> 12) & 63]);
+        out.push_back(kTbl[(v >> 6) & 63]);
+        out.push_back(kTbl[v & 63]);
+        i += 3;
+    }
+    if (i < data.size()) {
+        uint32_t v = uint32_t(data[i]) << 16;
+        if (i + 1 < data.size()) v |= uint32_t(data[i + 1]) << 8;
+        out.push_back(kTbl[(v >> 18) & 63]);
+        out.push_back(kTbl[(v >> 12) & 63]);
+        out.push_back(i + 1 < data.size() ? kTbl[(v >> 6) & 63] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
 
 struct AsyncExportTask {
     std::string jobId;
@@ -165,6 +248,8 @@ struct ServerState {
     }
     bool initialized{false};
     std::atomic<bool> cancelled{false};
+    manduo::application::ToolProfile profile{manduo::application::ToolProfile::Full};
+    std::vector<std::string> allowedDirs;
     std::shared_ptr<Session> session;
 #ifdef MANDUO_HAS_MEDIA
     struct CachedProgramEngine {
@@ -698,7 +783,7 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
     settings.rate=options.value("rate",sequence.audioSampleRate);
     settings.channels=options.value("channels",sequence.audioChannels);
     settings.codec=options.value("codec","h264");
-    settings.hwAccel=options.value("hwAccel",settings.codec=="hevc"?"auto":"off");
+    settings.hwAccel=options.value("hwAccel","auto");
     settings.kbps=manduo::application::deliveryBitrate(sequence,media,begin,end,
         manduo::pathFromUtf8(outputPath),options.value("kbps",0));
     if (options.value("progress",false))
@@ -726,7 +811,7 @@ Json handle(const Json& request, ServerState& state) {
     if (method == "initialize") {
         const auto version = params.value("protocolVersion", "");
         result = {{"protocolVersion", version == "2025-06-18" ? version : "2025-11-25"},
-                  {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}}},
+                  {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
                   {"instructions", motionInstructions},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
         state.initialized = true;
@@ -774,16 +859,27 @@ Json handle(const Json& request, ServerState& state) {
              {"additionalProperties", false}},
             false);
         add("manduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), true);
-        auto previewSchema = editSchema;
-        previewSchema["properties"]["operations"]["minItems"] = 1;
-        add("manduo_preview_edit", "Validate a non-empty edit batch (or planRef) without changing the timeline. A visible session records the preview in its run. Pass exactly one of batch or planRef.",
+        auto slimBatchSchema = Json{
+            {"type", "object"},
+            {"description", "EditBatch object; see manduo://contracts/roughcut/v1/edit-batch.schema.json for full op definitions."},
+            {"required", Json::array({"projectId", "sequenceId", "requestId", "expectedRevision", "operations"})},
+            {"properties", {
+                {"projectId", {{"type", "string"}}},
+                {"sequenceId", {{"type", "string"}}},
+                {"requestId", {{"type", "string"}}},
+                {"expectedRevision", {{"type", "integer"}, {"minimum", 0}}},
+                {"runId", {{"type", "string"}}},
+                {"operations", {{"type", "array"}, {"minItems", 1}, {"items", {{"type", "object"}}}}}
+            }}
+        };
+        add("manduo_preview_edit", "Validate a non-empty edit batch (or planRef) without changing the timeline. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or planRef.",
             {{"type", "object"},
-             {"properties", {{"batch", previewSchema}, {"planRef", {{"type", "string"}}}}},
+             {"properties", {{"batch", slimBatchSchema}, {"planRef", {{"type", "string"}}}}},
              {"additionalProperties", true}},
             false);
-        add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. Pass exactly one of batch or previewRef.",
+        add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or previewRef.",
             {{"type", "object"},
-             {"properties", {{"batch", editSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
+             {"properties", {{"batch", slimBatchSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
              {"additionalProperties", true}},
             false);
         add("manduo_undo", "Undo the last committed edit in this process.",
@@ -848,7 +944,7 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_import_canvas", "Import a canvas snapshot. Partial pages cannot refresh the current set. Set bindProjectMedia=true when files are already frozen inside <project>/media/. Supports contextSchemaVersion=1.",
             {{"type", "object"},
-             {"properties", {{"snapshot", canvasSchema}, {"refreshCurrent", {{"type", "boolean"}}}, {"bindProjectMedia", {{"type", "boolean"}}}, {"contextSchemaVersion", {{"type", "integer"}, {"const", 1}}}}},
+             {"properties", {{"snapshot", {{"type", "object"}, {"description", "Canvas snapshot object (see resource manduo://contracts/roughcut/v1/canvas-snapshot.schema.json)."}}}, {"refreshCurrent", {{"type", "boolean"}}}, {"bindProjectMedia", {{"type", "boolean"}}}, {"contextSchemaVersion", {{"type", "integer"}, {"const", 1}}}}},
              {"required", Json::array({"snapshot"})},
              {"additionalProperties", true}},
             false);
@@ -1185,6 +1281,34 @@ Json handle(const Json& request, ServerState& state) {
                {"extensions", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"required", Json::array({"folderPath"})}},
             true);
+        add("manduo_triage_folder", "Zero-hash header-only folder triage: classifies raw clips, delivered edits, long recordings, duplicates, sidecars, clock drift, and computes a targetDurationSec sampling budget.",
+            {{"type", "object"},
+             {"properties",
+              {{"folderPath", {{"type", "string"}}},
+               {"recursive", {{"type", "boolean"}}},
+               {"targetDurationSec", {{"type", "number"}, {"minimum", 5}}},
+               {"includeDelivered", {{"type", "boolean"}}},
+               {"longClipThresholdSec", {{"type", "number"}, {"minimum", 30}}},
+               {"longClipThresholdGB", {{"type", "number"}, {"minimum", 0.1}}},
+               {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}}},
+               {"offset", {{"type", "integer"}, {"minimum", 0}}},
+               {"maxProbeCount", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}}},
+               {"skillId", {{"type", "string"}}}}},
+             {"required", Json::array({"folderPath"})}},
+            true);
+        add("manduo_list_skills", "List installed editing-skill/v1 packs plus the neutral freeform default.", emptyObjectSchema(), true);
+        add("manduo_get_skill", "Load an editing-skill/v1 pack (SKILL.md + profile.json + optional durationPreset). Omit skillId for neutral freeform defaults.",
+            {{"type", "object"},
+             {"properties", {{"skillId", {{"type", "string"}}}, {"targetDurationSec", {{"type", "number"}}}}}},
+            true);
+        add("manduo_suggest_reframe", "Estimate a lightweight 16:9 to 9:16 horizontal safe-crop center offset (0..1) without heavy ML dependencies.",
+            {{"type", "object"},
+             {"properties", {{"assetVersionId", {{"type", "string"}}}, {"path", {{"type", "string"}}}, {"frame", {{"type", "integer"}, {"minimum", 0}}}}}},
+            true);
+        add("manduo_open_in_editor", "Open a project in a running Manduo desktop window or launch manduo-app.exe if closed.",
+            {{"type", "object"},
+             {"properties", {{"projectPath", {{"type", "string"}}}, {"sequenceId", {{"type", "string"}}}, {"launchIfClosed", {{"type", "boolean"}}}}}},
+            false);
         add("manduo_inspect_cut", "Inspect a clip or timeline frame for adjacent clips, trim handles, linked tracks and lock state.",
             {{"type", "object"},
              {"properties", {{"sequenceId", {{"type", "string"}}}, {"clipId", {{"type", "string"}}}, {"frame", {{"type", "integer"}}}}}},
@@ -1293,11 +1417,20 @@ Json handle(const Json& request, ServerState& state) {
                {"intentionalIds", {{"type", "array"}, {"items", {{"type", "string"}}}}},
                {"intentionalStills", {{"type", "array"}, {"items", {{"type", "object"}}}}}}}},
             true);
-        add("manduo_read_source_frames", "Extract source video frames for one asset or a batch of assets (items) with raw PTS and timebase.",
+        add("manduo_read_source_frames", "Extract JPEG/PNG source frames, batch items, or zero-import labeled contact board (view='board' + paths + optional returnInline=true).",
             {{"type", "object"},
              {"properties",
               {{"assetVersionId", {{"type", "string"}}},
                {"frames", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}}}},
+               {"paths", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+               {"view", {{"type", "string"}, {"enum", Json::array({"frames", "board"})}}},
+               {"format", {{"type", "string"}, {"enum", Json::array({"jpeg", "png"})}}},
+               {"samplesPerClip", {{"type", "integer"}, {"minimum", 1}, {"maximum", 6}}},
+               {"maxTiles", {{"type", "integer"}, {"minimum", 1}, {"maximum", 32}}},
+               {"labelTiles", {{"type", "boolean"}}},
+               {"previewLut", {{"type", "string"}}},
+               {"returnInline", {{"type", "boolean"}}},
+               {"skillId", {{"type", "string"}}},
                {"maxDimension", {{"type", "integer"}}},
                {"contactSheet", {{"type", "boolean"}}},
                {"items",
@@ -1321,23 +1454,30 @@ Json handle(const Json& request, ServerState& state) {
                {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}},
              {"required", Json::array({"assetVersionId"})}},
             true);
-        add("manduo_analyze_source_audio", "Analyze source audio waveform, peaks, RMS, silence, speech activity and noise floor.",
+        add("manduo_analyze_source_audio", "Analyze source audio waveform, peaks, RMS, silence, speech activity, noise floor, optional BPM beats (includeBeats=true), and long-clip top windows (topWindows).",
             {{"type", "object"},
              {"properties",
               {{"assetVersionId", {{"type", "string"}}},
+               {"filePath", {{"type", "string"}}},
                {"startSec", {{"type", "number"}}},
                {"durationSec", {{"type", "number"}}},
                {"buckets", {{"type", "integer"}}},
+               {"includeBeats", {{"type", "boolean"}}},
+               {"topWindows", {{"type", "integer"}, {"minimum", 0}, {"maximum", 20}}},
+               {"windowSec", {{"type", "number"}, {"minimum", 5}, {"maximum", 120}}},
                {"audioStreamIndex", {{"type", "integer"},{"description","Absolute streamIndex from asset detail"}}},
-               {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}},
-             {"required", Json::array({"assetVersionId"})}},
+               {"channel",{{"enum",Json::array({"stereo","left","right"})}}}}}},
             true);
-        add("manduo_review_program_frames", "Render composite program frames (and optional contact sheet) keyed by sequence revision.",
+        add("manduo_review_program_frames", "Render composite program JPEG/PNG frames (and optional contact sheet) keyed by sequence revision.",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"frames", {{"type", "array"}, {"minItems", 1}, {"items", {{"type", "integer"}, {"minimum", 0}}}}},
                {"maxDimension", {{"type", "integer"}}},
+               {"format", {{"type", "string"}, {"enum", Json::array({"jpeg", "png"})}}},
+               {"labelTiles", {{"type", "boolean"}}},
+               {"previewLut", {{"type", "string"}}},
+               {"returnInline", {{"type", "boolean"}}},
                {"contactSheet", {{"type", "boolean"}}}}},
              {"required", Json::array({"frames"})}},
             true);
@@ -1366,6 +1506,7 @@ Json handle(const Json& request, ServerState& state) {
                {"audioStreamIndex", {{"type", "integer"}, {"minimum", 0}}},
                {"startSec", {{"type", "number"}, {"minimum", 0}}},
                {"durationSec", {{"type", "number"}, {"minimum", 0}}},
+               {"windows", {{"type", "array"}, {"items", {{"type", "object"}, {"properties", {{"startSec", {{"type", "number"}, {"minimum", 0}}}, {"durationSec", {{"type", "number"}, {"minimum", 0.1}}}}}, {"required", Json::array({"startSec", "durationSec"})}}}}},
                {"language", {{"type", "string"}}},
                {"modelId", {{"type", "string"}, {"minLength", 1}, {"description", "Omit for the BGXiong default. An explicit ID from manduo_asr_models must match exactly."}}},
                {"asrCommand", {{"type", "string"}}},
@@ -1539,16 +1680,19 @@ Json handle(const Json& request, ServerState& state) {
             {"outputPath",{{"type","string"}}}}},{"required",{"snapshot","outputPath"}},{"additionalProperties",false}},false);
 #endif
         static const Json receiptView = Json::parse(receiptViewSchemaText);
+        Json filteredTools = Json::array();
         for (auto& tool: tools) {
             const auto n=tool.at("name").get<std::string>();
+            if (!toolVisibleInProfile(n, state.profile)) continue;
             if (supportsView(n)) {
                 auto& view = tool["inputSchema"]["properties"]["view"];
                 view = receiptView;
                 view["default"] = compactDefault(n) ? "summary" : "full";
             }
             tool["annotations"]["manduoBatchEdit"]=n=="manduo_preview_edit" || n=="manduo_commit_edit";
+            filteredTools.push_back(std::move(tool));
         }
-        result = {{"tools", tools}};
+        result = {{"tools", std::move(filteredTools)}};
     } else if (method == "tools/call") {
         const auto name = params.value("name", "");
         const auto arguments = params.value("arguments", Json::object());
@@ -2042,8 +2186,8 @@ Json handle(const Json& request, ServerState& state) {
                                 Json cj = {{"clipId", c.clipId},
                                            {"assetVersionId", c.assetVersionId},
                                            {"start", c.timeline.begin},
-                                           {"end", c.timeline.end},
-                                           {"enabled", c.enabled}};
+                                           {"end", c.timeline.end}};
+                                if (!c.enabled) cj["enabled"] = false;
                                 if (c.speed.has_value()) cj["hasSpeedCurve"] = true;
                                 clips.push_back(std::move(cj));
                             }
@@ -2717,8 +2861,20 @@ Json handle(const Json& request, ServerState& state) {
                             {"rotation", info.rotation}, {"frames", info.frames},
                             {"fps", manduo::toJson(info.fps)}, {"timeBase", manduo::toJson(info.timeBase)},
                             {"streamStart", info.start}, {"durationTicks", info.duration},
-                            {"sampleRate", info.sampleRate}, {"channels", info.channels}
+                            {"sampleRate", info.sampleRate}, {"channels", info.channels},
+                            {"codec", info.codecName}, {"pixFmt", info.pixFmt},
+                            {"colorSpace", info.colorSpace}, {"colorTransfer", info.colorTransfer},
+                            {"colorPrimaries", info.colorPrimaries}, {"logSuspected", info.logSuspected},
+                            {"creationTime", info.creationTime}, {"startTimecode", info.timecode},
+                            {"reel", info.reel}
                         };
+                        out["fps"] = manduo::toJson(info.fps);
+                        if (!info.timecode.empty()) out["startTimecode"] = info.timecode;
+                        if (!info.reel.empty()) out["reel"] = info.reel;
+                        if (!info.creationTime.empty()) out["creationTime"] = info.creationTime;
+                        out["pixFmt"] = info.pixFmt;
+                        out["colorTransfer"] = info.colorTransfer;
+                        out["logSuspected"] = info.logSuspected;
                         Json streams = Json::array();
                         for (const auto& s : manduo::media::probeAudioStreams(p)) {
                             streams.push_back({{"ordinal", s.ordinal}, {"streamIndex", s.streamIndex},
@@ -2768,7 +2924,9 @@ Json handle(const Json& request, ServerState& state) {
                         if (!s.empty()) customExts.insert(std::move(s));
                     }
                 }
-                if (!std::filesystem::is_directory(folder)) {
+                if (!isPathWithinAllowedDirs(folder, state.allowedDirs)) {
+                    result = okCall({{"ok", false}, {"code", "directory_not_authorized"}, {"message", "folderPath is outside authorized directories"}});
+                } else if (!std::filesystem::is_directory(folder)) {
                     result = okCall(withNext({{"ok", false}, {"code", "folder_not_found"}, {"message", "folderPath is not a directory"}}));
                 } else {
                     auto matchesExt = [&](std::string ext) {
@@ -2776,8 +2934,9 @@ Json handle(const Json& request, ServerState& state) {
                         if (!customExts.empty()) return customExts.count(ext) > 0;
                         if (!mediaOnly) return true;
                         return ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".mxf" || ext == ".avi" ||
-                               ext == ".wav" || ext == ".mp3" || ext == ".aac" || ext == ".flac" || ext == ".m4a" ||
-                               ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
+                               ext == ".m4v" || ext == ".mts" || ext == ".m2ts" || ext == ".mpg" || ext == ".mpeg" || ext == ".webm" ||
+                               ext == ".wav" || ext == ".mp3" || ext == ".aac" || ext == ".flac" || ext == ".m4a" || ext == ".ogg" ||
+                               ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".heif" || ext == ".heic";
                     };
                     std::vector<std::filesystem::path> found;
                     std::error_code ec;
@@ -2851,6 +3010,112 @@ Json handle(const Json& request, ServerState& state) {
                 scanTracks(seq.videoTracks);
                 scanTracks(seq.audioTracks);
                 result = okCall({{"ok", true}, {"sequenceId", seq.sequenceId}, {"revision", seq.revision}, {"matches", matches}});
+            } else if (name == "manduo_triage_folder") {
+                const auto folder = manduo::pathFromUtf8(arguments.at("folderPath").get<std::string>());
+                if (!isPathWithinAllowedDirs(folder, state.allowedDirs)) {
+                    result = okCall({{"ok", false}, {"code", "directory_not_authorized"}, {"message", "folderPath is outside authorized directories"}});
+                } else {
+                    manduo::application::FolderTriageRequest treq;
+                    treq.folderPath = folder;
+                    treq.recursive = arguments.value("recursive", true);
+                    treq.targetDurationSec = arguments.value("targetDurationSec", 30.0);
+                    treq.includeDelivered = arguments.value("includeDelivered", false);
+                    treq.longClipThresholdSec = arguments.value("longClipThresholdSec", 300.0);
+                    treq.longClipThresholdGB = arguments.value("longClipThresholdGB", 4.0);
+                    treq.limit = arguments.value("limit", 500);
+                    treq.offset = arguments.value("offset", 0);
+                    treq.maxProbeCount = arguments.value("maxProbeCount", 64);
+                    treq.skillId = arguments.value("skillId", std::string{});
+                    result = okCall(manduo::application::triageFolder(treq));
+                }
+            } else if (name == "manduo_list_skills") {
+                const auto skills = manduo::application::listEditingSkills(executableDirectory());
+                Json arr = Json::array();
+                for (const auto& s : skills) {
+                    arr.push_back({{"id", s.id}, {"version", s.version}, {"displayName", s.displayName},
+                                   {"description", s.description}, {"hasSqlRules", s.hasSqlRules},
+                                   {"categories", s.profile.value("categories", Json::array())}});
+                }
+                result = okCall({{"ok", true}, {"neutralDefaultAvailable", true}, {"neutralId", "freeform-edit"}, {"skills", std::move(arr)}});
+            } else if (name == "manduo_get_skill") {
+                result = okCall(manduo::application::resolveEditingSkillJson(
+                    arguments.value("skillId", std::string{}),
+                    arguments.value("targetDurationSec", 0.0),
+                    executableDirectory()));
+            } else if (name == "manduo_suggest_reframe") {
+                std::filesystem::path p;
+                if (arguments.contains("path") && arguments["path"].is_string()) {
+                    p = manduo::pathFromUtf8(arguments["path"].get<std::string>());
+                    if (!isPathWithinAllowedDirs(p, state.allowedDirs)) {
+                        result = okCall({{"ok", false}, {"code", "directory_not_authorized"}, {"message", "path is outside authorized directories"}});
+                    }
+                } else if (arguments.contains("assetVersionId") && arguments["assetVersionId"].is_string()) {
+                    auto& store = requireSession(state)->store();
+                    const auto rec = store.getAsset(arguments["assetVersionId"].get<std::string>());
+                    if (rec) p = resolveAssetPath(store, *rec);
+                }
+                if (result.is_null()) {
+                    if (p.empty() || !std::filesystem::is_regular_file(p)) {
+                        result = okCall({{"ok", false}, {"code", "media_missing"}, {"message", "valid path or assetVersionId required"}});
+                    } else {
+                        manduo::media::Engine eng;
+                        const auto info = manduo::media::probeLocal(p);
+                        const int64_t f = std::clamp<int64_t>(arguments.value("frame", int64_t{info.frames / 2}), 0, std::max<int64_t>(0, info.frames - 1));
+                        int w = 0, h = 0;
+                        std::vector<uint8_t> rgb;
+                        if (!eng.ok() || !eng.getMediaFrameRgb(p, f, w, h, rgb, 320, 320, info.fps, true)) {
+                            result = okCall({{"ok", false}, {"code", "decode_failed"}, {"message", "cannot decode frame for reframe suggestion"}});
+                        } else {
+                            const double cx = manduo::media::estimateHorizontalSaliencyCenter(rgb, w, h);
+                            result = okCall({{"ok", true}, {"frame", f}, {"sourceWidth", info.width}, {"sourceHeight", info.height},
+                                             {"centerXNormalized", std::round(cx * 1000.0) / 1000.0},
+                                             {"method", "edge_gradient_saliency"}});
+                        }
+                    }
+                }
+            } else if (name == "manduo_open_in_editor") {
+                std::string projPath = arguments.value("projectPath", std::string{});
+                if (projPath.empty() && state.session) projPath = manduo::pathToUtf8(state.session->store().root());
+                const bool launchIfClosed = arguments.value("launchIfClosed", true);
+                if (projPath.empty()) {
+                    result = okCall({{"ok", false}, {"code", "invalid_arguments"}, {"message", "projectPath is required when no project is open"}});
+                } else {
+#ifdef MANDUO_CAPTIONS
+                    const auto wins = manduo::workspace::windows();
+                    bool opened = false;
+                    if (!wins.isEmpty()) {
+                        const auto wid = wins.first();
+                        const auto resp = manduo::workspace::call(wid, Json{
+                            {"action", "openProject"},
+                            {"path", projPath},
+                            {"sequenceId", arguments.value("sequenceId", std::string{})}
+                        }, 15000);
+                        if (resp.value("ok", false)) {
+                            result = okCall({{"ok", true}, {"launched", false}, {"workspaceId", wid.toStdString()}, {"projectPath", projPath}});
+                            opened = true;
+                        }
+                    }
+                    if (!opened) {
+                        if (!launchIfClosed) {
+                            result = okCall({{"ok", false}, {"code", "no_running_workspace"}, {"message", "No live Manduo window available"}});
+                        } else {
+                            const auto appExe = executableDirectory() / "manduo-app.exe";
+                            if (!std::filesystem::is_regular_file(appExe)) {
+                                result = okCall({{"ok", false}, {"code", "editor_binary_missing"}, {"message", "manduo-app.exe not found next to MCP binary"}});
+                            } else {
+                                const bool okStart = QProcess::startDetached(
+                                    QString::fromStdWString(appExe.wstring()),
+                                    QStringList{QString::fromStdString(projPath)},
+                                    QString::fromStdWString(executableDirectory().wstring()));
+                                result = okCall({{"ok", okStart}, {"launched", okStart}, {"projectPath", projPath},
+                                                 {"code", okStart ? "" : "launch_failed"}});
+                            }
+                        }
+                    }
+#else
+                    result = okCall({{"ok", false}, {"code", "editor_unavailable"}, {"message", "Desktop handoff requires Qt build"}});
+#endif
+                }
             } else if (name == "manduo_job_status") {
                 auto& store = requireSession(state)->store();
                 const auto jobId = arguments.at("jobId").get<std::string>();
@@ -3133,7 +3398,7 @@ Json handle(const Json& request, ServerState& state) {
                 req.kbps = arguments.value("kbps", 0);
                 req.captions = arguments.value("captions", true);
                 req.overwrite = arguments.value("overwrite", false);
-                req.hwAccel = arguments.value("hwAccel", req.codec=="hevc"?"auto":"off");
+                req.hwAccel = arguments.value("hwAccel", std::string{"auto"});
                 const bool isAsync = arguments.value("async", false);
                 if(state.cancelled.load()) return {{"jsonrpc","2.0"},{"id",id},{"result",okCall({{"ok",false},{"code","cancelled"}})}};
                 if(!req.jobId.empty()) {
@@ -3260,6 +3525,12 @@ Json handle(const Json& request, ServerState& state) {
                     result = okCall(jOut);
                 }
             } else if (name == "manduo_verify_delivery") {
+                if (!arguments.contains("filePath") || !arguments["filePath"].is_string() ||
+                    arguments["filePath"].get<std::string>().empty()) {
+                    result = okCall(withNext({{"ok", false}, {"code", "invalid_arguments"},
+                                              {"message", "missing or invalid required field: filePath"},
+                                              {"nextAction", "Pass filePath pointing to the delivered MP4 or MOV file."}}));
+                } else {
                 auto sess = requireSession(state);
                 auto& store = sess->store();
                 manduo::application::DeliveryExpectation exp;
@@ -3285,6 +3556,7 @@ Json handle(const Json& request, ServerState& state) {
                 auto j = manduo::application::toJson(check);
                 j["manifest"] = manifest;
                 result = okCall(j);
+                }
             } else if (name == "manduo_quality_check") {
                 auto& store = requireSession(state)->store();
                 const auto seqId = targetId();
@@ -3317,6 +3589,96 @@ Json handle(const Json& request, ServerState& state) {
                 auto report = manduo::media::runQualityCheck(seq, assets, opts);
                 result = okCall(manduo::media::toJson(report));
             } else if (name == "manduo_read_source_frames") {
+                const std::string reqFmt = arguments.value("format", std::string{"jpeg"});
+                const bool labelTiles = arguments.value("labelTiles", arguments.value("view", std::string{"frames"}) == "board");
+                const bool returnInline = arguments.value("returnInline", false);
+                std::string previewLut = arguments.value("previewLut", std::string{"none"});
+                if (previewLut == "none" && arguments.contains("skillId") && arguments["skillId"].is_string()) {
+                    const auto sk = manduo::application::resolveEditingSkillJson(arguments["skillId"].get<std::string>(), 0.0, executableDirectory());
+                    if (sk.value("ok", false) && sk.contains("profile") && sk["profile"].contains("camera")) {
+                        const std::string l = sk["profile"]["camera"].value("logPreviewLut", std::string{"none"});
+                        if (l != "suggest_only") previewLut = l;
+                    }
+                }
+                auto attachInlineImage = [&](Json& callResp, const std::filesystem::path& imgPath, const std::string& mime) {
+                    if (!returnInline || imgPath.empty() || !std::filesystem::is_regular_file(imgPath)) return;
+                    std::ifstream in(imgPath, std::ios::binary);
+                    if (!in) return;
+                    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    if (bytes.empty() || bytes.size() > 4 * 1024 * 1024) return;
+                    callResp["content"].push_back({{"type", "image"}, {"mimeType", mime}, {"data", base64Encode(bytes)}});
+                };
+                if (arguments.value("view", std::string{"frames"}) == "board" &&
+                    arguments.contains("paths") && arguments["paths"].is_array()) {
+                    const std::string normFmt = manduo::media::normalizeImageFormat(reqFmt);
+                    if (normFmt.empty()) {
+                        result = okCall({{"ok", false}, {"code", "invalid_arguments"}, {"message", "use format 'jpeg' or 'png'"}});
+                    } else {
+                        const int maxDim = std::clamp(arguments.value("maxDimension", 480), 64, 1920);
+                        const int perClip = std::clamp(arguments.value("samplesPerClip", 1), 1, 6);
+                        const int maxTiles = std::clamp(arguments.value("maxTiles", 16), 1, 32);
+                        manduo::media::Engine eng;
+                        std::vector<manduo::media::BoardTile> tiles;
+                        Json tileMeta = Json::array();
+                        bool denied = false;
+                        int idxNum = 0;
+                        for (const auto& pv : arguments["paths"]) {
+                            if (!pv.is_string() || static_cast<int>(tiles.size()) >= maxTiles) continue;
+                            const auto fp = manduo::pathFromUtf8(pv.get<std::string>());
+                            if (!isPathWithinAllowedDirs(fp, state.allowedDirs)) { denied = true; break; }
+                            if (!std::filesystem::is_regular_file(fp)) continue;
+                            const auto info = manduo::media::probeLocal(fp);
+                            if (!info.video && !info.still) continue;
+                            const double fpsVal = (info.fps.num > 0 && info.fps.den > 0) ? info.fps.toDouble() : 25.0;
+                            const int64_t totalF = std::max<int64_t>(1, info.frames);
+                            for (int s = 0; s < perClip && static_cast<int>(tiles.size()) < maxTiles; ++s) {
+                                const double frac = (perClip == 1) ? 0.35 : (0.15 + 0.70 * s / (perClip - 1));
+                                const int64_t f = std::clamp<int64_t>(static_cast<int64_t>(totalF * frac), 0, totalF - 1);
+                                int w = 0, h = 0;
+                                std::vector<uint8_t> rgb;
+                                if (!eng.ok() || !eng.getMediaFrameRgb(fp, f, w, h, rgb, maxDim, maxDim, info.fps, true)) continue;
+                                ++idxNum;
+                                std::string tag = "#" + (idxNum < 10 ? std::string("0") : std::string("")) + std::to_string(idxNum);
+                                const double tSec = static_cast<double>(f) / fpsVal;
+                                char tb[24]{};
+                                std::snprintf(tb, sizeof(tb), " %04.1fS", tSec);
+                                std::string lbl = tag + tb;
+                                if (info.width >= 3840) lbl += " 4K";
+                                if (info.logSuspected) lbl += " LOG";
+                                if (info.audio) lbl += " SPK";
+                                tiles.push_back({w, h, std::move(rgb), lbl});
+                                tileMeta.push_back({{"tileId", tag}, {"path", manduo::pathToUtf8(fp)}, {"name", manduo::pathToUtf8(fp.filename())},
+                                                    {"frame", f}, {"timeSec", std::round(tSec * 100.0) / 100.0},
+                                                    {"durationSec", std::round((totalF / fpsVal) * 100.0) / 100.0},
+                                                    {"width", info.width}, {"height", info.height},
+                                                    {"logSuspected", info.logSuspected}, {"hasAudio", info.audio}});
+                            }
+                        }
+                        if (denied) {
+                            result = okCall({{"ok", false}, {"code", "directory_not_authorized"}, {"message", "path is outside authorized directories"}});
+                        } else if (tiles.empty()) {
+                            result = okCall({{"ok", false}, {"code", "no_readable_frames"}, {"message", "could not decode any frames from paths"}});
+                        } else {
+                            std::filesystem::path cacheBase;
+                            if (state.session) cacheBase = state.session->store().root() / "cache" / "board";
+                            else cacheBase = std::filesystem::temp_directory_path() / "manduo-board";
+                            std::error_code ec;
+                            std::filesystem::create_directories(cacheBase, ec);
+                            const std::string key = manduo::project::sha256Bytes(arguments.dump()).substr(0, 14);
+                            const auto outPath = cacheBase / ("board-" + key + manduo::media::imageExtension(normFmt));
+                            int sw = 0, sh = 0;
+                            const bool wrote = manduo::media::writeContactBoard(outPath, tiles, 4, labelTiles, normFmt, 80, &sw, &sh);
+                            const std::string mime = manduo::media::imageMimeType(normFmt);
+                            Json out = {{"ok", wrote}, {"kind", "source_frames_board"}, {"format", normFmt},
+                                        {"outputPath", manduo::pathToUtf8(outPath)}, {"contactSheetPath", manduo::pathToUtf8(outPath)},
+                                        {"mimeType", mime}, {"width", sw}, {"height", sh},
+                                        {"tileCount", tileMeta.size()}, {"tiles", std::move(tileMeta)},
+                                        {"artifacts", Json::array({{{"path", manduo::pathToUtf8(outPath)}, {"mimeType", mime}, {"width", sw}, {"height", sh}}})}};
+                            result = okCall(out);
+                            if (wrote) attachInlineImage(result, outPath, mime);
+                        }
+                    }
+                } else {
                 auto& store = requireSession(state)->store();
                 if (arguments.contains("items") && arguments["items"].is_array()) {
                     const int defaultMaxDim = arguments.value("maxDimension", 640);
@@ -3347,12 +3709,14 @@ Json handle(const Json& request, ServerState& state) {
                         const bool sheet = item.value("contactSheet", defaultSheet);
                         auto itemRes = manduo::media::readSourceFrames(resolveAssetPath(store, *rec),
                                                                          store.root() / "cache" / "review",
-                                                                         assetId, frames, maxDim, sheet, engPtr);
+                                                                         assetId, frames, maxDim, sheet, engPtr,
+                                                                         reqFmt, labelTiles, "", previewLut);
                         if (itemRes.value("ok", false)) ++succeeded; else ++failed;
                         outItems.push_back(std::move(itemRes));
                     }
                     Json batchRes = {{"ok", failed == 0},
                                      {"kind", "source_frames_batch"},
+                                     {"format", manduo::media::normalizeImageFormat(reqFmt)},
                                      {"totalCount", outItems.size()},
                                      {"succeededCount", succeeded},
                                      {"failedCount", failed},
@@ -3373,12 +3737,18 @@ Json handle(const Json& request, ServerState& state) {
                         const bool sheet = arguments.value("contactSheet", false);
                         auto res = manduo::media::readSourceFrames(resolveAssetPath(store, *rec),
                                                                      store.root() / "cache" / "review",
-                                                                     assetId, frames, maxDim, sheet);
+                                                                     assetId, frames, maxDim, sheet, nullptr,
+                                                                     reqFmt, labelTiles, "", previewLut);
                         const auto jid = recordJob(store, "source_frames", res.value("ok", false) ? "succeeded" : "failed",
                                                    store.currentRevision(), arguments, res);
                         res["jobId"] = jid;
                         result = okCall(res);
+                        if (res.value("ok", false) && res.contains("outputPath")) {
+                            attachInlineImage(result, manduo::pathFromUtf8(res["outputPath"].get<std::string>()),
+                                              manduo::media::imageMimeType(manduo::media::normalizeImageFormat(reqFmt)));
+                        }
                     }
+                }
                 }
             } else if (name == "manduo_read_source_audio") {
                 auto& store = requireSession(state)->store();
@@ -3402,20 +3772,83 @@ Json handle(const Json& request, ServerState& state) {
                     result = okCall(res);
                 }
             } else if (name == "manduo_analyze_source_audio") {
-                auto& store = requireSession(state)->store();
-                const auto assetId = arguments.at("assetVersionId").get<std::string>();
-                const auto rec = store.getAsset(assetId);
-                if (!rec) {
-                    result = okCall(withNext({{"ok", false}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}}));
+                const bool includeBeats = arguments.value("includeBeats", false);
+                const int topWindows = std::clamp(arguments.value("topWindows", 0), 0, 20);
+                const double windowSec = std::clamp(arguments.value("windowSec", 20.0), 5.0, 120.0);
+                std::filesystem::path targetFile;
+                std::string assetId = arguments.value("assetVersionId", std::string{});
+                if (arguments.contains("filePath") && arguments["filePath"].is_string()) {
+                    targetFile = manduo::pathFromUtf8(arguments["filePath"].get<std::string>());
+                    if (!isPathWithinAllowedDirs(targetFile, state.allowedDirs)) {
+                        result = okCall({{"ok", false}, {"code", "directory_not_authorized"}, {"message", "filePath is outside authorized directories"}});
+                    } else if (assetId.empty()) {
+                        assetId = manduo::pathToUtf8(targetFile.filename());
+                    }
                 } else {
-                    auto res = manduo::media::analyzeSourceAudio(resolveAssetPath(store, *rec), assetId,
+                    auto& store = requireSession(state)->store();
+                    const auto rec = store.getAsset(assetId);
+                    if (!rec) {
+                        result = okCall(withNext({{"ok", false}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}}));
+                    } else {
+                        targetFile = resolveAssetPath(store, *rec);
+                    }
+                }
+                if (result.is_null()) {
+                    auto res = manduo::media::analyzeSourceAudio(targetFile, assetId,
                                                                    arguments.value("startSec", 0.0),
                                                                    arguments.value("durationSec", 0.0),
-                                                                   arguments.value("buckets", 64),
-                                                                   arguments.value("audioStreamIndex", -1),arguments.value("channel",std::string{"stereo"}));
-                    const auto jid = recordJob(store, "source_audio_analysis", res.value("ok", false) ? "succeeded" : "failed",
-                                               store.currentRevision(), arguments, res);
-                    res["jobId"] = jid;
+                                                                   arguments.value("buckets", includeBeats ? 256 : 64),
+                                                                   arguments.value("audioStreamIndex", -1),
+                                                                   arguments.value("channel", std::string{"stereo"}),
+                                                                   includeBeats);
+                    if (res.value("ok", false) && topWindows > 0 && res.contains("waveform") && res["waveform"].is_array()) {
+                        struct WinScore { double start; double dur; double rmsDb; double speechRatio; double score; };
+                        std::vector<WinScore> wins;
+                        const auto& wf = res["waveform"];
+                        const auto& sp = res.value("speechActivityIntervals", Json::array());
+                        double totalDur = 0.0;
+                        if (!wf.empty()) totalDur = wf.back().value("endSec", 0.0) - wf.front().value("startSec", 0.0);
+                        for (double ws = 0.0; ws + 1.0 < totalDur; ws += windowSec) {
+                            const double we = std::min(totalDur, ws + windowSec);
+                            double sumLin = 0.0; int cnt = 0;
+                            for (const auto& b : wf) {
+                                const double bs = b.value("startSec", 0.0), be = b.value("endSec", 0.0);
+                                if (be <= ws || bs >= we) continue;
+                                sumLin += std::pow(10.0, b.value("rmsDb", -96.0) / 20.0);
+                                ++cnt;
+                            }
+                            if (cnt == 0) continue;
+                            double spOverlap = 0.0;
+                            for (const auto& iv : sp) {
+                                const double ov = std::min(we, iv.value("endSec", 0.0)) - std::max(ws, iv.value("startSec", 0.0));
+                                if (ov > 0.0) spOverlap += ov;
+                            }
+                            const double spRatio = std::clamp(spOverlap / std::max(1.0, we - ws), 0.0, 1.0);
+                            const double avgDb = 20.0 * std::log10(std::max(1e-9, sumLin / cnt));
+                            const double normEnergy = std::clamp((avgDb + 45.0) / 35.0, 0.0, 1.0);
+                            wins.push_back({ws, we - ws, avgDb, spRatio, spRatio * 0.65 + normEnergy * 0.35});
+                        }
+                        std::sort(wins.begin(), wins.end(), [](const WinScore& a, const WinScore& b) { return a.score > b.score; });
+                        Json topArr = Json::array();
+                        double covered = 0.0;
+                        for (size_t i = 0; i < std::min<size_t>(static_cast<size_t>(topWindows), wins.size()); ++i) {
+                            covered += wins[i].dur;
+                            topArr.push_back({{"startSec", std::round(wins[i].start * 100.0) / 100.0},
+                                              {"durationSec", std::round(wins[i].dur * 100.0) / 100.0},
+                                              {"rmsDb", std::round(wins[i].rmsDb * 10.0) / 10.0},
+                                              {"speechRatio", std::round(wins[i].speechRatio * 100.0) / 100.0},
+                                              {"score", std::round(wins[i].score * 1000.0) / 1000.0},
+                                              {"peakKind", wins[i].speechRatio >= 0.35 ? "speech" : (wins[i].rmsDb >= -18.0 ? "energy_peak" : "ambient")}});
+                        }
+                        res["topWindows"] = std::move(topArr);
+                        res["coverageRatio"] = totalDur > 0.0 ? std::round(std::min(1.0, covered / totalDur) * 1000.0) / 1000.0 : 0.0;
+                        res["skippedRatio"] = totalDur > 0.0 ? std::round(std::max(0.0, 1.0 - covered / totalDur) * 1000.0) / 1000.0 : 0.0;
+                    }
+                    if (state.session && !arguments.contains("filePath")) {
+                        const auto jid = recordJob(state.session->store(), "source_audio_analysis", res.value("ok", false) ? "succeeded" : "failed",
+                                                   state.session->store().currentRevision(), arguments, res);
+                        res["jobId"] = jid;
+                    }
                     result = okCall(res);
                 }
             } else if (name == "manduo_review_program_frames" &&
@@ -3451,16 +3884,32 @@ Json handle(const Json& request, ServerState& state) {
                         }
                     }
                 }
+                const std::string reqFmt = arguments.value("format", std::string{"jpeg"});
+                const bool labelTiles = arguments.value("labelTiles", false);
+                const std::string previewLut = arguments.value("previewLut", std::string{"none"});
                 auto res = manduo::media::reviewProgramFrames(seq, inputs,
                                                                 store.root() / "cache" / "review", frames,
                                                                 arguments.value("maxDimension", 640),
                                                                 arguments.value("contactSheet", false),
-                                                                state.programCache.engine.get());
+                                                                state.programCache.engine.get(),
+                                                                reqFmt, labelTiles, previewLut);
                 res["engineCacheHit"] = wasHit;
                 const auto jid = recordJob(store, "program_frames", res.value("ok", false) ? "succeeded" : "failed",
                                            seq.revision, arguments, res);
                 res["jobId"] = jid;
                 result = okCall(res);
+                if (arguments.value("returnInline", false) && res.value("ok", false) && res.contains("outputPath")) {
+                    const auto imgPath = manduo::pathFromUtf8(res["outputPath"].get<std::string>());
+                    std::ifstream in(imgPath, std::ios::binary);
+                    if (in) {
+                        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                        if (!bytes.empty() && bytes.size() <= 4 * 1024 * 1024) {
+                            result["content"].push_back({{"type", "image"},
+                                                         {"mimeType", manduo::media::imageMimeType(manduo::media::normalizeImageFormat(reqFmt))},
+                                                         {"data", base64Encode(bytes)}});
+                        }
+                    }
+                }
             } else if (name == "manduo_review_program_range") {
                 auto& store = requireSession(state)->store();
                 const auto seqId = targetId();
@@ -3524,6 +3973,23 @@ Json handle(const Json& request, ServerState& state) {
                         arguments.contains("durationSec") || (arguments.contains("retryClipIds") && arguments.at("retryClipIds").empty()))
                         throw std::invalid_argument("timeline transcription uses the clip route, frame range and nonempty retry IDs");
                     result=okCall(manduo::application::timelineSpeech(store,arguments,opts,&state.cancelled));
+                } else if (arguments.contains("windows") && arguments["windows"].is_array() && !arguments["windows"].empty()) {
+                    Json winResults = Json::array();
+                    int succeeded = 0;
+                    for (const auto& w : arguments["windows"]) {
+                        auto wopts = opts;
+                        wopts.startSec = w.at("startSec").get<double>();
+                        wopts.durationSec = w.at("durationSec").get<double>();
+                        auto wr = manduo::application::runSpeechAnalysis(store, wopts, &state.cancelled);
+                        if (wr.value("ok", false)) ++succeeded;
+                        winResults.push_back(std::move(wr));
+                        if (state.cancelled.load()) break;
+                    }
+                    result = okCall({{"ok", succeeded > 0},
+                                     {"windowed", true},
+                                     {"totalWindows", arguments["windows"].size()},
+                                     {"succeededCount", succeeded},
+                                     {"windows", std::move(winResults)}});
                 } else result = okCall(manduo::application::runSpeechAnalysis(store, opts, &state.cancelled));
             } else if (name == "manduo_revise_transcript") {
                 auto& store = requireSession(state)->store();
@@ -3778,7 +4244,8 @@ Json handle(const Json& request, ServerState& state) {
                                 {{"uri", jobUri}, {"name", "job.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", decisionsUri}, {"name", "decisions.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", receiptViewUri}, {"name", "receipt-view.schema.json"}, {"mimeType", "application/schema+json"}},
-                                {{"uri", episodeReviewUri}, {"name", "episode-review.schema.json"}, {"mimeType", "application/schema+json"}}})}};
+                                {{"uri", episodeReviewUri}, {"name", "episode-review.schema.json"}, {"mimeType", "application/schema+json"}},
+                                {{"uri", editingSkillUri}, {"name", "editing-skill.schema.json"}, {"mimeType", "application/schema+json"}}})}};
     } else if (method == "resources/read") {
         const auto uri = params.value("uri", "");
         if (uri == guideUri) {
@@ -3803,9 +4270,35 @@ Json handle(const Json& request, ServerState& state) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", receiptViewSchemaText}}})}};
         } else if (uri == episodeReviewUri) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", episodeReviewSchemaText}}})}};
+        } else if (uri == editingSkillUri) {
+            result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", editingSkillSchemaText}}})}};
         } else {
             return failure(id, -32002, "Resource not found");
         }
+    } else if (method == "prompts/list") {
+        Json prompts = Json::array();
+        prompts.push_back({{"name", "freeform-edit"},
+                           {"description", "自由剪辑模式（无风格偏好限制，仅保留中立技术护栏）"},
+                           {"arguments", Json::array({{{"name", "targetDurationSec"}, {"description", "目标时长（秒）"}, {"required", false}}})}});
+        for (const auto& s : manduo::application::listEditingSkills(executableDirectory())) {
+            prompts.push_back({{"name", s.id},
+                               {"description", s.description.empty() ? s.displayName : s.description},
+                               {"arguments", Json::array({{{"name", "targetDurationSec"}, {"description", "目标时长（秒）"}, {"required", false}}})}});
+        }
+        result = {{"prompts", std::move(prompts)}};
+    } else if (method == "prompts/get") {
+        const std::string pname = params.value("name", std::string{});
+        const auto args = params.value("arguments", Json::object());
+        double dur = 0.0;
+        if (args.contains("targetDurationSec")) {
+            if (args["targetDurationSec"].is_number()) dur = args["targetDurationSec"].get<double>();
+            else if (args["targetDurationSec"].is_string()) dur = std::stod(args["targetDurationSec"].get<std::string>());
+        }
+        const auto sk = manduo::application::resolveEditingSkillJson(pname, dur, executableDirectory());
+        if (!sk.value("ok", false)) return failure(id, -32602, sk.value("message", "prompt not found"));
+        std::string txt = sk.value("skillMarkdown", "") + "\n\n```json\n" + sk.value("profile", Json::object()).dump(2) + "\n```";
+        result = {{"description", sk.value("displayName", pname)},
+                  {"messages", Json::array({{{"role", "user"}, {"content", {{"type", "text"}, {"text", std::move(txt)}}}}})}};
     } else if (method == "resources/templates/list") {
         result = {{"resourceTemplates", Json::array()}};
     } else {
@@ -3817,6 +4310,20 @@ Json handle(const Json& request, ServerState& state) {
 } // namespace
 
 namespace manduo::application {
+ToolProfile parseToolProfile(const std::string& name) {
+    if (name == "lite" || name == "LITE") return ToolProfile::Lite;
+    if (name == "standard" || name == "STANDARD") return ToolProfile::Standard;
+    return ToolProfile::Full;
+}
+std::string toolProfileName(ToolProfile profile) {
+    switch (profile) {
+        case ToolProfile::Lite: return "lite";
+        case ToolProfile::Standard: return "standard";
+        case ToolProfile::Full: return "full";
+    }
+    return "full";
+}
+
 struct ToolCatalog::Impl : ServerState {};
 ToolCatalog::ToolCatalog() : state_(std::make_unique<Impl>()) {
 #ifdef MANDUO_CAPTIONS
@@ -3827,6 +4334,9 @@ ToolCatalog::ToolCatalog() : state_(std::make_unique<Impl>()) {
 }
 
 ToolCatalog::~ToolCatalog()=default;
+void ToolCatalog::setProfile(ToolProfile profile) { state_->profile = profile; }
+ToolProfile ToolCatalog::profile() const noexcept { return state_->profile; }
+void ToolCatalog::setAllowedDirectories(const std::vector<std::string>& dirs) { state_->allowedDirs = dirs; }
 void ToolCatalog::cancel() noexcept { state_->cancelled.store(true); }
 Json ToolCatalog::rpc(const Json& request) {
     try {

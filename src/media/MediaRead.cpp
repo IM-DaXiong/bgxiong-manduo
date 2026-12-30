@@ -1,6 +1,7 @@
 #include "media/MediaRead.h"
 #include "common/PathUtf8.h"
 #include "media/AudioEnvelope.h"
+#include "media/ContactBoard.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <cmath>
@@ -18,43 +19,48 @@ extern "C" {
 namespace manduo::media {
 namespace {
 
-bool writePpm(const std::filesystem::path& path, int w, int h, const std::vector<uint8_t>& rgb) {
-    if (w <= 0 || h <= 0 || rgb.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3) return false;
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream out(path, std::ios::binary);
-    if (!out) return false;
-    out << "P6\n" << w << " " << h << "\n255\n";
-    out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(static_cast<size_t>(w) * h * 3));
-    return out.good();
+std::string formatTimeLabel(double sec) {
+    if (sec < 0.0) sec = 0.0;
+    const int mins = static_cast<int>(sec / 60.0);
+    const double rem = sec - mins * 60.0;
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%02d:%04.1f", mins, rem);
+    return buf;
 }
 
-bool writeContactSheetPpm(const std::filesystem::path& path,
-                          const std::vector<std::tuple<int, int, std::vector<uint8_t>>>& tiles) {
-    if (tiles.empty()) return false;
-    const int cols = std::min<int>(4, static_cast<int>(tiles.size()));
-    const int rows = (static_cast<int>(tiles.size()) + cols - 1) / cols;
-    int cellW = 0, cellH = 0;
-    for (const auto& [w, h, _] : tiles) {
-        cellW = std::max(cellW, w);
-        cellH = std::max(cellH, h);
+void applyPreviewLutRgb(std::vector<uint8_t>& rgb, const std::string& lutName) {
+    if (lutName.empty() || lutName == "none" || lutName == "off") return;
+    // Fast procedural Rec.709 technical S-curve / lift-contrast preview transform.
+    // Decoupled from original media and export pipeline unless explicitly requested.
+    double blackLift = 0.10;
+    double whitePt = 0.88;
+    double gamma = 0.90;
+    double sat = 1.28;
+    if (lutName == "slog3_to_709") { blackLift = 0.13; whitePt = 0.86; gamma = 0.88; sat = 1.38; }
+    else if (lutName == "vlog_to_709") { blackLift = 0.12; whitePt = 0.87; gamma = 0.90; sat = 1.34; }
+    else if (lutName == "clog_to_709") { blackLift = 0.11; whitePt = 0.88; gamma = 0.92; sat = 1.30; }
+    else if (lutName == "dlogm_to_709") { blackLift = 0.09; whitePt = 0.90; gamma = 0.92; sat = 1.26; }
+    else if (lutName != "auto_rec709") { return; }
+    const double invSpan = 1.0 / std::max(0.1, whitePt - blackLift);
+    for (size_t i = 0; i + 2 < rgb.size(); i += 3) {
+        auto mapC = [&](uint8_t v) {
+            double x = std::clamp((v / 255.0 - blackLift) * invSpan, 0.0, 1.0);
+            x = std::pow(x, gamma);
+            // Smooth S-curve contrast around mid-grey
+            x = x * x * (3.0 - 2.0 * x) * 0.45 + x * 0.55;
+            return x;
+        };
+        double r = mapC(rgb[i]);
+        double g = mapC(rgb[i + 1]);
+        double b = mapC(rgb[i + 2]);
+        const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = std::clamp(luma + (r - luma) * sat, 0.0, 1.0);
+        g = std::clamp(luma + (g - luma) * sat, 0.0, 1.0);
+        b = std::clamp(luma + (b - luma) * sat, 0.0, 1.0);
+        rgb[i]     = static_cast<uint8_t>(std::llround(r * 255.0));
+        rgb[i + 1] = static_cast<uint8_t>(std::llround(g * 255.0));
+        rgb[i + 2] = static_cast<uint8_t>(std::llround(b * 255.0));
     }
-    if (cellW <= 0 || cellH <= 0) return false;
-    const int sheetW = cols * cellW;
-    const int sheetH = rows * cellH;
-    std::vector<uint8_t> canvas(static_cast<size_t>(sheetW) * sheetH * 3, 18);
-    for (size_t idx = 0; idx < tiles.size(); ++idx) {
-        const auto& [w, h, rgb] = tiles[idx];
-        const int col = static_cast<int>(idx) % cols;
-        const int row = static_cast<int>(idx) / cols;
-        const int ox = col * cellW;
-        const int oy = row * cellH;
-        for (int y = 0; y < h; ++y) {
-            const auto srcRow = static_cast<size_t>(y) * w * 3;
-            const auto dstRow = (static_cast<size_t>(oy + y) * sheetW + ox) * 3;
-            std::copy_n(rgb.data() + srcRow, static_cast<size_t>(w) * 3, canvas.data() + dstRow);
-        }
-    }
-    return writePpm(path, sheetW, sheetH, canvas);
 }
 
 bool writeWavPcm16(const std::filesystem::path& path, int sampleRate, int channels,
@@ -144,7 +150,19 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
                                 const std::vector<int64_t>& frames,
                                 int maxDimension,
                                 bool makeContactSheet,
-                                Engine* sharedEngine) {
+                                Engine* sharedEngine,
+                                const std::string& format,
+                                bool labelTiles,
+                                const std::string& tilePrefix,
+                                const std::string& previewLut) {
+    const std::string normFmt = normalizeImageFormat(format);
+    if (normFmt.empty()) {
+        return {{"ok", false}, {"code", "invalid_arguments"},
+                {"message", "unsupported image format (use 'jpeg' or 'png'; 'ppm' was removed)"},
+                {"assetVersionId", assetVersionId}};
+    }
+    const std::string ext = imageExtension(normFmt);
+    const std::string mime = imageMimeType(normFmt);
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
         return {{"ok", false}, {"code", "media_missing"}, {"message", "source media file not found"},
@@ -175,17 +193,20 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
         framesSig += std::to_string(frames[i]);
     }
     const std::string baseKeyInput = assetVersionId + "|" + pathToUtf8(file) + "|" +
-                                     std::to_string(std::filesystem::file_size(file, ec)) + "|" + std::to_string(maxD);
+                                     std::to_string(std::filesystem::file_size(file, ec)) + "|" +
+                                     std::to_string(maxD) + "|" + normFmt + "|" + previewLut;
     const std::string cacheKey = project::sha256Bytes(baseKeyInput).substr(0, 16);
-    const std::string sheetKey = project::sha256Bytes(baseKeyInput + "|sheet|" + framesSig).substr(0, 16);
+    const std::string sheetKey = project::sha256Bytes(baseKeyInput + "|sheet|" + framesSig + "|" + (labelTiles ? "L1" : "L0") + "|" + tilePrefix).substr(0, 16);
     const auto outDir = cacheDir / ("src-" + cacheKey);
     std::filesystem::create_directories(outDir, ec);
 
     nlohmann::json artifacts = nlohmann::json::array();
-    std::vector<std::tuple<int, int, std::vector<uint8_t>>> tiles;
+    std::vector<BoardTile> tiles;
     const int64_t maxFrame = std::max<int64_t>(0, info.frames - 1);
+    const double fpsVal = (info.fps.num > 0 && info.fps.den > 0) ? info.fps.toDouble() : 25.0;
 
-    for (int64_t reqFrame : frames) {
+    for (size_t fi = 0; fi < frames.size(); ++fi) {
+        const int64_t reqFrame = frames[fi];
         const int64_t clamped = std::clamp<int64_t>(reqFrame, 0, maxFrame);
         int w = 0, h = 0;
         std::vector<uint8_t> rgb;
@@ -194,8 +215,9 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
                     {"message", "failed to decode source frame " + std::to_string(clamped)},
                     {"assetVersionId", assetVersionId}, {"frame", clamped}};
         }
-        const auto ppmPath = outDir / ("frame-" + std::to_string(clamped) + ".ppm");
-        if (!writePpm(ppmPath, w, h, rgb)) {
+        applyPreviewLutRgb(rgb, previewLut);
+        const auto imgPath = outDir / ("frame-" + std::to_string(clamped) + ext);
+        if (!writeRgbImage(imgPath, w, h, rgb, normFmt, 80)) {
             return {{"ok", false}, {"code", "artifact_write_failed"}, {"message", "cannot write frame artifact"}};
         }
         int64_t offsetPts = clamped;
@@ -208,8 +230,8 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
                 (static_cast<double>(info.fps.num) * info.timeBase.num)));
         }
         artifacts.push_back({
-            {"path", pathToUtf8(ppmPath)},
-            {"mimeType", "image/x-portable-pixmap"},
+            {"path", pathToUtf8(imgPath)},
+            {"mimeType", mime},
             {"requestedFrame", reqFrame},
             {"frame", clamped},
             {"rawPts", info.start + offsetPts},
@@ -219,13 +241,23 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
             {"width", w},
             {"height", h}
         });
-        if (makeContactSheet) tiles.emplace_back(w, h, std::move(rgb));
+        if (makeContactSheet) {
+            std::string lbl;
+            if (labelTiles) {
+                if (!tilePrefix.empty()) lbl = tilePrefix + " ";
+                lbl += formatTimeLabel(static_cast<double>(clamped) / fpsVal);
+                if (info.audio) lbl += " SPK";
+            }
+            tiles.push_back({w, h, std::move(rgb), std::move(lbl)});
+        }
     }
 
     nlohmann::json out = {
         {"ok", true},
         {"kind", "source_frames"},
         {"assetVersionId", assetVersionId},
+        {"format", normFmt},
+        {"previewLut", previewLut},
         {"cacheKey", cacheKey},
         {"source", {
             {"width", targetW}, {"height", targetH}, {"rotation", info.rotation},
@@ -238,10 +270,11 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
         {"artifacts", artifacts}
     };
     if (makeContactSheet && !tiles.empty()) {
-        const auto sheetPath = outDir / ("contact-sheet-" + sheetKey + ".ppm");
-        if (writeContactSheetPpm(sheetPath, tiles)) {
+        const auto sheetPath = outDir / ("contact-sheet-" + sheetKey + ext);
+        if (writeContactBoard(sheetPath, tiles, 4, labelTiles, normFmt, 80)) {
             out["contactSheetPath"] = pathToUtf8(sheetPath);
             out["outputPath"] = pathToUtf8(sheetPath);
+            out["sheetMimeType"] = mime;
             out["sheetKey"] = sheetKey;
         }
     }
@@ -376,7 +409,8 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                                   double startSec,
                                   double durationSec,
                                   int buckets,
-                                  int streamIndex,const std::string& channel) {
+                                  int streamIndex,const std::string& channel,
+                                  bool includeBeats) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
         return {{"ok", false}, {"code", "media_missing"}, {"message", "source media file not found"},
@@ -387,7 +421,8 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
         return {{"ok", false}, {"code", "no_audio_stream"}, {"message", "source media has no audio stream"},
                 {"assetVersionId", assetVersionId}};
     }
-    const int nBuckets = std::clamp(buckets > 0 ? buckets : 64, 8, 2048);
+    const int nBuckets = includeBeats ? std::clamp(buckets > 0 ? buckets : 256, 64, 4096)
+                                      : std::clamp(buckets > 0 ? buckets : 64, 8, 2048);
     SourceTime st{}, en{};
     if (startSec > 0.0) st = SourceTime{static_cast<int64_t>(std::llround(startSec * 1000.0)), {1, 1000}};
     if (durationSec > 0.0) en = SourceTime{static_cast<int64_t>(std::llround((startSec + durationSec) * 1000.0)), {1, 1000}};
@@ -462,13 +497,13 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
     };
 
     const double globalRms = globalSamples > 0 ? std::sqrt(globalSq / globalSamples) : 0.0;
-    return {
+    nlohmann::json result = {
         {"ok", true},
         {"kind", "source_audio_analysis"},
         {"assetVersionId", assetVersionId},
         {"analyzer", "audio-envelope-v1"},
         {"capabilities", {{"waveform", true}, {"peaks", true}, {"silence", true},
-                          {"energySpeechActivity", true}, {"mlVad", false}}},
+                          {"energySpeechActivity", true}, {"beats", includeBeats}, {"mlVad", false}}},
         {"streamIndex",selected->streamIndex},{"channel",channel},
         {"sampleRate", selected->sampleRate},
         {"channels", channel=="stereo"?selected->channels:1},
@@ -480,6 +515,59 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
         {"speechActivityIntervals", collectIntervals([&](double db) { return db >= speechThreshDb; })},
         {"waveform", waveform}
     };
+    if (includeBeats) {
+        std::vector<double> rms(env.size(), 0.0);
+        double maxRms = 0.0, sumRms = 0.0;
+        for (size_t i = 0; i < env.size(); ++i) {
+            rms[i] = env[i].rms();
+            maxRms = std::max(maxRms, rms[i]);
+            sumRms += rms[i];
+        }
+        const double meanRms = env.empty() ? 0.0 : sumRms / static_cast<double>(env.size());
+        nlohmann::json beats = nlohmann::json::array();
+        std::string bStatus = "no_beats_detected";
+        double bpm = 0.0, conf = 0.0;
+        if (env.size() >= 16 && bucketDur > 0.0 && maxRms >= 0.015 && meanRms >= 0.002) {
+            std::vector<double> flux(env.size(), 0.0);
+            double maxFlux = 0.0, sumFlux = 0.0, zeroLag = 0.0;
+            for (size_t i = 1; i < env.size(); ++i) {
+                const double d = rms[i] - rms[i - 1];
+                if (d > 0.0) { flux[i] = d; maxFlux = std::max(maxFlux, d); sumFlux += d; zeroLag += d * d; }
+            }
+            const int minLag = std::max(2, static_cast<int>(std::floor((60.0 / 180.0) / bucketDur)));
+            const int maxLag = std::min<int>(static_cast<int>(flux.size()) / 2, static_cast<int>(std::ceil((60.0 / 60.0) / bucketDur)));
+            if (zeroLag > 1e-9 && maxFlux >= 0.01 && minLag < maxLag) {
+                int bestLag = minLag;
+                double bestScore = -1.0;
+                for (int lag = minLag; lag <= maxLag; ++lag) {
+                    double corr = 0.0;
+                    for (size_t i = 0; i + static_cast<size_t>(lag) < flux.size(); ++i) corr += flux[i] * flux[i + static_cast<size_t>(lag)];
+                    if (corr / zeroLag > bestScore) { bestScore = corr / zeroLag; bestLag = lag; }
+                }
+                bpm = std::round((60.0 / (static_cast<double>(bestLag) * bucketDur)) * 10.0) / 10.0;
+                conf = std::clamp(std::round(bestScore * 1000.0) / 1000.0, 0.0, 1.0);
+                const int minGap = std::max(2, static_cast<int>(std::floor(0.22 / bucketDur)));
+                const double thresh = std::max((sumFlux / flux.size()) * 1.45, maxFlux * 0.22);
+                int lastIdx = -minGap, bNum = 0;
+                for (size_t i = 1; i + 1 < flux.size(); ++i) {
+                    if (flux[i] >= thresh && flux[i] >= flux[i - 1] && flux[i] >= flux[i + 1] && static_cast<int>(i) - lastIdx >= minGap) {
+                        beats.push_back({{"timeSec", std::round((startSec + i * bucketDur) * 1000.0) / 1000.0},
+                                         {"strength", std::round((flux[i] / maxFlux) * 1000.0) / 1000.0},
+                                         {"downbeat", (bNum % 4) == 0}});
+                        lastIdx = static_cast<int>(i);
+                        if (++bNum >= 512) break;
+                    }
+                }
+                if (beats.size() >= 2) bStatus = (conf >= 0.22) ? "detected" : "weak_rhythm";
+                else { bpm = 0.0; conf = 0.0; beats = nlohmann::json::array(); }
+            }
+        }
+        result["beatsStatus"] = bStatus;
+        result["bpm"] = bpm;
+        result["beatConfidence"] = conf;
+        result["beats"] = std::move(beats);
+    }
+    return result;
 }
 
 nlohmann::json reviewProgramFrames(const Sequence& sequence,
@@ -488,7 +576,17 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const std::vector<int64_t>& frames,
                                    int maxDimension,
                                    bool makeContactSheet,
-                                   Engine* cachedEngine) {
+                                   Engine* cachedEngine,
+                                   const std::string& format,
+                                   bool labelTiles,
+                                   const std::string& previewLut) {
+    const std::string normFmt = normalizeImageFormat(format);
+    if (normFmt.empty()) {
+        return {{"ok", false}, {"code", "invalid_arguments"},
+                {"message", "unsupported image format (use 'jpeg' or 'png'; 'ppm' was removed)"}};
+    }
+    const std::string ext = imageExtension(normFmt);
+    const std::string mime = imageMimeType(normFmt);
     std::unique_ptr<Engine> localEngine;
     const bool cacheHit = (cachedEngine != nullptr && cachedEngine->ok());
     Engine* engPtr = cachedEngine;
@@ -513,15 +611,17 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
         framesSig += std::to_string(frames[i]);
     }
     const std::string baseKeyInput = sequence.sequenceId + "|rev" + std::to_string(sequence.revision) + "|" +
-                                     mediaInputsDigest(mediaInputs) + "|" + std::to_string(maxD);
+                                     mediaInputsDigest(mediaInputs) + "|" + std::to_string(maxD) + "|" +
+                                     normFmt + "|" + previewLut;
     const std::string cacheKey = project::sha256Bytes(baseKeyInput).substr(0, 16);
-    const std::string sheetKey = project::sha256Bytes(baseKeyInput + "|sheet|" + framesSig).substr(0, 16);
+    const std::string sheetKey = project::sha256Bytes(baseKeyInput + "|sheet|" + framesSig + (labelTiles ? "|L1" : "|L0")).substr(0, 16);
     const auto outDir = cacheDir / ("prog-" + sequence.sequenceId + "-r" + std::to_string(sequence.revision) + "-" + cacheKey);
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
 
     nlohmann::json artifacts = nlohmann::json::array();
-    std::vector<std::tuple<int, int, std::vector<uint8_t>>> tiles;
+    std::vector<BoardTile> tiles;
+    const double fpsVal = (sequence.frameRate.num > 0 && sequence.frameRate.den > 0) ? sequence.frameRate.toDouble() : 25.0;
     for (int64_t f : frames) {
         const int64_t frame = std::max<int64_t>(0, f);
         int w = 0, h = 0;
@@ -530,18 +630,22 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
             return {{"ok", false}, {"code", "render_frame_failed"},
                     {"message", "failed to render program frame " + std::to_string(frame)}};
         }
-        const auto ppmPath = outDir / ("program-f" + std::to_string(frame) + ".ppm");
-        if (!writePpm(ppmPath, w, h, rgb)) {
+        applyPreviewLutRgb(rgb, previewLut);
+        const auto imgPath = outDir / ("program-f" + std::to_string(frame) + ext);
+        if (!writeRgbImage(imgPath, w, h, rgb, normFmt, 80)) {
             return {{"ok", false}, {"code", "artifact_write_failed"}, {"message", "cannot write program frame"}};
         }
         artifacts.push_back({
-            {"path", pathToUtf8(ppmPath)},
-            {"mimeType", "image/x-portable-pixmap"},
+            {"path", pathToUtf8(imgPath)},
+            {"mimeType", mime},
             {"frame", frame},
             {"width", w},
             {"height", h}
         });
-        if (makeContactSheet) tiles.emplace_back(w, h, std::move(rgb));
+        if (makeContactSheet) {
+            std::string lbl = labelTiles ? ("F" + std::to_string(frame) + " " + formatTimeLabel(static_cast<double>(frame) / fpsVal)) : "";
+            tiles.push_back({w, h, std::move(rgb), std::move(lbl)});
+        }
     }
 
     nlohmann::json out = {
@@ -549,16 +653,19 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
         {"kind", "program_frames"},
         {"sequenceId", sequence.sequenceId},
         {"revision", sequence.revision},
+        {"format", normFmt},
+        {"previewLut", previewLut},
         {"cacheKey", cacheKey},
         {"engineCacheHit", cacheHit},
         {"graphLog", engine.graphLog()},
         {"artifacts", artifacts}
     };
     if (makeContactSheet && !tiles.empty()) {
-        const auto sheetPath = outDir / ("program-contact-sheet-" + sheetKey + ".ppm");
-        if (writeContactSheetPpm(sheetPath, tiles)) {
+        const auto sheetPath = outDir / ("program-contact-sheet-" + sheetKey + ext);
+        if (writeContactBoard(sheetPath, tiles, 4, labelTiles, normFmt, 80)) {
             out["contactSheetPath"] = pathToUtf8(sheetPath);
             out["outputPath"] = pathToUtf8(sheetPath);
+            out["sheetMimeType"] = mime;
             out["sheetKey"] = sheetKey;
         }
     }

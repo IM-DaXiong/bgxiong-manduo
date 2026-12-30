@@ -14,11 +14,15 @@
     "kind": {
       "enum": [
         "source_frames",
+        "source_frames_board",
         "source_audio",
         "source_audio_analysis",
         "program_frames",
         "program_range"
       ]
+    },
+    "format": {
+      "enum": ["jpeg", "png"]
     },
     "assetVersionId": {
       "type": "string"

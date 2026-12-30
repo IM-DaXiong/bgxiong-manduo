@@ -1,0 +1,238 @@
+#include "application/EditingSkills.h"
+
+#include "common/PathUtf8.h"
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <set>
+#include <sstream>
+
+namespace manduo::application {
+namespace {
+
+std::string getEnvStr(const char* name) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf) {
+        std::string out(buf);
+        std::free(buf);
+        return out;
+    }
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string{};
+#endif
+}
+
+std::string readTextFile(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+bool isSafeRelativeAsset(const std::string& rel, const std::filesystem::path& baseDir) {
+    if (rel.empty()) return false;
+    if (rel.find("..") != std::string::npos) return false;
+    std::filesystem::path rp = pathFromUtf8(rel);
+    if (rp.is_absolute()) return false;
+    std::error_code ec;
+    auto baseCanon = std::filesystem::weakly_canonical(baseDir, ec);
+    auto targetCanon = std::filesystem::weakly_canonical(baseDir / rp, ec);
+    if (ec) return false;
+    const std::string bs = pathToUtf8(baseCanon);
+    const std::string ts = pathToUtf8(targetCanon);
+    return ts.rfind(bs, 0) == 0;
+}
+
+std::string extractFrontmatterDesc(const std::string& md) {
+    if (md.rfind("---", 0) != 0) return {};
+    const auto end = md.find("\n---", 3);
+    if (end == std::string::npos) return {};
+    const std::string fm = md.substr(3, end - 3);
+    std::istringstream iss(fm);
+    std::string line;
+    while (std::getline(iss, line)) {
+        const auto pos = line.find("description:");
+        if (pos == 0) {
+            std::string val = line.substr(12);
+            while (!val.empty() && (val.front() == ' ' || val.front() == '"' || val.front() == '\'')) val.erase(val.begin());
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\r' || val.back() == '"' || val.back() == '\'')) val.pop_back();
+            return val;
+        }
+    }
+    return {};
+}
+
+std::vector<std::filesystem::path> skillSearchRoots(const std::filesystem::path& packageDir) {
+    std::vector<std::filesystem::path> roots;
+    const std::string envDir = getEnvStr("MANDUO_SKILLS_DIR");
+    if (!envDir.empty()) roots.push_back(pathFromUtf8(envDir));
+#ifdef _WIN32
+    const std::string localAppData = getEnvStr("LOCALAPPDATA");
+    if (!localAppData.empty()) roots.push_back(pathFromUtf8(localAppData) / "BGXiong" / "skills");
+#endif
+    if (!packageDir.empty()) {
+        roots.push_back(packageDir / "skills");
+        // Sibling dev repo layout: .../bgxiong-manduo -> .../bgxiong-content-skills/skills
+        auto cur = packageDir;
+        for (int i = 0; i < 4; ++i) {
+            const auto sib = cur / "bgxiong-content-skills" / "skills";
+            std::error_code ec;
+            if (std::filesystem::is_directory(sib, ec)) {
+                roots.push_back(sib);
+                break;
+            }
+            if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+            cur = cur.parent_path();
+        }
+    }
+    return roots;
+}
+
+nlohmann::json selectDurationPreset(const nlohmann::json& profile, double targetDurationSec) {
+    if (targetDurationSec <= 0.0 || !profile.contains("durationPresets") || !profile["durationPresets"].is_object()) {
+        return nlohmann::json();
+    }
+    const auto& dp = profile["durationPresets"];
+    const char* key = (targetDurationSec <= 20.0) ? "15" :
+                      (targetDurationSec <= 45.0) ? "30" :
+                      (targetDurationSec <= 90.0) ? "60" : "120";
+    if (dp.contains(key)) return dp[key];
+    return nlohmann::json();
+}
+
+}  // namespace
+
+nlohmann::json neutralEditingProfile() {
+    return {
+        {"schema", "editing-skill/v1"},
+        {"id", "freeform-edit"},
+        {"version", "1.0.0"},
+        {"displayName", "自由模式（无风格限制）"},
+        {"mode", "neutral_guardrails_only"},
+        {"sampling", {
+            {"preferredStrategy", "uniform"},
+            {"skipStaticLongClips", true},
+            {"avoidObstructedFrames", true},
+        }},
+        {"camera", {
+            {"highFpsSlowMo", "off"},
+            {"logPreviewLut", "suggest_only"},
+            {"smartReframe", "off"},
+        }},
+        {"audio", {
+            {"preferBeatSync", false},
+            {"keepDialogueHooks", true},
+            {"duckingDb", -12},
+        }},
+        {"transitions", {
+            {"allowed", nlohmann::json::array({"cut", "dissolve"})},
+            {"maxDissolveRatio", 1.0},
+            {"defaultDissolveFrames", 12},
+        }},
+        {"overridesAllowedByUser", true},
+    };
+}
+
+bool validateEditingSkillProfile(const nlohmann::json& profile,
+                                 const std::filesystem::path& skillDir,
+                                 std::string& outError) {
+    if (!profile.is_object()) { outError = "profile must be an object"; return false; }
+    if (profile.value("schema", "") != "editing-skill/v1") { outError = "schema must be editing-skill/v1"; return false; }
+    const std::string id = profile.value("id", "");
+    if (id.size() < 2 || id.size() > 64) { outError = "invalid skill id length"; return false; }
+    for (char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) { outError = "skill id must be lowercase alphanumeric, '-' or '_'"; return false; }
+    }
+    if (profile.value("version", "").empty()) { outError = "missing version"; return false; }
+    if (profile.value("displayName", "").empty()) { outError = "missing displayName"; return false; }
+    if (profile.contains("assets") && profile["assets"].is_object()) {
+        for (const auto& [k, v] : profile["assets"].items()) {
+            (void)k;
+            if (v.is_string() && !isSafeRelativeAsset(v.get<std::string>(), skillDir)) {
+                outError = "unsafe asset path rejected";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir) {
+    std::vector<EditingSkillInfo> out;
+    std::set<std::string> seenIds;
+    std::error_code ec;
+    for (const auto& root : skillSearchRoots(packageDir)) {
+        if (!std::filesystem::is_directory(root, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const auto profPath = entry.path() / "profile.json";
+            if (!std::filesystem::is_regular_file(profPath, ec)) continue;
+            const std::string raw = readTextFile(profPath);
+            auto prof = nlohmann::json::parse(raw, nullptr, false);
+            std::string err;
+            if (prof.is_discarded() || !validateEditingSkillProfile(prof, entry.path(), err)) continue;
+            const std::string id = prof.value("id", "");
+            if (seenIds.count(id)) continue;
+            seenIds.insert(id);
+
+            EditingSkillInfo info;
+            info.id = id;
+            info.version = prof.value("version", "1.0.0");
+            info.displayName = prof.value("displayName", id);
+            info.dir = entry.path();
+            info.profile = std::move(prof);
+            const auto mdPath = entry.path() / "SKILL.md";
+            if (std::filesystem::is_regular_file(mdPath, ec)) {
+                info.skillMarkdown = readTextFile(mdPath);
+                info.description = extractFrontmatterDesc(info.skillMarkdown);
+            }
+            info.hasSqlRules = std::filesystem::is_regular_file(entry.path() / "resources" / "select-candidates.sql", ec);
+            out.push_back(std::move(info));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    return out;
+}
+
+nlohmann::json resolveEditingSkillJson(const std::string& skillId,
+                                       double targetDurationSec,
+                                       const std::filesystem::path& packageDir) {
+    if (skillId.empty() || skillId == "freeform-edit" || skillId == "none") {
+        auto prof = neutralEditingProfile();
+        return {
+            {"ok", true},
+            {"skillId", "freeform-edit"},
+            {"isNeutralDefault", true},
+            {"profile", prof},
+            {"skillMarkdown", "未指定风格 Skill。仅遵循用户当前自然语言指令与漫朵中立技术护栏（避免黑帧、严重爆音与无效空段），镜头节奏与创意完全由模型自主判断。"},
+        };
+    }
+    for (const auto& s : listEditingSkills(packageDir)) {
+        if (s.id == skillId) {
+            nlohmann::json out = {
+                {"ok", true},
+                {"skillId", s.id},
+                {"version", s.version},
+                {"displayName", s.displayName},
+                {"description", s.description},
+                {"isNeutralDefault", false},
+                {"skillDir", pathToUtf8(s.dir)},
+                {"profile", s.profile},
+                {"skillMarkdown", s.skillMarkdown},
+                {"hasSqlRules", s.hasSqlRules},
+            };
+            const auto preset = selectDurationPreset(s.profile, targetDurationSec);
+            if (!preset.is_null()) out["durationPreset"] = preset;
+            return out;
+        }
+    }
+    return {{"ok", false}, {"code", "skill_not_found"}, {"message", "editing skill not found: " + skillId}};
+}
+
+}  // namespace manduo::application

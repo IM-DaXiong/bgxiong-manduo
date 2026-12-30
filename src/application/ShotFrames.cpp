@@ -1,6 +1,7 @@
 #include "ShotFrames.h"
 #include "common/PathUtf8.h"
 #include "media/CutDetector.h"
+#include "media/FrameConvert.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <chrono>
@@ -29,82 +30,6 @@ namespace {
 
 inline uint8_t clampU8(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
-
-inline void yuvToRgb(int y, int u, int v, uint8_t& r, uint8_t& g, uint8_t& b) {
-    const int c = y - 16;
-    const int d = u - 128;
-    const int e = v - 128;
-    r = clampU8((298 * c + 409 * e + 128) >> 8);
-    g = clampU8((298 * c - 100 * d - 208 * e + 128) >> 8);
-    b = clampU8((298 * c + 516 * d + 128) >> 8);
-}
-
-bool avFrameToRgbScaled(const AVFrame* fr, int maxW, int maxH, std::vector<uint8_t>& outRgb, int& outW, int& outH) {
-    if (!fr || fr->width <= 0 || fr->height <= 0) return false;
-    const int sw = fr->width;
-    const int sh = fr->height;
-    int tw = sw;
-    int th = sh;
-    if ((maxW > 0 && sw > maxW) || (maxH > 0 && sh > maxH)) {
-        const double sx = (maxW > 0) ? static_cast<double>(maxW) / static_cast<double>(sw) : 1.0;
-        const double sy = (maxH > 0) ? static_cast<double>(maxH) / static_cast<double>(sh) : 1.0;
-        const double s = std::min(sx, sy);
-        tw = std::max(2, static_cast<int>(std::floor(sw * s)) & ~1);
-        th = std::max(2, static_cast<int>(std::floor(sh * s)) & ~1);
-    }
-    outW = tw;
-    outH = th;
-    outRgb.assign(static_cast<size_t>(tw) * static_cast<size_t>(th) * 3, 0);
-
-    const auto fmt = static_cast<AVPixelFormat>(fr->format);
-    for (int ty = 0; ty < th; ++ty) {
-        const int sy = std::min(sh - 1, (ty * sh) / th);
-        for (int tx = 0; tx < tw; ++tx) {
-            const int sx = std::min(sw - 1, (tx * sw) / tw);
-            uint8_t r = 0, g = 0, b = 0;
-            if ((fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P) && fr->data[0] && fr->data[1] && fr->data[2]) {
-                const int y = fr->data[0][sy * fr->linesize[0] + sx];
-                const int u = fr->data[1][(sy / 2) * fr->linesize[1] + (sx / 2)];
-                const int v = fr->data[2][(sy / 2) * fr->linesize[2] + (sx / 2)];
-                yuvToRgb(y, u, v, r, g, b);
-            } else if ((fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_YUVJ422P) && fr->data[0] && fr->data[1] && fr->data[2]) {
-                const int y = fr->data[0][sy * fr->linesize[0] + sx];
-                const int u = fr->data[1][sy * fr->linesize[1] + (sx / 2)];
-                const int v = fr->data[2][sy * fr->linesize[2] + (sx / 2)];
-                yuvToRgb(y, u, v, r, g, b);
-            } else if ((fmt == AV_PIX_FMT_YUV444P || fmt == AV_PIX_FMT_YUVJ444P) && fr->data[0] && fr->data[1] && fr->data[2]) {
-                const int y = fr->data[0][sy * fr->linesize[0] + sx];
-                const int u = fr->data[1][sy * fr->linesize[1] + sx];
-                const int v = fr->data[2][sy * fr->linesize[2] + sx];
-                yuvToRgb(y, u, v, r, g, b);
-            } else if (fmt == AV_PIX_FMT_NV12 && fr->data[0] && fr->data[1]) {
-                const int y = fr->data[0][sy * fr->linesize[0] + sx];
-                const int uvIdx = (sy / 2) * fr->linesize[1] + (sx & ~1);
-                yuvToRgb(y, fr->data[1][uvIdx], fr->data[1][uvIdx + 1], r, g, b);
-            } else if (fmt == AV_PIX_FMT_RGB24 && fr->data[0]) {
-                const uint8_t* p = fr->data[0] + sy * fr->linesize[0] + sx * 3;
-                r = p[0]; g = p[1]; b = p[2];
-            } else if (fmt == AV_PIX_FMT_BGR24 && fr->data[0]) {
-                const uint8_t* p = fr->data[0] + sy * fr->linesize[0] + sx * 3;
-                r = p[2]; g = p[1]; b = p[0];
-            } else if ((fmt == AV_PIX_FMT_RGBA || fmt == AV_PIX_FMT_RGB0) && fr->data[0]) {
-                const uint8_t* p = fr->data[0] + sy * fr->linesize[0] + sx * 4;
-                r = p[0]; g = p[1]; b = p[2];
-            } else if ((fmt == AV_PIX_FMT_BGRA || fmt == AV_PIX_FMT_BGR0) && fr->data[0]) {
-                const uint8_t* p = fr->data[0] + sy * fr->linesize[0] + sx * 4;
-                r = p[2]; g = p[1]; b = p[0];
-            } else if (fr->data[0]) {
-                const uint8_t y = fr->data[0][sy * fr->linesize[0] + sx];
-                r = g = b = y;
-            }
-            const size_t o = (static_cast<size_t>(ty) * static_cast<size_t>(tw) + static_cast<size_t>(tx)) * 3;
-            outRgb[o] = r;
-            outRgb[o + 1] = g;
-            outRgb[o + 2] = b;
-        }
-    }
-    return true;
 }
 
 struct DecodedRgb {
@@ -212,7 +137,7 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
             if (next != wantedFrames.end() && *next == decodedIdx) {
                 ++next;
                 DecodedRgb d;
-                if (avFrameToRgbScaled(fr.get(), maxW, maxH, d.rgb, d.width, d.height)) {
+                if (media::convertAvFrameToRgbScaled(fr.get(), maxW, maxH, d.rgb, d.width, d.height, false)) {
                     result[decodedIdx] = std::move(d);
                 }
                 // Sparse samples in a single long shot should not decode all
@@ -289,25 +214,6 @@ std::string sha256File(const std::filesystem::path& p, int64_t& byteSize) {
     byteSize = static_cast<int64_t>(data.size());
     return project::sha256Bytes(data);
 }
-
-bool writePpmAtomic(const std::filesystem::path& dest, const std::vector<uint8_t>& rgb, int w, int h) {
-    auto tmp = dest;
-    tmp += ".tmp";
-    std::ofstream out(tmp, std::ios::binary);
-    if (!out) return false;
-    out << "P6\n" << w << " " << h << "\n255\n";
-    out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
-    out.close();
-    if (!out) return false;
-    std::error_code ec;
-    std::filesystem::rename(tmp, dest, ec);
-    if (ec) {
-        std::filesystem::remove(dest, ec);
-        std::filesystem::rename(tmp, dest, ec);
-    }
-    return !ec;
-}
-
 
 bool writeJpegViaFFmpeg(const std::filesystem::path& dest, const std::vector<uint8_t>& rgb, int w, int h) {
     if (w <= 0 || h <= 0 || rgb.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3) return false;
@@ -416,7 +322,7 @@ bool writeImageAtomic(const std::filesystem::path& dest, const std::vector<uint8
 #else
     (void)rotation;
     (void)format;
-    return writePpmAtomic(dest, rgb, w, h);
+    return writeJpegViaFFmpeg(dest, rgb, w, h);
 #endif
 }
 

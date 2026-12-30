@@ -15,6 +15,7 @@ def main(cli):
             env = dict(os.environ)
             if not bound:
                 env.pop("BGXIONG_CREATOR_CLI", None)
+                env["BGXIONG_DISABLE_RUNTIME_REGISTRY"] = "1"
                 env.pop("BGXIONG_CREATOR_DATA_ROOT", None)
             p = subprocess.run([cli, command, path, *args, *(["-"] if data is not None else [])],
                                text=True, encoding="utf8", input=json.dumps(data), env=env,

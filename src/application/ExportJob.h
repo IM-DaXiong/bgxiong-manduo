@@ -28,7 +28,7 @@ struct ExportJobRequest {
     int kbps{0};
     bool captions{true};
     bool overwrite{false};
-    std::string hwAccel{"off"};  // "off" | "auto" | "nvenc" | "qsv"
+    std::string hwAccel{"auto"};  // "off" | "auto" | "nvenc" | "qsv"
     std::function<void(int64_t currentFrame, int64_t totalFrames, double progressPct)> progressCallback;
     // Optional test/fault-injection hooks (normal callers leave empty)
     std::function<void()> beforeRenderHook;
@@ -65,7 +65,7 @@ struct ExportJobOutcome {
     int64_t endFrame{0};
     std::string outputPath;
     std::string tempPath;
-    std::string hwAccelRequested{"off"};
+    std::string hwAccelRequested{"auto"};
     bool usedHardwareDecode{false};
     bool usedHardwareEncode{false};
     std::string videoCodecUsed;

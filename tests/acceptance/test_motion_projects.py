@@ -131,6 +131,7 @@ def replacement(runtime, work, bundle):
     from test_agent_review import McpClient
     env = os.environ.copy()
     env.pop("BGXIONG_CREATOR_CLI",None)
+    env["BGXIONG_DISABLE_RUNTIME_REGISTRY"]="1"
     project, copy = work/"project",work/"project-copy"
     events = work/"replace.jsonl"
     def invoke(name,**args):
@@ -195,6 +196,7 @@ def exercise(runtime, source, bundle, work):
     scene = manifest["scenes"][0]
     env = os.environ.copy()
     env.pop("BGXIONG_CREATOR_CLI",None)
+    env["BGXIONG_DISABLE_RUNTIME_REGISTRY"]="1"
     project_id = "manduo-"+hashlib.sha256(str(work).encode()).hexdigest()[:16]
     log = work/"offline.jsonl"
     def invoke(name, check=True, **args):

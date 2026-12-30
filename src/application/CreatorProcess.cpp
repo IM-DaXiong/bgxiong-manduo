@@ -1,4 +1,5 @@
 #include "CreatorProcess.h"
+#include "application/RuntimeRegistry.h"
 #include <QFileInfo>
 #include <QProcess>
 #ifdef Q_OS_WIN
@@ -14,8 +15,15 @@ static Json failure(const std::string& code) {
 // The host supplies both absolute paths. Never infer a data domain from PATH, the
 // open project, agent arguments, or another running user session.
 Json creatorProcess(QStringList cmd, const std::string& input,bool raw) {
-    const QFileInfo exe(qEnvironmentVariable("BGXIONG_CREATOR_CLI"));
-    const QFileInfo root(qEnvironmentVariable("BGXIONG_CREATOR_DATA_ROOT"));
+    QFileInfo exe(qEnvironmentVariable("BGXIONG_CREATOR_CLI"));
+    QFileInfo root(qEnvironmentVariable("BGXIONG_CREATOR_DATA_ROOT"));
+    if (!exe.isAbsolute() || !exe.isFile() || !root.isAbsolute() || !root.isDir()) {
+        const auto disc = discoverRuntime();
+        if (!disc.creatorCli.empty() && !disc.creatorDataRoot.empty()) {
+            exe = QFileInfo(QString::fromStdWString(disc.creatorCli.wstring()));
+            root = QFileInfo(QString::fromStdWString(disc.creatorDataRoot.wstring()));
+        }
+    }
     if (!exe.isAbsolute() || !exe.isFile() || !root.isAbsolute() || !root.isDir())
         return failure("motion_host_unbound");
     QProcess process;

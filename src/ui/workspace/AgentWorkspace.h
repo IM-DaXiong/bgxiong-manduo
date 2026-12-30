@@ -335,6 +335,17 @@ class AgentWorkspace final : public QObject {
             const auto op=request.value("action").toString();
             try {
                 if (op=="status") reply(socket,snapshot());
+                else if (op=="openProject") {
+                    const auto targetPath = request.value("path").toString();
+                    if (directoryPending_ || editor_.importing() || editor_.canvasBusy() || editor_.agentRunActive())
+                        reply(socket,{{"ok",false},{"code","workspace_busy"}});
+                    else if (targetPath.isEmpty() || !QDir(targetPath).exists())
+                        reply(socket,{{"ok",false},{"code","project_not_found"}});
+                    else if (editor_.openProject(targetPath))
+                        reply(socket,snapshot());
+                    else
+                        reply(socket,{{"ok",false},{"code","open_failed"},{"message",editor_.statusText()}});
+                }
                 else if (op=="prepareEditing") prepare(socket,request);
                 else if (op=="confirmRun") confirm(socket,request);
                 else if (op=="directory") startDirectory(socket,request.value("directory").toString(),request.value("importId").toString());

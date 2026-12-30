@@ -1,4 +1,5 @@
 #include "CutDetector.h"
+#include "FrameConvert.h"
 #include "SourceClock.h"
 #include "common/PathUtf8.h"
 #include <algorithm>
@@ -197,58 +198,6 @@ static FrameFeature extractFeatureFromRgb(const uint8_t* rgb, int w, int h, int 
     return f;
 }
 
-static bool extractAvFrameThumb(const AVFrame* fr, std::vector<uint8_t>& outRgb, int& outW, int& outH) {
-    if (!fr || fr->width <= 0 || fr->height <= 0) return false;
-    constexpr int kTw = 64;
-    constexpr int kTh = 36;
-    outW = kTw;
-    outH = kTh;
-    outRgb.assign(static_cast<size_t>(kTw * kTh * 3), 0);
-
-    const int fmt = fr->format;
-    const bool isYuv420 = (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P);
-    const bool isYuv422 = (fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_YUVJ422P);
-    const bool isYuv444 = (fmt == AV_PIX_FMT_YUV444P || fmt == AV_PIX_FMT_YUVJ444P);
-    const bool isNv12 = (fmt == AV_PIX_FMT_NV12);
-    const bool isRgb24 = (fmt == AV_PIX_FMT_RGB24);
-    const bool isBgr24 = (fmt == AV_PIX_FMT_BGR24);
-
-    if (!isYuv420 && !isYuv422 && !isYuv444 && !isNv12 && !isRgb24 && !isBgr24) return false;
-
-    for (int ty = 0; ty < kTh; ++ty) {
-        const int sy = std::min(fr->height - 1, (ty * fr->height) / kTh);
-        for (int tx = 0; tx < kTw; ++tx) {
-            const int sx = std::min(fr->width - 1, (tx * fr->width) / kTw);
-            uint8_t r = 0, g = 0, b = 0;
-            if (isRgb24) {
-                const uint8_t* p = fr->data[0] + sy * fr->linesize[0] + sx * 3;
-                r = p[0]; g = p[1]; b = p[2];
-            } else if (isBgr24) {
-                const uint8_t* p = fr->data[0] + sy * fr->linesize[0] + sx * 3;
-                r = p[2]; g = p[1]; b = p[0];
-            } else if (isNv12) {
-                const int y = fr->data[0][sy * fr->linesize[0] + sx];
-                const int uvIdx = (sy / 2) * fr->linesize[1] + (sx / 2) * 2;
-                const int u = fr->data[1][uvIdx];
-                const int v = fr->data[1][uvIdx + 1];
-                yuvToRgb(y, u, v, r, g, b);
-            } else {
-                const int y = fr->data[0][sy * fr->linesize[0] + sx];
-                const int cx = isYuv444 ? sx : (sx / 2);
-                const int cy = isYuv420 ? (sy / 2) : sy;
-                const int u = fr->data[1][cy * fr->linesize[1] + cx];
-                const int v = fr->data[2][cy * fr->linesize[2] + cx];
-                yuvToRgb(y, u, v, r, g, b);
-            }
-            const size_t o = static_cast<size_t>((ty * kTw + tx) * 3);
-            outRgb[o] = r;
-            outRgb[o + 1] = g;
-            outRgb[o + 2] = b;
-        }
-    }
-    return true;
-}
-
 struct PairDelta {
     double luma{0};
     double color{0};
@@ -340,7 +289,7 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
                 av_frame_unref(fr.get());
                 continue;
             }
-            if (!extractAvFrameThumb(fr.get(), thumbRgb, tw, th)) {
+            if (!convertAvFrameToRgbScaled(fr.get(), 64, 36, thumbRgb, tw, th, true)) {
                 formatUnsupported = true;
                 av_frame_unref(fr.get());
                 return false;

@@ -3,6 +3,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/log.h>
 #include <libswscale/swscale.h>
 }
 #include "domain/SpeedMap.h"
@@ -1092,7 +1093,7 @@ void hwLogCallback(void* /*service*/, int level, const char* format, va_list arg
     va_copy(copy, args);
     vsnprintf(buf, sizeof(buf), format, copy);
     va_end(copy);
-    if (level <= MLT_LOG_INFO) fputs(buf, stderr);
+    if (level <= MLT_LOG_FATAL) fputs(buf, stderr);
     std::lock_guard lock(g_hwLogMu);
     g_hwLog.append(buf);
     if (g_hwLog.size() > 16384) g_hwLog.erase(0, g_hwLog.size() - 16384);
@@ -1119,6 +1120,7 @@ void hwLogCallback(void* /*service*/, int level, const char* format, va_list arg
 
 void installHwLogCallback() {
     mlt_log_set_level(MLT_LOG_INFO);
+    av_log_set_level(AV_LOG_FATAL);
     mlt_log_set_callback(hwLogCallback);
 }
 
@@ -1335,6 +1337,8 @@ Engine::Engine(std::filesystem::path mltPrefix)
         error_ = "mlt_factory_init failed repo=" + repoPath + " data=" + dataPath;
         return;
     }
+    mlt_log_set_level(MLT_LOG_FATAL);
+    av_log_set_level(AV_LOG_FATAL);
     ok_ = true;
 }
 

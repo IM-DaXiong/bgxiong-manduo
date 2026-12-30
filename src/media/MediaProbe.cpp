@@ -3,15 +3,24 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string_view>
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/display.h>
+#include <libavutil/log.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/timecode.h>
 }
 
 namespace manduo::media {
+namespace {
+void quietFfmpegLogOnce() {
+    static std::once_flag flag;
+    std::call_once(flag, []() { av_log_set_level(AV_LOG_FATAL); });
+}
+}  // namespace
 std::vector<int64_t> presentationTimes(const std::filesystem::path& file, const SourceInfo& info) {
     if (!info.variable || info.duration<=0) return {};
     AVFormatContext* raw=nullptr;
@@ -59,6 +68,7 @@ std::vector<int64_t> presentationTimes(const std::filesystem::path& file, const 
     return result;
 }
 SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
+    quietFfmpegLogOnce();
     SourceInfo out;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file,ec)) return out;
@@ -147,6 +157,29 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
     }
     out.start = stream->start_time==AV_NOPTS_VALUE ? 0 : stream->start_time;
     out.timeBase=Rational::reduced(stream->time_base.num,stream->time_base.den);
+    if (const auto* ct = av_dict_get(raw->metadata, "creation_time", nullptr, 0); ct && ct->value && *ct->value) {
+        out.creationTime = ct->value;
+    } else if (const auto* stCt = av_dict_get(stream->metadata, "creation_time", nullptr, 0); stCt && stCt->value && *stCt->value) {
+        out.creationTime = stCt->value;
+    }
+    if (out.video) {
+        const auto* codec = stream->codecpar;
+        if (const char* cname = avcodec_get_name(codec->codec_id); cname && *cname) out.codecName = cname;
+        if (const char* pfmt = av_get_pix_fmt_name(static_cast<AVPixelFormat>(codec->format)); pfmt && *pfmt) out.pixFmt = pfmt;
+        if (const char* cs = av_color_space_name(codec->color_space); cs && *cs) out.colorSpace = cs;
+        if (const char* tr = av_color_transfer_name(codec->color_trc); tr && *tr) out.colorTransfer = tr;
+        if (const char* pr = av_color_primaries_name(codec->color_primaries); pr && *pr) out.colorPrimaries = pr;
+        const bool isHighBit = (out.pixFmt.find("p10") != std::string::npos ||
+                                out.pixFmt.find("p12") != std::string::npos ||
+                                out.pixFmt.find("p010") != std::string::npos);
+        const bool unknownOrLogTransfer = (out.colorTransfer.empty() ||
+                                           out.colorTransfer == "unknown" ||
+                                           out.colorTransfer == "unspecified" ||
+                                           out.colorTransfer == "arib-std-b67" ||
+                                           out.colorTransfer == "smpte2084" ||
+                                           out.colorTransfer.find("log") != std::string::npos);
+        out.logSuspected = isHighBit && unknownOrLogTransfer;
+    }
     out.duration = stream->duration;
     if (out.duration<=0 && raw->duration>0)
         out.duration=av_rescale_q(raw->duration,AV_TIME_BASE_Q,stream->time_base);

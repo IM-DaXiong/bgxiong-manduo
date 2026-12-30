@@ -104,19 +104,21 @@ def make_ffmpeg_fixtures(out: Path) -> tuple[Path, Path, Path]:
     return moving, slow_drift, frozen
 
 
-def read_ppm_thirds_luma(ppm_path: Path) -> tuple[int, int, list[float]]:
-    data = ppm_path.read_bytes()
-    nl = 0
-    hdr_end = 0
-    for i, b in enumerate(data[:100]):
-        if b == 10:
-            nl += 1
-            if nl == 3:
-                hdr_end = i + 1
-                break
-    hdr = data[:hdr_end].decode("ascii").strip().splitlines()
-    w, h = map(int, hdr[1].split())
-    rgb = data[hdr_end:]
+def read_image_thirds_luma(img_path: Path) -> tuple[int, int, list[float]]:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    assert ffmpeg and ffprobe, "ffmpeg/ffprobe required"
+    dim = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(img_path)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip().splitlines()[0]
+    w, h = map(int, dim.split("x"))
+    rgb = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", str(img_path),
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        capture_output=True, check=True,
+    ).stdout
     sums = [0.0, 0.0, 0.0]
     cnts = [0, 0, 0]
     for y in range(0, h, 4):
@@ -251,7 +253,7 @@ def main() -> None:
         })
         assert r_rev["ok"] and len(r_rev["artifacts"]) == 3, r_rev
         for art in r_rev["artifacts"]:
-            w, h, thirds = read_ppm_thirds_luma(Path(art["path"]))
+            w, h, thirds = read_image_thirds_luma(Path(art["path"]))
             assert (w, h) == (480, 270), (w, h)
             assert thirds[0] > 40.0 and thirds[1] > 40.0 and thirds[2] > 40.0, f"black bar detected: {thirds}"
 

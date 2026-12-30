@@ -6,6 +6,7 @@
 #include <QtConcurrentRun>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <mutex>
 
 // One window per monitor and immutable graph. Decoding never holds the
@@ -22,6 +23,7 @@ class MonitorBuffer {
         std::unique_ptr<Reader> warm;
         explicit State(bool composite=false):pictures(true,composite) {}
         MonitorPictures pictures;
+        std::chrono::steady_clock::time_point lastRead{};
         std::shared_ptr<Reader::History> history;
         QCache<int,QImage> seeks{160*1024}; // KiB
         int head=-1, failed=-1, readyThrough=-1;
@@ -93,10 +95,41 @@ public:
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         auto picture=s.pictures.lookup(n);
-        if (!picture.isNull()) return picture;
+        if (!picture.isNull()) {
+            s.lastRead=std::chrono::steady_clock::now();
+            return picture;
+        }
         if (allowSmall)
             if (auto* p=s.seeks.object(n)) return *p;
         return {};
+    }
+    // A long-idle window can still have a complete queue whose pages
+    // have left the working set. A texture upload would fault them back
+    // on the render thread after audio has started. Read ahead off-thread
+    // using shared image storage, without pinning or duplicating frames.
+    QFuture<void> prepareResident(int frame,int end,const std::shared_ptr<std::atomic_bool>& cancelled) {
+        std::vector<QImage> opening;
+        {
+            auto& s=*state_;
+            std::lock_guard lock(s.mutex);
+            if (std::chrono::steady_clock::now()-s.lastRead<std::chrono::seconds(30)) return {};
+            const int lead=std::min(16,s.pictures.lead());
+            for (int i=frame;i<end && i-frame<lead;++i) {
+                auto image=s.pictures.lookup(i);
+                if (image.sizeInBytes()<16*1024*1024) break;
+                opening.push_back(std::move(image));
+            }
+        }
+        if (opening.empty()) return {};
+        return QtConcurrent::run([opening=std::move(opening),cancelled] {
+            for (const auto& image:opening) {
+                const volatile uchar* data=image.constBits();
+                for (qsizetype offset=0;offset<image.sizeInBytes();offset+=4096) {
+                    if (cancelled->load(std::memory_order_relaxed)) return;
+                    (void)data[offset];
+                }
+            }
+        });
     }
     template<class Fetch>
     void prime(int n,int end,bool playing,Fetch fetch) {
@@ -158,6 +191,8 @@ public:
                     guard.lock();
                     if (obsolete()) continue;
                     if (image.isNull()) { s.failed=next; break; }
+                    if (s.lastRead==std::chrono::steady_clock::time_point{})
+                        s.lastRead=std::chrono::steady_clock::now();
                     reader.recycle(s.pictures.insert(next,image));
                     store(s.seeks,next,thumb);
                     ++next;

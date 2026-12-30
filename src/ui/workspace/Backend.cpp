@@ -1325,6 +1325,7 @@ struct Backend::AudioPreparation : QTimer {
     std::weak_ptr<ScrubGraph> graph;
     std::shared_ptr<std::atomic_bool> cancelled=std::make_shared<std::atomic_bool>(false);
     QFuture<std::unique_ptr<manduo::media::Engine>> result;
+    QFuture<void> resident;
     QElapsedTimer elapsed;
     std::unique_ptr<manduo::media::Engine> ready;
     bool requested=false,headReady=false,claimed=false,opened=false;
@@ -1416,6 +1417,8 @@ void Backend::prepareMonitorAudio(bool play) {
     } else {
         if (!play) return;
     }
+    if (play && workspaceWindow_ && workspaceWindow_->isExposed())
+        job->resident=scrubGraph_->buffer[program].prepareResident(pos,clockEnd_,job->cancelled);
     job->requested=play;
     job->elapsed.start();
     thumbnails_->setPlaying(true);
@@ -1483,7 +1486,7 @@ void Backend::pollMonitorAudio(AudioPreparation* job) {
     }
     const bool graph=!job->ready || job->ready->listeningUsesGraph();
     const bool blocked=thumbnails_->blocksPlayback(graph);
-    const bool runway=buffer.ready(key.frame,clockEnd_,program);
+    const bool runway=!job->resident.isRunning() && buffer.ready(key.frame,clockEnd_,program);
     const bool needImage=visible && !job->headReady;
     if (trace) {
         const int pending=(!job->claimed) | (blocked<<1) | (!runway<<2) | (needImage<<3);

@@ -507,6 +507,16 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     }
     std::string confirmed;
     Json expectedCards;
+    Json replacement;
+    if (place && params.contains("localReplacement")) {
+        replacement=params.at("localReplacement");
+        params.erase("localReplacement");
+        if (!replacement.is_object() || replacement.at("revision")!=revision ||
+            replacement.at("projectId")!=store.projectId() || replacement.at("sequenceId")!=seqId ||
+            replacement.at("draftRevision")!=params.at("draftRevision") ||
+            replacement.at("planRevision")!=params.at("planRevision"))
+            return failure("motion_revision_changed");
+    }
     if (action == "motion.packaging.preview" || action == "motion.packaging.preflight") {
         if (params.contains("selection") || params.contains("target")) return failure("motion_local_target_only");
         if (params.contains("retryFailedJobId") &&
@@ -553,6 +563,32 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         return result.value("ok",false) ? failure("motion_host_invalid_reply") : result;
     if (store.currentRevision() != revision)
         return failure(readOnlyAction(action) ? "motion_revision_changed" : "motion_outcome_unknown");
+    if (action=="motion.packaging.plan.update" && params.contains("changes") && !params.at("changes").empty()) {
+        // The packaging renderer hashes (motionProjectId, cardId) for a stable
+        // scene across text/style revisions. Never infer a clip from its time.
+        const auto& changes=params.at("changes");
+        const auto id=changes.front().value("cardId","");
+        const auto sceneId=project::sha256Bytes(Json::array({params.at("motionProjectId"),id}).dump());
+        if (!id.empty() && std::all_of(changes.begin(), changes.end(), [&](const Json& c) {
+                return c.value("op","")=="setProp" && c.value("cardId","")==id;
+            })) {
+            for (const auto& track:seq.videoTracks) for (const auto& clip:track.clips) {
+                if (!clip.assetVersionId.starts_with("motion-")) continue;
+                const auto asset=store.getAsset(clip.assetVersionId);
+                if (!asset || !asset->intent) continue;
+                const auto origin=Json::parse(*asset->intent,nullptr,false);
+                if (!origin.is_object() || origin.value("sceneId","")!=sceneId ||
+                    "motion-"+project::sha256Bytes(origin.dump())!=clip.assetVersionId) continue;
+                if (result.contains("localReplacement")) {
+                    result.erase("localReplacement"); // duplicated clip, no unique target
+                    return result;
+                }
+                result["localReplacement"]={{"projectId",store.projectId()},{"sequenceId",seqId},{"revision",revision},
+                    {"draftRevision",result.at("data").at("draftRevision")},{"planRevision",result.at("data").at("planRevision")},
+                    {"sceneId",sceneId},{"cardId",id},{"clipId",clip.clipId},{"assetVersionId",clip.assetVersionId}};
+            }
+        }
+    }
     if (action == "motion.packaging.preview" && !place) result["timelineChanged"]=false;
     if (action == "motion.packaging.preview" && result["data"].value("status","")=="ready") {
         const auto& scenes=result["data"].at("scenes");
@@ -575,12 +611,24 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             return failure("motion_preview_changed");
         Json ops=Json::array();
         bool added=false;
+        bool matched=false;
         for (const auto& scene:scenes) {
+            if (!replacement.is_null()) {
+                if (scene.at("cardId")!=replacement.at("cardId")) continue;
+                if (matched || scene.at("sceneId")!=replacement.at("sceneId")) return failure("motion_replace_mismatch");
+                for (const auto& track:seq.videoTracks) for (const auto& clip:track.clips)
+                    if (clip.clipId==replacement.at("clipId").get<std::string>() &&
+                        clip.assetVersionId==replacement.at("assetVersionId").get<std::string>())
+                        matched=true;
+                if (!matched) return failure("motion_replace_missing");
+            }
             const auto* expected=expectedCards.is_null() ? nullptr :
                 &expectedCards.at(scene.at("cardId").get<std::string>());
-            const auto card=application::importMotionCard(store,{{"projectId",store.projectId()},
+            Json request{{"projectId",store.projectId()},
                 {"sequenceId",seqId},{"expectedRevision",revision},{"bundleDir",result["data"].at("bundlePath")},
-                {"sceneId",scene.at("sceneId")}},expected);
+                {"sceneId",scene.at("sceneId")}};
+            if (matched) request["replaceClipId"]=replacement.at("clipId");
+            const auto card=application::importMotionCard(store,request,expected);
             for (const auto& op:card.at("batch").at("operations")) {
                 if (op.at("op")=="addTrack") {
                     if (added) continue;
@@ -589,6 +637,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
                 ops.push_back(op);
             }
         }
+        if (!replacement.is_null() && !matched) return failure("motion_replace_missing");
         const auto batch=batchFromJson({{"projectId",store.projectId()},{"sequenceId",seqId},{"expectedRevision",revision},
             {"requestId","motion-"+project::sha256Bytes(ops.dump()+std::to_string(revision))},{"operations",ops}});
         if (store.currentRevision()!=revision) return failure("motion_revision_changed");

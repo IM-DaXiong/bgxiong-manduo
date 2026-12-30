@@ -26,6 +26,7 @@ MdDialog {
     property string targetBinding: ""
     property bool sharedDraft: false
     property var previewParams: null
+    property var replacement: null
     property string failedRender: ""
     property var ready: null
     property var media: []
@@ -89,12 +90,14 @@ MdDialog {
         poll.stop()
         ready = null
         previewParams = null
+        replacement = null
         failedRender = ""
         renderingJob = ""
     }
     function previewOrRetry() {
         if (busy || autoApplying || edited || poll.running) return
         if (failedRender && previewParams) {
+            if (replacement) autoApplying = true
             const job = failedRender
             failedRender = ""
             renderingJob = ""
@@ -148,9 +151,9 @@ MdDialog {
         if (busy) return
         checkingAfterAdd = action === "motion.storage.reconcile" && afterAdd === true
         busy = action
-        notice = checkingAfterAdd ? ["已添加到时间线，正在核对素材…", "Added to timeline. Checking media…"] :
+        notice = checkingAfterAdd ? ["已更新时间线，正在核对素材…", "Timeline updated. Checking media…"] :
             action === "local.autoPlan" ? ["正在选片和编排图卡…", "Selecting clips and planning cards…"] :
-            action === "local.place" ? ["正在添加…", "Adding to timeline…"] :
+            action === "local.place" ? (replacement ? ["正在更新图卡…", "Updating card…"] : ["正在添加…", "Adding to timeline…"]) :
             action === "motion.packaging.preview" ? ["正在制作预览…", "Preparing preview…"] :
             action.endsWith(".save") || action.endsWith(".update") ? ["正在保存…", "Saving…"] : ["正在读取…", "Loading…"]
         let input = {action:action,params:params || {}}
@@ -227,7 +230,8 @@ MdDialog {
             const r = JSON.parse(response)
             if (action === "local.sync") {
                 const data = r.data || {}
-                panel.syncText = data.conflict ? panel.label("同步冲突，请刷新后重试", "Sync conflict. Refresh and retry.")
+                panel.syncText = !r.ok ? panel.label("同步失败，请刷新后重试", "Sync failed. Refresh and retry.")
+                    : data.conflict ? panel.label("同步冲突，请刷新后重试", "Sync conflict. Refresh and retry.")
                     : (data.pending > 0 ? panel.label("待同步 " + data.pending, "Pending sync " + data.pending)
                                         : panel.label("已同步", "Synced"))
                 panel.run("local.references")
@@ -243,8 +247,8 @@ MdDialog {
             }
             if (panel.checkingAfterAdd) {
                 panel.checkingAfterAdd = false
-                panel.notice = r.ok && !r.pending ? ["已添加到时间线", "Added to timeline"] :
-                    ["已添加到时间线，请重新核对素材", "Added to timeline. Check media again."]
+                panel.notice = r.ok && !r.pending ? ["已更新时间线", "Timeline updated"] :
+                    ["已更新时间线，请重新核对素材", "Timeline updated. Check media again."]
                 return
             }
             if (!r.ok) {
@@ -288,7 +292,22 @@ MdDialog {
                 panel.notice = ["已核对 " + r.data.references.length + " 项素材关联",
                                 "Media links checked: " + r.data.references.length]
             } else if (action === "motion.project.save" || action === "motion.packaging.plan.update") {
-                panel.getDraft()
+                const target = r.localReplacement
+                if (action === "motion.packaging.plan.update" && target?.cardId === panel.selected &&
+                    (!panel.sharedDraft || panel.targetBinding) && panel.can("motion.packaging.preview") &&
+                    panel.can("motion.packaging.preflight")) {
+                    panel.draftRevision = r.data.draftRevision
+                    panel.planRevision = r.data.planRevision
+                    panel.edited = false
+                    if (panel.draft?.state?.cards && r.data.plan?.cards?.[panel.selected])
+                        panel.draft.state.cards[panel.selected] = r.data.plan.cards[panel.selected]
+                    panel.replacement = target
+                    panel.autoApplying = true
+                    panel.previewParams = {motionProjectId:projectInput.text, sourceId:sourceInput.text,
+                        packagingPlanId:panel.activePlan, draftRevision:panel.draftRevision, planRevision:panel.planRevision}
+                    if (panel.targetBinding) panel.previewParams.targetBindingId = panel.targetBinding
+                    panel.startPreview()
+                } else panel.getDraft()
             } else if (action === "motion.project.open" || action === "motion.project.get") {
                 if (r.data.status === "bound" && r.data.targetBindingId &&
                     r.data.draftRevision === panel.draftRevision && r.data.planRevision === panel.planRevision) {
@@ -351,7 +370,9 @@ MdDialog {
                 }
                 if (r.data.status === "ready") {
                     if (panel.autoApplying) {
-                        panel.run("local.place",Object.assign({},panel.previewParams,{confirmedBundleId:r.data.bundleId}))
+                        const args = Object.assign({},panel.previewParams,{confirmedBundleId:r.data.bundleId})
+                        if (panel.replacement) args.localReplacement = panel.replacement
+                        panel.run("local.place",args)
                         return
                     }
                     panel.ready = r.data
@@ -372,9 +393,10 @@ MdDialog {
                     panel.notice = ["预览尚未完成，请稍后再查", "Preview not ready. Check again later."]
                 }
             } else if (action === "local.place") {
+                const replaced = !!panel.replacement
                 panel.resetPreview()
                 panel.caps.expectedRevision = r.revision
-                panel.notice = ["已添加到时间线", "Added to timeline"]
+                panel.notice = replaced ? ["已更新图卡", "Card updated"] : ["已添加到时间线", "Added to timeline"]
                 if (panel.can("motion.storage.reconcile")) panel.run("motion.storage.reconcile", {}, true)
             }
         }

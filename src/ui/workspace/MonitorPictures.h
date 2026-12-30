@@ -26,6 +26,12 @@ public:
         const int reserve=largest_>=16*1024*1024 ? 3 : 8;
         return slots_.empty()?96:std::clamp(int(slots_.size())-reserve,1,96);
     }
+    // Bound cold-start latency without reducing the rolling decode lead.
+    // Keep the longer runway for inexpensive proxy and small frames.
+    int startupLead() const {
+        const bool large=largest_>=16*1024*1024;
+        return std::min(lead(),composite_ ? (large?8:16) : (large?6:12));
+    }
     QImage lookup(int frame) const {
         if (slots_.empty() || frame<0) return {};
         const auto& entry=size_t(frame)<opening_.size() ? opening_[size_t(frame)] :

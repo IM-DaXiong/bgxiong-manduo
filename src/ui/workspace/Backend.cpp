@@ -249,10 +249,12 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
         // On an exposed window only the scene clock may publish a picture.
         // A delayed timer must not publish again before the scene acquires it.
         const auto elapsed=clock_.nsecsElapsed()-lastSync_;
-        if (elapsed>18000000)
+        // An ordinary window update can wait for the platform's next
+        // timer before dispatch. Keep at least two sync opportunities
+        // per 50 fps frame, without advancing from this timer.
+        if (elapsed>=7500000)
             QCoreApplication::postEvent(workspaceWindow_,new QEvent(QEvent::UpdateRequest),
                                         Qt::HighEventPriority);
-        else if (elapsed>8000000) workspaceWindow_->update();
     });
     loadActionCatalog();
     loadSkinFromStores();
@@ -535,7 +537,7 @@ struct Backend::ScrubGraph {
     manduo::media::MonitorReader reader;
     MonitorBuffer buffer[2]{{false},{true}};
     std::atomic<quint64> generation[2]{};
-    std::atomic_bool preparingSeek{};
+    std::atomic_int preparingSeek{-1};
     manduo::Sequence sequence;
     manduo::media::MediaInputs paths,originals;
     int64_t length = 0;
@@ -1492,7 +1494,7 @@ void Backend::pollMonitorAudio(AudioPreparation* job) {
     }
     const bool graph=!job->ready || job->ready->listeningUsesGraph();
     const bool blocked=thumbnails_->blocksPlayback(graph);
-    const bool runway=!job->resident.isRunning() && buffer.ready(key.frame,clockEnd_,program);
+    const bool runway=!job->resident.isRunning() && buffer.ready(key.frame,clockEnd_);
     const bool needImage=visible && !job->headReady;
     if (trace) {
         const int pending=(!job->claimed) | (blocked<<1) | (!runway<<2) | (needImage<<3);
@@ -1662,21 +1664,25 @@ void Backend::startPlaybackClock() {
         // Re-arm from the GUI queue after the swap. Only afterAnimating
         // samples the clock, so this cannot consume another picture.
         monitorPresented_=connect(workspaceWindow_,&QQuickWindow::frameSwapped,this,[this] {
-            if (playing_ && monitorSync_ && workspaceWindow_ && workspaceWindow_->isExposed())
+            if (playing_ && monitorSync_ && workspaceWindow_ && workspaceWindow_->isExposed() &&
+                clock_.nsecsElapsed()-lastSync_>=5000000)
                 workspaceWindow_->update();
         },Qt::QueuedConnection);
-        monitorSync_=connect(workspaceWindow_,&QQuickWindow::afterAnimating,this,[this,pending] {
+        monitorSync_=connect(workspaceWindow_,&QQuickWindow::afterAnimating,this,[this,pending,program] {
             lastSync_=clock_.nsecsElapsed();
             // More than one animation callback may precede a scene sync.
             // Don't overwrite the image waiting to be sampled by Qt.
             if (!pending->exchange(true)) tickPlayback();
-            if (playing_ && workspaceWindow_ && workspaceWindow_->isExposed())
+            // An early sync with no new texture need not schedule another
+            // immediately. The timer covers empty swaps and occlusion.
+            if (playing_ && pending->load() && workspaceWindow_ && workspaceWindow_->isExposed() &&
+                (monitor_[program].loop || playedSamples_>(1LL+(program ? playhead_ : sourcePlayhead_)-clockStart_)*48000./clockFps_))
                 workspaceWindow_->update();
         });
         workspaceWindow_->update();
     }
 #endif
-    playTimer_.start(monitorSync_?8:4);
+    playTimer_.start(4);
     emit playbackStarted();
 }
 
@@ -1864,6 +1870,8 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
     auto& lastDirection=program ? programScrubDirection_ : sourceDirection_;
     finishedDrag=wasDragging && !dragging;
     const int direction=(requested>position)-(requested<position);
+    // Pressing the handle sets wasDragging before the first motion.
+    const bool beginReverse=!wasDragging || !lastDirection;
     const bool reversed=direction && lastDirection && direction!=lastDirection;
     const bool crossedGap=program && scrubGraph_ &&
         scrubGraph_->pictureRangeAt(requested)!=scrubGraph_->pictureRangeAt(position);
@@ -1887,24 +1895,29 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
         else emit sourcePlayheadChanged();
     }
 #ifdef MANDUO_HAS_MEDIA
-    if (scrubGraph_ && reversed) scrubGraph_->preparingSeek=false;
+    if (scrubGraph_ && reversed) scrubGraph_->preparingSeek=-1;
     requestPicture(program,dragging);
+    // The final drag position is known. Do not wait for another UI turn
+    // before submitting its exact picture behind the cached thumbnail.
+    if (finishedDrag && !program && pendingSourceScrub_ && !playing_) renderPendingScrub();
     // A cached draft leaves the serial interactive reader free. On a
     // backwards turn prepare the start of a long GOP while the user drags.
-    if (!program && reversed && direction<0 && dragging && asyncMonitor(false) &&
+    if (!program && (beginReverse || reversed) && direction<0 && dragging && proxyFile_.isEmpty() && asyncMonitor(false) &&
         !scrubInFlight_ && !pendingSourceScrub_ && !pendingProgramScrub_ &&
         monitorIndex_[false]==requested) {
         scrubInFlight_=true;
-        scrubGraph_->preparingSeek=true;
+        scrubGraph_->preparingSeek=requested;
         auto* worker=new QFutureWatcher<void>(this);
         connect(worker,&QFutureWatcher<void>::finished,this,[this,worker] {
             worker->deleteLater();
             scrubInFlight_=false;
             renderPendingScrub();
         });
-        worker->setFuture(QtConcurrent::run([graph=scrubGraph_,file=sourceMedia_,rate=sourceRate_,requested] {
-            graph->reader.prepareReverseSeek(file,rate,requested,[&]{return !graph->preparingSeek.load();});
-            graph->preparingSeek=false;
+        worker->setFuture(QtConcurrent::run([graph=scrubGraph_,file=sourceMedia_,rate=sourceRate_,requested,
+                                            history=scrubGraph_->buffer[false].history()] {
+            graph->reader.prepareReverseSeek(file,rate,requested,[&]{return graph->preparingSeek.load()!=requested;},
+                                             history);
+            graph->preparingSeek=-1;
         }));
     }
 #endif
@@ -1974,7 +1987,10 @@ void Backend::requestPicture(bool program,bool draft) {
         if (!draft) queueMonitorAudio();
         else if (sourceDragging_ || programDragging_) discardAudioPreparation();
     }
-    if (!draft || playing_ || program) scrubGraph_->preparingSeek=false;
+    // Release over the same thumbnail can consume the worker's exact
+    // frame. A different target must not wait for the obsolete GOP.
+    if (playing_ || program || scrubGraph_->preparingSeek.load()!=sourcePlayhead_)
+        scrubGraph_->preparingSeek=-1;
     if (!draft || !draftPicture_[program]) ++scrubGraph_->generation[program];
     draftPicture_[program]=draft;
     ++(program ? programScrubSerial_ : sourceScrubSerial_);
@@ -2008,7 +2024,6 @@ void Backend::requestPicture(bool program,bool draft) {
             if (draft) return;
         }
     }
-    scrubGraph_->preparingSeek=false;
     pending=true;
     if (!draft && !playing_ && asyncMonitor(program)) {
         QTimer::singleShot(0,this,&Backend::renderPendingScrub);
@@ -2629,6 +2644,7 @@ void Backend::selectAsset(const QString& assetVersionId) {
     selectedAssetId_ = assetVersionId;
     if (!assetVersionId.isEmpty()) lastSelectionSource_ = QStringLiteral("asset");
 #ifdef MANDUO_HAS_MEDIA
+    if (scrubGraph_) scrubGraph_->preparingSeek=-1;
     const auto previousMedia=sourceMedia_;
     sourceMedia_.clear();
     if (session_) {

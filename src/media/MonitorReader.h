@@ -18,7 +18,8 @@ public:
     static bool supportsSize(int width,int height);
     // Prime the existing interactive decoder without publishing a picture.
     void prepareReverseSeek(const std::filesystem::path&, Rational, int frame,
-                            const std::function<bool()>& obsolete);
+                            const std::function<bool()>& obsolete,
+                            const std::shared_ptr<History>& history = {});
     QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,
                   const std::function<bool()>& obsolete, QSize required = {},
                   const std::shared_ptr<History>& history = {});

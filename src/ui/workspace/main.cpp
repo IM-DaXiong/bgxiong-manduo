@@ -64,6 +64,40 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <QQuickGraphicsDevice>
+
+// Qt keeps the same D3D11 device when the editor moves between screens.
+// On hybrid desktops prefer the output-capable performance adapter before
+// creating the scene graph. Never change the global Qt or system policy.
+static void selectMonitorAdapter(QQuickWindow* window) {
+    if (!window || window->isSceneGraphInitialized() || !window->graphicsDevice().isNull() ||
+        QQuickWindow::graphicsApi()!=QSGRendererInterface::Direct3D11 ||
+        QGuiApplication::screens().size()<2 ||
+        qEnvironmentVariableIsSet("QT_D3D_ADAPTER_INDEX") ||
+        qEnvironmentVariableIsSet("QSG_RHI_PREFER_SOFTWARE_RENDERER") ||
+        qEnvironmentVariableIsSet("QT_D3D_FORCE_WARP")) return;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return;
+    ComPtr<IDXGIAdapter1> preferred;
+    if (FAILED(factory->EnumAdapterByGpuPreference(0,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                   IID_PPV_ARGS(&preferred)))) return;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(preferred->GetDesc1(&desc)) ||
+        (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE))) return;
+    bool attached=false;
+    for (UINT i=0;!attached;++i) {
+        ComPtr<IDXGIOutput> output;
+        if (FAILED(preferred->EnumOutputs(i,&output))) break;
+        DXGI_OUTPUT_DESC info{};
+        attached=SUCCEEDED(output->GetDesc(&info)) && info.AttachedToDesktop;
+    }
+    if (attached)
+        window->setGraphicsDevice(QQuickGraphicsDevice::fromAdapter(
+            desc.AdapterLuid.LowPart,desc.AdapterLuid.HighPart));
+}
 #endif
 
 static QString manduoRepoRoot() {
@@ -3400,6 +3434,9 @@ int main(int argc, char* argv[]) {
                      []() { std::cerr << "objectCreationFailed\n"; QCoreApplication::exit(2); }, Qt::DirectConnection);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreated, &app,
                      [](QObject* obj, const QUrl& url) {
+#ifdef Q_OS_WIN
+                         selectMonitorAdapter(qobject_cast<QQuickWindow*>(obj));
+#endif
                          std::cerr << "objectCreated " << (obj ? "ok" : "null") << " url=" << url.toString().toStdString() << std::endl;
                      }, Qt::DirectConnection);
     QObject::connect(&engine, &QQmlEngine::warnings, &app,

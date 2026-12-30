@@ -320,7 +320,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
     set_property(SOURCE src/ui/workspace/Backend.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
   endif()
   if(WIN32)
-    target_link_libraries(manduo-app PRIVATE comdlg32 ole32 uuid)
+    target_link_libraries(manduo-app PRIVATE comdlg32 ole32 uuid dxgi)
   endif()
   if(TARGET manduo_media)
     target_link_libraries(manduo-app PRIVATE manduo_media)

@@ -143,8 +143,14 @@ int main(int argc,char** argv) {
         media::PlaybackTrace::capture=&trace;
         media::Engine engine;
         if (!engine.listeningUsesGraph() || engine.resumeListening(1.)) return 34;
-        if (!engine.primeMp4Stereo(argv[1],74,{50,1}) || engine.listeningUsesGraph() ||
-            !engine.openListeningDevice({}) || engine.openListeningDevice({})) return 35;
+        const auto start=std::chrono::steady_clock::now();
+        const bool primed=engine.primeMp4Stereo(argv[1],74,{50,1});
+        std::cout<<"Stereo primed="<<primed<<" after "
+                 <<std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now()-start).count()<<" ms\n";
+        if (!primed || engine.listeningUsesGraph()) return 35;
+        if (!engine.openListeningDevice({})) return 76;
+        if (engine.openListeningDevice({})) return 77;
         std::this_thread::sleep_for(std::chrono::milliseconds(70));
         if (engine.listenSamples()!=-1 || trace.callbacks.count.load()!=0) return 36;
         engine.stopListening();
@@ -188,6 +194,25 @@ int main(int argc,char** argv) {
         }
         warmed.prepareReverseSeek(argv[1],{50,1},turn,[]{return true;});
         if (exact(plain,turn)!=exact(warmed,turn)) return 41;
+        // A cached thumbnail can start an exact seek before release.
+        // Compare the released picture and both neighbours after one
+        // completed seek and one superseded mid-GOP.
+        auto history=media::MonitorReader::makeHistory();
+        for (bool cancel:{false,true}) {
+            media::MonitorReader drag;
+            if (exact(drag,tail).isNull()) return 73;
+            int calls=0;
+            // In the two-GOP fixture target is less than two seconds
+            // past a key. The prefix-only policy would do no work there.
+            drag.prepareReverseSeek(argv[1],{50,1},cancel ? turn : target,
+                                    [&]{return ++calls>5 && cancel;},history);
+            if (calls<3) return 74;
+            const int release=target;
+            for (int n:{release,release-1,release+1}) {
+                const auto expected=exact(plain,n);
+                if (expected.isNull() || expected!=drag.source(argv[1],{50,1},n,0,live,{},history)) return 75;
+            }
+        }
         std::cout<<"Reverse prefix and adjacent full pictures match independent decode\n";
         return 0;
     }
@@ -258,6 +283,13 @@ int main(int argc,char** argv) {
     }
     for(int i=0;i<20;++i) if (replay.lookup(i).isNull()) return 27;
     if (!replay.lookup(20).isNull()) return 28;
+    if (replay.startupLead()!=12) return 71;
+    MonitorPictures camera(true), sequence(true,true);
+    QImage uhd(3840,2160,QImage::Format_RGB32);
+    camera.insert(0,uhd);
+    sequence.insert(0,uhd);
+    if (camera.startupLead()!=6 || sequence.startupLead()!=8 ||
+        camera.lead()<12 || sequence.lead()<16) return 72;
     auto number=[](const QImage& image) {
         if (image.isNull()) return -1;
         int value=0;

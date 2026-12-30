@@ -475,12 +475,21 @@ MonitorReader::MonitorReader(Mode mode)
     :mode_(mode),device_(mode==Mode::ReadAhead ? nullptr : std::make_unique<Device>()) {}
 MonitorReader::~MonitorReader()=default;
 void MonitorReader::prepareReverseSeek(const std::filesystem::path& file,Rational rate,int frame,
-                                       const std::function<bool()>& obsolete) {
+                                       const std::function<bool()>& obsolete,
+                                       const std::shared_ptr<History>& history) {
     if (mode_!=Mode::Interactive || frame<=0 || obsolete()) return;
+    if (history && history->lookup(frame)) return;
     // The other monitor may have used the reader after our last still.
     // Do not evict or re-order either entry during speculative work.
     const auto matches=[&](const auto& p){return p && p->path==file && p->rate==rate;};
     auto* reader=matches(current_)?current_.get():matches(previous_)?previous_.get():nullptr;
+    // A history hit can leave both interactive slots on other files.
+    // Playback publishes the seek reader once. Only the serial interactive
+    // worker may consume it, and history stays alive throughout this call.
+    if (!reader && history) {
+        std::lock_guard lock(history->mutex);
+        if (matches(history->seekReader)) reader=history->seekReader.get();
+    }
     if (!reader) return;
     auto& r=*reader;
     if (!r.stream || r.transfer || r.codec->codec_id!=AV_CODEC_ID_H264 ||
@@ -492,11 +501,21 @@ void MonitorReader::prepareReverseSeek(const std::filesystem::path& file,Rationa
     if (!key || key->timestamp==AV_NOPTS_VALUE) return;
     const auto first=av_rescale_q(key->timestamp,r.stream->time_base,{int(rate.den),int(rate.num)});
     const int span=int(std::llround(rate.toDouble()));
+    if (history && r.threadedSeek) {
+        // The exact release uses this same decoder and its recent frames.
+        // Start at the cached draft, keeping the normal reference policy.
+        r.read(frame,obsolete);
+        return;
+    }
+    // The two-second bound only applies to speculative prefix reads.
+    // Even a close keyframe can require draining the frame-thread queue.
     if (first<0 || span<=0 || frame-first<2*span || span<=reorder) return;
     const int prefix=int(first)+span;
     // Keep all pictures while moving towards the prefix. Release may
     // interrupt at any packet, including a non-reference frame.
-    if (r.last<key->timestamp || r.last>r.pts(frame))
+    // Reordered MP4 can have a negative first DTS. The initial -1
+    // sentinel does not mean the decoder has reached that keyframe.
+    if (r.last==-1 || r.last<key->timestamp || r.last>r.pts(frame))
         r.read(prefix,obsolete,true);
 }
 

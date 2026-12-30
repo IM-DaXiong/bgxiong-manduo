@@ -82,11 +82,11 @@ public:
         return s.running && !s.suspended && s.playing && s.failed<0 &&
                frame>=s.head && frame-s.head<=2 && s.pictures.lookup(frame).isNull();
     }
-    bool ready(int n,int end,bool composite) const {
+    bool ready(int n,int end) const {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         if (!s.running || s.suspended) return true;
-        const int limit=std::min(end,n+std::min(composite ? 16 : 12,s.pictures.lead()));
+        const int limit=std::min(end,n+s.pictures.startupLead());
         for (int i=n;i<limit;++i)
             if (s.pictures.lookup(i).isNull()) return false;
         return true;
@@ -113,7 +113,7 @@ public:
             auto& s=*state_;
             std::lock_guard lock(s.mutex);
             if (std::chrono::steady_clock::now()-s.lastRead<std::chrono::seconds(30)) return {};
-            const int lead=std::min(16,s.pictures.lead());
+            const int lead=s.pictures.startupLead();
             for (int i=frame;i<end && i-frame<lead;++i) {
                 auto image=s.pictures.lookup(i);
                 if (image.sizeInBytes()<16*1024*1024) break;
@@ -177,7 +177,13 @@ public:
                         }
                         const int head=s.head;
                         if (!s.wake.wait_for(guard,std::chrono::milliseconds(500),
-                                [&]{return obsolete() || s.head!=head;})) break;
+                                [&]{return obsolete() || s.head!=head;})) {
+                            // Opening a project primes both visible heads as
+                            // playing. Preserve their decoder positions while
+                            // the user inspects the bin, not the pool threads.
+                            if (head==0) s.warm=std::move(owner);
+                            break;
+                        }
                         continue;
                     }
                     if (!s.pictures.lookup(next).isNull()) {

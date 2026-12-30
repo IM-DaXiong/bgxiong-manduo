@@ -1,14 +1,22 @@
 #include "agent/HttpTransport.h"
 
 #ifdef MANDUO_CAPTIONS
+#include "agent/OffscreenGuiApp.h"
+#include <QByteArray>
 #include <QCoreApplication>
+#include <QHash>
 #include <QHostAddress>
+#include <QMetaObject>
+#include <QPointer>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QUuid>
-#include <QByteArray>
-#include <QHash>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <iostream>
+#include <mutex>
+#include <thread>
 
 namespace manduo::agent {
 namespace {
@@ -51,32 +59,53 @@ bool tryParseHttp(const QByteArray& buf, HttpReq& out) {
 }
 
 void writeHttpResponse(QTcpSocket* sock, int code, const char* reason,
-                       const QByteArray& body, const char* contentType = "application/json") {
+                       const QByteArray& body,
+                       const char* contentType = "application/json",
+                       const QByteArray& extraHeaders = {}) {
+    if (!sock || sock->state() != QAbstractSocket::ConnectedState) return;
     QByteArray resp;
     resp.append("HTTP/1.1 " + QByteArray::number(code) + " " + reason + "\r\n");
-    resp.append("Content-Type: ");
-    resp.append(contentType);
-    resp.append("\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n");
+    if (code != 204) {
+        resp.append("Content-Type: ");
+        resp.append(contentType);
+        resp.append("\r\n");
+    }
+    resp.append("Content-Length: " + QByteArray::number(body.size()) + "\r\n");
+    if (!extraHeaders.isEmpty()) resp.append(extraHeaders);
     resp.append("Connection: close\r\n");
     resp.append("Cache-Control: no-store\r\n\r\n");
-    resp.append(body);
+    if (!body.isEmpty()) resp.append(body);
     sock->write(resp);
     sock->flush();
     sock->disconnectFromHost();
 }
 
+std::string newSessionId() {
+    return QUuid::createUuid().toString(QUuid::WithoutBraces).remove('-').toStdString();
+}
+
+struct RpcWorkItem {
+    QPointer<QTcpSocket> sock;
+    std::string sessionId;
+    nlohmann::json payload;
+};
+
 }  // namespace
 
 int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& opts) {
-    int argc = 1;
-    char arg0[] = "manduo-mcp";
-    char* argv[] = { arg0, nullptr };
-    QCoreApplication app(argc, argv);
+    QCoreApplication* app = QCoreApplication::instance();
+    if (!app || !OffscreenGuiAppGuard::hasGuiApplication()) {
+        const nlohmann::json err = {
+            {"ok", false},
+            {"code", "gui_app_missing"},
+            {"message", "Offscreen QGuiApplication must be initialized before runHttpServer"},
+        };
+        std::cout << err.dump() << std::endl;
+        return 2;
+    }
 
     std::string token = opts.token;
-    if (token.empty()) {
-        token = QUuid::createUuid().toString(QUuid::WithoutBraces).remove('-').toStdString();
-    }
+    if (token.empty()) token = newSessionId();
     catalog.setProfile(opts.profile);
     if (!opts.allowedDirs.empty()) catalog.setAllowedDirectories(opts.allowedDirs);
 
@@ -104,24 +133,99 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
 
     const QByteArray expectedAuth = QByteArray("Bearer ") + QByteArray::fromStdString(token);
 
+    // Single-writer background worker thread: keeps ToolCatalog/Session mutations serialized
+    // while GET /health and OPTIONS /mcp remain responsive on the Qt event loop thread.
+    std::mutex queueMutex;
+    std::condition_variable queueCv;
+    std::deque<RpcWorkItem> queue;
+    bool stopping = false;
+    std::atomic_bool busy{false};
+    std::atomic<size_t> queuedCount{0};
+
+    std::thread worker([&]() {
+        while (true) {
+            RpcWorkItem item;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                queueCv.wait(lock, [&]() { return stopping || !queue.empty(); });
+                if (stopping && queue.empty()) return;
+                item = std::move(queue.front());
+                queue.pop_front();
+                queuedCount.store(queue.size());
+                busy.store(true);
+            }
+            nlohmann::json resp;
+            std::string errorMsg;
+            try {
+                resp = catalog.rpc(item.payload);
+            } catch (const std::exception& ex) {
+                errorMsg = ex.what();
+            } catch (...) {
+                errorMsg = "internal_error";
+            }
+            busy.store(false);
+
+            const QByteArray sessionHeader = item.sessionId.empty()
+                ? QByteArray()
+                : QByteArray("Mcp-Session-Id: ") + QByteArray::fromStdString(item.sessionId) + "\r\n";
+
+            QMetaObject::invokeMethod(app, [sock = item.sock, resp = std::move(resp), errorMsg = std::move(errorMsg), sessionHeader]() {
+                if (!sock || sock->state() != QAbstractSocket::ConnectedState) return;
+                if (!errorMsg.empty()) {
+                    const nlohmann::json err = {
+                        {"jsonrpc", "2.0"},
+                        {"id", nullptr},
+                        {"error", {{"code", -32603}, {"message", errorMsg}}},
+                    };
+                    writeHttpResponse(sock, 500, "Internal Server Error",
+                                      QByteArray::fromStdString(err.dump()), "application/json", sessionHeader);
+                    return;
+                }
+                if (resp.is_null()) {
+                    writeHttpResponse(sock, 202, "Accepted", "", "application/json", sessionHeader);
+                    return;
+                }
+                writeHttpResponse(sock, 200, "OK",
+                                  QByteArray::fromStdString(resp.dump()), "application/json", sessionHeader);
+            }, Qt::QueuedConnection);
+        }
+    });
+
+    const QByteArray corsHeaders =
+        "Allow: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n";
+
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
         while (QTcpSocket* sock = server.nextPendingConnection()) {
             auto buf = std::make_shared<QByteArray>();
+            auto dispatched = std::make_shared<bool>(false);
             QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
-            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, expectedAuth, &catalog, &opts]() {
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, buf, dispatched, expectedAuth, &opts, &busy, &queuedCount,
+                              &queueMutex, &queueCv, &queue, corsHeaders]() {
+                if (*dispatched) return;
                 buf->append(sock->readAll());
                 if (buf->size() > 8 * 1024 * 1024) {
+                    *dispatched = true;
                     writeHttpResponse(sock, 413, "Payload Too Large", R"({"ok":false,"code":"payload_too_large"})");
                     return;
                 }
                 HttpReq req;
                 if (!tryParseHttp(*buf, req)) return;
+                *dispatched = true;
 
+                if (req.method == "OPTIONS" && (req.path == "/mcp" || req.path == "/health")) {
+                    writeHttpResponse(sock, 204, "No Content", "", "text/plain", corsHeaders);
+                    return;
+                }
                 if (req.method == "GET" && req.path == "/health") {
                     const nlohmann::json h = {
                         {"ok", true},
                         {"serverId", "bgxiong-manduo"},
                         {"profile", application::toolProfileName(opts.profile)},
+                        {"busy", busy.load()},
+                        {"queued", queuedCount.load()},
                     };
                     writeHttpResponse(sock, 200, "OK", QByteArray::fromStdString(h.dump()));
                     return;
@@ -136,7 +240,8 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
                     return;
                 }
                 if (req.method != "POST") {
-                    writeHttpResponse(sock, 405, "Method Not Allowed", R"({"ok":false,"code":"method_not_allowed"})");
+                    writeHttpResponse(sock, 405, "Method Not Allowed", R"({"ok":false,"code":"method_not_allowed"})",
+                                      "application/json", "Allow: POST, OPTIONS\r\n");
                     return;
                 }
                 auto parsed = nlohmann::json::parse(req.body.constData(), req.body.constData() + req.body.size(), nullptr, false);
@@ -145,17 +250,30 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
                                       R"({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})");
                     return;
                 }
-                auto resp = catalog.rpc(parsed);
-                if (resp.is_null()) {
-                    writeHttpResponse(sock, 202, "Accepted", "");
-                    return;
+
+                std::string sessionId = req.headers.value("mcp-session-id").trimmed().toStdString();
+                if (sessionId.empty() && parsed.is_object() && parsed.value("method", "") == "initialize") {
+                    sessionId = newSessionId();
                 }
-                writeHttpResponse(sock, 200, "OK", QByteArray::fromStdString(resp.dump()));
+
+                {
+                    std::lock_guard<std::mutex> lock(queueMutex);
+                    queue.push_back(RpcWorkItem{QPointer<QTcpSocket>(sock), std::move(sessionId), std::move(parsed)});
+                    queuedCount.store(queue.size());
+                }
+                queueCv.notify_one();
             });
         }
     });
 
-    return app.exec();
+    const int rc = app->exec();
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        stopping = true;
+    }
+    queueCv.notify_all();
+    if (worker.joinable()) worker.join();
+    return rc;
 }
 
 }  // namespace manduo::agent

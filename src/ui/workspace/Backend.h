@@ -359,6 +359,9 @@ public:
     Q_INVOKABLE void resolveCanvasChange(const QString& action);
     Q_INVOKABLE bool copyAgentHandoff();
     Q_INVOKABLE QString agentHandoffText() const;
+    Q_INVOKABLE QVariantMap agentConnectStatus(const QString& profile = QStringLiteral("lite"),
+                                               const QString& allowedDir = {}) const;
+    Q_INVOKABLE QString pickAgentAllowedDir(const QString& initialDir = {});
     Q_INVOKABLE QString captionData() const;
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence={});
     bool recognizing() const {return bool(recognition_);}

@@ -18,11 +18,22 @@ struct EditingSkillInfo {
     bool hasSqlRules{false};
 };
 
+struct SkillCandidate {
+    std::string candidateId;
+    std::string assetVersionId;
+    std::string sourceNodeId;
+    double durationSec{0};
+    bool isCurrent{true};
+    bool available{true};
+    std::string description;
+    std::string tagsJson{"[]"};
+};
+
 // Neutral guardrails-only profile used when no skillId is specified.
 nlohmann::json neutralEditingProfile();
 
 // Lists valid editing-skill/v1 packs discovered across configured roots
-// (MANDUO_SKILLS_DIR, %LOCALAPPDATA%\BGXiong\skills, sibling bgxiong-content-skills/skills, package skills/).
+// (MANDUO_SKILLS_DIR, %LOCALAPPDATA%\BGXiong\skills, package skills/, sibling bgxiong-content-skills/skills).
 std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir = {});
 
 // Resolves a single editing skill by ID, returning nullopt if missing or invalid.
@@ -35,5 +46,14 @@ nlohmann::json resolveEditingSkillJson(const std::string& skillId,
 bool validateEditingSkillProfile(const nlohmann::json& profile,
                                  const std::filesystem::path& skillDir,
                                  std::string& outError);
+
+// Validates and optionally runs a read-only SQLite candidate ranking query (SELECT only via sqlite3_authorizer).
+bool validateSkillCandidateSql(const std::string& sqlText, std::string& outError);
+nlohmann::json rankCandidatesWithSkillSql(const std::string& skillId,
+                                          const std::string& sqlText,
+                                          const std::vector<SkillCandidate>& candidates,
+                                          double targetDurationSec = 30.0,
+                                          double toleranceSec = 3.0,
+                                          int limit = 64);
 
 }  // namespace manduo::application

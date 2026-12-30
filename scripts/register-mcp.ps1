@@ -347,9 +347,13 @@ Write-ConnectionFile '接入说明.md' $guideText
 Write-ConnectionFile 'mcp.json' ($config | ConvertTo-Json -Depth 6)
 
 # Atomically upsert the manduo entry in BGXiong runtime-registry.json (preserve other tools; zero secrets).
-$regDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong'
+$regPath = if ($env:BGXIONG_RUNTIME_REGISTRY) {
+    $env:BGXIONG_RUNTIME_REGISTRY
+} else {
+    Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\runtime-registry.json'
+}
+$regDir = Split-Path -Parent $regPath
 [IO.Directory]::CreateDirectory($regDir) | Out-Null
-$regPath = Join-Path $regDir 'runtime-registry.json'
 $regObj = [ordered]@{}
 if (Test-Path -LiteralPath $regPath -PathType Leaf) {
     try {
@@ -359,10 +363,12 @@ if (Test-Path -LiteralPath $regPath -PathType Leaf) {
         }
     } catch { $regObj = [ordered]@{} }
 }
+$regObj['schema'] = 'bgxiong-runtime-registry/v1'
+$regObj['updatedAt'] = (Get-Date).ToString('o')
 $cliCandidate = Join-Path $payload 'manduo-cli.exe'
 $appCandidate = Join-Path $payload 'manduo-app.exe'
 $regObj['manduo'] = [ordered]@{
-    packageRoot = $payload
+    dir = $payload
     mcpExe = $Server
     cliExe = if (Test-Path -LiteralPath $cliCandidate) { $cliCandidate } else { $null }
     appExe = if (Test-Path -LiteralPath $appCandidate) { $appCandidate } else { $null }

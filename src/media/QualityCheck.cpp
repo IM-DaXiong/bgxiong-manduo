@@ -157,6 +157,18 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
         if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
         issues.push_back(std::move(q));
     }
+    // 2. Decode video frames for black-frame & freeze-frame detection + stereo channel bias.
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, utf8Path.c_str(), nullptr, nullptr) < 0 || !fmt) return issues;
+    struct FmtGuard { AVFormatContext* f; ~FmtGuard() { if (f) avformat_close_input(&f); } } fg{fmt};
+    if (avformat_find_stream_info(fmt, nullptr) < 0) return issues;
+
+    const int64_t mediaTotalFrames = (fmt->duration > 0)
+        ? int64_t(std::llround((double(fmt->duration) / double(AV_TIME_BASE)) * fpsD))
+        : 0;
+    const int64_t effRangeStart = opts.rangeStart;
+    const int64_t effRangeEnd = (opts.rangeEnd > opts.rangeStart) ? opts.rangeEnd : mediaTotalFrames;
+
     if (totalBuckets > 0 && silentBuckets == totalBuckets) {
         QualityIssue q;
         q.issueId = makeIssueId("audio_silence", opts.rangeStart, opts.rangeEnd);
@@ -167,13 +179,45 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
         q.evidence = {{"silentBuckets", silentBuckets}, {"totalBuckets", totalBuckets}};
         if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
         issues.push_back(std::move(q));
+    } else if (totalBuckets > 0 && effRangeEnd > effRangeStart) {
+        const double totalDurSec = double(effRangeEnd - effRangeStart) / fpsD;
+        if (totalDurSec >= 5.0) {
+            const double bucketSec = totalDurSec / double(totalBuckets);
+            int curRun = 0, maxRun = 0, curStart = 0, maxStart = 0;
+            int validIdx = 0;
+            for (const auto& b : env) {
+                if (b.count == 0) continue;
+                if (b.rms() < opts.silenceRmsThreshold) {
+                    if (curRun == 0) curStart = validIdx;
+                    curRun++;
+                    if (curRun > maxRun) { maxRun = curRun; maxStart = curStart; }
+                } else {
+                    curRun = 0;
+                }
+                validIdx++;
+            }
+            const double maxRunSec = maxRun * bucketSec;
+            const double silentRatio = double(silentBuckets) / double(totalBuckets);
+            if (maxRunSec >= 6.0 || silentRatio >= 0.65) {
+                const int64_t sFrame = effRangeStart + int64_t(std::llround(maxStart * bucketSec * fpsD));
+                const int64_t eFrame = std::min(effRangeEnd, sFrame + int64_t(std::llround(maxRunSec * fpsD)));
+                QualityIssue q;
+                q.issueId = makeIssueId("audio_dead_air", sFrame, eFrame);
+                q.revision = revision;
+                q.range = {sFrame, eFrame};
+                q.category = "audio_dead_air";
+                q.confidence = 0.88;
+                q.evidence = {
+                    {"silentBuckets", silentBuckets},
+                    {"totalBuckets", totalBuckets},
+                    {"silentRatio", std::round(silentRatio * 1000.0) / 1000.0},
+                    {"longestSilentSec", std::round(maxRunSec * 100.0) / 100.0},
+                };
+                if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
+                issues.push_back(std::move(q));
+            }
+        }
     }
-
-    // 2. Decode video frames for black-frame & freeze-frame detection + stereo channel bias.
-    AVFormatContext* fmt = nullptr;
-    if (avformat_open_input(&fmt, utf8Path.c_str(), nullptr, nullptr) < 0 || !fmt) return issues;
-    struct FmtGuard { AVFormatContext* f; ~FmtGuard() { if (f) avformat_close_input(&f); } } fg{fmt};
-    if (avformat_find_stream_info(fmt, nullptr) < 0) return issues;
 
     int vIdx = -1, aIdx = -1;
     for (unsigned i = 0; i < fmt->nb_streams; ++i) {

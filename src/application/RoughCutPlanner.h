@@ -1,10 +1,31 @@
 #pragma once
 #include "domain/Rational.h"
+#include <filesystem>
+#include <functional>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace manduo::application {
+
+struct PlanAssetMeta {
+    int width{0};
+    int height{0};
+    double fps{0.0};
+    bool logSuspected{false};
+    std::string recommendedLut;
+    std::filesystem::path filePath;
+};
+
+struct PlanDecisionsContext {
+    int sequenceWidth{1920};
+    int sequenceHeight{1080};
+    std::filesystem::path packageDir;
+    std::unordered_map<std::string, PlanAssetMeta> assets;
+    // Optional callback to estimate horizontal saliency center (0..1) for 16:9 -> 9:16 portrait reframe.
+    std::function<double(const PlanAssetMeta&, int64_t sourceInPts, Rational timeBase)> saliencyCenterFn;
+};
 
 /** Translate validated shot picks and decisions.schema.json into real EditBatch operations. */
 class RoughCutPlanner {
@@ -25,7 +46,8 @@ public:
                                         const std::string& trackId = "V1",
                                         Rational sequenceFps = {24, 1},
                                         const std::vector<std::pair<int64_t, int64_t>>& forbiddenRanges = {},
-                                        bool strict = false);
+                                        bool strict = false,
+                                        const PlanDecisionsContext* ctx = nullptr);
 };
 
 }  // namespace manduo::application

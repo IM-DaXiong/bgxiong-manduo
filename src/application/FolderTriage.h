@@ -17,11 +17,13 @@ struct FolderTriageRequest {
     int offset{0};
     int maxProbeCount{64};
     std::string skillId;
+    std::filesystem::path packageDir;
 };
 
 // Performs zero-full-SHA-256 header-only folder triage:
 // classifies media roles, flags duplicates and camera clock drift,
-// isolates long recordings, and produces an adaptive sampling budget.
+// isolates long recordings & long audio & reference graphics,
+// reads small context_note previews, and computes a skill-aware sampling budget.
 nlohmann::json triageFolder(const FolderTriageRequest& req);
 
 // Computes adaptive sampling budget parameters for a given target duration.

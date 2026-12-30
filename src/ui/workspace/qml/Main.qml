@@ -911,7 +911,7 @@ ApplicationWindow {
                     onClicked: backend.openProjectPrompt("")
                 }
                 MdButton { objectName: "projectLibraryButton"; text: "项目管理"; visible: root.width >= 1100; flat: true; pixelSize: 12; onClicked: projectLibrary.open() }
-                MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }
+                MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "外部智能体接入"; onClicked: agentConnectDialog.refreshAndOpen() }
                 MdIconButton {
                     objectName: "headerSave"
                     actionId: "project.saveCanvas"
@@ -939,7 +939,6 @@ ApplicationWindow {
                         MenuItem { text: "导出成片与队列"; onTriggered: renderDialog.open() }
                         MenuItem { text: "导出时间线…"; onTriggered: exchangeDialog.open() }
                         MenuItem { text: "导出交换 JSON"; onTriggered: backend.exportProjectPrompt() }
-                        MenuItem { text: "外部智能体接入…"; onTriggered: agentConnectDialog.open() }
                     }
                 }
             }

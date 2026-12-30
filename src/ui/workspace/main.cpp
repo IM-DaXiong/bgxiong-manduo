@@ -2,6 +2,8 @@
 #include "AutoAudio.h"
 #include "CanvasSyncCache.h"
 #include "CaptionAsr.h"
+#include "application/RuntimeRegistry.h"
+#include "common/PathUtf8.h"
 #include <QDir>
 #include <QUuid>
 #include <QLockFile>
@@ -2315,6 +2317,8 @@ int main(int argc, char* argv[]) {
     QQuickStyle::setStyle(QStringLiteral("Fusion"));
     QCoreApplication::setOrganizationName("BGXiong");
     QCoreApplication::setApplicationName("Manduo");
+    manduo::application::recordInheritedBindingsFromEnv(
+        manduo::pathFromUtf8(QCoreApplication::applicationDirPath().toStdString()));
 
     QString openPath;
     QString hostCanvas;

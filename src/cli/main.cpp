@@ -1,7 +1,7 @@
 #include "application/ToolCatalog.h"
 #if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
 #include "agent/audio/Agent.h"
-#include <QCoreApplication>
+#include "agent/OffscreenGuiApp.h"
 #endif
 #include <csignal>
 #include <algorithm>
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
 #if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
         if(cmd=="auto-audio") {
             if(argc!=2)return emitResult({{"ok",false},{"error","请通过标准输入提供单个任务"}});
-            QCoreApplication app(argc,argv);
+            manduo::agent::OffscreenGuiAppGuard guiGuard(argc,argv);
             return emitResult(manduo::agent::runAudio(catalog,Json::parse(slurp("-"),nullptr,false),cancelRecovery));
         }
 #endif

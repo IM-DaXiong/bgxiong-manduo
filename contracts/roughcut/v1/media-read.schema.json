@@ -24,6 +24,12 @@
     "format": {
       "enum": ["jpeg", "png"]
     },
+    "scanModeUsed": {
+      "enum": ["full", "strided"]
+    },
+    "windowsScanned": {
+      "type": "integer"
+    },
     "assetVersionId": {
       "type": "string"
     },

@@ -29,13 +29,23 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
                                   double durationSec = 5.0,
                                   int audioStreamIndex = -1, const std::string& channel = "stereo");
 
+// Fast 0.4s micro-probe around timestamp tSec returning RMS dB and 300-3400Hz speech-band ratio.
+bool probeAudioWindowSpeech(const std::filesystem::path& file,
+                            double tSec,
+                            double windowDurSec,
+                            double& outRmsDb,
+                            double& outSpeechRatio);
+
 nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                                   const std::string& assetVersionId,
                                   double startSec = 0.0,
                                   double durationSec = 0.0,
                                   int buckets = 64,
                                   int audioStreamIndex = -1, const std::string& channel = "stereo",
-                                  bool includeBeats = false);
+                                  bool includeBeats = false,
+                                  const std::string& scanMode = "auto",
+                                  int topWindows = 0,
+                                  double windowSec = 20.0);
 
 nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const MediaInputs& mediaInputs,

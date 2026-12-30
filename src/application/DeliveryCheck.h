@@ -45,6 +45,7 @@ struct DeliveryCheckResult {
     bool audioDecoded{false};
     double audioPeakDb{-120.0};
     double audioRmsDb{-120.0};
+    double activeAudioRatio{0.0};
     std::vector<std::string> errors;
     std::vector<std::string> unverifiedItems;
     nlohmann::json manifest;

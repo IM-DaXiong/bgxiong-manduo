@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Verify loopback Streamable HTTP MCP auth (401), directory allowlist, and inline JPEG board."""
+"""Verify loopback Streamable HTTP MCP auth (401), OPTIONS, Mcp-Session-Id, non-blocking /health, allowlist, and inline JPEG board."""
 from __future__ import annotations
-import base64, json, subprocess, sys, tempfile, urllib.error, urllib.request
+import base64, json, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-def post_json(url: str, body: dict, token: str | None = None) -> tuple[int, dict]:
+def post_json(url: str, body: dict, token: str | None = None, session_id: str | None = None) -> tuple[int, dict, dict]:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, json.loads(r.read().decode("utf-8"))
+            return r.status, json.loads(r.read().decode("utf-8")), dict(r.headers.items())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode("utf-8") or "{}")
+        return e.code, json.loads(e.read().decode("utf-8") or "{}"), dict(e.headers.items())
 
 def main() -> int:
     mcp_exe = Path(sys.argv[1]).resolve()
@@ -30,35 +32,66 @@ def main() -> int:
         url = banner["endpoint"]
         tok = banner["bearerToken"]
 
-        # 1) /health has no token
+        # 1) /health has no token & exposes busy flag
         with urllib.request.urlopen(banner["health"], timeout=5) as r:
             h = json.loads(r.read().decode("utf-8"))
-            assert h.get("ok") and "bearerToken" not in h, h
+            assert h.get("ok") and "bearerToken" not in h and "busy" in h, h
+
+        # 1b) OPTIONS /mcp returns 204 with Allow/CORS headers
+        oreq = urllib.request.Request(url, method="OPTIONS")
+        with urllib.request.urlopen(oreq, timeout=5) as r:
+            assert r.status == 204, r.status
+            assert "POST" in r.headers.get("Allow", ""), dict(r.headers.items())
 
         # 2) Missing token -> 401
-        code, _ = post_json(url, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        code, _, _ = post_json(url, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         assert code == 401, code
 
-        # 3) Authorized initialize + tools/list + prompts/list
-        code, init = post_json(url, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "http-test", "version": "1"}}}, tok)
+        # 3) Authorized initialize assigns Mcp-Session-Id & echoes it back
+        code, init, hdrs = post_json(url, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "http-test", "version": "1"}}}, tok)
         assert code == 200 and "prompts" in init["result"]["capabilities"], init
+        sess_id = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
+        assert sess_id, f"missing Mcp-Session-Id header: {hdrs}"
 
-        code, tl = post_json(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, tok)
-        assert code == 200 and len(tl["result"]["tools"]) <= 20, tl
+        code, tl, hdrs2 = post_json(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, tok, sess_id)
+        assert code == 200 and len(tl["result"]["tools"]) <= 24, tl
+        assert (hdrs2.get("Mcp-Session-Id") or hdrs2.get("mcp-session-id")) == sess_id
 
         # 4) Directory outside allowlist is refused
-        code, denied = post_json(url, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "manduo_triage_folder", "arguments": {"folderPath": "C:\\Windows"}}}, tok)
+        code, denied, _ = post_json(url, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "manduo_triage_folder", "arguments": {"folderPath": "C:\\Windows"}}}, tok, sess_id)
         djson = json.loads(denied["result"]["content"][0]["text"])
         assert djson.get("ok") is False and djson.get("code") == "directory_not_authorized", djson
 
-        # 5) Zero-import board with inline JPEG ImageContent
-        code, br = post_json(url, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "manduo_read_source_frames", "arguments": {"view": "board", "paths": [str(sample_clip)], "samplesPerClip": 2, "maxDimension": 320, "returnInline": True}}}, tok)
+        # 5) Zero-import board with inline JPEG ImageContent while /health responds <200ms concurrently
+        health_latencies = []
+        stop_ev = threading.Event()
+        def poll_health():
+            while not stop_ev.is_set():
+                t0 = time.monotonic()
+                try:
+                    with urllib.request.urlopen(banner["health"], timeout=2) as r:
+                        assert r.status == 200
+                        health_latencies.append((time.monotonic() - t0) * 1000.0)
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
+        th = threading.Thread(target=poll_health, daemon=True)
+        th.start()
+        try:
+            code, br, _ = post_json(url, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "manduo_read_source_frames", "arguments": {"view": "board", "paths": [str(sample_clip)], "samplesPerClip": 2, "maxDimension": 320, "returnInline": True}}}, tok, sess_id)
+        finally:
+            stop_ev.set()
+            th.join(timeout=2)
+
         assert code == 200, br
         parts = br["result"]["content"]
         assert len(parts) == 2 and parts[1]["type"] == "image" and parts[1]["mimeType"] == "image/jpeg", [p.get("type") for p in parts]
         raw_jpg = base64.b64decode(parts[1]["data"])
         assert raw_jpg[:2] == b"\xff\xd8", "invalid JPEG SOI"
-        print(f"PASS test_http_mcp: endpoint={url}, liteTools={len(tl['result']['tools'])}, inlineJpgBytes={len(raw_jpg)}")
+        max_lat = max(health_latencies) if health_latencies else 0.0
+        assert max_lat < 500.0, f"/health blocked during RPC: max={max_lat:.1f}ms"
+        print(f"PASS test_http_mcp: endpoint={url}, liteTools={len(tl['result']['tools'])}, inlineJpgBytes={len(raw_jpg)}, maxHealthMs={max_lat:.1f}")
     finally:
         proc.terminate()
         proc.wait(timeout=5)

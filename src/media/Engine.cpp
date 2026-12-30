@@ -1451,6 +1451,7 @@ struct MonitorStream {
 #endif
     }
     static constexpr int capacity = 16384;
+    bool independent=false;
     bool liveGains = false;
     std::atomic<int64_t> pulse{-1};
     // ITU-R BS.1770 K-weighting at 48 kHz. The 400 ms window is
@@ -1758,6 +1759,7 @@ bool Engine::primeMp4Stereo(const std::filesystem::path& file,int end,Rational r
     if (listener_ || end<=0 || rate.num<=0 || rate.den<=0 ||
         (file.extension()!=".mp4" && file.extension()!=".MP4")) return false;
     auto s=std::make_unique<MonitorStream>();
+    s->independent=true;
     s->fps=rate.toDouble();
     s->end=end;
     const int64_t span=std::llround(end*48000./s->fps);
@@ -1823,14 +1825,24 @@ bool Engine::setupListening(int start, int begin, int end, bool loop, bool prime
     return true;
 }
 
+bool Engine::listeningUsesGraph() const {
+    auto* s=static_cast<const MonitorStream*>(listener_);
+    return !s || !s->independent;
+}
+
 bool Engine::startListening(double volume, const std::string& device) {
+    return openListeningDevice(device) && resumeListening(volume);
+}
+
+// Only called after Play. SDL starts paused, so video pre-roll and
+// acquiring the device may overlap without advancing the sample clock.
+bool Engine::openListeningDevice(const std::string& device) {
     auto* s=static_cast<MonitorStream*>(listener_);
     if (!s || s->device) return false;
     const auto before=s->trace ? PlaybackTrace::now() : 0;
     std::unique_lock lock(audioLifecycle);
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
     const auto initialized=s->trace ? PlaybackTrace::now() : 0;
-    s->gain = float(std::clamp(volume,0.,1.));
     auto spec=monitorFormat();
     spec.callback = MonitorStream::consume;
     spec.userdata = s;
@@ -1844,7 +1856,13 @@ bool Engine::startListening(double volume, const std::string& device) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return false;
     }
-    lock.unlock();
+    return true;
+}
+
+bool Engine::resumeListening(double volume) {
+    auto* s=static_cast<MonitorStream*>(listener_);
+    if (!s || !s->device || SDL_GetAudioDeviceStatus(s->device)!=SDL_AUDIO_PAUSED) return false;
+    s->gain = float(std::clamp(volume,0.,1.));
     if (!s->decoder.joinable()) {
         auto producer=mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
         s->decoder=std::thread(&MonitorStream::fill,s,producer,false);

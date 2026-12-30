@@ -1,5 +1,6 @@
 // Default: 4k.mp4 from test_scrub_latency.py. With --hd: 1920x1080 24 fps counter.
 #include "media/MonitorReader.h"
+#include "media/PlaybackTrace.h"
 #include "media/AudioEnvelope.h"
 #include "ui/workspace/MonitorPictures.h"
 #include "ui/workspace/ThumbnailSchedule.h"
@@ -49,6 +50,11 @@ static int monitorSound(const std::filesystem::path& camera) {
 }
 
 static int monitorStart() {
+    if (MonitorStart::presentationSamples(800,1024,60.,50.)!=1024 ||
+        MonitorStart::presentationSamples(800,512,60.,50.)!=512 ||
+        MonitorStart::presentationSamples(0,0,60.,50.)!=0 ||
+        MonitorStart::presentationSamples(800,4096,120.,50.)!=1200 ||
+        MonitorStart::presentationSamples(800,4096,0.,50.)!=800) return 43;
     const auto whole=MonitorStart::range(200,10,90,1);
     const auto loop=MonitorStart::range(200,10,90,2);
     if (whole.begin || whole.end!=200 || whole.forward(199)!=0 ||
@@ -80,7 +86,7 @@ static int scheduling() {
     });
     entered.get_future().wait();
     schedule->setPlaying(true);
-    const bool active=!schedule->idle();
+    const bool active=schedule->blocksPlayback(true) && !schedule->blocksPlayback(false);
     advance.set_value();
     auto queued=std::async(std::launch::async,[&] {
         second.set_value();
@@ -110,6 +116,20 @@ int main(int argc,char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--start") return monitorStart();
     if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
     if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
+    if (argc==3 && std::string_view(argv[2])=="--paused-device") {
+        static media::PlaybackTrace trace;
+        media::PlaybackTrace::capture=&trace;
+        media::Engine engine;
+        if (!engine.listeningUsesGraph() || engine.resumeListening(1.)) return 34;
+        if (!engine.primeMp4Stereo(argv[1],74,{50,1}) || engine.listeningUsesGraph() ||
+            !engine.openListeningDevice({}) || engine.openListeningDevice({})) return 35;
+        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+        if (engine.listenSamples()!=-1 || trace.callbacks.count.load()!=0) return 36;
+        engine.stopListening();
+        if (engine.resumeListening(1.)) return 37;
+        std::cout<<"Paused device consumed zero samples, cancellation OK\n";
+        return 0;
+    }
     if (argc==3 && std::string_view(argv[2])=="--stereo") {
         int samples=0;
         double left=0,right=0;
@@ -127,6 +147,25 @@ int main(int argc,char** argv) {
         if (media::streamMonitorStereo(argv[1],{74,{1,50}},[&](const float*,int) {
                 ++blocks;return false;
             }) || blocks!=1) return 33;
+        return 0;
+    }
+    if ((argc==6 || argc==7) && std::string_view(argv[2])=="--reverse") {
+        media::MonitorReader plain,warmed;
+        auto live=[] {return false;};
+        auto exact=[&](auto& r,int n){return r.source(argv[1],{50,1},n,0,live);};
+        const int tail=std::stoi(argv[3]),turn=std::stoi(argv[4]),target=std::stoi(argv[5]);
+        if (exact(warmed,tail).isNull()) return 38;
+        if (argc==7 && warmed.source(argv[6],{50,1},0,0,live).isNull()) return 42;
+        int polls=0;
+        warmed.prepareReverseSeek(argv[1],{50,1},turn,[&]{++polls;return false;});
+        if (polls<3) return 39;
+        for (int n:{target,target-1,target+1}) {
+            auto expected=exact(plain,n);
+            if (expected.isNull() || expected!=exact(warmed,n)) return 40;
+        }
+        warmed.prepareReverseSeek(argv[1],{50,1},turn,[]{return true;});
+        if (exact(plain,turn)!=exact(warmed,turn)) return 41;
+        std::cout<<"Reverse prefix and adjacent full pictures match independent decode\n";
         return 0;
     }
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";

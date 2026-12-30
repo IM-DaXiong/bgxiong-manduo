@@ -852,7 +852,6 @@ private:
     void primeMonitor(bool program,int frame,bool forward);
     void requestPicture(bool program,bool draft);
     bool draftPicture_[2]{};
-    bool awaitingExact_[2]{};
     bool sourceDragging_{false};
     int sourceDirection_{0};
     int programScrubDirection_{0};

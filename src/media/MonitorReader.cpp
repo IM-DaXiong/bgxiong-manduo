@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cmath>
 #include <thread>
 #include <mutex>
 #include <vector>
@@ -84,7 +85,7 @@ struct MonitorReader::Reader {
     std::vector<AVFrame*> recent;
     size_t tail=0;
     int64_t last=-1;
-    bool draining=false;
+    bool draining=false,needSeek=false;
     std::array<std::pair<int,QImage>,2> full;
     // Key by original source frame, before transitions or overlays. Never
     // return a draft for a full-resolution request. Costs are in KiB.
@@ -205,7 +206,7 @@ struct MonitorReader::Reader {
     int64_t pts(int64_t n) const {
         return av_rescale_q(n,{int(rate.den),int(rate.num)},stream->time_base);
     }
-    AVFrame* read(int frame,const std::function<bool()>& obsolete) {
+    AVFrame* read(int frame,const std::function<bool()>& obsolete,bool preparing=false) {
         const auto target=pts(frame);
         for (auto* f:recent)
             if (f->data[0] && f->best_effort_timestamp==target) return f;
@@ -217,17 +218,19 @@ struct MonitorReader::Reader {
         const auto* key=index<0?nullptr:avformat_index_get_entry(stream,index);
         // After sending EOF the decoder still holds reordered pictures.
         // Keep receiving them instead of seeking back through the last GOP.
-        if (target<=last || (!draining && (key ? key->timestamp>last+pts(6) : target>last+pts(60)))) {
+        if (needSeek || target<=last || (!draining && (key ? key->timestamp>last+pts(6) : target>last+pts(60)))) {
             if (av_seek_frame(input,stream->index,seekTo,AVSEEK_FLAG_BACKWARD)<0) return nullptr;
             avcodec_flush_buffers(codec);
             draining=false;
             last=-1;
+            needSeek=true;
         }
         while (!obsolete()) {
             auto* f=recent[tail];
             int rc=avcodec_receive_frame(codec,f);
             if (rc==0) {
                 last=f->best_effort_timestamp;
+                needSeek=false;
                 tail=(tail+1)%recent.size();
                 if (last==AV_NOPTS_VALUE || last>target) return nullptr;
                 if (last==target) return f;
@@ -242,7 +245,7 @@ struct MonitorReader::Reader {
             if (rc<0 && !draining) return nullptr;
             // Packet PTS (not decode order) decides what can be skipped.
             // Keep the target, its neighbours and every reference picture.
-            const bool skip=!draining && !transfer && packet->pts!=AV_NOPTS_VALUE &&
+            const bool skip=!preparing && !draining && !transfer && packet->pts!=AV_NOPTS_VALUE &&
                             packet->pts<target-pts(int(recent.size()));
             codec->skip_frame=skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
             const int sent=avcodec_send_packet(codec,draining?nullptr:packet);
@@ -289,6 +292,32 @@ struct MonitorReader::Reader {
 MonitorReader::MonitorReader(Mode mode)
     :mode_(mode),device_(mode==Mode::ReadAhead ? nullptr : std::make_unique<Device>()) {}
 MonitorReader::~MonitorReader()=default;
+void MonitorReader::prepareReverseSeek(const std::filesystem::path& file,Rational rate,int frame,
+                                       const std::function<bool()>& obsolete) {
+    if (mode_!=Mode::Interactive || frame<=0 || obsolete()) return;
+    // The other monitor may have used the reader after our last still.
+    // Do not evict or re-order either entry during speculative work.
+    const auto matches=[&](const auto& p){return p && p->path==file && p->rate==rate;};
+    auto* reader=matches(current_)?current_.get():matches(previous_)?previous_.get():nullptr;
+    if (!reader) return;
+    auto& r=*reader;
+    if (!r.stream || r.transfer || r.codec->codec_id!=AV_CODEC_ID_H264 ||
+        std::max(r.decodedSize.width(),r.decodedSize.height())<3840) return;
+    const int reorder=2*r.codec->has_b_frames+2;
+    const int index=av_index_search_timestamp(r.stream,r.pts(std::max(0,frame-reorder)),
+                                               AVSEEK_FLAG_BACKWARD);
+    const auto* key=index<0?nullptr:avformat_index_get_entry(r.stream,index);
+    if (!key || key->timestamp==AV_NOPTS_VALUE) return;
+    const auto first=av_rescale_q(key->timestamp,r.stream->time_base,{int(rate.den),int(rate.num)});
+    const int span=int(std::llround(rate.toDouble()));
+    if (first<0 || span<=0 || frame-first<2*span || span<=reorder) return;
+    const int prefix=int(first)+span;
+    // Keep all pictures while moving towards the prefix. Release may
+    // interrupt at any packet, including a non-reference frame.
+    if (r.last<key->timestamp || r.last>r.pts(frame))
+        r.read(prefix,obsolete,true);
+}
+
 QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int frame,int limit,
                              const std::function<bool()>& obsolete,QSize required) {
     if (file.empty() || frame<0 || obsolete() || (mode_==Mode::Playback && (limit<=0 || limit>960))) return {};
@@ -327,6 +356,11 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
     if (mode_==Mode::Interactive && limit>0 && !image.isNull())
         current_->drafts.insert(frame,new QImage(image),int((image.sizeInBytes()+1023)/1024));
     if (!limit && !image.isNull()) {
+        // Convert once on the reader thread and retain the display-ready
+        // exact still. RGB32 preserves each RGB888 component losslessly.
+        if (mode_==Mode::Interactive && !required.isValid() &&
+            std::max(image.width(),image.height())>=3840)
+            image=image.convertToFormat(QImage::Format_RGB32);
         current_->full[current_->writeSlot]={frame,image};
         current_->writeSlot^=1;
     }

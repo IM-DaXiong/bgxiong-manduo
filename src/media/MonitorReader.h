@@ -11,6 +11,9 @@ public:
     explicit MonitorReader(Mode mode = Mode::Interactive);
     ~MonitorReader();
     static bool supportsSize(int width,int height);
+    // Prime the existing interactive decoder without publishing a picture.
+    void prepareReverseSeek(const std::filesystem::path&, Rational, int frame,
+                            const std::function<bool()>& obsolete);
     QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,
                   const std::function<bool()>& obsolete, QSize required = {});
     QImage program(const Sequence&, const MediaInputs&, int frame, int limit,

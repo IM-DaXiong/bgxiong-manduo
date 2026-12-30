@@ -2,6 +2,10 @@
 #include "media/MonitorReader.h"
 #include "media/AudioEnvelope.h"
 #include "ui/workspace/MonitorPictures.h"
+#include "ui/workspace/MonitorClock.h"
+#include "ui/workspace/PreviewCache.h"
+#include <QTemporaryDir>
+#include <QCoreApplication>
 #include "ui/workspace/ThumbnailSchedule.h"
 #include <future>
 #include <cmath>
@@ -86,6 +90,19 @@ static int scheduling() {
 }
 
 int main(int argc,char** argv) {
+    QCoreApplication app(argc,argv); // Load JPEG codecs for preview cache tests.
+    if (argc==2 && std::string_view(argv[1])=="--clock") {
+        using monitor::nextPicture;
+        if (nextPicture(103,109,0,712,50,false)!=105 ||
+            nextPicture(103,103,0,712,50,false)!=103 ||
+            nextPicture(103,140,0,712,50,false)!=140 ||
+            nextPicture(103,109,0,712,50,true)!=109 ||
+            nextPicture(711,712,0,712,50,false)!=712 ||
+            nextPicture(710,712,0,712,50,false)!=711 ||
+            nextPicture(710,1,0,712,50,true)!=1) return 36;
+        std::cout<<"device clock: short delay, starvation, resume, loop and tail OK\n";
+        return 0;
+    }
     if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
     if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
     // Two seconds of MP4 video plus 48 kHz AAC, left channel only.
@@ -203,6 +220,52 @@ int main(int argc,char** argv) {
     clips.push_back({"two","id","V1",{24,48},{72,{1,24}},{96,{1,24}}});
     clips.front().transform.transition={"fx","two","dissolve",8,false};
     media::MediaInputs paths{{"id",{path,"video"}}};
+    if (!hd) {
+        QTemporaryDir scratch;
+        if (!scratch.isValid()) return 37;
+        PreviewCache cache;
+        cache.root=scratch.path();
+        cache.sequence=seq;
+        cache.originals=paths;
+        cache.count=48;
+        cache.identity=QByteArray(32,'A');
+        const auto file=PreviewCache::path(cache.root);
+        const auto error=cache.run(false);
+        if (!error.isEmpty() || cache.progress!=100) {
+            std::cerr<<error.toStdString()<<" at "<<cache.progress<<"%\n";return 38;
+        }
+        for (int n:{0,16,23,24,47}) {
+            const auto image=media::proxyFrame(file,n,48);
+            if (image.width()!=960 || number(image)!=(n==23?71:n>=24?n+48:n)) return 39;
+        }
+        auto cached=paths;
+        cached.at("id").proxy=media::ProgramProxy{manduo::pathFromUtf8(file.toStdString()),"hash",{24,1},48};
+        media::MonitorReader fromCache(media::MonitorReader::Mode::Native);
+        if (number(fromCache.program(seq,cached,7,0,live))!=7 ||
+            !fromCache.program(seq,cached,24,0,live).isNull()) return 40;
+        // With no readable inputs, only an exact cache hit can succeed.
+        const auto saved=cache.originals;
+        cache.originals.clear();
+        cache.progress=0;
+        if (!cache.run(false).isEmpty() || cache.progress!=100) return 41;
+        cache.originals=saved;
+        cache.sequence.videoTracks.front().clips.front().sourceStart.pts=9;
+        cache.identity=QByteArray(32,'B');
+        cache.cancelled=true;
+        cache.run(true);
+        if (number(media::proxyFrame(file,0,48))!=0) return 42;
+        cache.cancelled=false;
+        if (!cache.run(false).isEmpty() || number(media::proxyFrame(file,0,48))!=9) return 43;
+        QFile damaged(file);
+        if (!damaged.open(QIODevice::ReadWrite) || !damaged.seek(1536) ||
+            damaged.write("invalid",7)!=7) return 44;
+        damaged.close();
+        cache.sources["missing"]=QByteArray(64,'a');
+        if (cache.run(false).isEmpty()) return 45;
+        cache.sources.clear();
+        if (!cache.run(false).isEmpty() || number(media::proxyFrame(file,0,48))!=9) return 46;
+        std::cout<<"Timeline cache: dissolve, reuse, bounds, cancelled edit, invalidation and damage OK\n";
+    }
     auto get=[&](int n){return reader.program(seq,paths,n,960,live);};
     if (number(get(16))!=16 || number(get(23))!=71 || number(get(24))!=72) return 7;
     media::MonitorReader playback(media::MonitorReader::Mode::Playback);

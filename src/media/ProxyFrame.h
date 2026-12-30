@@ -1,9 +1,42 @@
 #pragma once
+#include <QBuffer>
 #include <QFile>
 #include <QImage>
 #include <QDataStream>
+#include <algorithm>
+#include <cmath>
 
 namespace manduo::media {
+// The same indexed JPEG format is used for source proxies and rendered
+// previews. Budget each independent picture at the actual playback rate.
+inline QByteArray encodeLightFrame(const QImage& frame,double fps) {
+    if (frame.isNull() || !(fps>0) || !std::isfinite(fps)) return {};
+    const auto image=std::max(frame.width(),frame.height())>960
+        ? frame.scaled(960,960,Qt::KeepAspectRatio,Qt::SmoothTransformation) : frame;
+    const double target=7000000.0/(8.0*fps);
+    QByteArray best;
+    double error=0;
+    // Keep the nearest result even when a flat shot needs far fewer bytes
+    // or a very detailed shot would need unusably low JPEG quality.
+    for (int low=12,high=96;low<=high;) {
+        const int quality=(low+high)/2;
+        QByteArray bytes;
+        QBuffer output(&bytes);
+        if (!output.open(QIODevice::WriteOnly) || !image.save(&output,"JPEG",quality) || bytes.isEmpty())
+            return {};
+        output.close();
+        const double delta=bytes.size()-target;
+        if (best.isEmpty() || std::abs(delta)<error) {
+            best.swap(bytes);
+            error=std::abs(delta);
+        }
+        if (error<=target*.1) break;
+        if (delta>0) high=quality-1;
+        else low=quality+1;
+    }
+    return best;
+}
+
 // Seek by the same source slot used by the original decoder, including VFR.
 inline QImage proxyFrame(const QString& path,int slot,int expectedCount=0) {
     if (path.isEmpty() || slot<0) return {};

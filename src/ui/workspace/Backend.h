@@ -5,6 +5,7 @@
 #include "ProxyQueue.h"
 #include "project/ProjectStore.h"
 #include <QCache>
+#include <QMap>
 #include <QImage>
 #include <QProcess>
 #include <QPointer>
@@ -34,6 +35,7 @@
 #endif
 
 class QLockFile;
+class PreviewCache;
 
 struct CanvasActivity {
     qint64 lastMs = 0;
@@ -70,6 +72,8 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList exportJobs READ exportJobs NOTIFY exportChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
     Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
+    Q_PROPERTY(int proxyProgress READ proxyProgress NOTIFY proxyChanged)
+    Q_PROPERTY(QString previewCacheState READ previewCacheState NOTIFY previewCacheChanged)
     Q_PROPERTY(QVariantList proxyJobs READ proxyJobs NOTIFY proxyChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
@@ -137,11 +141,15 @@ public:
     Q_INVOKABLE bool processClip(const QString& action,double parameter=1,bool pitch=true);
     Q_INVOKABLE void cancelProcessing() { if (processing_) processing_->store(true); }
     Q_INVOKABLE void proxyAction(const QString& action);
+    Q_INVOKABLE void previewCacheAction(const QString& action);
+    QString previewCacheState() const;
+    Q_INVOKABLE void enqueueLightProxies(const QStringList& ids);
     Q_INVOKABLE void enqueueProxies(const QStringList& ids);
     Q_INVOKABLE void openProxyQueue() { emit showProxyQueue(); }
     Q_INVOKABLE bool proxyJobAction(const QString& key,const QString& action);
     QVariantList proxyJobs() const {return proxyQueue_.items();}
     QString proxyState() const;
+    int proxyProgress() const { return proxyQueue_.progress(proxyKey_); }
     QString projectPath() const;
     Q_INVOKABLE QVariantMap audioChoices(bool source);
     Q_INVOKABLE bool chooseAudioRoute(bool source,const QString& owner,int revision,int ordinal,const QString& channel);
@@ -501,6 +509,7 @@ signals:
     void exportChanged();
     void deliveryCodecsReady(QStringList codecs);
     void proxyChanged();
+    void previewCacheChanged();
     void showProxyQueue();
     void activeMonitorChanged();
     void timelineCommand(const QString& command);
@@ -567,7 +576,7 @@ private:
     std::shared_ptr<QLockFile> libraryLease_;
     void activateProject(std::shared_ptr<manduo::application::Session> next, std::shared_ptr<QLockFile> lease = {});
     void refresh(const QString& status);
-    void rebuildEngine(bool deferProgram = false);
+    void rebuildEngine(bool deferProgram = false, bool proxyOnly = false);
     void pullFrames(bool playback = false);
     QImage blankProgramFrame();
     int monitorIndex_[2]{-1,-1};
@@ -794,6 +803,17 @@ private:
     ProxyQueue::Request proxyRequest(const QString& id) const;
     void proxyFinished(const ProxyQueue::Request& request,const ProxyQueue::Result& result);
     QString proxyFile_,proxyKey_,proxyCache_;
+    QSet<QString> lightProxyIds_;
+    bool proxyRefresh_=false;
+    void enqueueProxyBatch(const QStringList&,bool);
+    std::shared_ptr<PreviewCache> previewTask_;
+    QMap<QString,QPair<qint64,qint64>> previewSources_;
+    bool previewValid() const;
+    QString previewPath_,playingPreview_;
+    int previewRevision_=-1;
+    qint64 previewBytes_=0,previewModified_=0;
+    void resetPreviewCache();
+    void selectMonitorBuffer(bool program);
 #ifdef MANDUO_HAS_MEDIA
     std::unordered_map<manduo::Id,manduo::media::ProgramProxy> programProxies_;
 #endif

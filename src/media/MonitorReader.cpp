@@ -1,6 +1,7 @@
 #include "MonitorReader.h"
 #include "domain/SpeedMap.h"
 #include "common/PathUtf8.h"
+#include "ProxyFrame.h"
 #include <QCache>
 #include <QPainter>
 #include <QSemaphore>
@@ -63,6 +64,53 @@ struct MonitorReader::Device {
         return nullptr;
     }
 };
+
+// Transport needs only geometry and timing. For an indexed CFR movie
+// these can be verified without opening a decoder on the UI thread.
+// The actual reader still checks decoded format, orientation and PTS.
+std::optional<SourceInfo> MonitorReader::indexedTiming(const std::filesystem::path& file) {
+    if (file.empty()) return {};
+    AVFormatContext* raw=nullptr;
+    AVDictionary* opts=nullptr;
+    av_dict_set(&opts,"protocol_whitelist","file",0);
+    const int result=avformat_open_input(&raw,pathToUtf8(file).c_str(),nullptr,&opts);
+    av_dict_free(&opts);
+    if (result<0) return {};
+    auto close=[](AVFormatContext* p){avformat_close_input(&p);};
+    std::unique_ptr<AVFormatContext,decltype(close)> input(raw,close);
+    if (raw->iformat!=av_find_input_format("mov")) return {};
+    AVStream* stream=nullptr;
+    for (unsigned n=0;n<raw->nb_streams;++n) {
+        auto* s=raw->streams[n];
+        if (s->codecpar->codec_type!=AVMEDIA_TYPE_VIDEO) continue;
+        if (stream || s->disposition & AV_DISPOSITION_ATTACHED_PIC) return {};
+        stream=s;
+    }
+    if (!stream || stream->start_time!=0 || stream->nb_frames<2 || stream->nb_frames>120000 ||
+        stream->duration<=0 || stream->time_base.num<=0 || stream->time_base.den<=0 ||
+        avformat_index_get_entries_count(stream)!=stream->nb_frames) return {};
+    const auto* p=stream->codecpar;
+    const auto rate=stream->avg_frame_rate;
+    if (std::max(p->width,p->height)<3840 || !supportsSize(p->width,p->height) ||
+        (p->codec_id!=AV_CODEC_ID_HEVC && p->codec_id!=AV_CODEC_ID_H264) ||
+        !p->extradata_size || rate.num<=0 || rate.den<=0 || av_q2d(rate)>240 ||
+        (stream->r_frame_rate.num && av_cmp_q(rate,stream->r_frame_rate)!=0) ||
+        av_rescale_q(stream->nb_frames,av_inv_q(rate),stream->time_base)!=stream->duration) return {};
+    const auto* first=avformat_index_get_entry(stream,0);
+    if (!first || first->timestamp==AV_NOPTS_VALUE) return {};
+    for (int n=1;n<stream->nb_frames;++n) {
+        const auto* e=avformat_index_get_entry(stream,n);
+        if (!e || av_sat_sub64(e->timestamp,first->timestamp)!=av_rescale_q(n,av_inv_q(rate),stream->time_base))
+            return {};
+    }
+    SourceInfo info;
+    info.video=true;
+    info.frames=int(stream->nb_frames);
+    info.timeBase={stream->time_base.num,stream->time_base.den};
+    info.fps={rate.num,rate.den};
+    info.width=p->width; info.height=p->height;
+    return info;
+}
 
 bool MonitorReader::supportsSize(int width,int height) {
     return width>0 && height>0 && std::max(width,height)>=1280 && int64_t(width)*height<=4096*2160;
@@ -307,7 +355,7 @@ struct MonitorReader::Reader {
             f=transfer;
         }
         if (f->format!=AV_PIX_FMT_NV12 && f->format!=AV_PIX_FMT_P010LE &&
-            f->format!=stream->codecpar->format) return {};
+            (!stream || f->format!=stream->codecpar->format)) return {};
         QSize size(f->width,f->height);
         if (limit>0) size.scale(limit,limit,Qt::KeepAspectRatio);
         // YUVJ420P has the same planes as YUV420P. Supply range separately
@@ -316,7 +364,7 @@ struct MonitorReader::Reader {
         const bool fullRange=f->color_range==AVCOL_RANGE_JPEG || f->format==AV_PIX_FMT_YUVJ420P;
         // Match the unscaled planar AVC fast path on the CPU, including
         // its chroma placement. Also applies to a paused NV12 history hit.
-        const int flags=(!limit && format==AV_PIX_FMT_NV12 && stream->codecpar->codec_id==AV_CODEC_ID_H264)
+        const int flags=(!limit && format==AV_PIX_FMT_NV12 && (!stream || stream->codecpar->codec_id==AV_CODEC_ID_H264))
             ? SWS_POINT : SWS_BILINEAR;
         if (spare && !limit) {
             // Convert straight to Qt's upload format. Reuse an evicted slot
@@ -405,6 +453,17 @@ MonitorReader::~MonitorReader()=default;
 QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int frame,int limit,
                              const std::function<bool()>& obsolete,QSize required,const std::shared_ptr<History>& history) {
     if (file.empty() || frame<0 || obsolete() || (mode_==Mode::Playback && (limit<=0 || limit>960))) return {};
+    // A validated native AVC history entry needs neither a fresh demuxer
+    // nor an avcodec_open2. Convert in parallel before any cold GOP work.
+    if (history && !limit && mode_==Mode::Interactive) {
+        if (auto saved=history->lookup(frame)) {
+            const QSize size(saved->width,saved->height);
+            if (required.isValid() && size!=required) return {};
+            Reader unpack;
+            unpack.decodedSize=size;
+            if (auto result=unpack.convert(saved.get(),0,&spare_);!result.isNull()) return result;
+        }
+    }
     auto matches=[&](const auto& r){return r && r->path==file && r->rate==fps;};
     if (!matches(current_) && !matches(previous_) && incoming_.valid() &&
         (incomingPath_==file || incoming_.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
@@ -433,11 +492,6 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
     } else {
         for (const auto& [n,image]:reader.full)
             if (frame==n && !image.isNull()) return image;
-    }
-    if (history && !limit && mode_==Mode::Interactive) {
-        if (auto saved=history->lookup(frame)) {
-            if (auto result=reader.convert(saved.get(),0);!result.isNull()) return result;
-        }
     }
     auto* f=reader.read(frame,obsolete);
     if (obsolete()) return {};
@@ -476,12 +530,21 @@ QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int f
         const auto it=paths.find(c.assetVersionId);
         Transform plain;
         plain.transition=c.transform.transition;
-        if (it==paths.end() || it->second.proxy || it->second.kind!="video" ||
+        if (it==paths.end() || it->second.kind!="video" ||
             c.speed || c.transform!=plain) return {};
         const double start=ticksToProjectFrameDouble(c.sourceStart.pts,c.sourceStart.timeBase,seq.frameRate);
         if (std::abs(start-std::round(start))>1.e-6) return {};
         const auto slot=std::llround(start)+frame-c.timeline.begin;
         if (slot<0 || slot>INT_MAX) return {};
+        if (const auto& proxy=it->second.proxy) {
+            if (proxy->rate!=seq.frameRate || proxy->count<=slot || obsolete()) return {};
+            auto image=proxyFrame(QString::fromStdString(pathToUtf8(proxy->file)),int(slot),proxy->count);
+            if (image.isNull() || std::abs(double(image.width())*seq.height/seq.width-image.height())>1.0)
+                return {}; // differing geometry must use the compositor
+            if (limit>0 && std::max(image.width(),image.height())>limit)
+                image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::FastTransformation);
+            return image;
+        }
         return source(it->second.path,seq.frameRate,int(slot),limit,obsolete,{seq.width,seq.height});
     };
     auto image=fetch(*base);
@@ -499,7 +562,7 @@ QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int f
                     (!fx.id.empty() && c.clipId!=fx.incoming)) continue;
                 const auto it=paths.find(c.assetVersionId);
                 if (it==paths.end() || it->second.proxy || it->second.kind!="video" ||
-                    it->second.path==current_->path) continue;
+                    (current_ && it->second.path==current_->path)) continue;
                 const double pos=ticksToProjectFrameDouble(c.sourceStart.pts,c.sourceStart.timeBase,seq.frameRate)-fx.frames;
                 if (pos<0 || pos>INT_MAX || std::abs(pos-std::round(pos))>1.e-6) continue;
                 incomingPath_=it->second.path;
@@ -521,6 +584,10 @@ QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int f
             incoming->trackId!=base->trackId || incoming->timeline.begin!=base->timeline.end) return {};
         auto top=fetch(*incoming);
         if (top.isNull()) return {};
+        if (image.size()!=top.size()) {
+            if (image.width()>top.width()) image=image.scaled(top.size(),Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+            else top=top.scaled(image.size(),Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+        }
         QPainter painter(&image);
         painter.setOpacity(double(frame-begin)/std::max(1.,fx.frames-1.));
         painter.drawImage(0,0,top);

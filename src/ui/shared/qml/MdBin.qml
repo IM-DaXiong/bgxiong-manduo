@@ -220,7 +220,7 @@ Rectangle {
         heading: "代理队列 · " + root.selectionLabel
         function jobLabel(job) {
             const title = job.label && job.label !== job.id ? job.label + " · " + job.id : job.id
-            return title + job.route
+            return (job.light ? "轻量 · " : "") + title + job.route
         }
         onOpened: addProxy.forceActiveFocus()
         contentItem: ColumnLayout {
@@ -231,6 +231,11 @@ Rectangle {
                     text: "将已选视频加入队列"
                     enabled: !!root.selected.length
                     onClicked: backend.enqueueProxies(root.selected)
+                }
+                MdButton {
+                    text: "生成轻量代理"
+                    enabled: !!root.selected.length
+                    onClicked: backend.enqueueLightProxies(root.selected)
                 }
                 Text { text: backend.proxyJobs.length + " 项"; color: backend.displaySkin.textMuted }
             }

@@ -14,6 +14,7 @@ public:
     void recycle(QImage image) { spare_=std::move(image); }
     explicit MonitorReader(Mode mode = Mode::Interactive);
     ~MonitorReader();
+    static std::optional<SourceInfo> indexedTiming(const std::filesystem::path&);
     static bool supportsSize(int width,int height);
     QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,
                   const std::function<bool()>& obsolete, QSize required = {},

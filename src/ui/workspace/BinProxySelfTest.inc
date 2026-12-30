@@ -137,5 +137,28 @@ if (arguments.contains("--self-test-cut4-binproxy") || arguments.contains("--sel
         !job("lost")["canClean"].toBool() || !backend.proxyJobAction(job("lost")["key"].toString(),"clear") ||
         dir.entryList({"*.mdp"},QDir::Files).size()!=1 || !state("lost").isEmpty() || !QFileInfo::exists(test.filePath("lost.mov")))
         return 880;
+
+    // The rendered preview and the two proxy profiles have separate lifetimes.
+    backend.selectAsset("old");
+    backend.proxyAction("light");
+    if (!waitUntil(backend,[&]{return backend.proxyState()=="light";},30000) ||
+        dir.entryList({"*.mdp"},QDir::Files).size()!=2) return 881;
+    const auto rendered=edits+"/cache/preview/program-v1.mdp";
+    const auto enabled=[&]{return backend.previewCacheState()=="active";};
+    backend.previewCacheAction("use");
+    if (!waitUntil(backend,enabled,30000) || !QFileInfo(rendered).isFile() ||
+        !exportFile("cache-on")) return 882;
+    const auto written=QFileInfo(rendered).lastModified();
+    backend.proxyAction("clear");
+    if (!enabled() || dir.entryList({"*.mdp"},QDir::Files).size()!=1 ||
+        backend.proxyState()!="original") return 883;
+    backend.previewCacheAction("off");
+    backend.previewCacheAction("use");
+    if (!waitUntil(backend,enabled,30000) || QFileInfo(rendered).lastModified()!=written) return 884;
+    backend.previewCacheAction("clear");
+    if (QFileInfo::exists(rendered) || !backend.previewCacheState().isEmpty()) return 885;
+    backend.previewCacheAction("build");
+    if (!backend.openProject(many) || !backend.previewCacheState().isEmpty() ||
+        !QFileInfo::exists(test.filePath("old.mov"))) return 886;
     return 0;
 }

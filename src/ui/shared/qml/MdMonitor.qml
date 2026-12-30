@@ -568,16 +568,41 @@ Item {
                     onClicked: viewer.resetView()
                 }
                 MdButton {
+                    id: programCache
+                    objectName: "programPreviewCache"
+                    visible: root.program && root.endFrame>0 && !root.transformMode && !(sound.expanded && viewer.height < 220)
+                    anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
+                    pixelSize: 12
+                    readonly property string status: backend.previewCacheState
+                    readonly property bool busy: status.endsWith("%")
+                    readonly property bool activeCache: status==="active" || status==="ready"
+                    text: busy ? (root.english?"Caching ":"缓存 ")+status :
+                          status==="ready" ? (root.english?"Cache ready":"缓存已就绪") :
+                          activeCache ? (root.english?"Cached":"缓存已启用") : (root.english?"Preview cache":"预览缓存")
+                    onClicked: cacheMenu.popup()
+                    MdMenu {
+                        id: cacheMenu
+                        MenuItem { text:root.english?"Use or build cache":"使用或生成缓存"; enabled:!programCache.busy && !programCache.activeCache; onTriggered:backend.previewCacheAction("use") }
+                        MenuItem { text:root.english?"Disable cache":"停用缓存";enabled:programCache.activeCache;onTriggered:backend.previewCacheAction("off") }
+                        MenuItem { text:root.english?"Rebuild cache":"重建缓存"; enabled:!programCache.busy && !programCache.activeCache;onTriggered:backend.previewCacheAction("build") }
+                        MenuItem { text:root.english?"Cancel":"取消生成";enabled:programCache.busy;onTriggered:backend.previewCacheAction("cancel") }
+                        MenuItem { text:root.english?"Clear cache":"清理时间线缓存";enabled:!programCache.busy;onTriggered:backend.previewCacheAction("clear") }
+                    }
+                }
+                MdButton {
+                    objectName: "sourceProxyMenu"
                     visible: !root.program && backend.selectedMediaKind==="video" && !(sound.expanded && viewer.height < 220)
                     anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
                     pixelSize: 12
-                    text: ({"proxy":"代理","original":"原片","paused":"代理已暂停","building":"生成代理中"})[backend.proxyState] || "原片"
+                    text: backend.proxyState==="building" ? (root.english?"Proxy ":"代理 ")+backend.proxyProgress+"%" :
+                          ({"light":root.english?"Light proxy":"轻量代理","proxy":"代理","original":"原片","paused":"代理已暂停"})[backend.proxyState] || "原片"
                     onClicked: proxyMenu.popup()
                     MdMenu {
                         id: proxyMenu
                         property bool busy: ["paused","building"].includes(backend.proxyState)
                         MenuItem { text:"显示原片"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("original") }
                         MenuItem { text:"使用代理"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("use") }
+                        MenuItem { text:root.english?"Light proxy · 960":"轻量代理 · 960";enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("light") }
                         MenuItem { text:"重建代理"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("build") }
                         MenuItem { text:"代理队列";onTriggered:backend.openProxyQueue() }
                         MenuItem { text:backend.proxyState==="paused"?"继续生成":"暂停生成";enabled:proxyMenu.busy;onTriggered:backend.proxyAction(backend.proxyState==="paused"?"resume":"pause") }

@@ -2278,11 +2278,23 @@ static int runTooltipSelfTest(QQuickWindow& window, const QString& evidence) {
 }
 
 #include "RealCadenceSelfTest.inc"
+#include "MonitorTexture.h"
 
 class MonitorImageProvider final : public QQuickImageProvider {
 public:
     MonitorImageProvider(const Backend& backend,std::shared_ptr<RealCadenceTrace> trace)
-        : QQuickImageProvider(QQuickImageProvider::Image), backend_(backend),trace_(std::move(trace)) {}
+        : QQuickImageProvider(QQuickImageProvider::Texture), backend_(backend),trace_(std::move(trace)) {}
+
+    QQuickTextureFactory* requestTexture(const QString& id,QSize* size,const QSize& requested) override {
+        auto frame=requestImage(id,size,requested);
+        if (frame.isNull()) return nullptr;
+#ifdef MANDUO_MONITOR_RHI
+        if (QSysInfo::ByteOrder==QSysInfo::LittleEndian && frame.format()==QImage::Format_RGB32 &&
+            (id.startsWith("program/") || id.startsWith("source/")))
+            return new manduo::monitor::Factory(std::move(frame));
+#endif
+        return QQuickTextureFactory::textureFactoryForImage(frame);
+    }
 
     QImage requestImage(const QString& id, QSize* size, const QSize&) override {
         const auto frame = id.startsWith("transform/") ? backend_.transformLayer(id.section('/',1,1)) :
@@ -3394,7 +3406,20 @@ int main(int argc, char* argv[]) {
     std::cerr << "platform=" << app.platformName().toStdString()
               << " screens=" << app.screens().size()
               << " importPaths=" << engine.importPathList().join(";").toStdString() << std::endl;
+#ifdef Q_OS_WIN
+    // Let the desktop compositor present the workspace. A blocking swap
+    // adds another display clock on top of SDL's 50 fps transport timer.
+    const auto previousFormat=QSurfaceFormat::defaultFormat();
+    if (QQuickWindow::graphicsApi()==QSGRendererInterface::Direct3D11) {
+        auto format=previousFormat;
+        format.setSwapInterval(0);
+        QSurfaceFormat::setDefaultFormat(format);
+    }
+#endif
     engine.loadFromModule("Manduo", "Main");
+#ifdef Q_OS_WIN
+    QSurfaceFormat::setDefaultFormat(previousFormat);
+#endif
     {
         QElapsedTimer loadTimer;
         loadTimer.start();
@@ -3403,6 +3428,21 @@ int main(int argc, char* argv[]) {
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
     if (auto* window=qobject_cast<QQuickWindow*>(engine.rootObjects().value(0))) {
+#ifdef Q_OS_WIN
+        // Keep the event loop responsive while background encoders compete
+        // for CPU. Only adjust our own normal-priority GUI thread on play.
+        QObject::connect(&backend,&Backend::playingChanged,window,[&backend,raised=false]() mutable {
+            const auto gui=GetCurrentThread();
+            if (backend.playing()) {
+                if (!raised && GetThreadPriority(gui)==THREAD_PRIORITY_NORMAL)
+                    raised=SetThreadPriority(gui,THREAD_PRIORITY_ABOVE_NORMAL)!=0;
+            } else if (raised) {
+                if (GetThreadPriority(gui)==THREAD_PRIORITY_ABOVE_NORMAL)
+                    SetThreadPriority(gui,THREAD_PRIORITY_NORMAL);
+                raised=false;
+            }
+        });
+#endif
         backend.setWorkspaceWindow(window);
         if (prepareTrailer) beginTrailerPreparation(*window,backend);
         if (auto* body=window->findChild<QQuickItem*>("timelineBody"))

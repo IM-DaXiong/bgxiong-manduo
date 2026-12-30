@@ -27,6 +27,7 @@ class MonitorBuffer {
         int head=-1, failed=-1, readyThrough=-1;
         bool running=false, playing=false, suspended=false;
     };
+    const bool composite_;
     std::shared_ptr<State> state_;
     std::filesystem::path file_;
     manduo::Rational rate_{};
@@ -40,13 +41,16 @@ class MonitorBuffer {
         cache.insert(index,new QImage(image),int((image.sizeInBytes()+1023)/1024));
     }
 public:
-    MonitorBuffer(bool composite=false):state_(std::make_shared<State>(composite)) {}
+    MonitorBuffer(bool composite=false):composite_(composite),state_(std::make_shared<State>(composite)) {}
     ~MonitorBuffer() { cancel(*state_); }
     void select(const std::filesystem::path& file,manduo::Rational rate) {
         if (file_==file && rate_==rate) return;
         cancel(*state_);
-        state_=std::make_shared<State>();
-        state_->history=Reader::makeHistory();
+        // Closing a warm decoder or a large AVC history must not serialize
+        // the next selection behind the old decoder's GPU teardown.
+        auto retired=std::exchange(state_,std::make_shared<State>(composite_));
+        (void)QtConcurrent::run([retired=std::move(retired)]{});
+        if (!composite_) state_->history=Reader::makeHistory();
         file_=file;
         rate_=rate;
     }
@@ -77,7 +81,7 @@ public:
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         if (!s.running || s.suspended) return true;
-        const int limit=std::min(end,n+std::min(composite ? 18 : 6,s.pictures.lead()));
+        const int limit=std::min(end,n+std::min(composite ? 16 : 4,s.pictures.lead()));
         for (int i=n;i<limit;++i)
             if (s.pictures.lookup(i).isNull()) return false;
         return true;

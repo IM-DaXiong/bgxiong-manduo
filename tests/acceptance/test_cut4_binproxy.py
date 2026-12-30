@@ -52,9 +52,10 @@ def verify_proxy():
     for img in [old, new]:
         assert min(img.getpixel((80, 90))) > 180 and max(img.getpixel((144, 90))) < 20
     frames = [t.run_ffmpeg("-i", t.root / (name + ".mp4"), "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
-              for name in ("original", "proxy-on")]
+              for name in ("original", "proxy-on", "cache-on")]
     assert len(frames[0]) == 320 * 180 * 100 * 3 and frames[0] == frames[1]
-    print("100 exported frames identical", flush=True)
+    assert frames[0] == frames[2]
+    print("100 exported frames identical for original, ordinary proxy and light proxy + timeline cache", flush=True)
 
 
 if __name__ == "__main__":

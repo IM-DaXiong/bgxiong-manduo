@@ -1,13 +1,16 @@
 #include "MonitorReader.h"
 #include "domain/SpeedMap.h"
 #include "common/PathUtf8.h"
+#include "ProxyFrame.h"
 #include <QCache>
 #include <QPainter>
+#include <QSemaphore>
+#include <QThreadPool>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <cmath>
 #include <thread>
 #include <mutex>
 #include <vector>
@@ -63,8 +66,96 @@ struct MonitorReader::Device {
     }
 };
 
+// Transport needs only geometry and timing. For an indexed CFR movie
+// these can be verified without opening a decoder on the UI thread.
+// The actual reader still checks decoded format, orientation and PTS.
+std::optional<SourceInfo> MonitorReader::indexedTiming(const std::filesystem::path& file) {
+    if (file.empty()) return {};
+    AVFormatContext* raw=nullptr;
+    AVDictionary* opts=nullptr;
+    av_dict_set(&opts,"protocol_whitelist","file",0);
+    const int result=avformat_open_input(&raw,pathToUtf8(file).c_str(),nullptr,&opts);
+    av_dict_free(&opts);
+    if (result<0) return {};
+    auto close=[](AVFormatContext* p){avformat_close_input(&p);};
+    std::unique_ptr<AVFormatContext,decltype(close)> input(raw,close);
+    if (raw->iformat!=av_find_input_format("mov")) return {};
+    AVStream* stream=nullptr;
+    for (unsigned n=0;n<raw->nb_streams;++n) {
+        auto* s=raw->streams[n];
+        if (s->codecpar->codec_type!=AVMEDIA_TYPE_VIDEO) continue;
+        if (stream || s->disposition & AV_DISPOSITION_ATTACHED_PIC) return {};
+        stream=s;
+    }
+    if (!stream || stream->start_time!=0 || stream->nb_frames<2 || stream->nb_frames>120000 ||
+        stream->duration<=0 || stream->time_base.num<=0 || stream->time_base.den<=0 ||
+        avformat_index_get_entries_count(stream)!=stream->nb_frames) return {};
+    const auto* p=stream->codecpar;
+    const auto rate=stream->avg_frame_rate;
+    if (std::max(p->width,p->height)<3840 || !supportsSize(p->width,p->height) ||
+        (p->codec_id!=AV_CODEC_ID_HEVC && p->codec_id!=AV_CODEC_ID_H264) ||
+        !p->extradata_size || rate.num<=0 || rate.den<=0 || av_q2d(rate)>240 ||
+        (stream->r_frame_rate.num && av_cmp_q(rate,stream->r_frame_rate)!=0) ||
+        av_rescale_q(stream->nb_frames,av_inv_q(rate),stream->time_base)!=stream->duration) return {};
+    const auto* first=avformat_index_get_entry(stream,0);
+    if (!first || first->timestamp==AV_NOPTS_VALUE) return {};
+    for (int n=1;n<stream->nb_frames;++n) {
+        const auto* e=avformat_index_get_entry(stream,n);
+        if (!e || av_sat_sub64(e->timestamp,first->timestamp)!=av_rescale_q(n,av_inv_q(rate),stream->time_base))
+            return {};
+    }
+    SourceInfo info;
+    info.video=true;
+    info.frames=int(stream->nb_frames);
+    info.timeBase={stream->time_base.num,stream->time_base.den};
+    info.fps={rate.num,rate.den};
+    info.width=p->width; info.height=p->height;
+    return info;
+}
+
 bool MonitorReader::supportsSize(int width,int height) {
     return width>0 && height>0 && std::max(width,height)>=1280 && int64_t(width)*height<=4096*2160;
+}
+
+// A history belongs to one source selection. Retain the NV12 downloads
+// themselves, never GPU surfaces, scaled previews or composited pictures.
+// The interactive decoder holds a reference only while converting a hit.
+struct MonitorReader::History {
+    using Frame=std::shared_ptr<AVFrame>;
+    struct Item { int index=-1; Frame frame; };
+    std::mutex mutex;
+    std::vector<Item> window;
+    // A seek outside the downloaded pictures otherwise pays for opening
+    // the container, stream analysis and worker creation on mouse release.
+    std::atomic_bool preparing{};
+    std::unique_ptr<Reader> seekReader;
+    Frame lookup(int n) {
+        std::lock_guard lock(mutex);
+        if (window.empty()) return {};
+        auto& item=window[size_t(n)%window.size()];
+        return item.index==n ? item.frame : Frame{};
+    }
+    void remember(int n,AVFrame*& picture) {
+        if (!picture || picture->format!=AV_PIX_FMT_NV12 || !picture->buf[0]) return;
+        std::lock_guard lock(mutex);
+        if (window.empty()) {
+            const size_t bytes=picture->buf[0]->size;
+            if (!bytes || bytes>32*1024*1024) return;
+            window.resize(std::min<size_t>(128,1536ull*1024*1024/bytes));
+        }
+        auto& item=window[size_t(n)%window.size()];
+        auto* next=av_frame_alloc();
+        if (!next) return;
+        if (item.frame && item.frame.use_count()==1 && item.frame->width==picture->width &&
+            item.frame->height==picture->height) av_frame_move_ref(next,item.frame.get());
+        item.frame.reset(picture,[](AVFrame* p){av_frame_free(&p);});
+        picture=next;
+        item.index=n;
+    }
+};
+
+std::shared_ptr<MonitorReader::History> MonitorReader::makeHistory() {
+    return std::make_shared<History>();
 }
 
 struct MonitorReader::Reader {
@@ -76,6 +167,10 @@ struct MonitorReader::Reader {
     AVFrame* transfer{};
     QSize decodedSize;
     SwsContext* scaler{};
+    std::array<SwsContext*,9> bands{};
+    QImage seam;
+    AVPixelFormat packedFormat=AV_PIX_FMT_NONE;
+    bool packedFull=false;
     QSize scaledSize;
     AVPixelFormat scaledFormat=AV_PIX_FMT_NONE;
     bool scaledFull=false;
@@ -86,6 +181,7 @@ struct MonitorReader::Reader {
     size_t tail=0;
     int64_t last=-1;
     bool draining=false,needSeek=false;
+    bool longAvc=false,threadedSeek=false;
     std::array<std::pair<int,QImage>,2> full;
     // Key by original source frame, before transitions or overlays. Never
     // return a draft for a full-resolution request. Costs are in KiB.
@@ -98,8 +194,9 @@ struct MonitorReader::Reader {
         avcodec_free_context(&codec);
         avformat_close_input(&input);
         sws_freeContext(scaler);
+        for (auto* band:bands) sws_freeContext(band);
     }
-    bool open(const std::filesystem::path& file, Rational fps, Device* device, bool preview=false) {
+    bool open(const std::filesystem::path& file, Rational fps, Device* device, bool preview=false, bool native=false) {
         path=file;
         rate=fps;
         if (avformat_open_input(&input,pathToUtf8(file).c_str(),nullptr,nullptr)<0) return false;
@@ -151,8 +248,12 @@ struct MonitorReader::Reader {
             (p->field_order==AV_FIELD_PROGRESSIVE || p->field_order==AV_FIELD_UNKNOWN) &&
             (!preview || !(resized.width()%2 || resized.height()%2)) ?
             avcodec_find_decoder_by_name(p->codec_id==AV_CODEC_ID_H264?"h264_cuvid":"hevc_cuvid") : nullptr;
-        auto* gpu=cuvid?device->acquireCuda():nullptr;
-        if (gpu) decoder=cuvid;
+        // Native HW acceleration keeps reference pictures on the decoder.
+        // Download only the requested picture on a long random seek.
+        const bool hwNative=large && native && device
+            && p->format!=AV_PIX_FMT_YUVJ420P;
+        auto* gpu=(cuvid || hwNative)?device->acquireCuda():nullptr;
+        if (gpu && !hwNative) decoder=cuvid;
         codec=avcodec_alloc_context3(decoder);
         if (!codec) {av_buffer_unref(&gpu);return false;}
         codec->hw_device_ctx=gpu;
@@ -173,8 +274,10 @@ struct MonitorReader::Reader {
         // scrub target faster than a native-surface decoder with readback.
         const bool threadedAvc=p->codec_id==AV_CODEC_ID_H264 &&
                                p->format==AV_PIX_FMT_YUV420P && codec->thread_count>=8;
+        threadedSeek=large && threadedAvc && !gpu;
         if (gpu) {
             codec->thread_count=1;
+            if (hwNative) codec->extra_hw_frames=int(recent.size())+1;
             transfer=av_frame_alloc();
             if (!transfer) return false;
             if (preview) {
@@ -198,6 +301,19 @@ struct MonitorReader::Reader {
             };
             transfer=av_frame_alloc();
             if (!transfer) return false;
+        }
+        if (native && p->codec_id==AV_CODEC_ID_H264 && large && transfer) {
+            const int count=std::min(4096,avformat_index_get_entries_count(stream));
+            int64_t previous=AV_NOPTS_VALUE;
+            for (int i=0;i<count && !longAvc;++i) {
+                auto* key=avformat_index_get_entry(stream,i);
+                if (!key || !(key->flags&AVINDEX_KEYFRAME)) continue;
+                longAvc=previous!=AV_NOPTS_VALUE && key->timestamp-previous>=pts(90);
+                previous=key->timestamp;
+            }
+            if (!longAvc && previous!=AV_NOPTS_VALUE && stream->duration!=AV_NOPTS_VALUE)
+                longAvc=stream->duration>previous && avformat_index_get_entries_count(stream)==count &&
+                        stream->duration-previous>=pts(90);
         }
         packet=av_packet_alloc();
         for (auto& f:recent) if (!(f=av_frame_alloc())) return false;
@@ -245,7 +361,8 @@ struct MonitorReader::Reader {
             if (rc<0 && !draining) return nullptr;
             // Packet PTS (not decode order) decides what can be skipped.
             // Keep the target, its neighbours and every reference picture.
-            const bool skip=!preparing && !draining && !transfer && packet->pts!=AV_NOPTS_VALUE &&
+            const bool skip=!preparing && !draining && (!transfer || codec->codec_id==AV_CODEC_ID_H264) &&
+                            packet->pts!=AV_NOPTS_VALUE &&
                             packet->pts<target-pts(int(recent.size()));
             codec->skip_frame=skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
             const int sent=avcodec_send_packet(codec,draining?nullptr:packet);
@@ -254,7 +371,7 @@ struct MonitorReader::Reader {
         }
         return nullptr;
     }
-    QImage convert(AVFrame* f,int limit) {
+    QImage convert(AVFrame* f,int limit,QImage* spare=nullptr) {
         if (!f || QSize(f->width,f->height)!=decodedSize) return {};
         if ((f->format==AV_PIX_FMT_D3D11 || f->format==AV_PIX_FMT_CUDA) && transfer) {
             if (av_hwframe_transfer_data(transfer,f,0)<0) return {};
@@ -262,19 +379,84 @@ struct MonitorReader::Reader {
             f=transfer;
         }
         if (f->format!=AV_PIX_FMT_NV12 && f->format!=AV_PIX_FMT_P010LE &&
-            f->format!=stream->codecpar->format) return {};
+            (!stream || f->format!=stream->codecpar->format)) return {};
         QSize size(f->width,f->height);
         if (limit>0) size.scale(limit,limit,Qt::KeepAspectRatio);
-        QImage out(size,QImage::Format_RGB888);
-        if (out.isNull()) return {};
         // YUVJ420P has the same planes as YUV420P. Supply range separately
         // so swscale can reuse the context for full-range camera footage.
         const auto format=f->format==AV_PIX_FMT_YUVJ420P?AV_PIX_FMT_YUV420P:AVPixelFormat(f->format);
         const bool fullRange=f->color_range==AVCOL_RANGE_JPEG || f->format==AV_PIX_FMT_YUVJ420P;
+        // Match the unscaled planar AVC fast path on the CPU, including
+        // its chroma placement. Also applies to a paused NV12 history hit.
+        const int flags=(!limit && format==AV_PIX_FMT_NV12 && (!stream || stream->codecpar->codec_id==AV_CODEC_ID_H264))
+            ? SWS_POINT : SWS_BILINEAR;
+        if (spare && !limit) {
+            // Convert straight to Qt's upload format. Reuse an evicted slot
+            // only when the scene graph no longer references its storage.
+            QImage out;
+            if (spare->size()==size && spare->format()==QImage::Format_RGB32 && spare->isDetached())
+                out.swap(*spare);
+            else out=QImage(size,QImage::Format_RGB32);
+            if (out.isNull()) return {};
+            // Legacy sws_scale processes one slice per call. Independent
+            // even-height bands share read-only YUV planes, never a scaler.
+            // Bilinear chroma reconstruction also needs the adjacent rows.
+            const int count=(size.height()%16==0 && size.height()>=1080) ? 8 : 1;
+            const int rows=size.height()/count;
+            const bool filterSeams=count>1 && flags==SWS_BILINEAR && format!=AV_PIX_FMT_YUV420P;
+            constexpr int overlap=8;
+            if (packedFormat!=format || packedFull!=fullRange) {
+                packedFormat=AV_PIX_FMT_NONE;
+                const int* matrix=sws_getCoefficients(SWS_CS_ITU709);
+                for (int i=0;i<count+int(filterSeams);++i) {
+                    auto& band=bands[i];
+                    const int height=i==count ? overlap : rows;
+                    band=sws_getCachedContext(band,f->width,height,format,f->width,height,
+                                              AV_PIX_FMT_RGB32,flags,nullptr,nullptr,nullptr);
+                    if (!band || sws_setColorspaceDetails(band,matrix,fullRange,matrix,1,0,1<<16,1<<16)<0) return {};
+                }
+                packedFormat=format;
+                packedFull=fullRange;
+            }
+            static QThreadPool pool;
+            QSemaphore done;
+            std::atomic_bool failed{};
+            uint8_t* pixels=out.bits();
+            const int stride[4]={int(out.bytesPerLine())};
+            auto convertRows=[&](int i,int y,int height,uint8_t* dest) {
+                const uint8_t* inputPlanes[4]={f->data[0]+y*f->linesize[0],
+                    f->data[1]+y/2*f->linesize[1],
+                    f->data[2]?f->data[2]+y/2*f->linesize[2]:nullptr};
+                uint8_t* outputPlanes[4]={dest};
+                return sws_scale(bands[i],inputPlanes,f->linesize,0,height,outputPlanes,stride)==height;
+            };
+            auto convertBand=[&](int i) {
+                if (!convertRows(i,i*rows,rows,pixels+i*rows*stride[0])) failed=true;
+            };
+            for (int i=1;i<count;++i)
+                pool.start([&,i]{convertBand(i);done.release();});
+            convertBand(0);
+            if (count>1) done.acquire(count-1);
+            if (failed) return {};
+            if (filterSeams) {
+                // Reconstruct the four boundary rows with a real chroma
+                // neighbour on both sides, after producers have joined.
+                if (seam.isNull()) seam=QImage(f->width,overlap,QImage::Format_RGB32);
+                if (seam.isNull()) return {};
+                for (int i=1;i<count;++i) {
+                    const int y=i*rows;
+                    if (!convertRows(count,y-overlap/2,overlap,seam.bits())) return {};
+                    std::memcpy(pixels+(y-2)*stride[0],seam.constScanLine(2),4*stride[0]);
+                }
+            }
+            return out;
+        }
+        QImage out(size,QImage::Format_RGB888);
+        if (out.isNull()) return {};
         if (!scaler || scaledSize!=size || scaledFormat!=format || scaledFull!=fullRange) {
             scaledFormat=AV_PIX_FMT_NONE;
             scaler=sws_getCachedContext(scaler,f->width,f->height,format,
-                size.width(),size.height(),AV_PIX_FMT_RGB24,SWS_BILINEAR,nullptr,nullptr,nullptr);
+                size.width(),size.height(),AV_PIX_FMT_RGB24,flags,nullptr,nullptr,nullptr);
             const int* matrix=sws_getCoefficients(SWS_CS_ITU709);
             if (!scaler || sws_setColorspaceDetails(scaler,matrix,fullRange,
                              matrix,1,0,1<<16,1<<16)<0) return {};
@@ -319,13 +501,37 @@ void MonitorReader::prepareReverseSeek(const std::filesystem::path& file,Rationa
 }
 
 QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int frame,int limit,
-                             const std::function<bool()>& obsolete,QSize required) {
+                             const std::function<bool()>& obsolete,QSize required,const std::shared_ptr<History>& history) {
     if (file.empty() || frame<0 || obsolete() || (mode_==Mode::Playback && (limit<=0 || limit>960))) return {};
+    // A validated native AVC history entry needs neither a fresh demuxer
+    // nor an avcodec_open2. Convert in parallel before any cold GOP work.
+    if (history && !limit && mode_==Mode::Interactive) {
+        if (auto saved=history->lookup(frame)) {
+            const QSize size(saved->width,saved->height);
+            if (required.isValid() && size!=required) return {};
+            Reader unpack;
+            unpack.decodedSize=size;
+            if (auto result=unpack.convert(saved.get(),0,&spare_);!result.isNull()) return result;
+        }
+    }
     auto matches=[&](const auto& r){return r && r->path==file && r->rate==fps;};
+    if (history && mode_==Mode::Interactive && !matches(current_) && !matches(previous_)) {
+        std::unique_ptr<Reader> ready;
+        {
+            std::lock_guard lock(history->mutex);
+            if (matches(history->seekReader)) ready=std::move(history->seekReader);
+        }
+        if (ready) previous_=std::move(ready);
+    }
+    if (!matches(current_) && !matches(previous_) && incoming_.valid() &&
+        (incomingPath_==file || incoming_.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
+        auto ready=incoming_.get();
+        if (matches(ready)) previous_=std::move(ready);
+    }
     if (!matches(current_)) {
         if (!matches(previous_)) {
             previous_=std::make_unique<Reader>();
-            if (!previous_->open(file,fps,device_.get(),mode_==Mode::Playback)) {
+            if (!previous_->open(file,fps,device_.get(),mode_==Mode::Playback,mode_==Mode::Native)) {
                 if (previous_->transfer) {
                     previous_=std::make_unique<Reader>();
                     if (!previous_->open(file,fps,nullptr)) previous_->stream=nullptr;
@@ -347,15 +553,32 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
     }
     auto* f=reader.read(frame,obsolete);
     if (obsolete()) return {};
-    auto image=reader.convert(f,limit);
+    auto* spare=(mode_==Mode::Native || (history && !limit && reader.threadedSeek)) ? &spare_ : nullptr;
+    auto image=reader.convert(f,limit,spare);
+    if (history && reader.longAvc && !limit && !image.isNull() && f && f->format==AV_PIX_FMT_CUDA) {
+        history->remember(frame,reader.transfer);
+        if (frame>=12 && !history->preparing.exchange(true)) {
+            QThreadPool::globalInstance()->start([weak=std::weak_ptr(history),file,fps] {
+                try {
+                    if (weak.expired()) return;
+                    auto seek=std::make_unique<Reader>();
+                    if (!seek->open(file,fps,nullptr)) return;
+                    if (auto shared=weak.lock()) {
+                        std::lock_guard lock(shared->mutex);
+                        shared->seekReader=std::move(seek);
+                    }
+                } catch (...) { /* Optional pre-open. Cold seek remains available. */ }
+            },-1);
+        }
+    }
     if (image.isNull() && reader.transfer && !obsolete()) {
         current_=std::make_unique<Reader>();
         if (!current_->open(file,fps,nullptr)) {current_->stream=nullptr;return {};}
-        image=current_->convert(current_->read(frame,obsolete),limit);
+        image=current_->convert(current_->read(frame,obsolete),limit,spare);
     }
     if (mode_==Mode::Interactive && limit>0 && !image.isNull())
         current_->drafts.insert(frame,new QImage(image),int((image.sizeInBytes()+1023)/1024));
-    if (!limit && !image.isNull()) {
+    if (!limit && !image.isNull() && mode_!=Mode::Native) {
         // Convert once on the reader thread and retain the display-ready
         // exact still. RGB32 preserves each RGB888 component losslessly.
         if (mode_==Mode::Interactive && !required.isValid() &&
@@ -384,24 +607,64 @@ QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int f
         const auto it=paths.find(c.assetVersionId);
         Transform plain;
         plain.transition=c.transform.transition;
-        if (it==paths.end() || it->second.proxy || it->second.kind!="video" ||
+        if (it==paths.end() || it->second.kind!="video" ||
             c.speed || c.transform!=plain) return {};
         const double start=ticksToProjectFrameDouble(c.sourceStart.pts,c.sourceStart.timeBase,seq.frameRate);
         if (std::abs(start-std::round(start))>1.e-6) return {};
         const auto slot=std::llround(start)+frame-c.timeline.begin;
         if (slot<0 || slot>INT_MAX) return {};
+        if (const auto& proxy=it->second.proxy) {
+            if (proxy->rate!=seq.frameRate || proxy->count<=slot || obsolete()) return {};
+            auto image=proxyFrame(QString::fromStdString(pathToUtf8(proxy->file)),int(slot),proxy->count);
+            if (image.isNull() || std::abs(double(image.width())*seq.height/seq.width-image.height())>1.0)
+                return {}; // differing geometry must use the compositor
+            if (limit>0 && std::max(image.width(),image.height())>limit)
+                image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::FastTransformation);
+            return image;
+        }
         return source(it->second.path,seq.frameRate,int(slot),limit,obsolete,{seq.width,seq.height});
     };
     auto image=fetch(*base);
     if (image.isNull()) return {};
     const auto& fx=base->transform.transition;
     const auto begin=base->timeline.end-fx.frames;
+    // Start one independent demux/decode job before the incoming GOP.
+    // The regular fetch still validates the clip, rate, PTS and dimensions.
+    // Its first read can reuse the target in the decoder's recent frames.
+    if (mode_==Mode::Native && !incoming_.valid() && begin-frame<=48 && begin-frame>8) {
+        for (const auto& track:seq.videoTracks) {
+            if (track.trackId!=base->trackId) continue;
+            for (const auto& c:track.clips) {
+                if (!c.enabled || c.timeline.begin!=base->timeline.end || c.speed ||
+                    (!fx.id.empty() && c.clipId!=fx.incoming)) continue;
+                const auto it=paths.find(c.assetVersionId);
+                if (it==paths.end() || it->second.proxy || it->second.kind!="video" ||
+                    (current_ && it->second.path==current_->path)) continue;
+                const double pos=ticksToProjectFrameDouble(c.sourceStart.pts,c.sourceStart.timeBase,seq.frameRate)-fx.frames;
+                if (pos<0 || pos>INT_MAX || std::abs(pos-std::round(pos))>1.e-6) continue;
+                incomingPath_=it->second.path;
+                incoming_=std::async(std::launch::async,[file=incomingPath_,fps=seq.frameRate,n=int(std::round(pos))] {
+                    Device device;
+                    auto next=std::make_unique<Reader>();
+                    if (!next->open(file,fps,&device,false,true) || !next->read(n,[]{return false;}))
+                        next.reset();
+                    return next;
+                });
+                break;
+            }
+            break;
+        }
+    }
     if (!fx.id.empty() && frame>=begin) {
         const auto* incoming=findClip(seq,fx.incoming);
         if (fx.type!="dissolve" || fx.still || !incoming || !incoming->enabled ||
             incoming->trackId!=base->trackId || incoming->timeline.begin!=base->timeline.end) return {};
         auto top=fetch(*incoming);
         if (top.isNull()) return {};
+        if (image.size()!=top.size()) {
+            if (image.width()>top.width()) image=image.scaled(top.size(),Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+            else top=top.scaled(image.size(),Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+        }
         QPainter painter(&image);
         painter.setOpacity(double(frame-begin)/std::max(1.,fx.frames-1.));
         painter.drawImage(0,0,top);

@@ -13,6 +13,7 @@
 #include "common/PathUtf8.h"
 #include "media/Engine.h"
 #include "media/ProxyFrame.h"
+#include "media/MonitorReader.h"
 #include "project/SourceIdentity.h"
 
 namespace {
@@ -20,18 +21,24 @@ QString digest(const QByteArray& bytes) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
 }
 QString queueFile(const QString& root) {return QDir(root).filePath("cache/proxy/jobs.json");}
+QString profile(const ProxyQueue::Request& request,int width,int height) {
+    if (request.light) return QStringLiteral("960-light-v1");
+    return std::max(width,height)>1920 ? QStringLiteral("1920-v1") : QStringLiteral("960-v1");
+}
 }
 
 QString ProxyQueue::Request::route() const {
     return audio || channel!="stereo" ? "|audio-"+QString::number(audio)+"-"+channel : QString{};
 }
 QString ProxyQueue::Request::key() const {
-    return digest(QJsonDocument(QJsonArray{id,hash,audio,channel,width,height,"MDP1"}).toJson(QJsonDocument::Compact));
+    // Preserve the original field order and tag for existing queue receipts.
+    const auto tag=light ? QStringLiteral("MDP1-light-v1") : QStringLiteral("MDP1");
+    return digest(QJsonDocument(QJsonArray{id,hash,audio,channel,width,height,tag}).toJson(QJsonDocument::Compact));
 }
 
 QString ProxyQueue::cache(const QString& root,const Request& r,manduo::Rational rate,int width,int height) {
     const auto identity=r.id+r.route()+"|"+r.hash+"|"+QString::number(rate.num)+"/"+QString::number(rate.den)
-        +"|"+QString::number(width)+"x"+QString::number(height)+(std::max(width,height)>1920?"|1920-v1":"|960-v1");
+        +"|"+QString::number(width)+"x"+QString::number(height)+"|"+profile(r,width,height);
     return QDir(root).filePath("cache/proxy/"+digest(identity.toUtf8())+".mdp");
 }
 
@@ -51,6 +58,7 @@ void ProxyQueue::open(const QString& project,Resolve resolve,Finish finish,std::
             auto request=resolve_(o["id"].toString());
             request.audio=o["audio"].toInt();
             request.channel=o["channel"].toString("stereo");
+            request.light=o["light"].toBool(false);
             if (request.id.isEmpty() || request.key()!=o["key"].toString() || lookup(request.key())) continue;
             auto job=std::make_shared<Job>();
             job->request=request;
@@ -97,6 +105,7 @@ QVariantList ProxyQueue::items() const {
     for (const auto& job:jobs_) {
         const auto& r=job->request;
         list.push_back(QVariantMap{{"id",r.id},{"label",r.label},{"route",r.route()},{"key",r.key()},
+            {"light",r.light},
             {"status",job->status=="building" && !job->started?QString("queued"):job->status},
             {"error",job->error},{"progress",job->progress.load()},{"canClean",!job->target.isEmpty()}});
     }
@@ -109,6 +118,7 @@ void ProxyQueue::save() {
     for (const auto& job:jobs_) {
         const auto& r=job->request;
         entries.append(QJsonObject{{"id",r.id},{"key",r.key()},{"audio",r.audio},{"channel",r.channel},
+            {"light",r.light},
             {"rateNum",int(job->cachedRate.num)},{"rateDen",int(job->cachedRate.den)},
             {"status",job->status},{"mode",job->mode},{"error",job->error}});
         busy|=job->status=="building";
@@ -150,6 +160,7 @@ bool ProxyQueue::action(const QString& key,const QString& action) {
             auto request=resolve_(job->request.id);
             request.audio=job->request.audio;
             request.channel=job->request.channel;
+            request.light=job->request.light;
             if (request.key()!=key) return false;
             jobs_.removeOne(job);
             enqueue(request,action=="resume"?job->mode:action=="use"?"use":"build");
@@ -229,11 +240,11 @@ ProxyQueue::Result ProxyQueue::render(const QString& root,const Ptr& job,QThread
         const auto target=cache(root,request,info.fps,info.width,info.height);
         result.target=target;
         const auto metadata=target+".json";
-        const int limit=std::max(info.width,info.height)>1920?1920:960;
+        const int limit=!request.light && std::max(info.width,info.height)>1920 ? 1920 : 960;
         auto identity=manduo::project::sourceIdentity(info,file);
         identity["version"]=request.id.toStdString();
         identity["sourceHash"]=request.hash.toStdString();
-        identity["profile"]=limit==1920?"1920-v1":"960-v1";
+        identity["profile"]=profile(request,info.width,info.height).toStdString();
         identity["slotCount"]=count;
         if (!request.route().isEmpty()) identity["route"]=request.route().toStdString();
         if (info.variable) {
@@ -241,12 +252,16 @@ ProxyQueue::Result ProxyQueue::render(const QString& root,const Ptr& job,QThread
             if (pts.size()<2) return fail("无法确认原片显示时间，请检查原片");
             identity["presentationTimes"]=std::move(pts);
         }
+        const auto readable=[&](int slot) {
+            const auto image=manduo::media::proxyFrame(target,slot,count);
+            return !image.isNull() && std::max(image.width(),image.height())<=limit;
+        };
         if (job->mode!="build") {
             QFile sidecar(metadata);
             if (sidecar.open(QIODevice::ReadOnly) && QFileInfo(target).isFile()) {
                 identity["cacheHash"]=hashFile(target).toStdString();
                 if (nlohmann::json::parse(sidecar.readAll().toStdString(),nullptr,false)==identity &&
-                    !manduo::media::proxyFrame(target,0,count).isNull() && !manduo::media::proxyFrame(target,count-1,count).isNull()) {
+                    readable(0) && readable(count-1)) {
                     job->progress=100;
                     return result;
                 }
@@ -265,17 +280,34 @@ ProxyQueue::Result ProxyQueue::render(const QString& root,const Ptr& job,QThread
         if (std::max(size.width(),size.height())>limit) size.scale(limit,limit,Qt::KeepAspectRatio);
         std::vector<uint8_t> rgb;
         int w=0,h=0;
+        std::unique_ptr<manduo::media::MonitorReader> reader;
+        if (request.light && !info.variable && !info.rotation &&
+            manduo::media::MonitorReader::supportsSize(info.width,info.height) &&
+            std::max(info.width,info.height)>=limit)
+            reader=std::make_unique<manduo::media::MonitorReader>(manduo::media::MonitorReader::Mode::Playback);
         for (int i=0;i<count;++i) {
             if (!running()) return fail("已取消代理");
-            if (!engine.getMediaFrameRgb(file,i,w,h,rgb,size.width(),size.height(),info.fps) ||
-                w<=0 || h<=0 || rgb.size()<size_t(w)*h*3) return fail(QString("原片第 %1 帧不可读").arg(i));
-            QImage image(rgb.data(),w,h,w*3,QImage::Format_RGB888);
+            QImage image;
+            if (reader) {
+                image=reader->source(file,info.fps,i,limit,[&]{return job->control<0;},{info.width,info.height});
+                if (image.size()!=size) { reader.reset();image={}; }
+            }
+            if (image.isNull()) {
+                if (!running() || !engine.getMediaFrameRgb(file,i,w,h,rgb,size.width(),size.height(),info.fps) ||
+                    w<=0 || h<=0 || rgb.size()<size_t(w)*h*3) return fail(QString("原片第 %1 帧不可读").arg(i));
+                image=QImage(rgb.data(),w,h,w*3,QImage::Format_RGB888);
+            }
             if (std::max(w,h)>limit) image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::SmoothTransformation);
             offsets[i]=out.pos();
             QByteArray bytes;
-            QBuffer buffer(&bytes);
-            buffer.open(QIODevice::WriteOnly);
-            if (!image.save(&buffer,"JPEG",86) || out.write(bytes)!=bytes.size()) return fail("代理写入失败，请检查磁盘空间");
+            if (request.light) {
+                bytes=manduo::media::encodeLightFrame(image,info.fps.toDouble());
+            } else {
+                QBuffer buffer(&bytes);
+                if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer,"JPEG",86))
+                    return fail("代理编码失败，请检查图像格式");
+            }
+            if (bytes.isEmpty() || out.write(bytes)!=bytes.size()) return fail("代理写入失败，请检查磁盘空间");
             job->progress=99*(i+1)/count;
         }
         offsets[count]=out.pos();
@@ -284,7 +316,7 @@ ProxyQueue::Result ProxyQueue::render(const QString& root,const Ptr& job,QThread
         if (stream.status()!=QDataStream::Ok || hashFile(request.file)!=request.hash || !running() || !out.commit())
             return fail("代理未完成，请检查原片和缓存空间");
         const auto digest=hashFile(target);
-        if (digest.isEmpty()) return fail("代理校验失败");
+        if (digest.isEmpty() || !readable(0) || !readable(count-1)) return fail("代理校验失败");
         identity["cacheHash"]=digest.toStdString();
         const auto data=QByteArray::fromStdString(identity.dump());
         QSaveFile sidecar(metadata);

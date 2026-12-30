@@ -9,6 +9,7 @@
 #include "application/TimelineExchange.h"
 #endif
 #include "Backend.h"
+#include "MonitorClock.h"
 #include "MonitorStart.h"
 #include "AgentWorkspace.h"
 #include "application/MotionProjectClient.h"
@@ -22,6 +23,7 @@
 #include "media/ProxyFrame.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "media/MonitorReader.h"
+#include "PreviewCache.h"
 #include "MonitorBuffer.h"
 #include "media/PlaybackTrace.h"
 #include <atomic>
@@ -154,6 +156,7 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
 
 Backend::~Backend() {
 #ifdef MANDUO_HAS_MEDIA
+    if (previewTask_) previewTask_->cancelled=true;
     discardAudioPreparation();
     listeningPool_.waitForDone();
 #endif
@@ -231,17 +234,20 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
     recovery->start(120000);
     auditionTimer_.setSingleShot(true);
     connect(&auditionTimer_, &QTimer::timeout, this, &Backend::pause);
+    connect(this,&Backend::playingChanged,this,&Backend::previewCacheChanged);
     playTimer_.setTimerType(Qt::PreciseTimer);
     connect(&playTimer_, &QTimer::timeout, this, [this] {
         if (!monitorSync_ || !workspaceWindow_ || !workspaceWindow_->isExposed()) {
             tickPlayback();
             return;
         }
-        // An update issued during animation can be coalesced with the
-        // current sync. Re-arm it from the event loop if a refresh is late.
+        // On an exposed window only the scene clock may publish a picture.
+        // A delayed timer must not publish again before the scene acquires it.
         const auto elapsed=clock_.nsecsElapsed()-lastSync_;
-        if (elapsed>8000000) workspaceWindow_->update();
-        if (elapsed>120000000) tickPlayback();
+        if (elapsed>18000000)
+            QCoreApplication::postEvent(workspaceWindow_,new QEvent(QEvent::UpdateRequest),
+                                        Qt::HighEventPriority);
+        else if (elapsed>8000000) workspaceWindow_->update();
     });
     loadActionCatalog();
     loadSkinFromStores();
@@ -522,7 +528,7 @@ void Backend::refresh(const QString& status) {
 #ifdef MANDUO_HAS_MEDIA
 struct Backend::ScrubGraph {
     manduo::media::MonitorReader reader;
-    MonitorBuffer buffer[2];
+    MonitorBuffer buffer[2]{{false},{true}};
     std::atomic<quint64> generation[2]{};
     std::atomic_bool preparingSeek{};
     manduo::Sequence sequence;
@@ -576,10 +582,11 @@ struct Backend::ScrubGraph {
 };
 #endif
 
-void Backend::rebuildEngine(bool deferProgram) {
+void Backend::rebuildEngine(bool deferProgram,bool proxyOnly) {
     if (playing_) pause();
 #ifdef MANDUO_HAS_MEDIA
     try {
+    if (!proxyOnly) resetPreviewCache();
     deferProgram = deferProgram && session_ && media_ && media_->ok();
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
@@ -679,6 +686,7 @@ void Backend::rebuildEngine(bool deferProgram) {
         }
     }
     scrubGraph_->paths = std::move(map);
+    proxyRefresh_=false;
     scrubGraph_->length = maxFrames;
     programLength_ = int(std::min<int64_t>(INT_MAX,maxFrames));
     if (programOut_>programLength_) {
@@ -1000,6 +1008,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     indexedSource_.clear();
     ++indexRequest_;
     for(const auto& token : std::as_const(toolTokens_)) token->store(true);
+    resetPreviewCache();
     proxyQueue_.close();
     session_ = std::move(next);
     libraryLease_ = std::move(lease);
@@ -1028,6 +1037,8 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     clearProxySelection();
 #ifdef MANDUO_HAS_MEDIA
     programProxies_.clear();
+    lightProxyIds_.clear();
+    proxyRefresh_=false;
     proxyQueue_.open(projectPath(),[this](const QString& id){return proxyRequest(id);},
         [this](const auto& request,const auto& result){proxyFinished(request,result);},
         [this]{emit proxyChanged();});
@@ -1314,6 +1325,7 @@ struct Backend::AudioPreparation : QTimer {
     std::weak_ptr<ScrubGraph> graph;
     std::shared_ptr<std::atomic_bool> cancelled=std::make_shared<std::atomic_bool>(false);
     QFuture<std::unique_ptr<manduo::media::Engine>> result;
+    QFuture<void> resident;
     QElapsedTimer elapsed;
     std::unique_ptr<manduo::media::Engine> ready;
     bool requested=false,headReady=false,claimed=false,opened=false;
@@ -1405,6 +1417,8 @@ void Backend::prepareMonitorAudio(bool play) {
     } else {
         if (!play) return;
     }
+    if (play && workspaceWindow_ && workspaceWindow_->isExposed())
+        job->resident=scrubGraph_->buffer[program].prepareResident(pos,clockEnd_,job->cancelled);
     job->requested=play;
     job->elapsed.start();
     thumbnails_->setPlaying(true);
@@ -1472,7 +1486,7 @@ void Backend::pollMonitorAudio(AudioPreparation* job) {
     }
     const bool graph=!job->ready || job->ready->listeningUsesGraph();
     const bool blocked=thumbnails_->blocksPlayback(graph);
-    const bool runway=buffer.ready(key.frame,clockEnd_);
+    const bool runway=!job->resident.isRunning() && buffer.ready(key.frame,clockEnd_,program);
     const bool needImage=visible && !job->headReady;
     if (trace) {
         const int pending=(!job->claimed) | (blocked<<1) | (!runway<<2) | (needImage<<3);
@@ -1521,6 +1535,7 @@ void Backend::applyShuttleTimer() {
     prepareTimer_.stop();
     if (playing_ || shuttleRate_!=1) discardAudioPreparation();
     const bool wasPlaying=playing_;
+    if (proxyRefresh_ && !wasPlaying && shuttleRate_ && session_) rebuildEngine(false,true);
     if (media_) media_->stopPreview();
     if (listener_ && clockFps_>=48 && asyncMonitor(activeMonitor_=="program")) {
         // Stop callbacks and join the decoder before reporting pause. Only
@@ -1557,7 +1572,8 @@ void Backend::applyShuttleTimer() {
         shuttleRate_ = 0;
 #ifdef MANDUO_HAS_MEDIA
         discardAudioPreparation();
-        if (wasPlaying && session_ && asyncMonitor(program))
+        if (wasPlaying && session_ && proxyRefresh_) rebuildEngine(false,true);
+        else if (wasPlaying && session_ && asyncMonitor(program))
             requestPicture(program,false);
 #endif
         emit playingChanged();
@@ -1584,8 +1600,14 @@ void Backend::applyShuttleTimer() {
     playedSamples_ = 0;
 #ifdef MANDUO_HAS_MEDIA
     if (shuttleRate_==1 && asyncMonitor(program)) {
-        scrubGraph_->buffer[!program].suspend();
-        if (!program) scrubGraph_->buffer[false].select(sourceMedia_,sourceRate_);
+        scrubGraph_->buffer[!program].suspend(-1,true);
+        if (program && !previewPath_.isEmpty() && !previewValid()) {
+            resetPreviewCache();
+            refresh(tr("预览缓存或原片已变化，请重新生成"));
+        }
+        playingPreview_=program ? previewPath_ : QString{};
+        if (program) scrubGraph_->buffer[true].select(manduo::pathFromUtf8(playingPreview_.toStdString()),scrubGraph_->sequence.frameRate);
+        else selectMonitorBuffer(false);
         primeMonitor(program,pos,true);
     }
     if (shuttleRate_ == 1 && scrubGraph_ && (program || (!sourceMedia_.empty() && selectedMediaKind()!="image"))) {
@@ -1725,19 +1747,26 @@ void Backend::tickPlayback() {
     const qint64 length = clockEnd_ - clockBegin_;
     if (monitor_[program].loop && length > 0)
         next = clockBegin_ + ((next - clockBegin_) % length + length) % length;
-    // Present consecutive frames while a faster display can catch up.
-    // Opening the audio device and switching to live textures can take
-    // several refreshes at startup. Do not skip the opening pictures for
-    // that transient delay. Never let the queue grow after a real stall.
-    if (monitorSync_ && !monitor_[program].loop && pos<clockEnd_-1 && next>pos+1) {
-        const bool starting=pos>=clockStart_ && pos-clockStart_<clockFps_*.5;
-        const double budget=starting ? .120 : .060;
-        if (next-pos-1<=clockFps_*budget) next=pos+1;
+    if (monitorSync_) {
+        bool nextReady=false;
+#ifdef MANDUO_HAS_MEDIA
+        if (next>pos+1 && pos<clockEnd_-1 && asyncMonitor(program))
+            nextReady=!scrubGraph_->buffer[program].lookup(pos+1,false).isNull();
+#endif
+        next=manduo::monitor::nextPicture(pos,next,clockStart_,clockEnd_,clockFps_,
+                                         monitor_[program].loop,nextReady);
     }
     const bool done = next >= clockEnd_ || next < clockBegin_;
     const int target = int(std::clamp<qint64>(next, clockBegin_, clockEnd_-1));
     if (pos != target) {
 #ifdef MANDUO_HAS_MEDIA
+        // If a sequential decode is a frame late, retry on the next
+        // scene sync rather than racing a second decoder through its GOP.
+        // Keep the audio clock running and allow catch-up after a stall.
+        if (monitorSync_ && !done && !monitor_[program].loop && target==pos+1 &&
+            next==target && deviceSamples()>=0 && asyncMonitor(program) &&
+            deviceSamples()<(target-clockStart_+3)*48000./clockFps_ &&
+            scrubGraph_->buffer[program].waitingFor(target)) return;
         const int previous=pos;
 #endif
         pos = target;
@@ -1879,8 +1908,19 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
 bool Backend::asyncMonitor(bool program) const {
     if (!scrubGraph_) return false;
     const auto& seq=scrubGraph_->sequence;
-    return program ? std::max(seq.width,seq.height)>=3840 :
-        largeCfr_ && !sourceMedia_.empty() && proxyFile_.isEmpty();
+    return program ? (std::max(seq.width,seq.height)>=3840 || !previewPath_.isEmpty()) :
+        !sourceMedia_.empty() && (largeCfr_ || !proxyFile_.isEmpty());
+}
+
+void Backend::selectMonitorBuffer(bool program) {
+    auto& buffer=scrubGraph_->buffer[program];
+    if (program) {
+        const auto& path=playing_ ? playingPreview_ : previewPath_;
+        buffer.select(manduo::pathFromUtf8(path.toStdString()),scrubGraph_->sequence.frameRate);
+    } else {
+        buffer.select(proxyFile_.isEmpty() ? sourceMedia_ :
+            manduo::pathFromUtf8(proxyFile_.toStdString()),sourceRate_);
+    }
 }
 
 void Backend::prepareSourceWindow() {
@@ -1895,14 +1935,20 @@ void Backend::prepareSourceWindow() {
     auto& buffer=scrubGraph_->buffer[false];
     buffer.select(sourceMedia_,rate);
     buffer.prime(sourcePlayhead_,rec->frames(rate),true,
-        [file=sourceMedia_,rate](auto& reader,int n,int limit,const auto& obsolete) {
-            return reader.source(file,rate,n,limit,obsolete);
+        [file=sourceMedia_,rate,history=buffer.history()](auto& reader,int n,int limit,const auto& obsolete) {
+            return reader.source(file,rate,n,limit,obsolete,{},history);
         });
 }
 
 void Backend::primeMonitor(bool program,int frame,bool forward) {
     auto& buffer=scrubGraph_->buffer[program];
-    if (program) {
+    const auto cache=program ? (forward ? playingPreview_ : previewPath_) : proxyFile_;
+    if (!cache.isEmpty()) {
+        const int count=program ? programLength_ : sourceLength_;
+        buffer.prime(frame,count,forward,[cache,count](auto&,int n,int,const auto& obsolete) {
+            return obsolete() ? QImage{} : proxyFrame(cache,n,count);
+        });
+    } else if (program) {
         buffer.prime(frame,programLength_,forward,
             [weak=std::weak_ptr(scrubGraph_)](auto& reader,int n,int limit,const auto& obsolete) {
                 auto graph=weak.lock();
@@ -1910,8 +1956,8 @@ void Backend::primeMonitor(bool program,int frame,bool forward) {
             });
     } else {
         buffer.prime(frame,sourceLength_,forward,
-            [file=sourceMedia_,rate=sourceRate_](auto& reader,int n,int limit,const auto& obsolete) {
-                return reader.source(file,rate,n,limit,obsolete);
+            [file=sourceMedia_,rate=sourceRate_,history=buffer.history()](auto& reader,int n,int limit,const auto& obsolete) {
+                return reader.source(file,rate,n,limit,obsolete,{},history);
             });
     }
 }
@@ -1939,7 +1985,7 @@ void Backend::requestPicture(bool program,bool draft) {
     if (asyncMonitor(program)) {
         const int frame=program ? playhead_ : sourcePlayhead_;
         auto& buffer=scrubGraph_->buffer[program];
-        if (!program) buffer.select(sourceMedia_,sourceRate_);
+        selectMonitorBuffer(program);
         const bool forward=playing_ && shuttleRate_==1 && program==(activeMonitor_=="program");
         if (forward) primeMonitor(program,frame,true);
         else if (!draft) buffer.suspend(frame);
@@ -1978,10 +2024,13 @@ void Backend::renderPendingScrub() {
     const auto serial = program ? programScrubSerial_ : sourceScrubSerial_;
     const auto epoch = scrubGraph_->generation[program].load();
     const bool draft=draftPicture_[program];
-    const int previewLimit = draft && (program || largeCfr_) ? 960 : 0;
+    const bool native=playing_ && shuttleRate_==1 && asyncMonitor(program);
+    const int previewLimit = draft && !native && (program || largeCfr_) ? 960 : 0;
+    const auto cache=program ? (draft ? (playing_?playingPreview_:previewPath_) : QString{}) : proxyFile_;
+    const int count=program?programLength_:sourceLength_;
     scrubInFlight_ = true;
     auto* worker = new QFutureWatcher<QImage>(this);
-    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft, frame] {
+    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft, frame, cache] {
         const auto image = worker->result();
         worker->deleteLater();
         scrubInFlight_ = false;
@@ -1990,6 +2039,16 @@ void Backend::renderPendingScrub() {
         // A reversal, a gap, or release requires a frame from the new request.
         const bool valid=context==scrubContext_ && scrubGraph_ &&
             epoch==scrubGraph_->generation[program];
+        if (valid && latest && image.isNull() && !cache.isEmpty() &&
+            cache==(program?previewPath_:proxyFile_)) {
+            if (playing_) pause();
+            if (program) {
+                resetPreviewCache();
+                requestPicture(true,false);
+            } else proxyAction("original");
+            refresh(tr("缓存帧损坏，已停用缓存，请重新生成"));
+            return;
+        }
         if (valid && (latest || (draft && !image.isNull()))) {
             if (!draft && !playing_ && !image.isNull() && asyncMonitor(program)) {
                 // Start only after exact presentation. Racing a second reader
@@ -2016,16 +2075,16 @@ void Backend::renderPendingScrub() {
         }
         renderPendingScrub();
     });
-    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit, rate=sourceRate_,proxy=proxyFile_,randomAccess=largeCfr_,epoch]() -> QImage {
+    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit, rate=sourceRate_,cache,count,randomAccess=largeCfr_,epoch,history=scrubGraph_->buffer[false].history()]() -> QImage {
         try {
-            if (!program && !proxy.isEmpty()) return proxyFrame(proxy,frame);
+            if (!cache.isEmpty()) return proxyFrame(cache,frame,count);
             const auto obsolete=[&]{return graph->generation[program].load()!=epoch;};
             if (obsolete()) return {};
             QImage image;
             if (program && manduo::media::MonitorReader::supportsSize(graph->sequence.width,graph->sequence.height))
                 image=graph->reader.program(graph->sequence,graph->paths,frame,previewLimit,obsolete);
             else if (!program && randomAccess)
-                image=graph->reader.source(source,rate,frame,previewLimit,obsolete);
+                image=graph->reader.source(source,rate,frame,previewLimit,obsolete,{},history);
             if (!previewLimit && image.format()==QImage::Format_RGB888 &&
                 std::max(image.width(),image.height())>=3840 && !obsolete())
                 return image.convertToFormat(QImage::Format_RGB32);
@@ -2278,11 +2337,131 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     return true;
 }
 
+void Backend::resetPreviewCache() {
+#ifdef MANDUO_HAS_MEDIA
+    if (!previewTask_ && previewPath_.isEmpty()) return;
+    if (previewTask_) previewTask_->cancelled=true;
+    previewTask_.reset();
+    previewPath_.clear();
+    playingPreview_.clear();
+    previewSources_.clear();
+    previewRevision_=-1;
+    if (scrubGraph_) {
+        ++scrubGraph_->generation[true];
+        scrubGraph_->buffer[true].select({},scrubGraph_->sequence.frameRate);
+    }
+    emit previewCacheChanged();
+#endif
+}
+
+QString Backend::previewCacheState() const {
+#ifdef MANDUO_HAS_MEDIA
+    if (previewTask_) return QString::number(previewTask_->progress.load())+"%";
+    if (!previewPath_.isEmpty()) {
+        if (playing_ && activeMonitor_=="program" && playingPreview_!=previewPath_) return "ready";
+        return "active";
+    }
+#endif
+    return {};
+}
+
+bool Backend::previewValid() const {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || previewRevision_!=revision() || previewPath_.isEmpty() ||
+        PreviewCache::path(projectPath())!=previewPath_) return false;
+    const QFileInfo cached(previewPath_);
+    if (!cached.isFile() || cached.size()!=previewBytes_ ||
+        cached.lastModified().toMSecsSinceEpoch()!=previewModified_) return false;
+    for (auto it=previewSources_.cbegin();it!=previewSources_.cend();++it) {
+        const QFileInfo info(it.key());
+        if (!info.isFile() || info.size()!=it->first ||
+            info.lastModified().toMSecsSinceEpoch()!=it->second) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void Backend::previewCacheAction(const QString& action) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_) return;
+    if (action=="cancel" || action=="off" || action=="clear") {
+        if (!previewPath_.isEmpty() && playing_ && activeMonitor_=="program") pause();
+        resetPreviewCache();
+        if (action=="clear") {
+            const auto path=PreviewCache::path(projectPath());
+            if (path.isEmpty() || (QFileInfo::exists(path) && !QFile::remove(path)))
+                refresh(tr("无法清理时间线缓存，请检查文件权限"));
+            else refresh(tr("已清理时间线缓存"));
+        }
+        return;
+    }
+    if ((action!="use" && action!="build") || previewTask_ || !scrubGraph_ ||
+        programLength_<1 || !previewPath_.isEmpty()) return;
+    auto task=std::make_shared<PreviewCache>();
+    task->root=projectPath();
+    task->sequence=scrubGraph_->sequence;
+    task->originals=scrubGraph_->originals;
+    task->count=programLength_;
+    auto frozen=manduo::toJson(task->sequence);
+    nlohmann::json hashes=nlohmann::json::object();
+    QMap<QString,QPair<qint64,qint64>> stamps;
+    for (const auto& [id,input]:task->originals) {
+        const auto rec=session_->store().getAsset(id);
+        if (!rec || !rec->sha256 || rec->sha256->empty()) {
+            refresh(tr("请先重新关联原片")); return;
+        }
+        const auto file=QString::fromStdString(manduo::pathToUtf8(input.path));
+        const QFileInfo info(file);
+        stamps[file]={info.size(),info.lastModified().toMSecsSinceEpoch()};
+        hashes[id]=*rec->sha256;
+        task->sources[file]=QByteArray::fromStdString(*rec->sha256);
+    }
+    task->identity=QCryptographicHash::hash(QByteArray::fromStdString(
+        nlohmann::json::array({"timeline-960-v1",frozen,hashes,programLength_}).dump()),QCryptographicHash::Sha256);
+    previewTask_=task;
+    emit previewCacheChanged();
+    auto* done=new QFutureWatcher<QString>(this);
+    auto* progress=new QTimer(done);
+    progress->setInterval(250);
+    connect(progress,&QTimer::timeout,this,[this,task]{
+        if (previewTask_==task) emit previewCacheChanged();
+    });
+    connect(done,&QFutureWatcher<QString>::finished,this,[this,done,task,stamps,rev=revision()] {
+        done->deleteLater();
+        if (previewTask_!=task) return;
+        previewTask_.reset();
+        const auto error=done->result();
+        if (session_ && projectPath()==task->root && rev==revision() && error.isEmpty() && !task->cancelled) {
+            previewPath_=PreviewCache::path(task->root);
+            previewSources_=stamps;
+            previewRevision_=rev;
+            const QFileInfo info(previewPath_);
+            previewBytes_=info.size();
+            previewModified_=info.lastModified().toMSecsSinceEpoch();
+            if (!previewValid()) {
+                resetPreviewCache();
+                refresh(tr("原片已变化，请重新生成缓存"));
+            } else if (!playing_) {
+                selectMonitorBuffer(true);
+                primeMonitor(true,playhead_,false);
+            }
+        } else if (!error.isEmpty()) refresh(error);
+        emit previewCacheChanged();
+    });
+    progress->start();
+    done->setFuture(QtConcurrent::run([task,rebuild=action=="build"]{return task->run(rebuild);}));
+#else
+    Q_UNUSED(action);
+#endif
+}
+
 QString Backend::proxyState() const {
     const auto state=proxyQueue_.state(proxyKey_);
     if (state=="building" || state=="queued") return "building";
     if (state=="paused") return "paused";
-    return proxyFile_.isEmpty()?"original":"proxy";
+    return proxyFile_.isEmpty()?"original":lightProxyIds_.contains(selectedAssetId_)?"light":"proxy";
 }
 
 void Backend::clearProxySelection() {
@@ -2310,12 +2489,17 @@ ProxyQueue::Request Backend::proxyRequest(const QString& id) const {
     return request;
 }
 
-void Backend::enqueueProxies(const QStringList& ids) {
+void Backend::enqueueProxies(const QStringList& ids) { enqueueProxyBatch(ids,false); }
+void Backend::enqueueLightProxies(const QStringList& ids) { enqueueProxyBatch(ids,true); }
+
+void Backend::enqueueProxyBatch(const QStringList& ids,bool light) {
 #ifdef MANDUO_HAS_MEDIA
     int skipped=0;
     for (const auto& id:ids) {
-        const auto request=proxyRequest(id);
+        auto request=proxyRequest(id);
         if (request.id.isEmpty()) {++skipped;continue;}
+        request.light=light;
+        if (id==selectedAssetId_) proxyKey_=request.key();
         proxyQueue_.enqueue(request,"auto");
     }
     if (skipped) refresh(tr("已跳过 %1 项非视频素材").arg(skipped));
@@ -2325,12 +2509,18 @@ void Backend::enqueueProxies(const QStringList& ids) {
 bool Backend::proxyJobAction(const QString& key,const QString& action) {
 #ifdef MANDUO_HAS_MEDIA
     if (action=="clear") {
-        if (key==proxyKey_) {proxyAction("clear");return true;}
         for (const auto& row:proxyJobs()) {
             const auto item=row.toMap();
             if (item["key"].toString()!=key) continue;
             const auto id=item["id"].toString();
-            if (proxyRequest(id).key()==key && programProxies_.erase(id.toStdString())) rebuildEngine();
+            auto request=proxyRequest(id);
+            request.light=item["light"].toBool();
+            if (request.key()==key && lightProxyIds_.contains(id)==request.light &&
+                programProxies_.erase(id.toStdString())) {
+                lightProxyIds_.remove(id);
+                if (id==selectedAssetId_) clearProxySelection();
+                rebuildEngine(false,true);
+            }
         }
     }
     if (proxyQueue_.action(key,action)) return true;
@@ -2342,22 +2532,40 @@ bool Backend::proxyJobAction(const QString& key,const QString& action) {
 void Backend::proxyFinished(const ProxyQueue::Request& request,const ProxyQueue::Result& result) {
 #ifdef MANDUO_HAS_MEDIA
     const auto version=request.id.toStdString();
-    if (proxyRequest(request.id).key()!=request.key()) return;
-    const bool current=request.key()==proxyKey_;
+    auto expected=proxyRequest(request.id);
+    expected.light=request.light;
+    if (expected.key()!=request.key()) return;
+    const bool current=selectedAssetId_==request.id;
     if (!result.error.isEmpty()) {
+        const bool same=lightProxyIds_.contains(request.id)==request.light;
         if (current) {
-            proxyFile_.clear();
+            if (same) proxyFile_.clear();
+            else {
+                // A failed request for the other profile must not redirect
+                // cleanup or pause controls away from the active file.
+                expected.light=!request.light;
+                proxyKey_=expected.key();
+            }
             refresh(result.error);
         }
-        const bool active=programProxies_.erase(version)>0;
-        if (active && !playing_) rebuildEngine();
+        if (same && programProxies_.erase(version)) {
+            lightProxyIds_.remove(request.id);
+            proxyRefresh_=true;
+            if (!playing_ && current) rebuildEngine(false,true);
+        }
     } else {
         programProxies_[version]={manduo::pathFromUtf8(result.target.toStdString()),request.hash.toStdString(),
                                   result.rate,result.count};
-        if (current) proxyFile_=result.target;
-        // Do not stop playback or reload a different selected source. The
-        // next timeline edit uses the map even if selection changed mid-job.
-        if (current && !playing_) rebuildEngine();
+        if (request.light) lightProxyIds_.insert(request.id);
+        else lightProxyIds_.remove(request.id);
+        // Keep the current graph stable during playback. Apply a batch on
+        // pause or before the next play, without stealing another selection.
+        proxyRefresh_=true;
+        if (current && !playing_) {
+            proxyFile_=proxyCache_=result.target;
+            proxyKey_=request.key();
+            rebuildEngine(false,true);
+        }
     }
     emit proxyChanged();
 #endif
@@ -2371,20 +2579,31 @@ void Backend::proxyAction(const QString& action) {
         return;
     }
     if (action=="original" || action=="clear") {
+        if (playing_) pause();
+        auto request=proxyRequest(selectedAssetId_);
+        request.light=lightProxyIds_.contains(selectedAssetId_);
+        const auto key=request.key();
+        const auto cache=proxyFile_.isEmpty() ? proxyCache_ : proxyFile_;
         proxyFile_.clear();
+        lightProxyIds_.remove(selectedAssetId_);
         const bool rebuild=programProxies_.erase(selectedAssetId_.toStdString())>0;
-        if (rebuild) rebuildEngine();
-        else pullFrames();
         if (action=="clear") {
-            proxyQueue_.action(proxyKey_,"cancel");
-            for (const QString& path:{proxyCache_,proxyCache_+".json"})
-                if (!path.isEmpty() && QFileInfo::exists(path) && !QFile::remove(path))
+            proxyQueue_.action(key,"cancel");
+            if (!cache.isEmpty()) for (const QString& path:{cache,cache+".json"})
+                if (QFileInfo::exists(path) && !QFile::remove(path))
                     refresh(tr("代理文件使用中，请稍后再清理"));
         }
+        if (rebuild) rebuildEngine(false,true);
+        else pullFrames();
         emit proxyChanged();
         return;
     }
-    if (action=="build" || action=="use") proxyQueue_.enqueue(proxyRequest(selectedAssetId_),action);
+    if (action=="build" || action=="use" || action=="light") {
+        auto request=proxyRequest(selectedAssetId_);
+        request.light=action=="light";
+        proxyKey_=request.key();
+        proxyQueue_.enqueue(request,request.light?"auto":action);
+    }
 #else
     Q_UNUSED(action);
 #endif
@@ -2416,7 +2635,15 @@ void Backend::selectAsset(const QString& assetVersionId) {
                 publishMonitorFrame(false,{});
                 emit framesChanged();
             }
-            requestPicture(false,false);
+            // A bin click immediately starts playback. Give the native
+            // worker first ownership of that read instead of decoding the
+            // opening GOP twice. A selection alone still requests a still.
+            ++scrubGraph_->generation[false];
+            const auto token=++sourceScrubSerial_;
+            QTimer::singleShot(0,this,[this,token] {
+                if (sourceScrubSerial_==token && (!playing_ || activeMonitor_!="source") && asyncMonitor(false))
+                    requestPicture(false,false);
+            });
         } else pullFrames();
     }
 #endif
@@ -2541,12 +2768,14 @@ void Backend::updateSourceLength() {
     if (session_ && media_ && !sourceMedia_.empty()) {
         auto& store = session_->store();
         auto rec = store.getAsset(selectedAssetId_.toStdString());
-        const auto info = media_->probeMedia(sourceMedia_);
+        auto indexed=manduo::media::MonitorReader::indexedTiming(sourceMedia_);
+        const auto info = indexed ? *indexed : media_->probeMedia(sourceMedia_);
         sourceRate_ = info.fps;
         const auto hash=rec && rec->sha256?QString::fromStdString(*rec->sha256):QString{};
-        const auto request=proxyRequest(selectedAssetId_);
+        auto request=proxyRequest(selectedAssetId_);
+        request.light=lightProxyIds_.contains(selectedAssetId_);
         const auto identity=request.key();
-        if (identity!=proxyKey_) {
+        if (identity!=proxyKey_ || (proxyFile_.isEmpty() && programProxies_.contains(selectedAssetId_.toStdString()))) {
             clearProxySelection();
             proxyKey_=identity;
             proxyCache_=ProxyQueue::cache(projectPath(),request,info.fps,info.width,info.height);

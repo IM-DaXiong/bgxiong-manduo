@@ -1101,8 +1101,7 @@ ApplicationWindow {
                            projectLibrary.busy ? qsTr("正在清理工程") :
                            episodeContextDrawer.visible && episodeContextDrawer.loading ? qsTr("正在读取剧集内容") :
                            backend.recognizing ? qsTr("正在识别字幕") :
-                           backend.voiceState || (backend.exporting ? qsTr("正在导出") :
-                           backend.proxyState === "building" ? qsTr("正在生成代理") : "")
+                           backend.voiceState || (backend.exporting ? qsTr("正在导出") : "")
             }
             ShotReview {
                 id: shotReviewDrawer

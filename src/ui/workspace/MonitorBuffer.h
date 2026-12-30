@@ -6,6 +6,7 @@
 #include <QtConcurrentRun>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <mutex>
 
 // One window per monitor and immutable graph. Decoding never holds the
@@ -17,12 +18,19 @@ class MonitorBuffer {
         std::condition_variable wake;
         std::atomic_bool cancelled{};
         std::atomic_uint epoch{};
-        MonitorPictures pictures{true}; // reserve opening frames for replay
+        // The serial worker can resume at the idle prefetch boundary
+        // without seeking back through a GOP when Play is pressed.
+        std::unique_ptr<Reader> warm;
+        explicit State(bool composite=false):pictures(true,composite) {}
+        MonitorPictures pictures;
+        std::chrono::steady_clock::time_point lastRead{};
+        std::shared_ptr<Reader::History> history;
         QCache<int,QImage> seeks{160*1024}; // KiB
         int head=-1, failed=-1, readyThrough=-1;
         bool running=false, playing=false, suspended=false;
     };
-    std::shared_ptr<State> state_=std::make_shared<State>();
+    const bool composite_;
+    std::shared_ptr<State> state_;
     std::filesystem::path file_;
     manduo::Rational rate_{};
 
@@ -35,31 +43,50 @@ class MonitorBuffer {
         cache.insert(index,new QImage(image),int((image.sizeInBytes()+1023)/1024));
     }
 public:
+    MonitorBuffer(bool composite=false):composite_(composite),state_(std::make_shared<State>(composite)) {}
     ~MonitorBuffer() { cancel(*state_); }
     void select(const std::filesystem::path& file,manduo::Rational rate) {
         if (file_==file && rate_==rate) return;
         cancel(*state_);
-        state_=std::make_shared<State>();
+        // Closing a warm decoder or a large AVC history must not serialize
+        // the next selection behind the old decoder's GPU teardown.
+        auto retired=std::exchange(state_,std::make_shared<State>(composite_));
+        (void)QtConcurrent::run([retired=std::move(retired)]{});
+        if (!composite_) state_->history=Reader::makeHistory();
         file_=file;
         rate_=rate;
     }
-    void suspend(int still=-1) {
+    auto history() const { return state_->history; }
+    void suspend(int still=-1,bool inactive=false) {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         // A concurrent exact request for this same head does not obsolete
         // the opening playback window. Moving away still cancels its work.
         if (still>=0 && s.playing && s.head==still) return;
         s.suspended=true;
+        if (inactive) {
+            s.readyThrough=-1;
+            auto old=s.pictures.releaseTail();
+            auto history=s.history ? std::exchange(s.history,Reader::makeHistory()) : nullptr;
+            if (!old.empty() || history)
+                (void)QtConcurrent::run([old=std::move(old),history=std::move(history)]{});
+        }
         ++s.epoch;
         s.wake.notify_one();
     }
-    // Start with a contiguous runway, not a full steady-state queue.
-    // The worker continues to fill the ordinary playing watermark.
-    bool ready(int n,int end) const {
+    // Let the initial burst of decoding and texture conversion finish before
+    // starting the device. The ordinary playing watermark also covers replay.
+    bool waitingFor(int frame) const {
+        auto& s=*state_;
+        std::lock_guard lock(s.mutex);
+        return s.running && !s.suspended && s.playing && s.failed<0 &&
+               frame>=s.head && frame-s.head<=2 && s.pictures.lookup(frame).isNull();
+    }
+    bool ready(int n,int end,bool composite) const {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         if (!s.running || s.suspended) return true;
-        const int limit=std::min(end,n+std::min(12,s.pictures.lead()));
+        const int limit=std::min(end,n+std::min(composite ? 16 : 12,s.pictures.lead()));
         for (int i=n;i<limit;++i)
             if (s.pictures.lookup(i).isNull()) return false;
         return true;
@@ -68,10 +95,41 @@ public:
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         auto picture=s.pictures.lookup(n);
-        if (!picture.isNull()) return picture;
+        if (!picture.isNull()) {
+            s.lastRead=std::chrono::steady_clock::now();
+            return picture;
+        }
         if (allowSmall)
             if (auto* p=s.seeks.object(n)) return *p;
         return {};
+    }
+    // A long-idle window can still have a complete queue whose pages
+    // have left the working set. A texture upload would fault them back
+    // on the render thread after audio has started. Read ahead off-thread
+    // using shared image storage, without pinning or duplicating frames.
+    QFuture<void> prepareResident(int frame,int end,const std::shared_ptr<std::atomic_bool>& cancelled) {
+        std::vector<QImage> opening;
+        {
+            auto& s=*state_;
+            std::lock_guard lock(s.mutex);
+            if (std::chrono::steady_clock::now()-s.lastRead<std::chrono::seconds(30)) return {};
+            const int lead=std::min(16,s.pictures.lead());
+            for (int i=frame;i<end && i-frame<lead;++i) {
+                auto image=s.pictures.lookup(i);
+                if (image.sizeInBytes()<16*1024*1024) break;
+                opening.push_back(std::move(image));
+            }
+        }
+        if (opening.empty()) return {};
+        return QtConcurrent::run([opening=std::move(opening),cancelled] {
+            for (const auto& image:opening) {
+                const volatile uchar* data=image.constBits();
+                for (qsizetype offset=0;offset<image.sizeInBytes();offset+=4096) {
+                    if (cancelled->load(std::memory_order_relaxed)) return;
+                    (void)data[offset];
+                }
+            }
+        });
     }
     template<class Fetch>
     void prime(int n,int end,bool playing,Fetch fetch) {
@@ -92,7 +150,9 @@ public:
         (void)QtConcurrent::run([state=state_,end,fetch=std::move(fetch)] {
             auto& s=*state;
             try {
-                Reader reader(Reader::Mode::Playback);
+                auto owner=std::move(s.warm);
+                if (!owner) owner=std::make_unique<Reader>(Reader::Mode::Native);
+                auto& reader=*owner;
                 int next=-1;
                 unsigned revision=0;
                 std::unique_lock guard(s.mutex);
@@ -103,38 +163,37 @@ public:
                     }
                     const auto obsolete=[&]{return s.cancelled || revision!=s.epoch.load();};
                     const int ahead=next-s.head;
-                    if (next>=end || ahead>=768) {
+                    if (next>=end) {
                         if (next>=end && ahead<=s.pictures.lead()) s.readyThrough=end;
                         break;
                     }
                     // Let the reader sleep near the front of a playing GOP
                     // instead of reopening and seeking on each refill.
-                    // Leave room between the idle and playing watermarks.
-                    // When play starts with a primed head, avoid a second GPU
-                    // seek in the same instant as the audio device opens.
-                    if (s.playing && ahead>=std::min(64,s.pictures.lead())) {
+                    // Release the pool thread once an idle window is ready.
+                    if (ahead>=std::min(s.playing?64:6,s.pictures.lead())) {
+                        if (!s.playing) {
+                            s.warm=std::move(owner);
+                            break;
+                        }
                         const int head=s.head;
                         if (!s.wake.wait_for(guard,std::chrono::milliseconds(500),
                                 [&]{return obsolete() || s.head!=head;})) break;
                         continue;
                     }
-                    const bool small=ahead>=s.pictures.lead();
-                    if (!s.pictures.lookup(next).isNull() || (small && s.seeks.contains(next))) {
+                    if (!s.pictures.lookup(next).isNull()) {
                         ++next;
                         continue;
                     }
                     guard.unlock();
-                    auto image=fetch(reader,next,small?384:960,obsolete);
-                    auto thumb=small || image.isNull() ? image :
+                    auto image=fetch(reader,next,0,obsolete);
+                    auto thumb=image.isNull() ? image :
                         image.scaled(384,384,Qt::KeepAspectRatio,Qt::FastTransformation);
-                    // Qt can upload this format without converting every RGB24
-                    // image on the presentation thread.
-                    if (!small && !image.isNull())
-                        image=image.convertToFormat(QImage::Format_RGB32);
                     guard.lock();
                     if (obsolete()) continue;
                     if (image.isNull()) { s.failed=next; break; }
-                    if (!small) s.pictures.insert(next,image);
+                    if (s.lastRead==std::chrono::steady_clock::time_point{})
+                        s.lastRead=std::chrono::steady_clock::now();
+                    reader.recycle(s.pictures.insert(next,image));
                     store(s.seeks,next,thumb);
                     ++next;
                 }

@@ -3,6 +3,10 @@
 #include "media/PlaybackTrace.h"
 #include "media/AudioEnvelope.h"
 #include "ui/workspace/MonitorPictures.h"
+#include "ui/workspace/MonitorClock.h"
+#include "ui/workspace/PreviewCache.h"
+#include <QTemporaryDir>
+#include <QCoreApplication>
 #include "ui/workspace/ThumbnailSchedule.h"
 #include "ui/workspace/MonitorStart.h"
 #include <future>
@@ -113,6 +117,24 @@ static int scheduling() {
 }
 
 int main(int argc,char** argv) {
+    QCoreApplication app(argc,argv); // Load JPEG codecs for preview cache tests.
+    if (argc==2 && std::string_view(argv[1])=="--clock") {
+        using monitor::nextPicture;
+        if (nextPicture(103,109,0,712,50,false)!=105 ||
+            nextPicture(103,109,0,712,50,false,true)!=104 ||
+            nextPicture(103,110,0,712,50,false,true)!=104 ||
+            nextPicture(103,111,0,712,50,false,true)!=105 ||
+            nextPicture(103,140,0,712,50,false,true)!=140 ||
+            nextPicture(103,109,0,712,50,true,true)!=109 ||
+            nextPicture(103,103,0,712,50,false)!=103 ||
+            nextPicture(103,140,0,712,50,false)!=140 ||
+            nextPicture(103,109,0,712,50,true)!=109 ||
+            nextPicture(711,712,0,712,50,false)!=712 ||
+            nextPicture(710,712,0,712,50,false)!=711 ||
+            nextPicture(710,1,0,712,50,true)!=1) return 36;
+        std::cout<<"device clock: short delay, starvation, resume, loop and tail OK\n";
+        return 0;
+    }
     if (argc==2 && std::string_view(argv[1])=="--start") return monitorStart();
     if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
     if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
@@ -130,6 +152,7 @@ int main(int argc,char** argv) {
         std::cout<<"Paused device consumed zero samples, cancellation OK\n";
         return 0;
     }
+    // Two seconds of MP4 video plus 48 kHz AAC, left channel only.
     if (argc==3 && std::string_view(argv[2])=="--stereo") {
         int samples=0;
         double left=0,right=0;
@@ -168,9 +191,27 @@ int main(int argc,char** argv) {
         std::cout<<"Reverse prefix and adjacent full pictures match independent decode\n";
         return 0;
     }
+    // 4K50 colour bars. Compare all rows, including each conversion seam,
+    // against the existing single-image, unscaled colour conversion.
+    if (argc==3 && std::string_view(argv[2])=="--native-colour") {
+        media::MonitorReader native(media::MonitorReader::Mode::Native),still;
+        const auto live=[] {return false;};
+        auto a=native.source(argv[1],{50,1},1,0,live);
+        auto b=still.source(argv[1],{50,1},1,0,live);
+        if (a.size()!=QSize(3840,2160) || b.size()!=a.size()) return 34;
+        int peak=0;
+        for (int y=0;y<a.height();++y) for(int x=32;x<a.width();x+=64) {
+            const auto left=a.pixel(x,y),right=b.pixel(x,y);
+            for (auto component:{16,8,0})
+                peak=std::max(peak,std::abs(int((left>>component)&255)-int((right>>component)&255)));
+        }
+        std::cout<<"4K native colour peak RGB difference "<<peak<<"\n";
+        return peak<=3 ? 0 : 35;
+    }
+    const bool longGop=argc==3 && std::string_view(argv[2])=="--long-gop";
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
     const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
-    if (argc!=2 && !hd && !portrait) return 2;
+    if (argc!=2 && !hd && !portrait && !longGop) return 2;
     const QSize native=hd?QSize(1920,1080):QSize(3840,2160);
     const std::filesystem::path path(argv[1]);
     media::MonitorReader reader;
@@ -225,6 +266,23 @@ int main(int argc,char** argv) {
                 value|=1<<bit;
         return value;
     };
+    if (longGop) {
+        auto history=media::MonitorReader::makeHistory();
+        media::MonitorReader playing(media::MonitorReader::Mode::Native),seek;
+        QImage picture;
+        for (int n=0;n<180;++n) {
+            playing.recycle(std::move(picture));
+            picture=playing.source(path,{50,1},n,0,live,native,history);
+            if (picture.size()!=native || number(picture)!=n) return 47;
+        }
+        if (!seek.source(path,{50,1},27,0,[]{return true;},native,history).isNull()) return 48;
+        for (int n:{168,27,26,27,136,84,0,179}) {
+            const auto exact=seek.source(path,{50,1},n,0,live,native,history);
+            if (exact.size()!=native || number(exact)!=n) return 49;
+        }
+        std::cout<<"4K50 long GOP: 180 native frames, cancellation and 8 exact seeks OK\n";
+        return 0;
+    }
     for (int i=0;i<120;++i) {
         const int n=(i*43+11)%120;
         auto draft=reader.source(path,{24,1},n,960,live);
@@ -246,6 +304,52 @@ int main(int argc,char** argv) {
     clips.push_back({"two","id","V1",{24,48},{72,{1,24}},{96,{1,24}}});
     clips.front().transform.transition={"fx","two","dissolve",8,false};
     media::MediaInputs paths{{"id",{path,"video"}}};
+    if (!hd) {
+        QTemporaryDir scratch;
+        if (!scratch.isValid()) return 37;
+        PreviewCache cache;
+        cache.root=scratch.path();
+        cache.sequence=seq;
+        cache.originals=paths;
+        cache.count=48;
+        cache.identity=QByteArray(32,'A');
+        const auto file=PreviewCache::path(cache.root);
+        const auto error=cache.run(false);
+        if (!error.isEmpty() || cache.progress!=100) {
+            std::cerr<<error.toStdString()<<" at "<<cache.progress<<"%\n";return 38;
+        }
+        for (int n:{0,16,23,24,47}) {
+            const auto image=media::proxyFrame(file,n,48);
+            if (image.width()!=960 || number(image)!=(n==23?71:n>=24?n+48:n)) return 39;
+        }
+        auto cached=paths;
+        cached.at("id").proxy=media::ProgramProxy{manduo::pathFromUtf8(file.toStdString()),"hash",{24,1},48};
+        media::MonitorReader fromCache(media::MonitorReader::Mode::Native);
+        if (number(fromCache.program(seq,cached,7,0,live))!=7 ||
+            !fromCache.program(seq,cached,24,0,live).isNull()) return 40;
+        // With no readable inputs, only an exact cache hit can succeed.
+        const auto saved=cache.originals;
+        cache.originals.clear();
+        cache.progress=0;
+        if (!cache.run(false).isEmpty() || cache.progress!=100) return 41;
+        cache.originals=saved;
+        cache.sequence.videoTracks.front().clips.front().sourceStart.pts=9;
+        cache.identity=QByteArray(32,'B');
+        cache.cancelled=true;
+        cache.run(true);
+        if (number(media::proxyFrame(file,0,48))!=0) return 42;
+        cache.cancelled=false;
+        if (!cache.run(false).isEmpty() || number(media::proxyFrame(file,0,48))!=9) return 43;
+        QFile damaged(file);
+        if (!damaged.open(QIODevice::ReadWrite) || !damaged.seek(1536) ||
+            damaged.write("invalid",7)!=7) return 44;
+        damaged.close();
+        cache.sources["missing"]=QByteArray(64,'a');
+        if (cache.run(false).isEmpty()) return 45;
+        cache.sources.clear();
+        if (!cache.run(false).isEmpty() || number(media::proxyFrame(file,0,48))!=9) return 46;
+        std::cout<<"Timeline cache: dissolve, reuse, bounds, cancelled edit, invalidation and damage OK\n";
+    }
     auto get=[&](int n){return reader.program(seq,paths,n,960,live);};
     if (number(get(16))!=16 || number(get(23))!=71 || number(get(24))!=72) return 7;
     media::MonitorReader playback(media::MonitorReader::Mode::Playback);
@@ -257,6 +361,23 @@ int main(int argc,char** argv) {
     for(int n:{75,44,71,31,60,119,2}) {
         auto draft=playback.source(path,{24,1},n,384,live);
         if (draft.width()!=384 || number(draft)!=n) return 22;
+    }
+    media::MonitorReader nativeReader(media::MonitorReader::Mode::Native);
+    QImage old;
+    for(int n=0;n<120;++n) {
+        nativeReader.recycle(std::move(old));
+        old=nativeReader.source(path,{24,1},n,0,live,native);
+        if (old.size()!=native || old.format()!=QImage::Format_RGB32 || number(old)!=n) {
+            std::cerr<<"native frame "<<n<<" got "<<number(old)<<" at "<<old.width()<<"\n";return 29;
+        }
+    }
+    for (int n:{75,44,71,31,60,119,2}) {
+        auto exact=nativeReader.source(path,{24,1},n,0,live,native);
+        if (exact.size()!=native || number(exact)!=n) return 30;
+    }
+    for (int n:{16,23,24}) {
+        auto frame=nativeReader.program(seq,paths,n,0,live);
+        if (frame.size()!=native || number(frame)!=(n==16?16:n+48)) return 31;
     }
     if (!get(48).isNull()) return 8;
     media::MonitorReader ahead(media::MonitorReader::Mode::ReadAhead);

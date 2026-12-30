@@ -17,6 +17,7 @@ public:
         int audio{},width{},height{};
         QString channel{"stereo"};
         manduo::Rational projectRate{24,1};
+        bool light=false;
         QString key() const;
         QString route() const;
     };
@@ -33,6 +34,10 @@ public:
     void enqueue(const Request& source,const QString& mode);
     bool action(const QString& key,const QString& action);
     QString state(const QString& key) const;
+    int progress(const QString& key) const {
+        const auto job=lookup(key);
+        return job ? job->progress.load() : 0;
+    }
     QVariantList items() const;
     static QString cache(const QString& root,const Request& request,manduo::Rational rate,int width,int height);
 private:

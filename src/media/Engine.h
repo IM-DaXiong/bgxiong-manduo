@@ -128,6 +128,7 @@ public:
     float momentaryLufs() const;
     float listenPeak(int channel) const;
     // Optional worker-side pre-roll. No audio device is acquired until activation.
+    bool primeMp4Stereo(const std::filesystem::path& file,int end,Rational rate);
     bool primeListening(int start, int begin, int end, bool loop);
     bool startListening(double volume, const std::string& device);
     void stopListening();

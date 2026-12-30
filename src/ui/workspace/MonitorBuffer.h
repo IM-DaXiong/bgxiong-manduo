@@ -43,9 +43,12 @@ public:
         file_=file;
         rate_=rate;
     }
-    void suspend() {
+    void suspend(int still=-1) {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
+        // A concurrent exact request for this same head does not obsolete
+        // the opening playback window. Moving away still cancels its work.
+        if (still>=0 && s.playing && s.head==still) return;
         s.suspended=true;
         ++s.epoch;
         s.wake.notify_one();

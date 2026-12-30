@@ -769,7 +769,7 @@ private:
     QTimer playTimer_, auditionTimer_;
     bool auditionPending_=false;
     QElapsedTimer clock_, levelClock_;
-    QMetaObject::Connection monitorSync_, monitorLatch_;
+    QMetaObject::Connection monitorSync_, monitorLatch_, monitorPresented_;
     qint64 videoSamples_=0, sampleAt_=0, lastSync_=0;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;
@@ -848,9 +848,11 @@ private:
     quint64 scrubContext_{0};
     quint64 programScrubSerial_{0};
     bool asyncMonitor(bool program) const;
+    void prepareSourceWindow();
     void primeMonitor(bool program,int frame,bool forward);
     void requestPicture(bool program,bool draft);
     bool draftPicture_[2]{};
+    bool awaitingExact_[2]{};
     bool sourceDragging_{false};
     int sourceDirection_{0};
     int programScrubDirection_{0};

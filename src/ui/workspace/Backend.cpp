@@ -712,6 +712,16 @@ void Backend::rebuildEngine(bool deferProgram) {
         buildPendingProgram();
         return;
     }
+    // Race the two visible monitor heads with the required graph build.
+    // Never wait for these workers on project open or on asset selection.
+    if (workspaceWindow_ && workspaceWindow_->isExposed() && !preparingTrailer_ &&
+        asyncMonitor(true) && scrubGraph_->sequence.frameRate.toDouble()>=48) {
+        if (activeMonitor_=="program" && programLength_>0) {
+            prepareMonitorAudio(false);
+            primeMonitor(true,playhead_,true);
+        }
+        prepareSourceWindow();
+    }
     ensureProgramGraph();
     updateSourceLength();
     // An empty program has nothing to play. Arm the source without autoplay.
@@ -724,8 +734,18 @@ void Backend::rebuildEngine(bool deferProgram) {
     // Prepare the same decoder used by transport while displaying the
     // opening frame. Do not reopen the first GOP on the first play command.
     if (asyncMonitor(true) && asyncMonitor(false) && (programGraphReady_ || !hasTimelineClips)) {
-        requestPicture(true,false);
-        requestPicture(false,false);
+        // Selection can change again in the same event turn. Do not
+        // submit a texture from the opening selection after that change.
+        for (bool program : {true,false}) {
+            const auto serial=program ? programScrubSerial_ : sourceScrubSerial_;
+            awaitingExact_[program]=true;
+            QTimer::singleShot(0,this,[this,program,serial,context=scrubContext_] {
+                if (context!=scrubContext_ || !asyncMonitor(program) ||
+                    serial!=(program ? programScrubSerial_ : sourceScrubSerial_)) return;
+                if (playing_ && program==(activeMonitor_=="program")) return;
+                requestPicture(program,false);
+            });
+        }
     } else pullFrames();
     } catch (const std::exception& ex) {
         framesReady_ = false;
@@ -1295,7 +1315,7 @@ struct Backend::AudioPreparation : QTimer {
     QFuture<std::unique_ptr<manduo::media::Engine>> result;
     QElapsedTimer elapsed,swap;
     int steady=0;
-    bool requested=false,uploaded=false,preheated=false;
+    bool requested=false,uploaded=false,preheated=false,opening=false;
 };
 
 void Backend::discardAudioPreparation(bool replacing) {
@@ -1366,6 +1386,9 @@ void Backend::prepareMonitorAudio(bool play) {
             -> std::unique_ptr<manduo::media::Engine> {
             if (cancelled->load()) return {};
             auto engine=std::make_unique<manduo::media::Engine>();
+            if (!key.program && !key.frame && !key.loop && key.route==manduo::AudioParams{} &&
+                engine->ok() && engine->primeMp4Stereo(key.path,key.bounds.end,key.rate))
+                return engine;
             engine->setMediaInputs(std::move(inputs));
             engine->setMinFrames(key.bounds.end);
             if (!engine->ok() || !engine->buildGraph(seq,{},key.program,key.frame) ||
@@ -1389,6 +1412,7 @@ void Backend::prepareMonitorAudio(bool play) {
         // scene only needs to demonstrate that it is swapping again.
         job->preheated=job->swap.isValid() && job->elapsed.nsecsElapsed()>=6e9/rate.toDouble();
     }
+    job->opening=play && awaitingExact_[program];
     job->requested=play;
     job->elapsed.start();
     thumbnails_->setPlaying(true);
@@ -1429,15 +1453,21 @@ void Backend::pollMonitorAudio(AudioPreparation* job) {
     }
     auto& buffer=scrubGraph_->buffer[program];
     if (visible) {
-        if (!job->uploaded && !buffer.lookup(key.frame,false).isNull()) {
-            job->uploaded=true;
-            requestPicture(program,true);
+        if (!job->uploaded) {
+            const auto first=buffer.lookup(key.frame,false);
+            if (!first.isNull()) {
+                job->uploaded=true;
+                const auto& current=program ? programFrame_ : sourceFrame_;
+                if (monitorIndex_[program]!=key.frame || current.cacheKey()!=first.cacheKey())
+                    requestPicture(program,true);
+            }
         }
         workspaceWindow_->update();
     }
     if (!job->result.isFinished() || !thumbnails_->idle()) return;
-    const bool steady=job->steady>=(job->preheated?2:6) && job->swap.isValid() &&
-        job->swap.nsecsElapsed()<=1.5e9/clockFps_;
+    const bool steady=(job->opening && job->uploaded) ||
+        (job->steady>=(job->preheated?2:6) && job->swap.isValid() &&
+         job->swap.nsecsElapsed()<=1.5e9/clockFps_);
     if (job->elapsed.elapsed()<500 &&
         (!buffer.ready(key.frame,clockEnd_) || (visible && !steady))) return;
     if (session_->store().currentRevision()!=key.revision ||
@@ -1475,6 +1505,7 @@ void Backend::applyShuttleTimer() {
     auditionTimer_.stop();
     playTimer_.stop();
     disconnect(monitorLatch_);
+    disconnect(monitorPresented_);
     disconnect(monitorSync_);
     monitorSync_={};
 #ifdef MANDUO_HAS_MEDIA
@@ -1589,6 +1620,14 @@ void Backend::startPlaybackClock() {
         monitorLatch_=connect(workspaceWindow_,&QQuickWindow::beforeSynchronizing,this,[pending] {
             pending->store(false);
         },Qt::DirectConnection);
+        // During a slow presentation (including window activation), a
+        // request from afterAnimating can be folded into that same frame.
+        // Re-arm from the GUI queue after the swap. Only afterAnimating
+        // samples the clock, so this cannot consume another picture.
+        monitorPresented_=connect(workspaceWindow_,&QQuickWindow::frameSwapped,this,[this] {
+            if (playing_ && monitorSync_ && workspaceWindow_ && workspaceWindow_->isExposed())
+                workspaceWindow_->update();
+        },Qt::QueuedConnection);
         monitorSync_=connect(workspaceWindow_,&QQuickWindow::afterAnimating,this,[this,pending] {
             lastSync_=clock_.nsecsElapsed();
             // More than one animation callback may precede a scene sync.
@@ -1814,6 +1853,23 @@ bool Backend::asyncMonitor(bool program) const {
         largeCfr_ && !sourceMedia_.empty() && proxyFile_.isEmpty();
 }
 
+void Backend::prepareSourceWindow() {
+    if (!session_ || !scrubGraph_ || sourceMedia_.empty() || !proxyFile_.isEmpty() ||
+        !workspaceWindow_ || !workspaceWindow_->isExposed() || preparingTrailer_) return;
+    const auto rate=scrubGraph_->sequence.frameRate;
+    const auto rec=session_->store().getAsset(selectedAssetId_.toStdString());
+    if (!rec || rate.toDouble()<48 || std::max(rec->width.value_or(0),rec->height.value_or(0))<3840)
+        return;
+    // Speculate only for the selected file. MonitorReader verifies the CFR
+    // and buffer.select discards the window if the real probe disagrees.
+    auto& buffer=scrubGraph_->buffer[false];
+    buffer.select(sourceMedia_,rate);
+    buffer.prime(sourcePlayhead_,rec->frames(rate),true,
+        [file=sourceMedia_,rate](auto& reader,int n,int limit,const auto& obsolete) {
+            return reader.source(file,rate,n,limit,obsolete);
+        });
+}
+
 void Backend::primeMonitor(bool program,int frame,bool forward) {
     auto& buffer=scrubGraph_->buffer[program];
     if (program) {
@@ -1838,6 +1894,7 @@ void Backend::requestPicture(bool program,bool draft) {
     }
     if (!draft || !draftPicture_[program]) ++scrubGraph_->generation[program];
     draftPicture_[program]=draft;
+    awaitingExact_[program]=!draft;
     ++(program ? programScrubSerial_ : sourceScrubSerial_);
     if (program && !scrubGraph_->pictureRangeAt(playhead_)) {
         pendingProgramScrub_ = false;
@@ -1853,9 +1910,9 @@ void Backend::requestPicture(bool program,bool draft) {
         const int frame=program ? playhead_ : sourcePlayhead_;
         auto& buffer=scrubGraph_->buffer[program];
         if (!program) buffer.select(sourceMedia_,sourceRate_);
-        const bool forward=playing_ && shuttleRate_==1;
+        const bool forward=playing_ && shuttleRate_==1 && program==(activeMonitor_=="program");
         if (forward) primeMonitor(program,frame,true);
-        else if (!draft) buffer.suspend();
+        else if (!draft) buffer.suspend(frame);
         auto image=buffer.lookup(frame,!playing_);
         if (!image.isNull()) {
             // An older in-flight draft must not paint over this cache hit.
@@ -1868,12 +1925,20 @@ void Backend::requestPicture(bool program,bool draft) {
         }
     }
     pending=true;
-    renderPendingScrub();
+    if (!draft && !playing_ && asyncMonitor(program)) {
+        QTimer::singleShot(0,this,&Backend::renderPendingScrub);
+    } else renderPendingScrub();
 }
 
 void Backend::renderPendingScrub() {
     if (scrubInFlight_ || !scrubGraph_ || (!pendingProgramScrub_ && !pendingSourceScrub_)) return;
     const bool program = pendingProgramScrub_ && (!pendingSourceScrub_ || activeMonitor_ == "program");
+    // Keep the other monitor's cached preview during playback. Its exact
+    // still is pending and will be serviced on pause.
+    if (playing_ && program!=(activeMonitor_=="program") && asyncMonitor(program) &&
+        !draftPicture_[program] && monitorIndex_[program]==(program?playhead_:sourcePlayhead_)) return;
+    if (playing_ && audioPreparation_ && !draftPicture_[program] &&
+        program==(activeMonitor_=="program")) return;
     (program ? pendingProgramScrub_ : pendingSourceScrub_) = false;
     const int frame = program ? playhead_ : sourcePlayhead_;
     const auto context = scrubContext_;
@@ -1893,6 +1958,7 @@ void Backend::renderPendingScrub() {
         const bool valid=context==scrubContext_ && scrubGraph_ &&
             epoch==scrubGraph_->generation[program];
         if (valid && (latest || (draft && !image.isNull()))) {
+            if (!draft) awaitingExact_[program]=false;
             if (!draft && !playing_ && !image.isNull() && asyncMonitor(program)) {
                 // Start only after exact presentation. Racing a second reader
                 // through the same GOP makes a long seek dramatically slower.
@@ -2299,6 +2365,7 @@ void Backend::selectAsset(const QString& assetVersionId) {
     if (session_) {
         if (auto rec = session_->store().getAsset(assetVersionId.toStdString()); rec && rec->originalPath)
             sourceMedia_ = manduo::pathFromUtf8(*rec->originalPath);
+        prepareSourceWindow();
         updateSourceLength();
         if (asyncMonitor(false)) {
             publishMonitorFrame(false,{});

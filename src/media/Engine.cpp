@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "AudioEnvelope.h"
 #include "PlaybackTrace.h"
 #include "MediaProbe.h"
 extern "C" {
@@ -1753,6 +1754,50 @@ bool Engine::listen(int start, int begin, int end, bool loop, double volume, con
     return setupListening(start,begin,end,loop,false) && startListening(volume,device);
 }
 
+bool Engine::primeMp4Stereo(const std::filesystem::path& file,int end,Rational rate) {
+    if (listener_ || end<=0 || rate.num<=0 || rate.den<=0 ||
+        (file.extension()!=".mp4" && file.extension()!=".MP4")) return false;
+    auto s=std::make_unique<MonitorStream>();
+    s->fps=rate.toDouble();
+    s->end=end;
+    const int64_t span=std::llround(end*48000./s->fps);
+    s->decoder=std::thread([stream=s.get(),file,rate,end,span] {
+        try {
+            auto put=[&](const float* block,int count) {
+                const auto offset=stream->written.load();
+                if (stream->stopping || offset+count>span) return false;
+                while (offset+count-stream->read.load()>MonitorStream::capacity) {
+                    if (stream->stopping) return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                for (int i=0;i<count;++i) {
+                    auto& dst=stream->ring[(offset+i)%MonitorStream::capacity];
+                    dst[0]=block?block[2*i]:0.f;
+                    dst[1]=block?block[2*i+1]:0.f;
+                }
+                stream->written=offset+count;
+                return true;
+            };
+            if (!streamMonitorStereo(file,{end,{rate.den,rate.num}},put) || !stream->written) {
+                stream->failed=true;
+                return;
+            }
+            // End of the audio track may precede the last video picture.
+            while (!stream->stopping && stream->written<span) {
+                if (!put(nullptr,int(std::min<int64_t>(1024,span-stream->written)))) break;
+            }
+        } catch (...) {stream->failed=true;}
+    });
+    // Reject unsupported layouts on the preparation worker. Never install an
+    // empty ring as the playback clock when the demuxer cannot start.
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(80);
+    while (!s->written && !s->failed && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!s->written || s->failed) return false;
+    listener_=s.release();
+    return true;
+}
+
 bool Engine::primeListening(int start, int begin, int end, bool loop) {
     return setupListening(start,begin,end,loop,true);
 }
@@ -1799,9 +1844,11 @@ bool Engine::startListening(double volume, const std::string& device) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return false;
     }
-    auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
     lock.unlock();
-    s->decoder = std::thread(&MonitorStream::fill,s,producer,false);
+    if (!s->decoder.joinable()) {
+        auto producer=mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
+        s->decoder=std::thread(&MonitorStream::fill,s,producer,false);
+    }
     SDL_PauseAudioDevice(s->device,0);
     return true;
 }

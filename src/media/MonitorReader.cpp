@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <thread>
 #include <mutex>
 #include <vector>
@@ -100,8 +101,23 @@ struct MonitorReader::Reader {
     bool open(const std::filesystem::path& file, Rational fps, Device* device, bool preview=false) {
         path=file;
         rate=fps;
-        if (avformat_open_input(&input,pathToUtf8(file).c_str(),nullptr,nullptr)<0 ||
-            avformat_find_stream_info(input,nullptr)<0) return false;
+        if (avformat_open_input(&input,pathToUtf8(file).c_str(),nullptr,nullptr)<0) return false;
+        // On AVC MP4 the sample tables and SPS already carry timing,
+        // geometry and colour. Do not software-decode the opening GOP in
+        // the discovery codec before opening the actual preview decoder.
+        bool headersOnly=false;
+        if (preview && input->nb_streams && input->iformat &&
+            std::strstr(input->iformat->name,"mp4")) {
+            const auto* p=input->streams[0]->codecpar;
+            headersOnly=p->codec_id==AV_CODEC_ID_H264 && p->extradata_size>4 &&
+                p->extradata[0]==1 && p->extradata[1]==AV_PROFILE_H264_HIGH &&
+                std::max(p->width,p->height)>=3840 && p->color_range==AVCOL_RANGE_MPEG;
+        }
+        std::vector<AVDictionary*> opts(headersOnly?input->nb_streams:0,nullptr);
+        if (headersOnly) av_dict_set(&opts[0],"skip_frame","all",0);
+        const int rc=avformat_find_stream_info(input,headersOnly?opts.data():nullptr);
+        for (auto& item:opts) av_dict_free(&item);
+        if (rc<0) return false;
         for (unsigned i=0;i<input->nb_streams;++i) {
             auto* s=input->streams[i];
             if (s->codecpar->codec_type!=AVMEDIA_TYPE_VIDEO) continue;
@@ -118,7 +134,8 @@ struct MonitorReader::Reader {
             av_packet_side_data_get(p->coded_side_data,p->nb_coded_side_data,AV_PKT_DATA_DISPLAYMATRIX) ||
             (p->codec_id!=AV_CODEC_ID_H264 && p->codec_id!=AV_CODEC_ID_HEVC) ||
             (p->format!=AV_PIX_FMT_YUV420P && p->format!=AV_PIX_FMT_YUV420P10LE &&
-             p->format!=AV_PIX_FMT_YUVJ420P) ||
+             p->format!=AV_PIX_FMT_YUVJ420P &&
+             !(headersOnly && p->format==AV_PIX_FMT_NONE && p->profile==AV_PROFILE_H264_HIGH)) ||
             p->color_trc==AVCOL_TRC_SMPTE2084 || p->color_trc==AVCOL_TRC_ARIB_STD_B67 ||
             (p->color_space!=AVCOL_SPC_UNSPECIFIED && p->color_space!=AVCOL_SPC_BT709)) return false;
         decodedSize=QSize(p->width,p->height);

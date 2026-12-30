@@ -116,10 +116,14 @@ int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QStrin
     win->resize(1440,900);
     win->show();
     if(!waitFor([&]{return win->isExposed();},5000))return fail(572);
+    bool requested=false;
+    const int cold=qEnvironmentVariableIntValue("MANDUO_TEST_COLD_MONITOR",&requested);
+    if(requested && (cold<0 || cold>=3))return fail(593);
+    trace->event("open",false,requested?cold:-1);
     if(!backend.openProject(args[0]) || backend.sequenceSize()!=QSize(3840,2160))return fail(573);
     const int revision=backend.revision();
     QMetaObject::invokeMethod(flow,"skip");
-    settle(400);
+    if(!requested)settle(400);
     trace->event("screen",false,qRound(win->screen()->refreshRate()*1000.),revision);
     auto find=[](QQuickItem* parent,const QString& name)->QQuickItem* {
         if(!parent)return nullptr;
@@ -129,6 +133,7 @@ int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QStrin
         return nullptr;
     };
     for(int run=0;run<3;++run) {
+        if(requested && run!=cold)continue;
         const bool p=run==1;
         trace->event("case",p,run);
         if(!p) {
@@ -146,8 +151,10 @@ int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QStrin
                        trace->full(p,f) && (p?backend.programFrame():backend.sourceFrame()).size()==QSize(3840,2160);
             },8000);
         };
-        if(!exact(0))return fail(575);
-        settle(250);
+        if(!requested) {
+            if(!exact(0))return fail(575);
+            settle(250);
+        }
         auto* deck=find(win->contentItem(),p?"programMonitor":"sourceMonitor");
         if(!deck)return fail(576);
         const int length=deck->property("endFrame").toInt()+1;

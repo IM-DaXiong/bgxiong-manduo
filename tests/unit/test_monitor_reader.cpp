@@ -1,5 +1,6 @@
 // Default: 4k.mp4 from test_scrub_latency.py. With --hd: 1920x1080 24 fps counter.
 #include "media/MonitorReader.h"
+#include "media/AudioEnvelope.h"
 #include "ui/workspace/MonitorPictures.h"
 #include "ui/workspace/ThumbnailSchedule.h"
 #include "ui/workspace/MonitorStart.h"
@@ -109,6 +110,25 @@ int main(int argc,char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--start") return monitorStart();
     if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
     if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
+    if (argc==3 && std::string_view(argv[2])=="--stereo") {
+        int samples=0;
+        double left=0,right=0;
+        const bool ok=media::streamMonitorStereo(argv[1],{74,{1,50}},[&](const float* data,int n) {
+            samples+=n;
+            for (int i=0;i<n;++i) {
+                left+=std::abs(data[i*2]);
+                right+=std::abs(data[i*2+1]);
+            }
+            return true;
+        });
+        std::cout<<"stereo "<<ok<<" samples "<<samples<<" L "<<left<<" R "<<right<<"\n";
+        if (!ok || samples!=71040 || left<100 || right>left*.01) return 32;
+        int blocks=0;
+        if (media::streamMonitorStereo(argv[1],{74,{1,50}},[&](const float*,int) {
+                ++blocks;return false;
+            }) || blocks!=1) return 33;
+        return 0;
+    }
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
     const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
     if (argc!=2 && !hd && !portrait) return 2;

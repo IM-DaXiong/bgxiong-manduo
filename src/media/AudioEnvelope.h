@@ -9,7 +9,7 @@
 
 namespace manduo::media {
 // Fast monitor input for the default stereo track of a self-contained
-// 48 kHz AAC/MP4 clip. The consumer controls backpressure and cancellation.
+// 48 kHz AAC or PCM MP4 clip. The consumer controls backpressure and cancellation.
 bool streamMonitorStereo(const std::filesystem::path&, SourceTime end,
                          const std::function<bool(const float*,int)>& consume);
 // Centred 16 kHz mono RMS envelope for alignment. One value per time window.

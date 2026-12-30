@@ -16,6 +16,9 @@ public:
     ~MonitorReader();
     static std::optional<SourceInfo> indexedTiming(const std::filesystem::path&);
     static bool supportsSize(int width,int height);
+    // Prime the existing interactive decoder without publishing a picture.
+    void prepareReverseSeek(const std::filesystem::path&, Rational, int frame,
+                            const std::function<bool()>& obsolete);
     QImage source(const std::filesystem::path&, Rational rate, int frame, int limit,
                   const std::function<bool()>& obsolete, QSize required = {},
                   const std::shared_ptr<History>& history = {});

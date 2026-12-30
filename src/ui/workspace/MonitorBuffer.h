@@ -55,9 +55,12 @@ public:
         rate_=rate;
     }
     auto history() const { return state_->history; }
-    void suspend(bool inactive=false) {
+    void suspend(int still=-1,bool inactive=false) {
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
+        // A concurrent exact request for this same head does not obsolete
+        // the opening playback window. Moving away still cancels its work.
+        if (still>=0 && s.playing && s.head==still) return;
         s.suspended=true;
         if (inactive) {
             s.readyThrough=-1;
@@ -81,7 +84,7 @@ public:
         auto& s=*state_;
         std::lock_guard lock(s.mutex);
         if (!s.running || s.suspended) return true;
-        const int limit=std::min(end,n+std::min(composite ? 16 : 4,s.pictures.lead()));
+        const int limit=std::min(end,n+std::min(composite ? 16 : 12,s.pictures.lead()));
         for (int i=n;i<limit;++i)
             if (s.pictures.lookup(i).isNull()) return false;
         return true;

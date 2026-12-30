@@ -27,6 +27,9 @@ public:
         std::lock_guard lock(mutex_);
         return active_==0;
     }
+    // Independent PCM never touches the MLT producer cache. A tile
+    // already decoding can finish, but no new tiles are admitted.
+    bool blocksPlayback(bool usesGraph) { return usesGraph && !idle(); }
     class Decode {
         std::shared_ptr<ThumbnailSchedule> state_;
     public:

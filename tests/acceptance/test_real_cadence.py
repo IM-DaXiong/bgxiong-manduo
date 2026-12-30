@@ -16,6 +16,8 @@ import sqlite3
 import subprocess
 import sys
 
+CASES = ("camera", "timeline", "movie")
+
 Event = namedtuple("Event", "us key program frame detail")
 
 
@@ -194,9 +196,12 @@ def report(root, targets):
     data["outputChecks"] = [dict(us=p.us, openMs=p.duration/1000, paused=bool(p.value),
                                  queuedBytes=p.extra) for p in probes]
     marks = [i for i, r in enumerate(rows) if r.key == "case"] + [len(rows)]
-    for n, (a, b) in enumerate(zip(marks, marks[1:])):
+    cold = inputs.get("cold")
+    expected_cases = [cold] if cold else list(CASES)
+    for index, (a, b) in enumerate(zip(marks, marks[1:])):
+        n = CASES.index(cold) if cold else index
         part = rows[a:b]
-        name = ("camera", "timeline", "movie")[n]
+        name = CASES[n]
         if part[0].frame != n or not any(r.key == "end" for r in part):
             print(name, "incomplete", part[-4:])
             break
@@ -210,20 +215,30 @@ def report(root, targets):
                                     if m.kind == kind and play <= m.us < stop), None)
         # Include project opening before the first case, plus the final
         # cancelled request after the last stop. No pre-roll may consume PCM.
-        lo = part[0].us if n else -math.inf
+        lo = part[0].us if index else -math.inf
         hi = rows[b].us if b < len(rows) else math.inf
         section["checks"]["idleSilent"] = not any(
             m.kind == "callback" and lo <= m.us < hi and not play <= m.us < stop for m in metrics)
-        if n == 0:
+        if index == 0:
             section["checks"]["pausedProbe"] = (len(probes) <= 1 and
                 all(p.value == 1 and p.extra == 0 and p.us < play for p in probes))
         section["checks"]["audioStartup"] = (audio["firstBlockMs"] is not None and
                                               0 <= audio["firstBlockMs"] <= 200)
         section["checks"]["supply"] = audio["shortSamples"] == 0 and audio["consumed"] == expected
+        if cold:
+            opened = first(rows, "open")
+            swaps = list(changed(r for r in rows if r.program == int(n == 1)
+                                 and r.key == "swap" and opened.us <= r.us < stop))
+            section["checks"]["cold"] = (opened.frame == n and len(swaps) >= 2
+                and play <= swaps[0].us <= swaps[1].us <= play + 100000
+                and [r.frame for r in swaps[:2]] == [0, 1])
+            section["cold"] = dict(openMs=(part[0].us-opened.us)/1000,
+                                   selectMs=(play-part[0].us)/1000,
+                                   first=[(r.frame, (r.us-play)/1000, r.detail) for r in swaps[:2]])
         section["passed"] = all(section["checks"].values())
         data["cases"][name] = section
         print(name, json.dumps(section, ensure_ascii=False), flush=True)
-    data["passed"] = len(data["cases"]) == 3 and all(v["passed"] for v in data["cases"].values())
+    data["passed"] = list(data["cases"]) == expected_cases and all(v["passed"] for v in data["cases"].values())
     (root/"report.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data["passed"]
 
@@ -253,6 +268,7 @@ def main():
     parser.add_argument("--camera", default="imp-9045ce06-b169-4e47-98f1-2f3795d15f11")
     parser.add_argument("--movie", default="imp-8fd7a7cd-4a46-4788-9770-d7937e4a5b1a")
     parser.add_argument("--targets", type=int, nargs=3, default=[267, 602, 604])
+    parser.add_argument("--cold", choices=CASES, help="one fresh process, play before first picture")
     parser.add_argument("--report-only", action="store_true")
     args = parser.parse_args()
     app, root = args.app.resolve(), args.root.resolve()
@@ -271,12 +287,15 @@ def main():
         shutil.copyfile(project/item, stage/item)
     shutil.copytree(project/"media", stage/"media")
     (root/"inputs.json").write_text(json.dumps(
-        dict(app=str(app), sha256=digest(app), project=before, targets=args.targets),
+        dict(app=str(app), sha256=digest(app), project=before, targets=args.targets, cold=args.cold),
         ensure_ascii=False, indent=2), encoding="utf-8")
     env = dict(os.environ, MANDUO_TEST_ROOT=str(root), QT_LOGGING_TO_CONSOLE="1")
     for key in ("QT_QPA_PLATFORM", "QT_QUICK_BACKEND", "QSG_RHI_BACKEND", "SDL_AUDIODRIVER",
                 "SDL_DISKAUDIOFILE"):
         env.pop(key, None)
+    env.pop("MANDUO_TEST_COLD_MONITOR", None)
+    if args.cold:
+        env["MANDUO_TEST_COLD_MONITOR"] = str(CASES.index(args.cold))
     cmd = [app, "--self-test-real-cadence", stage, args.camera, args.movie, *map(str, args.targets)]
     with (root/"window.log").open("wb") as log:
         rc = subprocess.run(cmd, cwd=app.parent, env=env, stdout=log, stderr=subprocess.STDOUT,

@@ -35,14 +35,18 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int
     if (monitor) {
         // MP4 sample tables already describe the audio format. Full stream
         // discovery can decode the large first AVC picture on every open.
-        if (!raw->iformat || !strstr(raw->iformat->name,"mp4") || raw->nb_streams!=2) return false;
+        if (!raw->iformat || !strstr(raw->iformat->name,"mp4") || raw->nb_streams<2) return false;
+        for (unsigned i=2;i<raw->nb_streams;++i)
+            if (raw->streams[i]->codecpar->codec_type!=AVMEDIA_TYPE_DATA) return false;
         const auto* video=raw->streams[0];
         const auto* sound=raw->streams[1];
         const auto* p=sound->codecpar;
         if (video->codecpar->codec_type!=AVMEDIA_TYPE_VIDEO ||
             video->start_time!=0 || sound->start_time!=0 ||
-            p->codec_type!=AVMEDIA_TYPE_AUDIO || p->codec_id!=AV_CODEC_ID_AAC ||
-            p->sample_rate!=48000 || p->ch_layout.nb_channels!=2 || !p->extradata_size)
+            p->codec_type!=AVMEDIA_TYPE_AUDIO ||
+            !((p->codec_id==AV_CODEC_ID_AAC && p->extradata_size) ||
+              p->codec_id==AV_CODEC_ID_PCM_S16BE || p->codec_id==AV_CODEC_ID_PCM_S16LE) ||
+            p->sample_rate!=48000 || p->ch_layout.nb_channels!=2)
             return false;
         requestedStream=1;
     } else if (avformat_find_stream_info(raw,nullptr)<0) return false;

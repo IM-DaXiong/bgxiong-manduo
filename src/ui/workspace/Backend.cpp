@@ -241,11 +241,13 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
             tickPlayback();
             return;
         }
-        // An animation update can be coalesced with the current sync.
-        // Re-arm after a missed update. Only advance here on a real stall.
+        // On an exposed window only the scene clock may publish a picture.
+        // A delayed timer must not publish again before the scene acquires it.
         const auto elapsed=clock_.nsecsElapsed()-lastSync_;
-        if (elapsed>8000000) workspaceWindow_->update();
-        if (elapsed>120000000) tickPlayback();
+        if (elapsed>18000000)
+            QCoreApplication::postEvent(workspaceWindow_,new QEvent(QEvent::UpdateRequest),
+                                        Qt::HighEventPriority);
+        else if (elapsed>8000000) workspaceWindow_->update();
     });
     loadActionCatalog();
     loadSkinFromStores();
@@ -1742,8 +1744,15 @@ void Backend::tickPlayback() {
     const qint64 length = clockEnd_ - clockBegin_;
     if (monitor_[program].loop && length > 0)
         next = clockBegin_ + ((next - clockBegin_) % length + length) % length;
-    if (monitorSync_)
-        next=manduo::monitor::nextPicture(pos,next,clockStart_,clockEnd_,clockFps_,monitor_[program].loop);
+    if (monitorSync_) {
+        bool nextReady=false;
+#ifdef MANDUO_HAS_MEDIA
+        if (next>pos+1 && pos<clockEnd_-1 && asyncMonitor(program))
+            nextReady=!scrubGraph_->buffer[program].lookup(pos+1,false).isNull();
+#endif
+        next=manduo::monitor::nextPicture(pos,next,clockStart_,clockEnd_,clockFps_,
+                                         monitor_[program].loop,nextReady);
+    }
     const bool done = next >= clockEnd_ || next < clockBegin_;
     const int target = int(std::clamp<qint64>(next, clockBegin_, clockEnd_-1));
     if (pos != target) {

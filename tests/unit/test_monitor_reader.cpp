@@ -121,6 +121,11 @@ int main(int argc,char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--clock") {
         using monitor::nextPicture;
         if (nextPicture(103,109,0,712,50,false)!=105 ||
+            nextPicture(103,109,0,712,50,false,true)!=104 ||
+            nextPicture(103,110,0,712,50,false,true)!=104 ||
+            nextPicture(103,111,0,712,50,false,true)!=105 ||
+            nextPicture(103,140,0,712,50,false,true)!=140 ||
+            nextPicture(103,109,0,712,50,true,true)!=109 ||
             nextPicture(103,103,0,712,50,false)!=103 ||
             nextPicture(103,140,0,712,50,false)!=140 ||
             nextPicture(103,109,0,712,50,true)!=109 ||

@@ -818,7 +818,78 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
 }
 #endif
 
-Json handle(const Json& request, ServerState& state) {
+// Keep every validation constraint inline. Only documentation moves to the
+// profile-scoped resource. Do not erase a property actually named description.
+void compactSchemaNotes(Json& node) {
+    if (node.is_object() && node.contains("description") && node["description"].is_string())
+        node.erase("description");
+    if (node.is_array() || node.is_object())
+        for (auto& child : node) compactSchemaNotes(child);
+}
+
+void compactStandardTool(Json& tool, const std::string& name) {
+    static const std::unordered_map<std::string, std::string> notes = {
+        {"connection_status","Check host and permissions."},
+        {"list_workspaces","List authorized workspaces."},
+        {"import_directory","Import approved files recursively."},
+        {"create_project","Create a new editing project."},
+        {"open_project","Activate an existing project."},
+        {"project_status","Read active project revision."},
+        {"preview_edit","Validate edits without writing."},
+        {"commit_edit","Apply validated edits once."},
+        {"undo","Undo last edit."}, {"redo","Redo last undo."},
+        {"sequence","Manage project sequences."},
+        {"dump_sequence","Read timeline or summary."},
+        {"import_assets","Register original media."},
+        {"capabilities","Inspect installed features."},
+        {"music","Check local models first. Never auto-install."},
+        {"speech","Check voices first. Never auto-install."},
+        {"attach_sfx","Place sound effects."},
+        {"attach_music","Place music with optional ducking."},
+        {"list_assets","List imported assets."},
+        {"asset_detail","Inspect stream and color metadata."},
+        {"list_folder","List an approved folder."},
+        {"triage_folder","Classify files before import."},
+        {"list_skills","List editing profiles."},
+        {"get_skill","Read style or neutral defaults."},
+        {"suggest_reframe","Suggest a crop for target aspect."},
+        {"open_in_editor","Open timeline in desktop editor."},
+        {"job_status","Poll a background job."},
+        {"patch_captions","Edit captions in sequence frames."},
+        {"plan_decisions","Build a plan for preview."},
+        {"job_cancel","Request cancellation."},
+        {"export_job","Render a delivery file."},
+        {"verify_delivery","Inspect rendered media."},
+        {"quality_check","Check timeline and delivery."},
+        {"read_source_frames","Sample stills or contact sheet."},
+        {"read_source_audio","Read source audio evidence."},
+        {"analyze_source_audio","Find active audio windows."},
+        {"review_program_frames","Inspect edited frames."},
+        {"asr_models","List speech recognition models."},
+        {"transcribe_source","Transcribe selected time ranges."},
+        {"index_events","Index media events."},
+        {"search_events","Search indexed events."},
+        {"precision_edit","Trim by source time."},
+        {"process_clip","Apply clip processing."},
+        {"add_transition","Blend adjacent clips."},
+        {"duck_audio","Lower audio under dialogue."},
+        {"export_captions","Write subtitle file."},
+        {"set_speed_curve","Set variable playback speed."},
+        {"update_status","Inspect version and updates."}
+    };
+    const auto it = notes.find(name.substr(7));
+    if (it == notes.end()) return;
+    tool["description"] = it->second;
+    compactSchemaNotes(tool["inputSchema"]);
+    auto& hints = tool["annotations"];
+    for (const auto* key : {"readOnlyHint", "manduoBatchEdit"})
+        if (hints.contains(key) && hints[key] == false) hints.erase(key);
+    if (hints.empty()) tool.erase("annotations");
+}
+
+constexpr auto toolReferenceUri = "manduo://docs/tools.json";
+
+Json handle(const Json& request, ServerState& state, bool reference = false) {
     if (!request.is_object() || !request.contains("method") || !request["method"].is_string() ||
         request.value("jsonrpc", "") != "2.0")
         return failure(nullptr, -32600, "Invalid Request");
@@ -1726,9 +1797,11 @@ Json handle(const Json& request, ServerState& state) {
                 auto& view = tool["inputSchema"]["properties"]["view"];
                 view = receiptView;
                 view["default"] = compactDefault(n) ? "summary" : "full";
-                if (state.profile == manduo::application::ToolProfile::Lite) view.erase("description");
+                if (!reference) view.erase("description");
             }
             tool["annotations"]["manduoBatchEdit"]=n=="manduo_preview_edit" || n=="manduo_commit_edit";
+            if (!reference && state.profile == manduo::application::ToolProfile::Standard)
+                compactStandardTool(tool, n);
             filteredTools.push_back(std::move(tool));
         }
         result = {{"tools", std::move(filteredTools)}};
@@ -4573,7 +4646,8 @@ Json handle(const Json& request, ServerState& state) {
         }
     } else if (method == "resources/list") {
         result = {{"resources",
-                   Json::array({{{"uri", guideUri}, {"name", "bgxiong-manduo MCP connect guide"}, {"mimeType", "text/markdown"}},
+                   Json::array({{{"uri", toolReferenceUri}, {"name", "Tool reference with parameter notes"}, {"mimeType", "application/json"}},
+                                {{"uri", guideUri}, {"name", "bgxiong-manduo MCP connect guide"}, {"mimeType", "text/markdown"}},
                                 {{"uri", editBatchUri}, {"name", "edit-batch.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", eventUri}, {"name", "event.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", runUri}, {"name", "run.schema.json"}, {"mimeType", "application/schema+json"}},
@@ -4587,7 +4661,11 @@ Json handle(const Json& request, ServerState& state) {
                                 {{"uri", editingSkillUri}, {"name", "editing-skill.schema.json"}, {"mimeType", "application/schema+json"}}})}};
     } else if (method == "resources/read") {
         const auto uri = params.value("uri", "");
-        if (uri == guideUri) {
+        if (uri == toolReferenceUri) {
+            const auto detailed = handle({{"jsonrpc","2.0"},{"id",id},{"method","tools/list"}}, state, true);
+            result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/json"},
+                                                {"text", detailed.at("result").dump()}}})}};
+        } else if (uri == guideUri) {
             result = {{"contents", Json::array({{{"uri", guideUri}, {"mimeType", "text/markdown"}, {"text", connectionGuide}}})}};
         } else if (uri == editBatchUri) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", editBatchSchemaText}}})}};

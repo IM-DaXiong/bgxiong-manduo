@@ -16,6 +16,21 @@ def probe_profile(mcp_exe: Path, prof: str) -> tuple[int, int]:
         proc.stdin.flush()
         raw = proc.stdout.readline()
         data = json.loads(raw)
+        proc.stdin.write(json.dumps({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"manduo://docs/tools.json"}}) + "\n")
+        proc.stdin.flush()
+        detail = json.loads(json.loads(proc.stdout.readline())["result"]["contents"][0]["text"])
+        def constraints(node):
+            if isinstance(node, list):
+                return [constraints(v) for v in node]
+            if isinstance(node, dict):
+                return {k: constraints(v) for k,v in node.items() if k!="description" or not isinstance(v,str)}
+            return node
+        assert len(detail["tools"]) == len(data["result"]["tools"])
+        for short, long in zip(data["result"]["tools"], detail["tools"]):
+            assert short["name"] == long["name"]
+            assert constraints(short["inputSchema"]) == constraints(long["inputSchema"])
+            for k,v in long["annotations"].items():
+                assert short.get("annotations",{}).get(k,False) == v
         return len(data["result"]["tools"]), len(raw.encode("utf-8"))
     finally:
         proc.terminate(); proc.wait(timeout=5)
@@ -29,6 +44,7 @@ def main() -> int:
     assert cnt_l <= 24, f"lite tool count exceeded 24: {cnt_l}"
     assert cnt_l < cnt_s < cnt_f, (cnt_l, cnt_s, cnt_f)
     assert b_l <= 18500, f"lite profile exceeded budget: {b_l} B"
+    assert b_s <= 28000, f"standard profile exceeded budget: {b_s} B"
     assert b_f <= 62500, f"full profile exceeded budget: {b_f} B"
     print("PASS test_mcp_profiles")
     return 0

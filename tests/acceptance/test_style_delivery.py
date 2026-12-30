@@ -57,7 +57,7 @@ def long_audio(call,folder):
     assert extra["ok"]
     print("PASS",source.name,model["name"],"45s + 5s",flush=True)
 
-def style_case(call, folder, style, seconds=15):
+def style_case(call, folder, style, seconds=15, full_hd=False):
     sk=dict(skillId=style) if style else {}
     info=call("get_skill",**sk,targetDurationSec=seconds)
     assert info["isNeutralDefault"] == (not style)
@@ -70,6 +70,8 @@ def style_case(call, folder, style, seconds=15):
     fps=profile.get("defaultFps",25)
     portrait=budget.get("targetAspect")=="9:16"
     width,height=(360,640) if portrait else (640,360)
+    if full_hd:
+        width,height=width*3,height*3
     # The test agent follows the published pacing and audio priorities, not a table of style IDs.
     n=round(sum(info["durationPreset"]["shotCount"])/2) if style else max(5,seconds//4)
     audio=profile["audio"]

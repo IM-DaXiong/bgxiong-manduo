@@ -390,7 +390,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     int referenceGraphicCount = 0;
     const int kMaxDeliveredProbes = 16;
     const int kMaxAudioProbes = 32;
-    const int kEntryCap = std::clamp(req.limit, 1, 2000);
+    // Build a stable candidate set before applying the requested page.
     uintmax_t totalBytes = 0;
     uintmax_t rawBytes = 0;
 
@@ -420,7 +420,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
             const std::string imgRole = isRef ? "reference_graphic" : "still_image";
             roleCounts[imgRole]++;
             if (isRef) ++referenceGraphicCount;
-            if (static_cast<int>(entries.size()) < kEntryCap) {
+            {
                 entries.push_back({{"path", utf8}, {"name", fname}, {"bytes", sz}, {"role", imgRole}, {"ext", ext}});
             }
             continue;
@@ -440,7 +440,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
             const bool isLongAudio = (dur >= 600.0) || (sz >= kLongAudioBytes) || audioNameLooksLongRecorder(fname);
             const std::string aRole = isLongAudio ? "long_audio_recording" : "audio_music";
             roleCounts[aRole]++;
-            if (static_cast<int>(entries.size()) < kEntryCap) {
+            {
                 nlohmann::json row = {{"path", utf8}, {"name", fname}, {"bytes", sz}, {"role", aRole}, {"ext", ext}};
                 if (dur > 0.0) {
                     row["durationSec"] = std::round(dur * 100.0) / 100.0;
@@ -593,13 +593,16 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
         if (ad != bd) return !ad;
         const std::string at = a.value("creationTime", "");
         const std::string bt = b.value("creationTime", "");
-        if (!at.empty() && !bt.empty() && at != bt) return at < bt;
+        // Pairwise fallback to path when only one timestamp is missing breaks
+        // transitivity and can change the order between two page sizes.
+        if (at.empty() != bt.empty()) return !at.empty();
+        if (at != bt) return at < bt;
         return a.value("path", "") < b.value("path", "");
     });
 
     const size_t totalEntries = entries.size();
     const size_t startIdx = std::min<size_t>(static_cast<size_t>(std::max(0, req.offset)), totalEntries);
-    const size_t endIdx = std::min<size_t>(startIdx + static_cast<size_t>(std::clamp(req.limit, 1, 500)), totalEntries);
+    const size_t endIdx = std::min<size_t>(startIdx + static_cast<size_t>(std::clamp(req.limit, 1, 2000)), totalEntries);
     nlohmann::json page = nlohmann::json::array();
     for (size_t i = startIdx; i < endIdx; ++i) page.push_back(std::move(entries[i]));
 

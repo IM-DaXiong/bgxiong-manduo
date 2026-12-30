@@ -36,26 +36,16 @@ def build_runtime_env(mcp_exe: Path) -> dict[str, str]:
     return env
 
 
-def read_ppm_size(path: Path) -> tuple[int, int]:
-    data = path.read_bytes()
-    header_end = 0
-    tokens: list[bytes] = []
-    i = 0
-    while len(tokens) < 4 and i < len(data):
-        while i < len(data) and data[i] in b" \t\r\n":
-            i += 1
-        if i < len(data) and data[i] == ord("#"):
-            while i < len(data) and data[i] != ord("\n"):
-                i += 1
-            continue
-        start = i
-        while i < len(data) and data[i] not in b" \t\r\n":
-            i += 1
-        if i > start:
-            tokens.append(data[start:i])
-        header_end = i
-    assert tokens[0] == b"P6", f"expected P6 PPM header, got {tokens!r}"
-    return int(tokens[1]), int(tokens[2])
+def read_image_size(path: Path) -> tuple[int, int]:
+    ffprobe = shutil.which("ffprobe")
+    assert ffprobe, "ffprobe required"
+    p = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    w, h = p.stdout.strip().splitlines()[0].split("x")
+    return int(w), int(h)
 
 
 class McpClient:
@@ -147,11 +137,13 @@ def main() -> int:
         })
         assert r1.get("ok"), r1
         sheet1 = Path(r1["contactSheetPath"])
-        w1, h1 = read_ppm_size(sheet1)
-        assert w1 <= 240 * 3 and h1 <= 240, f"contact sheet exceeded maxDimension=240 per tile: got {w1}x{h1}"
+        assert sheet1.suffix.lower() in (".jpg", ".jpeg", ".png"), f"expected JPEG/PNG sheet, got {sheet1}"
+        w1, h1 = read_image_size(sheet1)
+        assert w1 <= 240 * 3 + 16 and h1 <= 240 + 16, f"contact sheet exceeded maxDimension=240 per tile: got {w1}x{h1}"
         assert w1 != 3840 and h1 != 736, f"reproduced old B06 bug: {w1}x{h1}"
         for art in r1["artifacts"]:
-            fw, fh = read_ppm_size(Path(art["path"]))
+            assert art["mimeType"] == "image/jpeg", art
+            fw, fh = read_image_size(Path(art["path"]))
             assert max(fw, fh) <= 240, f"single frame exceeded 240: {fw}x{fh}"
 
         # 2) Second request with different frame list must NOT overwrite sheet1

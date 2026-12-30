@@ -71,7 +71,10 @@ nlohmann::json readJsonFile(const std::filesystem::path& path, std::string& erro
 }  // namespace
 
 nlohmann::json ProgramUpdate::queryStatus(const nlohmann::json& args) {
-    const auto current = args.value("currentVersion", "0.0.0");
+#ifndef MANDUO_APP_VERSION
+#define MANDUO_APP_VERSION "unknown"
+#endif
+    const auto current = args.value("currentVersion", std::string(MANDUO_APP_VERSION));
     const auto batch = args.value("batch", "");
     const auto platform = args.value("platform", "windows-x64");
     nlohmann::json program = {{"query", "channel_unconfigured"}, {"updatable", false}, {"versions", nlohmann::json::array()}};

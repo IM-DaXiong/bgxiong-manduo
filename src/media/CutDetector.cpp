@@ -43,7 +43,10 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold, int64
         return report;
     }
 
-    // Fallback to MLT sequential RGB decode for exotic formats
+    // Fallback to MLT sequential RGB decode only if MLT factory is safely initialized.
+    if (!mlt_factory_repository()) {
+        if (!mlt_factory_init(nullptr)) return report;
+    }
     mlt_profile profile = mlt_profile_init("atsc_1080p_24");
     if (!profile) profile = mlt_profile_init(nullptr);
     if (!profile) return report;

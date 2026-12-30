@@ -1,5 +1,6 @@
 #include "SpeechAnalysis.h"
 #include "application/AsrBatch.h"
+#include "application/RuntimeRegistry.h"
 #include "domain/SpeedMap.h"
 #include "media/MediaProbe.h"
 #include "project/JsonCodec.h"
@@ -386,6 +387,8 @@ std::string configuredAny2Text() {
 #else
     if (const auto* command = std::getenv("MANDUO_ANY2TEXT"); command && *command) return command;
 #endif
+    const auto disc = discoverRuntime();
+    if (!disc.any2textExe.empty()) return pathToUtf8(disc.any2textExe);
     return {};
 }
 

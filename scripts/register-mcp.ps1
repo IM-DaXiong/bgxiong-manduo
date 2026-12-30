@@ -345,6 +345,40 @@ $config = [ordered]@{
 }
 Write-ConnectionFile '接入说明.md' $guideText
 Write-ConnectionFile 'mcp.json' ($config | ConvertTo-Json -Depth 6)
+
+# Atomically upsert the manduo entry in BGXiong runtime-registry.json (preserve other tools; zero secrets).
+$regDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong'
+[IO.Directory]::CreateDirectory($regDir) | Out-Null
+$regPath = Join-Path $regDir 'runtime-registry.json'
+$regObj = [ordered]@{}
+if (Test-Path -LiteralPath $regPath -PathType Leaf) {
+    try {
+        $existing = Get-Content -LiteralPath $regPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($existing) {
+            foreach ($p in $existing.PSObject.Properties) { $regObj[$p.Name] = $p.Value }
+        }
+    } catch { $regObj = [ordered]@{} }
+}
+$cliCandidate = Join-Path $payload 'manduo-cli.exe'
+$appCandidate = Join-Path $payload 'manduo-app.exe'
+$regObj['manduo'] = [ordered]@{
+    packageRoot = $payload
+    mcpExe = $Server
+    cliExe = if (Test-Path -LiteralPath $cliCandidate) { $cliCandidate } else { $null }
+    appExe = if (Test-Path -LiteralPath $appCandidate) { $appCandidate } else { $null }
+    updatedAt = (Get-Date).ToString('o')
+}
+$regTmp = Join-Path $regDir ([Guid]::NewGuid().ToString('N') + '.tmp')
+try {
+    [IO.File]::WriteAllText($regTmp, ($regObj | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    if ([IO.File]::Exists($regPath)) { [IO.File]::Replace($regTmp, $regPath, $regTmp + '.previous') }
+    else { [IO.File]::Move($regTmp, $regPath) }
+} finally {
+    foreach ($leftover in @($regTmp, ($regTmp + '.previous'))) {
+        if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) }
+    }
+}
+
 if ($CopyForAgent) {
     $handoffPath = Join-Path $payload 'mcp-handoff.txt'
     if (-not (Test-Path -LiteralPath $handoffPath)) {

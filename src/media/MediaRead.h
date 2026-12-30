@@ -16,7 +16,11 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
                                 const std::vector<int64_t>& frames,
                                 int maxDimension = 640,
                                 bool makeContactSheet = false,
-                                Engine* sharedEngine = nullptr);
+                                Engine* sharedEngine = nullptr,
+                                const std::string& format = "jpeg",
+                                bool labelTiles = false,
+                                const std::string& tilePrefix = "",
+                                const std::string& previewLut = "none");
 
 nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
                                   const std::filesystem::path& outputWav,
@@ -30,7 +34,8 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                                   double startSec = 0.0,
                                   double durationSec = 0.0,
                                   int buckets = 64,
-                                  int audioStreamIndex = -1, const std::string& channel = "stereo");
+                                  int audioStreamIndex = -1, const std::string& channel = "stereo",
+                                  bool includeBeats = false);
 
 nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const MediaInputs& mediaInputs,
@@ -38,7 +43,10 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const std::vector<int64_t>& frames,
                                    int maxDimension = 640,
                                    bool makeContactSheet = false,
-                                   Engine* cachedEngine = nullptr);
+                                   Engine* cachedEngine = nullptr,
+                                   const std::string& format = "jpeg",
+                                   bool labelTiles = false,
+                                   const std::string& previewLut = "none");
 
 nlohmann::json reviewProgramRange(const Sequence& sequence,
                                   const MediaInputs& mediaInputs,

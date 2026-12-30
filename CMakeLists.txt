@@ -40,7 +40,8 @@ if(MSVC)
   target_compile_options(manduo_domain PRIVATE /utf-8 /W4 /wd4324)
 endif()
 
-add_library(manduo_project STATIC src/application/SequenceGraph.cpp src/application/EditRevert.cpp src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/SfxAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp)
+add_library(manduo_project STATIC src/application/SequenceGraph.cpp src/application/EditRevert.cpp src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/SfxAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp src/application/RuntimeRegistry.cpp src/application/EditingSkills.cpp)
+target_compile_definitions(manduo_project PUBLIC MANDUO_APP_VERSION="${PROJECT_VERSION}")
 if(WIN32)
   target_sources(manduo_project PRIVATE src/project/FileDigest.cpp)
   target_link_libraries(manduo_project PRIVATE bcrypt)
@@ -71,7 +72,7 @@ if(MSVC)
   target_compile_options(manduo_tools PRIVATE /utf-8 /bigobj)
 endif()
 target_link_libraries(manduo-cli PRIVATE manduo_tools)
-add_executable(manduo-mcp src/agent/main.cpp)
+add_executable(manduo-mcp src/agent/main.cpp src/agent/HttpTransport.cpp)
 target_link_libraries(manduo-mcp PRIVATE manduo_tools)
 target_compile_features(manduo-mcp PRIVATE cxx_std_20)
 target_link_libraries(manduo-mcp PRIVATE nlohmann_json::nlohmann_json manduo_project)
@@ -80,7 +81,7 @@ if(MSVC)
 endif()
 set(guide "${CMAKE_CURRENT_SOURCE_DIR}/src/agent/接入说明.md")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${guide}")
-foreach(contract_name edit-batch observation run event canvas-snapshot media-read job decisions episode-review receipt-view)
+foreach(contract_name edit-batch observation run event canvas-snapshot media-read job decisions episode-review receipt-view editing-skill)
   set(contract_path "${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/${contract_name}.schema.json")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${contract_path}")
 endforeach()
@@ -101,6 +102,7 @@ manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/recei
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/job.schema.json" job_schema_bytes)
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/decisions.schema.json" decisions_schema_bytes)
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/episode-review.schema.json" episode_review_schema_bytes)
+manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/editing-skill.schema.json" editing_skill_schema_bytes)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/contracts/analysis/v1/shot-manifest.schema.json")
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/analysis/v1/shot-manifest.schema.json" shot_manifest_schema_bytes)
 configure_file(src/agent/contracts.h.in generated/contracts.h @ONLY)
@@ -146,7 +148,7 @@ if(MANDUO_ENABLE_MLT)
 endif()
 
 if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp")
-  add_library(manduo_media STATIC src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp)
+  add_library(manduo_media STATIC src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
   target_include_directories(manduo_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   if(MLT_FOUND)
     target_link_libraries(manduo_media PUBLIC mlt++)
@@ -281,6 +283,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdProjectLibrary.qml
       src/ui/workspace/qml/Main.qml
       src/ui/workspace/qml/ShotReview.qml
+      src/ui/workspace/qml/MdAgentConnectDialog.qml
       src/ui/shared/qml/MdMulticam.qml
       src/ui/shared/qml/MdEditReview.qml
       src/ui/shared/qml/MdExchange.qml

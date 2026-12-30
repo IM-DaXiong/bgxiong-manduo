@@ -17,6 +17,7 @@ ApplicationWindow {
             - (timelineSurface.width - timelineSurface.nameWidth) * 0.2)
     }
     MdExchange { id: exchangeDialog; parent: Overlay.overlay; anchors.centerIn: parent }
+    MdAgentConnectDialog { id: agentConnectDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdMulticam { id: multicamDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdProjectLibrary { id: projectLibrary }
     // GUI acceptance uses the same action, fields and button as a user.
@@ -938,6 +939,7 @@ ApplicationWindow {
                         MenuItem { text: "导出成片与队列"; onTriggered: renderDialog.open() }
                         MenuItem { text: "导出时间线…"; onTriggered: exchangeDialog.open() }
                         MenuItem { text: "导出交换 JSON"; onTriggered: backend.exportProjectPrompt() }
+                        MenuItem { text: "外部智能体接入…"; onTriggered: agentConnectDialog.open() }
                     }
                 }
             }

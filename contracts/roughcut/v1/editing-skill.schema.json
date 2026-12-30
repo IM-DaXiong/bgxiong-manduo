@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "manduo://contracts/roughcut/v1/editing-skill.schema.json",
+  "title": "EditingSkillProfile",
+  "type": "object",
+  "required": ["schema", "id", "version", "displayName"],
+  "properties": {
+    "schema": { "const": "editing-skill/v1" },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+    "version": { "type": "string", "minLength": 1 },
+    "displayName": { "type": "string", "minLength": 1 },
+    "categories": { "type": "array", "items": { "type": "string" } },
+    "defaultAspect": { "enum": ["16:9", "9:16", "1:1", "4:5"] },
+    "defaultFps": { "type": "integer", "minimum": 12, "maximum": 120 },
+    "durationPresets": { "type": "object" },
+    "sampling": {
+      "type": "object",
+      "properties": {
+        "preferredStrategy": { "enum": ["uniform", "motion_sharpness", "audio_peak", "speech_anchor", "timeline_spread"] },
+        "skipStaticLongClips": { "type": "boolean" },
+        "avoidObstructedFrames": { "type": "boolean" }
+      }
+    },
+    "camera": {
+      "type": "object",
+      "properties": {
+        "highFpsSlowMo": { "enum": ["auto", "off"] },
+        "logPreviewLut": { "enum": ["none", "auto_rec709", "slog3_to_709", "vlog_to_709", "clog_to_709", "dlogm_to_709", "suggest_only"] },
+        "smartReframe": { "enum": ["off", "auto", "center_saliency"] }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "properties": {
+        "preferBeatSync": { "type": "boolean" },
+        "keepDialogueHooks": { "type": "boolean" },
+        "speechWeight": { "type": "number", "minimum": 0, "maximum": 1 },
+        "duckingDb": { "type": "number", "minimum": -40, "maximum": 0 },
+        "targetLufs": { "type": "number", "minimum": -30, "maximum": -6 }
+      }
+    },
+    "transitions": {
+      "type": "object",
+      "properties": {
+        "allowed": { "type": "array", "items": { "type": "string" } },
+        "maxDissolveRatio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "defaultDissolveFrames": { "type": "integer", "minimum": 0, "maximum": 120 }
+      }
+    },
+    "musicMood": { "type": "array", "items": { "type": "string" } },
+    "overridesAllowedByUser": { "type": "boolean" }
+  }
+}

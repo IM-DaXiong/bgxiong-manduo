@@ -8,6 +8,7 @@
 #include <QThreadPool>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -124,6 +125,10 @@ struct MonitorReader::History {
     struct Item { int index=-1; Frame frame; };
     std::mutex mutex;
     std::vector<Item> window;
+    // A seek outside the downloaded pictures otherwise pays for opening
+    // the container, stream analysis and worker creation on mouse release.
+    std::atomic_bool preparing{};
+    std::unique_ptr<Reader> seekReader;
     Frame lookup(int n) {
         std::lock_guard lock(mutex);
         if (window.empty()) return {};
@@ -176,7 +181,7 @@ struct MonitorReader::Reader {
     size_t tail=0;
     int64_t last=-1;
     bool draining=false;
-    bool longAvc=false;
+    bool longAvc=false,threadedSeek=false;
     std::array<std::pair<int,QImage>,2> full;
     // Key by original source frame, before transitions or overlays. Never
     // return a draft for a full-resolution request. Costs are in KiB.
@@ -253,6 +258,7 @@ struct MonitorReader::Reader {
         // scrub target faster than a native-surface decoder with readback.
         const bool threadedAvc=p->codec_id==AV_CODEC_ID_H264 &&
                                p->format==AV_PIX_FMT_YUV420P && codec->thread_count>=8;
+        threadedSeek=large && threadedAvc && !gpu;
         if (gpu) {
             codec->thread_count=1;
             if (hwNative) codec->extra_hw_frames=int(recent.size())+1;
@@ -465,6 +471,14 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
         }
     }
     auto matches=[&](const auto& r){return r && r->path==file && r->rate==fps;};
+    if (history && mode_==Mode::Interactive && !matches(current_) && !matches(previous_)) {
+        std::unique_ptr<Reader> ready;
+        {
+            std::lock_guard lock(history->mutex);
+            if (matches(history->seekReader)) ready=std::move(history->seekReader);
+        }
+        if (ready) previous_=std::move(ready);
+    }
     if (!matches(current_) && !matches(previous_) && incoming_.valid() &&
         (incomingPath_==file || incoming_.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
         auto ready=incoming_.get();
@@ -495,10 +509,24 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
     }
     auto* f=reader.read(frame,obsolete);
     if (obsolete()) return {};
-    auto* spare=mode_==Mode::Native ? &spare_ : nullptr;
+    auto* spare=(mode_==Mode::Native || (history && !limit && reader.threadedSeek)) ? &spare_ : nullptr;
     auto image=reader.convert(f,limit,spare);
-    if (history && reader.longAvc && !limit && !image.isNull() && f && f->format==AV_PIX_FMT_CUDA)
+    if (history && reader.longAvc && !limit && !image.isNull() && f && f->format==AV_PIX_FMT_CUDA) {
         history->remember(frame,reader.transfer);
+        if (frame>=12 && !history->preparing.exchange(true)) {
+            QThreadPool::globalInstance()->start([weak=std::weak_ptr(history),file,fps] {
+                try {
+                    if (weak.expired()) return;
+                    auto seek=std::make_unique<Reader>();
+                    if (!seek->open(file,fps,nullptr)) return;
+                    if (auto shared=weak.lock()) {
+                        std::lock_guard lock(shared->mutex);
+                        shared->seekReader=std::move(seek);
+                    }
+                } catch (...) { /* Optional pre-open. Cold seek remains available. */ }
+            },-1);
+        }
+    }
     if (image.isNull() && reader.transfer && !obsolete()) {
         current_=std::make_unique<Reader>();
         if (!current_->open(file,fps,nullptr)) {current_->stream=nullptr;return {};}

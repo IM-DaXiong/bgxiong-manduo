@@ -26,6 +26,7 @@
 #include <QSettings>
 #include <filesystem>
 #include <atomic>
+#include <thread>
 #include <memory>
 #include <string>
 #include <vector>
@@ -779,6 +780,8 @@ private:
     bool auditionPending_=false;
     QElapsedTimer clock_, levelClock_;
     QMetaObject::Connection monitorSync_, monitorLatch_;
+    std::unique_ptr<QObject> pulseTarget_;
+    std::jthread monitorPulse_;
     qint64 videoSamples_=0, sampleAt_=0, lastSync_=0;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;

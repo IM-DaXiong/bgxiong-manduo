@@ -154,6 +154,8 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
 }
 
 Backend::~Backend() {
+    monitorPulse_={};
+    pulseTarget_.reset();
 #ifdef MANDUO_HAS_MEDIA
     if (previewTask_) previewTask_->cancelled=true;
     discardAudioPreparation();
@@ -1481,6 +1483,13 @@ void Backend::applyShuttleTimer() {
     auditionPending_=false;
     auditionTimer_.stop();
     playTimer_.stop();
+    monitorPulse_={};
+    if (auto* old=pulseTarget_.release()) {
+        // The final tick can stop its own transport. Drain any pending wake
+        // after joining the producer and let Qt finish the active event.
+        QCoreApplication::removePostedEvents(old,QEvent::User);
+        old->deleteLater();
+    }
     disconnect(monitorLatch_);
     disconnect(monitorSync_);
     monitorSync_={};
@@ -1598,28 +1607,83 @@ void Backend::startPlaybackClock() {
     if (asyncMonitor(program)) requestPicture(program,true);
     if (shuttleRate_==1 && clockFps_>=48 && asyncMonitor(program) && workspaceWindow_) {
         videoSamples_=sampleAt_=lastSync_=0;
-        // The speaker, not an independent display animation, sets the pace.
-        // Queue only changed frames. Wait for the scene to acquire each
-        // picture before publishing another, even on a high-refresh display.
-        auto pending=std::make_shared<std::atomic_bool>(true);
-        monitorLatch_=connect(workspaceWindow_,&QQuickWindow::beforeSynchronizing,this,[pending] {
-            pending->store(false);
-        },Qt::DirectConnection);
-        monitorSync_=connect(&playTimer_,&QTimer::timeout,this,[this,pending,program] {
-            if (!playing_ || !workspaceWindow_ || !workspaceWindow_->isExposed()) return;
-            const auto now=clock_.nsecsElapsed();
-            if (pending->load() && now-lastSync_<120000000) {
-                if (now-lastSync_>20000000) workspaceWindow_->update();
-                return;
-            }
-            const int before=program?playhead_:sourcePlayhead_;
-            tickPlayback();
-            if (playing_ && before!=(program?playhead_:sourcePlayhead_)) {
+        const bool original=program ? playingPreview_.isEmpty() &&
+            std::none_of(scrubGraph_->paths.begin(),scrubGraph_->paths.end(),
+                [](const auto& item){return item.second.proxy.has_value();}) :
+            proxyFile_.isEmpty() && largeCfr_;
+        if (original) {
+            // One GUI wake at a time. The worker never reads or mutates
+            // transport state. It cannot queue old ticks during a stall.
+            struct Pulse final : QObject {
+                std::atomic_bool posted{};
+                std::function<void()> advance;
+                bool event(QEvent* event) override {
+                    if (event->type()!=QEvent::User) return QObject::event(event);
+                    posted=false;
+                    auto run=advance;
+                    run();
+                    return true;
+                }
+            };
+            auto acquired=std::make_shared<std::atomic_bool>(false);
+            monitorSync_=connect(workspaceWindow_,&QQuickWindow::beforeSynchronizing,this,[acquired] {
+                acquired->store(true);
+            },Qt::DirectConnection);
+            auto* pulse=new Pulse;
+            pulse->setParent(this);
+            pulseTarget_.reset(pulse);
+            pulse->advance=[this,pulse,acquired,program] {
+                if (pulse!=pulseTarget_.get() || !playing_ || !workspaceWindow_ ||
+                    !workspaceWindow_->isExposed()) return;
+                const auto now=clock_.nsecsElapsed();
+                if (!acquired->load()) {
+                    if (now-lastSync_>20000000) workspaceWindow_->update();
+                    if (now-lastSync_<120000000) return;
+                }
+                // Leave at least half a picture for a late upload before
+                // catching up. The audio device still decides which frame.
+                if (lastSync_ && now-lastSync_<5.e8/clockFps_) return;
+                const int before=program?playhead_:sourcePlayhead_;
+                tickPlayback();
+                if (!playing_ || before==(program?playhead_:sourcePlayhead_)) return;
                 lastSync_=now;
-                pending->store(true);
-                workspaceWindow_->update();
-            }
-        });
+                acquired->store(false);
+                // The image has changed. Request its sync now rather than
+                // driving full-window swaps between two audio deadlines.
+                QCoreApplication::postEvent(workspaceWindow_,new QEvent(QEvent::UpdateRequest),
+                                            Qt::HighEventPriority);
+            };
+            monitorPulse_=std::jthread([pulse](std::stop_token stop) {
+                while (!stop.stop_requested()) {
+                    if (!pulse->posted.exchange(true))
+                        QCoreApplication::postEvent(pulse,new QEvent(QEvent::User),Qt::HighEventPriority);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                }
+            });
+        } else {
+            // The speaker, not an independent display animation, sets the pace.
+            // Queue only changed frames. Wait for the scene to acquire each
+            // picture before publishing another, even on a high-refresh display.
+            auto pending=std::make_shared<std::atomic_bool>(true);
+            monitorLatch_=connect(workspaceWindow_,&QQuickWindow::beforeSynchronizing,this,[pending] {
+                pending->store(false);
+            },Qt::DirectConnection);
+            monitorSync_=connect(&playTimer_,&QTimer::timeout,this,[this,pending,program] {
+                if (!playing_ || !workspaceWindow_ || !workspaceWindow_->isExposed()) return;
+                const auto now=clock_.nsecsElapsed();
+                if (pending->load() && now-lastSync_<120000000) {
+                    if (now-lastSync_>20000000) workspaceWindow_->update();
+                    return;
+                }
+                const int before=program?playhead_:sourcePlayhead_;
+                tickPlayback();
+                if (playing_ && before!=(program?playhead_:sourcePlayhead_)) {
+                    lastSync_=now;
+                    pending->store(true);
+                    workspaceWindow_->update();
+                }
+            });
+        }
         workspaceWindow_->update();
     }
 #endif

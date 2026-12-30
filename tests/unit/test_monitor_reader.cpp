@@ -164,9 +164,10 @@ int main(int argc,char** argv) {
         std::cout<<"4K native colour peak RGB difference "<<peak<<"\n";
         return peak<=3 ? 0 : 35;
     }
+    const bool longGop=argc==3 && std::string_view(argv[2])=="--long-gop";
     const bool hd=argc==3 && std::string_view(argv[2])=="--hd";
     const bool portrait=argc==3 && std::string_view(argv[2])=="--portrait-full";
-    if (argc!=2 && !hd && !portrait) return 2;
+    if (argc!=2 && !hd && !portrait && !longGop) return 2;
     const QSize native=hd?QSize(1920,1080):QSize(3840,2160);
     const std::filesystem::path path(argv[1]);
     media::MonitorReader reader;
@@ -221,6 +222,23 @@ int main(int argc,char** argv) {
                 value|=1<<bit;
         return value;
     };
+    if (longGop) {
+        auto history=media::MonitorReader::makeHistory();
+        media::MonitorReader playing(media::MonitorReader::Mode::Native),seek;
+        QImage picture;
+        for (int n=0;n<180;++n) {
+            playing.recycle(std::move(picture));
+            picture=playing.source(path,{50,1},n,0,live,native,history);
+            if (picture.size()!=native || number(picture)!=n) return 47;
+        }
+        if (!seek.source(path,{50,1},27,0,[]{return true;},native,history).isNull()) return 48;
+        for (int n:{168,27,26,27,136,84,0,179}) {
+            const auto exact=seek.source(path,{50,1},n,0,live,native,history);
+            if (exact.size()!=native || number(exact)!=n) return 49;
+        }
+        std::cout<<"4K50 long GOP: 180 native frames, cancellation and 8 exact seeks OK\n";
+        return 0;
+    }
     for (int i=0;i<120;++i) {
         const int n=(i*43+11)%120;
         auto draft=reader.source(path,{24,1},n,960,live);

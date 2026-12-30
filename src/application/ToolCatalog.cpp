@@ -1797,7 +1797,7 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                 auto& view = tool["inputSchema"]["properties"]["view"];
                 view = receiptView;
                 view["default"] = compactDefault(n) ? "summary" : "full";
-                if (!reference) view.erase("description");
+                if (!reference && state.profile != manduo::application::ToolProfile::Full) view.erase("description");
             }
             tool["annotations"]["manduoBatchEdit"]=n=="manduo_preview_edit" || n=="manduo_commit_edit";
             if (!reference && state.profile == manduo::application::ToolProfile::Standard)

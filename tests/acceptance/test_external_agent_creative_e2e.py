@@ -79,8 +79,8 @@ def main() -> int:
         env.pop(k, None)
 
     proc = subprocess.Popen(
-        [str(mcp_exe), "--http", "--port", "0", "--profile", "lite", "--allow-dir", str(dir_a), "--allow-dir", str(dir_b), "--allow-dir", str(out_dir)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", cwd=str(mcp_exe.parent), env=env,
+        [str(mcp_exe), "--parent-stdio", "--http", "--port", "0", "--profile", "lite", "--allow-dir", str(dir_a), "--allow-dir", str(dir_b), "--allow-dir", str(out_dir)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True, encoding="utf-8", cwd=str(mcp_exe.parent), env=env,
     )
     rid = 0
     def next_id() -> int:
@@ -294,8 +294,12 @@ def main() -> int:
         (out_dir / "e2e_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(report, ensure_ascii=False))
     finally:
-        proc.terminate()
-        proc.wait(timeout=5)
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
     return 0
 
 if __name__ == "__main__":

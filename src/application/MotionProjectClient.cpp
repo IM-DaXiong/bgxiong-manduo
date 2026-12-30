@@ -9,7 +9,7 @@ bool MotionProjectClient::isAllowedOfflineAction(const std::string& action) {
 }
 
 bool MotionProjectClient::readOnlyAction(const std::string& action) {
-    return action == "motion.library.list" || action == "motion.bundle.list"
+    return action == "motion.scene.get" || action == "motion.library.list" || action == "motion.bundle.list"
         || action == "motion.project.list" || action == "motion.project.get"
         || action == "motion.project.history" || action == "motion.project.diff"
         || action == "motion.project.operation" || action == "motion.storage.summary"
@@ -27,7 +27,8 @@ bool MotionProjectClient::isAllowedHostAction(const std::string& action) {
         || action == "motion.project.cancel" || action == "motion.storage.reconcile"
         || action == "motion.storage.undo" || action == "motion.packaging.plan.update"
         || action == "motion.packaging.media.index" || action == "motion.packaging.plan.create"
-        || action == "motion.packaging.plan.reselect" || action == "motion.packaging.preview";
+        || action == "motion.packaging.plan.reselect" || action == "motion.packaging.preview"
+        || action == "motion.scene.save" || action == "motion.scene.get";
 }
 
 bool MotionProjectClient::enqueueOfflineReceipt(const QueuedMotionReceipt& receipt) {

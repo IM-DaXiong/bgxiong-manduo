@@ -115,11 +115,15 @@ MdDialog {
         if (packaging?.previewFailureStatus) previewParams.previewFailureStatus = true
         run("motion.packaging.preview",previewParams)
     }
+    property string syncText: ""
     function saveTitle() {
         resetPreview()
+        let changes = [{cardId:selected,op:"setProp",path:"/title",value:titleInput.text}]
+        if (subtitleInput.text.length || (draft?.state?.cards?.[selected]?.props?.subtitle || "").length)
+            changes.push({cardId:selected,op:"setProp",path:"/subtitle",value:subtitleInput.text})
         let args = {motionProjectId:projectInput.text,sourceId:sourceInput.text,
             expectedRevision:draftRevision,requestId:"manduo-"+Date.now()+"-"+token,
-            changes:[{cardId:selected,op:"setProp",path:"/title",value:titleInput.text}]}
+            changes:changes}
         if (activePlan) {
             args.packagingPlanId = activePlan
             args.expectedPlanRevision = planRevision
@@ -197,6 +201,7 @@ MdDialog {
         rows = Object.keys(draft.state?.cards || {})
         selected = rows.includes(selected) ? selected : (rows[0] || "")
         titleInput.text = draft.state?.cards?.[selected]?.props?.title || ""
+        subtitleInput.text = draft.state?.cards?.[selected]?.props?.subtitle || ""
         notice = ["草稿版本 " + draftRevision + " · " + rows.length + " 张图卡",
                   "Draft " + draftRevision + " · Cards: " + rows.length]
         if (activePlan && can("motion.packaging.plan.get")) loadPlan()
@@ -220,12 +225,20 @@ MdDialog {
             const action = panel.busy
             panel.busy = ""
             const r = JSON.parse(response)
+            if (action === "local.sync") {
+                const data = r.data || {}
+                panel.syncText = data.conflict ? panel.label("同步冲突，请刷新后重试", "Sync conflict. Refresh and retry.")
+                    : (data.pending > 0 ? panel.label("待同步 " + data.pending, "Pending sync " + data.pending)
+                                        : panel.label("已同步", "Synced"))
+                panel.run("local.references")
+                return
+            }
             if (action === "motion.packaging.capabilities" && panel.pendingMenu === "initial") {
                 panel.pendingMenu = ""
                 // Only a successful reply can enable submission. Older hosts
                 // return capabilities without the two default model fields.
                 if (r.ok) panel.packaging = r.data
-                panel.run("local.references")
+                panel.run("local.sync")
                 return
             }
             if (panel.checkingAfterAdd) {
@@ -525,8 +538,11 @@ MdDialog {
         RowLayout {
             visible:!!panel.draft
             Field { id:card; text:panel.selected; placeholderText:panel.label("图卡 ID", "Card ID")
-                onTextEdited: { panel.edited=false; panel.resetPreview(); panel.selected=text; titleInput.text=panel.draft?.state?.cards?.[text]?.props?.title || "" } }
+                onTextEdited: { panel.edited=false; panel.resetPreview(); panel.selected=text; titleInput.text=panel.draft?.state?.cards?.[text]?.props?.title || ""; subtitleInput.text=panel.draft?.state?.cards?.[text]?.props?.subtitle || "" } }
             Field { id:titleInput; objectName:"motionTitle"; placeholderText:panel.label("图卡标题", "Card title")
+                onTextEdited:{panel.edited=true; panel.resetPreview()}
+            }
+            Field { id:subtitleInput; objectName:"motionSubtitle"; placeholderText:panel.label("副标题", "Subtitle")
                 onTextEdited:{panel.edited=true; panel.resetPreview()}
             }
             MdButton { objectName:"saveMotionDraft"; text:panel.label("保存", "Save"); primary:true
@@ -574,6 +590,11 @@ MdDialog {
             fillMode:Image.PreserveAspectFit
             asynchronous:true
             source:panel.ready?.thumbnail || ""
+        }
+        RowLayout {
+            MdButton { objectName:"syncMotionChanges"; text:panel.label("同步", "Sync"); enabled:!panel.busy
+                onClicked:panel.run("local.sync") }
+            Text { text:panel.syncText; color:backend.displaySkin.text; textFormat:Text.PlainText; Layout.fillWidth:true; wrapMode:Text.Wrap }
         }
         Text { text:panel.status; color:backend.displaySkin.text; textFormat:Text.PlainText; Layout.fillWidth:true; wrapMode:Text.Wrap }
     }

@@ -2,6 +2,7 @@
 #include "application/MotionProjectClient.h"
 #include "application/MotionMediaCatalog.h"
 #include "application/MotionCards.h"
+#include "application/MotionChangeLog.h"
 #include "application/MotionAutoPlan.h"
 #include <QUrl>
 #include "application/MotionReferences.h"
@@ -113,6 +114,31 @@ Json inventory(Store& store, const Sequence& seq, const std::string& scope) {
     for (const auto& track : seq.videoTracks)
         for (const auto& clip : track.clips)
             if (clip.assetVersionId.starts_with("motion-") && !found.contains(clip.assetVersionId)) complete = false;
+    // Cards that undo can restore stay protected even while they are off the timeline.
+    {
+        auto hist = project::prepare(store.raw(), "SELECT snapshot_json FROM history_stack");
+        while (sqlite3_step(hist.get()) == SQLITE_ROW) {
+            const auto snap = Json::parse(project::columnText(hist.get(), 0), nullptr, false);
+            if (!snap.is_object() || !snap.contains("videoTracks")) continue;
+            for (const auto& track : snap.at("videoTracks")) {
+                if (!track.contains("clips")) continue;
+                for (const auto& clip : track.at("clips")) {
+                    const auto assetId = clip.value("assetVersionId", "");
+                    if (!assetId.starts_with("motion-") || found.contains(assetId)) continue;
+                    const auto asset = store.getAsset(assetId);
+                    if (!asset || !asset->intent) { complete = false; continue; }
+                    const auto origin = Json::parse(*asset->intent, nullptr, false);
+                    if (!origin.is_object() || !origin.contains("bundleId")) { complete = false; continue; }
+                    found.insert(assetId);
+                    MotionReferenceRecord r;
+                    r.holderKind = "manduoProject";
+                    r.holderId = scope + ":undo:" + assetId;
+                    r.objectId = r.bundleId = origin.at("bundleId").get<std::string>();
+                    refs.push_back(r);
+                }
+            }
+        }
+    }
     auto payload = MotionReferences::toJson(MotionReferences::buildInventory(
         seq.sequenceId,refs,complete,QDateTime::currentMSecsSinceEpoch(),"manduo_incomplete_origin"));
     payload["endpointScopeId"] = scope;
@@ -346,6 +372,25 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     const auto seq = store.loadSequence(seqId);
     if (action == "local.media") return {{"ok",true},{"data",media(store,seq)}};
     if (action == "local.references") return sync(store,seq,revision,false,false);
+    if (action == "local.changes") {
+        auto page = application::readMotionChanges(store, args.value("params", Json::object()));
+        page["timelineChanged"] = false;
+        return page;
+    }
+    if (action == "local.changesAck") {
+        const auto params = args.value("params", Json::object());
+        if (!params.contains("cursor") || !params["cursor"].is_number_integer()) return failure("motion_cursor_invalid");
+        auto acked = application::ackMotionChanges(store, params["cursor"].get<int64_t>(), "manduo");
+        acked["timelineChanged"] = false;
+        return acked;
+    }
+    if (action == "local.sync") {
+        const bool online = !(qEnvironmentVariableIsSet("BGXIONG_CREATOR_READ_ONLY")
+                              && qEnvironmentVariable("BGXIONG_CREATOR_READ_ONLY") != "0");
+        auto flushed = application::flushMotionPending(store, online);
+        flushed["timelineChanged"] = false;
+        return flushed;
+    }
     const bool readonly = qEnvironmentVariableIsSet("BGXIONG_CREATOR_READ_ONLY")
                           && qEnvironmentVariable("BGXIONG_CREATOR_READ_ONLY") != "0";
     if (action != "capabilities") {
@@ -550,6 +595,8 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         if (!store.preview(batch).ok) return failure("motion_preview_rejected");
         const auto edit=store.commit(batch);
         if (!edit.ok) return failure("motion_commit_rejected");
+        application::enqueueMotionPending(store.raw(), batch.requestId, "referenceSync", edit.newRevision,
+                                          {{"sequenceId", seqId}});
         result["timelineChanged"]=true;
         result["revision"]=edit.newRevision;
         result["undoToken"]=edit.undoToken;

@@ -1,0 +1,140 @@
+{
+  "mcpSha256": "036e39ae36c259284c3cde3fe3ac6b30a02c6c066cc2de17018f64aa1cc48d84",
+  "cliSha256": "3d042fe84ab8aa82764d5dc19de47a67b261146885b2b5ca45622c99e89ade5b",
+  "command": "python tests/acceptance/test_lut_match.py build/check-1230/manduo-mcp.exe F:/marry/20231003-枫林香 build/lut1230b",
+  "timingCommand": "manduo-cli.exe call manduo_export_job <Sony isolated project> -",
+  "timingSettings": {
+    "sequenceId": "seq-1",
+    "codec": "h264",
+    "kbps": 50000,
+    "rangeStart": 0,
+    "rangeEnd": 20,
+    "view": "full"
+  },
+  "timings": [
+    {
+      "build": "pre",
+      "exeSha256": "4a0982ad6e2cbbb0c086aa1bba5ce0c933bdfc7520c36c70e141fb4aac7b9edf",
+      "wall": 14.172,
+      "cpu": 34.094,
+      "codec": "h264_mf",
+      "hardware": true
+    },
+    {
+      "build": "post",
+      "exeSha256": "3d042fe84ab8aa82764d5dc19de47a67b261146885b2b5ca45622c99e89ade5b",
+      "wall": 13.625,
+      "cpu": 31.219,
+      "codec": "h264_mf",
+      "hardware": true
+    },
+    {
+      "build": "post",
+      "exeSha256": "3d042fe84ab8aa82764d5dc19de47a67b261146885b2b5ca45622c99e89ade5b",
+      "wall": 12.906,
+      "cpu": 26.453,
+      "codec": "h264_mf",
+      "hardware": true
+    },
+    {
+      "build": "pre",
+      "exeSha256": "4a0982ad6e2cbbb0c086aa1bba5ce0c933bdfc7520c36c70e141fb4aac7b9edf",
+      "wall": 12.094,
+      "cpu": 24.859,
+      "codec": "h264_mf",
+      "hardware": true
+    },
+    {
+      "build": "pre",
+      "exeSha256": "4a0982ad6e2cbbb0c086aa1bba5ce0c933bdfc7520c36c70e141fb4aac7b9edf",
+      "wall": 12.891,
+      "cpu": 26.219,
+      "codec": "h264_mf",
+      "hardware": true
+    },
+    {
+      "build": "post",
+      "exeSha256": "3d042fe84ab8aa82764d5dc19de47a67b261146885b2b5ca45622c99e89ade5b",
+      "wall": 13.109,
+      "cpu": 29.688,
+      "codec": "h264_mf",
+      "hardware": true
+    }
+  ],
+  "frames": [
+    {
+      "file": "20231003_S33306.MP4",
+      "lut": "slog3_to_709",
+      "sourceFrame": 251,
+      "sourceTime": 5.02,
+      "exportFrame": 0,
+      "size": [
+        1080,
+        1920,
+        3
+      ],
+      "mae": 4.01019402649177,
+      "channels": [
+        4.237816840277778,
+        3.250231963734568,
+        4.542533275462963
+      ],
+      "boardMean": [
+        148.88942804783952,
+        147.90961371527777,
+        110.49119598765432
+      ],
+      "exportMean": [
+        147.02882378472222,
+        148.30023533950617,
+        110.68793643904321
+      ],
+      "meanDelta": [
+        1.8606042631172954,
+        0.39062162422840174,
+        0.19674045138889085
+      ],
+      "boardSha256": "09faa14f1ce85b36f68e3e7c5242ebcf6c7aa669594995758976c2fbe52ba808",
+      "exportSha256": "d018cddeebac98bed1c337c5944bcee2f09f95e1c3772542e916f1dd1be01dac",
+      "singleFrameSha256": "a1a321510e592f4907724b9485136a6e52b4efed30644ce74e511432247f5193",
+      "singleFrameMatchesBoard": true
+    },
+    {
+      "file": "P1000243.MOV",
+      "lut": "vlog_to_709",
+      "sourceFrame": 1772,
+      "sourceTime": 35.44,
+      "exportFrame": 0,
+      "size": [
+        1080,
+        1920,
+        3
+      ],
+      "mae": 3.200230999228395,
+      "channels": [
+        3.5513435570987655,
+        3.3514014274691357,
+        2.697948013117284
+      ],
+      "boardMean": [
+        134.46851707175927,
+        125.09086130401235,
+        107.30571662808642
+      ],
+      "exportMean": [
+        132.13215615354937,
+        123.33214795524691,
+        106.7837427662037
+      ],
+      "meanDelta": [
+        2.3363609182098912,
+        1.7587133487654398,
+        0.5219738618827137
+      ],
+      "boardSha256": "1fa172a3fabfca5d26585b73a74f67695309f6bafba9d27ce4a007e531703399",
+      "exportSha256": "4b708dee0311f36b618546c4b3fbc198d4702d6e6f70d85d9588c6ea65056d0c",
+      "singleFrameSha256": "0efd9294de620eebe088b4b89558191cca32043d88fce4d15d482b2f0be3d4f3",
+      "singleFrameMatchesBoard": true
+    }
+  ]
+}

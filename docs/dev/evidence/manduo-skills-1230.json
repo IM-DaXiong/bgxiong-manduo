@@ -1,0 +1,157 @@
+{
+  "cliSha256": "3d042fe84ab8aa82764d5dc19de47a67b261146885b2b5ca45622c99e89ade5b",
+  "batches": [
+    {
+      "sequence": 54,
+      "publishedAt": "2026-12-30T10:40:03+00:00",
+      "manifestSha256": "5664fe96c18eef0251d4f6ca1699903c659b07c4a119e6463c4f2f1b979dbd27",
+      "receipt": "skills/9207ee69a8344464b675654f61e963ab",
+      "creatorChangeSet": "chg_c6341b34-8777-4067-a679-0e61e1e00517",
+      "total": 35,
+      "packages": [
+        {
+          "packageId": "event-recap-fast",
+          "version": "1.0.1",
+          "bytes": 1511,
+          "sha256": "6a330c3e05e731f3d4f4fcb89827eae9cba1fae6f46add04d20a6aa2193d45c1",
+          "sourceSha256": "55f068540e60a2d92664d3d2e808e188a8a78c347cdd8dc7b1f33f28b4f82d0f",
+          "operationId": "bc88a64f-e47b-43d3-82c5-8db9f9709aba",
+          "phase": "done",
+          "githubBytesMatch": true
+        },
+        {
+          "packageId": "highlight-cinematic",
+          "version": "1.0.1",
+          "bytes": 1806,
+          "sha256": "c6f50a7e3056a0f5477e20b92ea7d160b8f5ec21098ea720bec3beabaa7b4d44",
+          "sourceSha256": "68b8df7febb0c306e69dc01e3df3d593d414127d0824d39b9d845afe01945771",
+          "operationId": "f6add4be-6008-4aad-8662-586d1751ee0e",
+          "phase": "done",
+          "githubBytesMatch": true
+        },
+        {
+          "packageId": "interview-soundbite",
+          "version": "1.0.1",
+          "bytes": 1561,
+          "sha256": "8736f63a3b5309a26c19503a8f3c8ddb7471c35e6fad03a3f3fca077e67b9229",
+          "sourceSha256": "5f18839ca6047763e07f5faeff942fc442561e77ecffbc0b9b415f14d601f1b5",
+          "operationId": "47062779-6974-49ab-b01b-6c7c9bc60d65",
+          "phase": "done",
+          "githubBytesMatch": true
+        },
+        {
+          "packageId": "minimal-product-reel",
+          "version": "1.0.1",
+          "bytes": 1537,
+          "sha256": "9150e4466cdff67a23994d06b2986832200d63168aefa6d5084dfbb02f2992a5",
+          "sourceSha256": "f3867ec44997df5351019874dd71a914eb168de9b571e6dff9079880d19ad05b",
+          "operationId": "6089c06a-7302-4398-8c29-071acac72aa8",
+          "phase": "done",
+          "githubBytesMatch": true
+        },
+        {
+          "packageId": "vlog-storyteller",
+          "version": "1.0.1",
+          "bytes": 1528,
+          "sha256": "5e071edac2d9ecf52d4c2db803807be9364644f6b29d452da901e3157c8fa12d",
+          "sourceSha256": "03ef526bef4d608302796196770dd40abc2c9574e010a6fa19e6ec6c1a222bc6",
+          "operationId": "62ce90fc-a26e-422b-92c8-34b2ac5925f1",
+          "phase": "done",
+          "githubBytesMatch": true
+        }
+      ],
+      "remainingCandidates": 0
+    },
+    {
+      "sequence": 55,
+      "publishedAt": "2026-12-30T10:52:45+00:00",
+      "manifestSha256": "16513b963cdf779cf23e543fae091758a16cfa797ee27246cf1e523ed0685a6e",
+      "receipt": "skills/822986e2f7b04403bc3e895bc9dc809b",
+      "creatorChangeSet": "chg_ad1174b8-f7a2-4785-9d41-80062f787e99",
+      "total": 35,
+      "packages": [
+        {
+          "packageId": "event-recap-fast",
+          "version": "1.0.2",
+          "bytes": 2169,
+          "sha256": "97e794babdc64fc1f7d9c5f12f88eabdf0ea5db3046a3eeee44cd722a83e80c8",
+          "sourceSha256": "382c12e046e46b0fc0755ebb93c745b057b7b8cceb821f0c9ccaf24913eeb4e3",
+          "operationId": "91c71b89-359e-4286-b41e-56032f8c879a",
+          "phase": "done",
+          "githubBytesMatch": true,
+          "verifiedInstalledPresets": [
+            15,
+            30,
+            60,
+            120
+          ]
+        },
+        {
+          "packageId": "highlight-cinematic",
+          "version": "1.0.2",
+          "bytes": 2467,
+          "sha256": "344ec894822b3bd377eff8799fe4510198e90c4669bc7539be3fb310cc05cb76",
+          "sourceSha256": "d7fd8ddeabc40a224fd2ee38c4c88d6346926997af5d07270d89b8a419c370cd",
+          "operationId": "c58ba6e2-1a5f-4edd-a839-485978f04645",
+          "phase": "done",
+          "githubBytesMatch": true,
+          "verifiedInstalledPresets": [
+            15,
+            30,
+            60,
+            120
+          ]
+        },
+        {
+          "packageId": "interview-soundbite",
+          "version": "1.0.2",
+          "bytes": 2212,
+          "sha256": "84798d7b777681d1642bd52a3d7301ed24bc23dc9073d5f2b705c1f9ab138e1e",
+          "sourceSha256": "7a5fc1727dde25b761cb67d308d2779a4984ebb4cd6ceceebf41e5aad88ff249",
+          "operationId": "26b9659b-d4ff-4715-94e4-28cab9dacd14",
+          "phase": "done",
+          "githubBytesMatch": true,
+          "verifiedInstalledPresets": [
+            15,
+            30,
+            60,
+            120
+          ]
+        },
+        {
+          "packageId": "minimal-product-reel",
+          "version": "1.0.2",
+          "bytes": 2193,
+          "sha256": "a52921bf1b3ada1b89499d392109f9ed2fe797c5e422b517af2060b2e98907b4",
+          "sourceSha256": "d42a5312c45d2e5ad24c1c3d10f795006f798cd3f096b555239da57171e497ee",
+          "operationId": "e0cd2ff0-b298-4466-81e5-01f4ff415c0e",
+          "phase": "done",
+          "githubBytesMatch": true,
+          "verifiedInstalledPresets": [
+            15,
+            30,
+            60,
+            120
+          ]
+        },
+        {
+          "packageId": "vlog-storyteller",
+          "version": "1.0.2",
+          "bytes": 2163,
+          "sha256": "33cfa6117c3b3c3f6104e47645b18cb0524a0bf3c489f381a01898fd543354e6",
+          "sourceSha256": "bb0384d64a7c656161a227319c7900a97b7a0ddd48a0d7cd60b6ad793aa4a710",
+          "operationId": "8a721fe8-e7e8-45cd-a546-e13daabe1a06",
+          "phase": "done",
+          "githubBytesMatch": true,
+          "verifiedInstalledPresets": [
+            15,
+            30,
+            60,
+            120
+          ]
+        }
+      ],
+      "remainingCandidates": 0
+    }
+  ]
+}

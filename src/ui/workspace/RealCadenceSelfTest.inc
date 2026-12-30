@@ -84,6 +84,9 @@ int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QStrin
         std::cerr<<"real-cadence error="<<rc<<" status="<<backend.statusText().toStdString()<<std::endl;
         return rc;
     };
+    QObject::connect(win,&QWindow::activeChanged,&lifetime,[&] {
+        trace->event("active",backend.activeMonitor()=="program",win->isActive(),win->isExposed());
+    });
     QObject::connect(win,&QQuickWindow::beforeSynchronizing,&lifetime,[trace]{trace->sync();},Qt::DirectConnection);
     QObject::connect(win,&QQuickWindow::frameSwapped,&lifetime,[trace]{trace->swap();},Qt::DirectConnection);
     QObject::connect(&backend,&Backend::playbackStarted,&lifetime,[&]{
@@ -188,6 +191,8 @@ int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QStrin
             trace->event(type==QEvent::MouseButtonPress?"press":type==QEvent::MouseMove?"move":"release",p,frame);
             QCoreApplication::sendEvent(win,&action);
             trace->event("dispatch",p,position());
+            if (position()!=frame)
+                trace->event("mismatch",p,win->mouseGrabberItem()==track,win->isActive());
             return position()==frame && !backend.playing() && backend.activeMonitor()==(p?"program":"source");
         };
         const int start=p?42:14;

@@ -66,10 +66,13 @@ def inspect(rows, expected, target):
     playing = [r for r in stream if start.us <= r.us < stop.us]
     swaps = list(changed(r for r in playing if r.key == "swap"))
     frames = [r.frame for r in swaps]
+    motion = next((r.us-play.us for r in swaps if r.frame > start.frame), None)
     valid = len({f for f in frames if 0 <= f < expected})
     active_gaps = gaps(swaps)
     returned = first(segment, "returned")
     checks = {
+        "motionStartup": motion is not None and 0 <= motion <= 200000,
+        "motionWithin100ms": motion is not None and 0 <= motion <= 100000,
         "responsive": play.us <= returned.us <= play.us + 100000,
         "actual50": play.frame == expected and start.frame == 0 and abs(duration * 50 / expected - 1) <= .02,
         "coverage": valid >= .98 * expected,
@@ -87,6 +90,7 @@ def inspect(rows, expected, target):
                     fetchGapMs=gaps([r for r in playing if r.key == "fetch"]),
                     requestMs=(returned.us-play.us)/1000,
                     playSetupMs=(start.us-play.us)/1000,
+                    firstMotionMs=motion/1000 if motion is not None else None,
                     firstSwapMs=(swaps[0].us-play.us)/1000 if swaps else None,
                     lastToStopMs=(stop.us-swaps[-1].us)/1000 if swaps else None,
                     restoreMs=(tail.us-stop.us)/1000)
@@ -156,7 +160,9 @@ def audio_report(log, rows, expected):
         if short > 0:
             missing += short
             failures.append(dict(us=c.us, sample=consumed, short=short))
-    return dict(callbacks=len(callbacks), consumed=consumed, shortSamples=missing,
+    first_block = next((c.us-begin for c in callbacks if c.extra > 0), None)
+    return dict(firstBlockMs=first_block/1000 if first_block is not None else None,
+                callbacks=len(callbacks), consumed=consumed, shortSamples=missing,
                 deficits=failures, periodMs=gaps(callbacks),
                 callbackWorkMs=timing(c.duration for c in callbacks),
                 mixMs=timing(m.duration for m in mixes),
@@ -184,6 +190,9 @@ def report(root, targets):
     if list(targets) != inputs["targets"]:
         raise ValueError("report targets must match the recorded run")
     data = dict(refreshHz=screen.frame/1000, revision=screen.detail, appSha256=inputs["sha256"], cases={})
+    probes = [m for m in metrics if m.kind == "pausedOpen"]
+    data["outputChecks"] = [dict(us=p.us, openMs=p.duration/1000, paused=bool(p.value),
+                                 queuedBytes=p.extra) for p in probes]
     marks = [i for i, r in enumerate(rows) if r.key == "case"] + [len(rows)]
     for n, (a, b) in enumerate(zip(marks, marks[1:])):
         part = rows[a:b]
@@ -194,6 +203,22 @@ def report(root, targets):
         section = inspect(part, (336, 712, 712)[n], targets[n])
         expected = section["playback"]["expected"] * 960
         audio = section["device"] = audio_report(metrics, part, expected)
+        play = first(part, "play").us
+        stop = first(part[part.index(first(part, "play")):], "stop").us
+        for kind in ("audioInit", "audioOpen", "deviceOpen"):
+            audio[kind+"Ms"] = next((m.duration/1000 for m in metrics
+                                    if m.kind == kind and play <= m.us < stop), None)
+        # Include project opening before the first case, plus the final
+        # cancelled request after the last stop. No pre-roll may consume PCM.
+        lo = part[0].us if n else -math.inf
+        hi = rows[b].us if b < len(rows) else math.inf
+        section["checks"]["idleSilent"] = not any(
+            m.kind == "callback" and lo <= m.us < hi and not play <= m.us < stop for m in metrics)
+        if n == 0:
+            section["checks"]["pausedProbe"] = (len(probes) <= 1 and
+                all(p.value == 1 and p.extra == 0 and p.us < play for p in probes))
+        section["checks"]["audioStartup"] = (audio["firstBlockMs"] is not None and
+                                              0 <= audio["firstBlockMs"] <= 200)
         section["checks"]["supply"] = audio["shortSamples"] == 0 and audio["consumed"] == expected
         section["passed"] = all(section["checks"].values())
         data["cases"][name] = section
@@ -259,6 +284,8 @@ def main():
     print("window", rc, "logs", root, flush=True)
     if inventory(project, args.camera, args.movie) != before:
         raise RuntimeError("input changed during acceptance")
+    if rc and not (root/"audio.tsv").is_file():
+        return rc  # Early exit: keep the original window failure and partial trace.
     passed = (root/"events.tsv").is_file() and report(root, args.targets)
     return rc or int(not passed)
 

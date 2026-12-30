@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QCoreApplication>
 #include "ui/workspace/ThumbnailSchedule.h"
+#include "ui/workspace/MonitorStart.h"
 #include <future>
 #include <cmath>
 #include <iostream>
@@ -49,6 +50,26 @@ static int monitorSound(const std::filesystem::path& camera) {
     }
     std::cout<<"50 fps reference vs monitor PCM: max delta "<<maxDiff<<" peaks "<<peak[0]<<"/"<<peak[1]<<"\n";
     return maxDiff>1 || !peak[0] || !peak[1] ? 27 : 0;
+}
+
+static int monitorStart() {
+    const auto whole=MonitorStart::range(200,10,90,1);
+    const auto loop=MonitorStart::range(200,10,90,2);
+    if (whole.begin || whole.end!=200 || whole.forward(199)!=0 ||
+        loop.forward(8)!=10 || loop.forward(88)!=88 || loop.forward(89)!=10 ||
+        MonitorStart::range(50,10,90,2).end!=50 || MonitorStart::range(50,60,90,2).begin)
+        return 30;
+    MonitorStart ready{loop,32,false,true,4,"input","a.mp4",{50,1},{}};
+    const auto stale=[&](auto change) { auto key=ready;change(key);return key!=ready; };
+    if (ready!=ready || !stale([](auto& k){++k.frame;}) ||
+        !stale([](auto& k){k.program=true;}) || !stale([](auto& k){k.loop=false;}) ||
+        !stale([](auto& k){++k.bounds.begin;}) || !stale([](auto& k){--k.bounds.end;}) ||
+        !stale([](auto& k){k.revision+=int64_t{1}<<32;}) ||
+        !stale([](auto& k){k.path="b.mp4";}) || !stale([](auto& k){k.asset="other";}) ||
+        !stale([](auto& k){k.rate={60,1};}) || !stale([](auto& k){k.route.channel="left";}) ||
+        !stale([](auto& k){++k.route.audioStreamIndex;})) return 31;
+    std::cout<<"Playback range, selection, revision and audio routing invalidate prepared samples OK\n";
+    return 0;
 }
 
 static int scheduling() {
@@ -103,6 +124,7 @@ int main(int argc,char** argv) {
         std::cout<<"device clock: short delay, starvation, resume, loop and tail OK\n";
         return 0;
     }
+    if (argc==2 && std::string_view(argv[1])=="--start") return monitorStart();
     if (argc==2 && std::string_view(argv[1])=="--schedule") return scheduling();
     if (argc==3 && std::string_view(argv[2])=="--monitor-sound") return monitorSound(argv[1]);
     // Two seconds of MP4 video plus 48 kHz AAC, left channel only.

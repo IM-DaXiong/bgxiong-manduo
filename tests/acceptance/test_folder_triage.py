@@ -21,7 +21,16 @@ def main() -> int:
     assert res.get("ok") is True, res
     assert res.get("fullFileHashingUsed") is False, res
     assert res["budgetPlan"]["tier"] == "standard_30s", res["budgetPlan"]
-    print(f"PASS test_folder_triage ({folder.name}): {dt:.2f}s, totalFiles={res['totalFilesScanned']}, roles={res['roleCounts']}, warnings={len(res['warnings'])}, dup={len(res['duplicateSuspects'])}, long={len(res['skippedLongClips'])}")
+    by_name = {c["name"]: c for c in res.get("candidates", [])}
+    if "20231003_S33364.MP4" in by_name:
+        assert by_name["20231003_S33364.MP4"]["role"] == "raw_clip", by_name["20231003_S33364.MP4"]
+    if "250419_0083_MIX.wav" in by_name:
+        assert by_name["250419_0083_MIX.wav"]["role"] == "long_audio_recording", by_name["250419_0083_MIX.wav"]
+    if folder.name == "20231003-枫林香":
+        notes = res.get("contextNotes", [])
+        assert any("previewText" in n and len(n["previewText"]) > 10 for n in notes), notes
+        assert res.get("referenceGraphicCount", 0) >= 10, res.get("referenceGraphicCount")
+    print(f"PASS test_folder_triage ({folder.name}): {dt:.2f}s, totalFiles={res['totalFilesScanned']}, roles={res['roleCounts']}, refGfx={res.get('referenceGraphicCount', 0)}, warnings={len(res['warnings'])}, dup={len(res['duplicateSuspects'])}, long={len(res['skippedLongClips'])}")
     return 0
 
 if __name__ == "__main__":

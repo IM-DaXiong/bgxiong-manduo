@@ -1,5 +1,6 @@
 #include "application/FolderTriage.h"
 
+#include "application/EditingSkills.h"
 #include "common/PathUtf8.h"
 #include "media/MediaProbe.h"
 #include "project/Sha256.h"
@@ -12,6 +13,16 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace manduo::application {
 namespace {
@@ -41,6 +52,128 @@ bool isImageExt(const std::string& ext) {
 
 bool isContextNoteExt(const std::string& ext) {
     return ext == ".txt" || ext == ".md" || ext == ".srt" || ext == ".vtt";
+}
+
+bool isReferenceGraphic(const std::string& utf8Path, const std::string& fileName) {
+    const std::string lowPath = toLowerAscii(utf8Path);
+    const std::string lowName = toLowerAscii(fileName);
+    for (const char* kw : {"lut", "调色参考", "参考图", "二维码", "qrcode", "海报模板", "封面模板", "色卡", "colorchart"}) {
+        if (lowName.find(kw) != std::string::npos || lowPath.find(kw) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool audioNameLooksLongRecorder(const std::string& fileName) {
+    const std::string low = toLowerAscii(fileName);
+    for (const char* kw : {"mix", "zoom", "dr-", "tascam", "recorder", "全场", "内录", "调音台", "同期声"}) {
+        if (low.find(kw) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool isValidUtf8(const std::string& s) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) { ++i; continue; }
+        size_t need = 0;
+        if ((c & 0xE0) == 0xC0) need = 1;
+        else if ((c & 0xF0) == 0xE0) need = 2;
+        else if ((c & 0xF8) == 0xF0) need = 3;
+        else return false;
+        if (i + need >= n) return false;
+        for (size_t k = 1; k <= need; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        }
+        i += need + 1;
+    }
+    return true;
+}
+
+std::string truncateUtf8Safe(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+    return s.substr(0, cut);
+}
+
+std::string readContextPreviewUtf8(const std::filesystem::path& p, uintmax_t size) {
+    if (size == 0 || size > 64 * 1024) return {};
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return {};
+    std::string raw(std::min<size_t>(static_cast<size_t>(size), 4096), '\0');
+    in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    raw.resize(static_cast<size_t>(in.gcount()));
+    if (raw.empty()) return {};
+    // Strip UTF-8 BOM
+    if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF) {
+        raw.erase(0, 3);
+    }
+    std::string utf8 = raw;
+    if (!isValidUtf8(utf8)) {
+#ifdef _WIN32
+        const int wlen = MultiByteToWideChar(936, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wide(static_cast<size_t>(wlen), L'\0');
+            MultiByteToWideChar(936, 0, raw.data(), static_cast<int>(raw.size()), wide.data(), wlen);
+            const int ulen = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, nullptr, 0, nullptr, nullptr);
+            if (ulen > 0) {
+                utf8.assign(static_cast<size_t>(ulen), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, utf8.data(), ulen, nullptr, nullptr);
+            }
+        }
+#endif
+    }
+    if (!isValidUtf8(utf8)) return {};
+    std::string clean;
+    clean.reserve(utf8.size());
+    for (unsigned char c : utf8) {
+        if (c == '\r') continue;
+        if (c == '\n' || c == '\t' || c >= 0x20) clean.push_back(static_cast<char>(c));
+    }
+    return truncateUtf8Safe(clean, 1024);
+}
+
+void collectLogHintsFromNote(const std::string& preview, std::vector<std::pair<std::string, std::string>>& outHints) {
+    if (preview.empty()) return;
+    const std::string low = toLowerAscii(preview);
+    const bool mentionsVlog = (low.find("v-log") != std::string::npos || low.find("vlog") != std::string::npos);
+    const bool mentionsSlog = (low.find("s-log") != std::string::npos || low.find("slog") != std::string::npos);
+    const bool mentionsClog = (low.find("c-log") != std::string::npos || low.find("clog") != std::string::npos);
+    const bool mentionsDlog = (low.find("d-log") != std::string::npos || low.find("dlog") != std::string::npos);
+    // Split lines to associate camera prefixes on the same line when present
+    size_t pos = 0;
+    while (pos < preview.size()) {
+        const size_t nl = preview.find('\n', pos);
+        const std::string line = toLowerAscii(preview.substr(pos, nl == std::string::npos ? preview.size() - pos : nl - pos));
+        pos = (nl == std::string::npos) ? preview.size() : nl + 1;
+        if (line.find("v-log") != std::string::npos || line.find("vlog") != std::string::npos) {
+            if (line.find("p") != std::string::npos || line.find("s1") != std::string::npos || line.find("panasonic") != std::string::npos) {
+                outHints.emplace_back("p_or_s1", "vlog_to_709");
+            }
+        }
+        if (line.find("s-log") != std::string::npos || line.find("slog") != std::string::npos) {
+            if (line.find("s") != std::string::npos || line.find("a7") != std::string::npos || line.find("sony") != std::string::npos) {
+                outHints.emplace_back("sony", "slog3_to_709");
+            }
+        }
+        if (line.find("c-log") != std::string::npos || line.find("clog") != std::string::npos) {
+            outHints.emplace_back("canon", "clog3_to_709");
+        }
+        if (line.find("d-log") != std::string::npos || line.find("dlog") != std::string::npos) {
+            outHints.emplace_back("dji", "dlogm_to_709");
+        }
+    }
+    if (outHints.empty()) {
+        if (mentionsVlog) outHints.emplace_back("any_vlog", "vlog_to_709");
+        if (mentionsSlog) outHints.emplace_back("any_slog", "slog3_to_709");
+        if (mentionsClog) outHints.emplace_back("any_clog", "clog3_to_709");
+        if (mentionsDlog) outHints.emplace_back("any_dlog", "dlogm_to_709");
+    }
 }
 
 // Reads ONLY first 64 KB + last 64 KB + file size (never hashes entire multi-GB files).
@@ -159,8 +292,10 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     std::sort(allFiles.begin(), allFiles.end());
 
     const uintmax_t longBytes = static_cast<uintmax_t>(std::max(0.1, req.longClipThresholdGB) * 1000.0 * 1000.0 * 1000.0);
+    constexpr uintmax_t kLargeVideoProbeBytes = static_cast<uintmax_t>(1500ULL * 1000ULL * 1000ULL);
+    constexpr uintmax_t kLongAudioBytes = static_cast<uintmax_t>(150ULL * 1024ULL * 1024ULL);
 
-    // Pass 1 (zero file opens): stat metadata, count video size collisions, plan even probe sample.
+    // Pass 1 (zero file opens): stat metadata, count video size collisions, plan priority+stratified probe set.
     struct FileMeta {
         std::filesystem::path path;
         uintmax_t size{0};
@@ -174,6 +309,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     metas.reserve(allFiles.size());
     std::unordered_map<uintmax_t, int> videoSizeCount;
     std::vector<size_t> rawVideoIndices;
+    std::vector<size_t> largeRawIndices;
 
     for (const auto& fp : allFiles) {
         const auto sz = std::filesystem::file_size(fp, ec);
@@ -189,7 +325,9 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
             m.looksDelivered = pathLooksDelivered(m.utf8, m.name);
             videoSizeCount[sz]++;
             if (!m.looksDelivered) {
-                rawVideoIndices.push_back(metas.size());
+                const size_t idx = metas.size();
+                rawVideoIndices.push_back(idx);
+                if (sz >= kLargeVideoProbeBytes) largeRawIndices.push_back(idx);
             }
         }
         metas.push_back(std::move(m));
@@ -197,11 +335,17 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
 
     const size_t probeCap = static_cast<size_t>(std::clamp(req.maxProbeCount, 1, 2000));
     std::unordered_set<size_t> probeIndices;
+    // Always prioritize videos >= 1.5 GB so header duration prevents misclassifying 4K50 All-Intra short clips.
+    for (size_t idx : largeRawIndices) {
+        if (probeIndices.size() >= probeCap) break;
+        probeIndices.insert(idx);
+    }
     if (rawVideoIndices.size() <= probeCap) {
         probeIndices.insert(rawVideoIndices.begin(), rawVideoIndices.end());
-    } else {
-        for (size_t i = 0; i < probeCap; ++i) {
-            const size_t pick = (i * rawVideoIndices.size()) / probeCap;
+    } else if (probeIndices.size() < probeCap) {
+        const size_t remaining = probeCap - probeIndices.size();
+        for (size_t i = 0; i < remaining; ++i) {
+            const size_t pick = (i * rawVideoIndices.size()) / remaining;
             probeIndices.insert(rawVideoIndices[pick]);
         }
     }
@@ -216,18 +360,20 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     nlohmann::json deliveredCandidates = nlohmann::json::array();
     nlohmann::json duplicateSuspects = nlohmann::json::array();
     nlohmann::json sidecarCounts = nlohmann::json::object();
+    std::vector<std::pair<std::string, std::string>> noteLogHints;
 
     int probedVideoCount = 0;
     int unprobedVideoCount = 0;
     int deliveredProbed = 0;
     int audioProbed = 0;
+    int referenceGraphicCount = 0;
     const int kMaxDeliveredProbes = 16;
     const int kMaxAudioProbes = 32;
     const int kEntryCap = std::clamp(req.limit, 1, 2000);
     uintmax_t totalBytes = 0;
     uintmax_t rawBytes = 0;
 
-    // Pass 2: collision-only fingerprinting + sampled media::probeLocal.
+    // Pass 2: collision-only fingerprinting + sampled media::probeLocal + context note previews.
     for (size_t idx = 0; idx < metas.size(); ++idx) {
         const auto& m = metas[idx];
         const auto& fp = m.path;
@@ -239,29 +385,46 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
 
         if (isContextNoteExt(ext)) {
             roleCounts["context_note"]++;
-            contextNotes.push_back({{"path", utf8}, {"name", fname}, {"bytes", sz}});
+            nlohmann::json note = {{"path", utf8}, {"name", fname}, {"bytes", sz}};
+            const std::string preview = readContextPreviewUtf8(fp, sz);
+            if (!preview.empty()) {
+                note["previewText"] = preview;
+                collectLogHintsFromNote(preview, noteLogHints);
+            }
+            contextNotes.push_back(std::move(note));
             continue;
         }
         if (isImageExt(ext)) {
-            roleCounts["still_image"]++;
+            const bool isRef = isReferenceGraphic(utf8, fname);
+            const std::string imgRole = isRef ? "reference_graphic" : "still_image";
+            roleCounts[imgRole]++;
+            if (isRef) ++referenceGraphicCount;
             if (static_cast<int>(entries.size()) < kEntryCap) {
-                entries.push_back({{"path", utf8}, {"name", fname}, {"bytes", sz}, {"role", "still_image"}, {"ext", ext}});
+                entries.push_back({{"path", utf8}, {"name", fname}, {"bytes", sz}, {"role", imgRole}, {"ext", ext}});
             }
             continue;
         }
         if (isAudioExt(ext)) {
-            roleCounts["audio_music"]++;
+            double dur = 0.0;
+            int sr = 0, ch = 0;
+            if (audioProbed < kMaxAudioProbes) {
+                const auto info = media::probeLocal(fp);
+                ++audioProbed;
+                if (info.audio && info.sampleRate > 0 && info.duration > 0) {
+                    dur = info.duration * info.timeBase.toDouble();
+                    sr = info.sampleRate;
+                    ch = info.channels;
+                }
+            }
+            const bool isLongAudio = (dur >= 600.0) || (sz >= kLongAudioBytes) || audioNameLooksLongRecorder(fname);
+            const std::string aRole = isLongAudio ? "long_audio_recording" : "audio_music";
+            roleCounts[aRole]++;
             if (static_cast<int>(entries.size()) < kEntryCap) {
-                nlohmann::json row = {{"path", utf8}, {"name", fname}, {"bytes", sz}, {"role", "audio_music"}, {"ext", ext}};
-                if (audioProbed < kMaxAudioProbes) {
-                    const auto info = media::probeLocal(fp);
-                    ++audioProbed;
-                    if (info.audio && info.sampleRate > 0 && info.duration > 0) {
-                        const double dur = info.duration * info.timeBase.toDouble();
-                        row["durationSec"] = std::round(dur * 100.0) / 100.0;
-                        row["sampleRate"] = info.sampleRate;
-                        row["channels"] = info.channels;
-                    }
+                nlohmann::json row = {{"path", utf8}, {"name", fname}, {"bytes", sz}, {"role", aRole}, {"ext", ext}};
+                if (dur > 0.0) {
+                    row["durationSec"] = std::round(dur * 100.0) / 100.0;
+                    row["sampleRate"] = sr;
+                    row["channels"] = ch;
                 }
                 entries.push_back(std::move(row));
             }
@@ -312,7 +475,10 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
         if (probed) ++probedVideoCount;
         else if (dupOf.empty()) ++unprobedVideoCount;
 
-        const bool isLong = (durationSec > req.longClipThresholdSec) || (sz > longBytes);
+        // Duration-first classification: only fall back to byte-size threshold when unprobed.
+        const bool isLong = (probed && durationSec > 0.0)
+            ? (durationSec > req.longClipThresholdSec)
+            : (sz > longBytes);
         std::string role = "raw_clip";
         if (!dupOf.empty()) {
             role = "duplicate_suspect";
@@ -356,11 +522,35 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
             row["colorSpace"] = info.colorSpace;
             row["colorTransfer"] = info.colorTransfer;
             row["logSuspected"] = info.logSuspected;
+            if (!info.recommendedLut.empty()) row["recommendedLut"] = info.recommendedLut;
+            if (info.logHistogramChecked) {
+                row["lumaP05"] = std::round(info.lumaP05 * 1000.0) / 1000.0;
+                row["lumaP95"] = std::round(info.lumaP95 * 1000.0) / 1000.0;
+            }
             if (!info.creationTime.empty()) row["creationTime"] = info.creationTime;
             if (!info.timecode.empty()) row["startTimecode"] = info.timecode;
             if (!info.reel.empty()) row["reel"] = info.reel;
         }
         entries.push_back(std::move(row));
+    }
+
+    // Refine recommendedLut using context_note camera Log hints when clip is 10-bit Log.
+    if (!noteLogHints.empty()) {
+        for (auto& e : entries) {
+            if (!e.value("probed", false) || !e.value("logSuspected", false)) continue;
+            const std::string curLut = e.value("recommendedLut", "");
+            if (!curLut.empty() && curLut != "auto_rec709") continue;
+            const std::string lowName = toLowerAscii(e.value("name", ""));
+            for (const auto& [kind, lut] : noteLogHints) {
+                if ((kind == "p_or_s1" && (lowName.rfind("p", 0) == 0 || e.value("ext", "") == ".mov")) ||
+                    (kind == "sony" && (lowName.rfind("202", 0) == 0 || lowName.find("s") != std::string::npos)) ||
+                    (kind == "canon" && lowName.rfind("mvi", 0) == 0) ||
+                    (kind == "dji" && lowName.rfind("dji", 0) == 0)) {
+                    e["recommendedLut"] = lut;
+                    break;
+                }
+            }
+        }
     }
 
     // Detect camera clock drift (> 7 days from median creation_time)
@@ -406,7 +596,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     if (!skippedLongClips.empty()) {
         warnings.push_back({{"code", "long_recordings_isolated"},
                             {"count", skippedLongClips.size()},
-                            {"message", "Long recordings were isolated from default full-decode screening; use audio window scan to extract highlights."}});
+                            {"message", "Long recordings were isolated from default full-decode screening; use strided audio window scan to extract highlights."}});
     }
 
     int logCount = 0;
@@ -416,6 +606,40 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
                             {"count", logCount},
                             {"message", "10-bit flat/Log footage detected; pass previewLut='auto_rec709' when generating preview boards."}});
     }
+
+    nlohmann::json budget = computeBudgetPlan(req.targetDurationSec);
+    if (!req.skillId.empty()) {
+        const auto skill = resolveEditingSkillJson(req.skillId, req.targetDurationSec, req.packageDir);
+        if (skill.value("ok", false)) {
+            budget["skillId"] = skill.value("skillId", req.skillId);
+            const auto& prof = skill.value("profile", nlohmann::json::object());
+            if (prof.contains("sampling") && prof["sampling"].is_object()) {
+                budget["preferredSamplingStrategy"] = prof["sampling"].value("preferredStrategy", "stratified_chronological");
+            }
+            if (prof.contains("camera") && prof["camera"].is_object()) {
+                budget["recommendedLut"] = prof["camera"].value("logPreviewLut", "suggest_only");
+                budget["highFpsSlowMo"] = prof["camera"].value("highFpsSlowMo", "off");
+            }
+            if (prof.contains("format") && prof["format"].is_object()) {
+                budget["targetAspect"] = prof["format"].value("defaultAspect", "16:9");
+            } else if (prof.contains("aspect") && prof["aspect"].is_string()) {
+                budget["targetAspect"] = prof["aspect"].get<std::string>();
+            }
+            if (skill.contains("durationPreset") && skill["durationPreset"].is_object()) {
+                const auto& dp = skill["durationPreset"];
+                if (dp.contains("targetShotCount")) {
+                    budget["recommendedShots"] = dp["targetShotCount"];
+                } else if (dp.contains("avgShotSec") && dp["avgShotSec"].is_number()) {
+                    const double avg = std::max(0.8, dp["avgShotSec"].get<double>());
+                    const int est = std::max(3, static_cast<int>(std::llround(req.targetDurationSec / avg)));
+                    budget["recommendedShots"] = {std::max(2, est - 2), est + 2};
+                }
+            }
+        }
+    }
+
+    nlohmann::json noteHintsJson = nlohmann::json::array();
+    for (const auto& [k, v] : noteLogHints) noteHintsJson.push_back({{"target", k}, {"lutPreset", v}});
 
     return {
         {"ok", true},
@@ -427,13 +651,15 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
         {"fullFileHashingUsed", false},
         {"probedVideoCount", probedVideoCount},
         {"unprobedVideoCount", unprobedVideoCount},
+        {"referenceGraphicCount", referenceGraphicCount},
         {"roleCounts", roleCounts},
         {"ignoredByExtension", sidecarCounts},
         {"deliveredCandidates", deliveredCandidates},
         {"duplicateSuspects", duplicateSuspects},
         {"skippedLongClips", skippedLongClips},
         {"contextNotes", contextNotes},
-        {"budgetPlan", computeBudgetPlan(req.targetDurationSec)},
+        {"contextLogHints", std::move(noteHintsJson)},
+        {"budgetPlan", std::move(budget)},
         {"warnings", warnings},
         {"offset", req.offset},
         {"limit", req.limit},

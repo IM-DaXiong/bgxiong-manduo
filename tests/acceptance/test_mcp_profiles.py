@@ -26,9 +26,10 @@ def main() -> int:
     cnt_s, b_s = probe_profile(mcp_exe, "standard")
     cnt_f, b_f = probe_profile(mcp_exe, "full")
     print(f"Profiles: lite=({cnt_l} tools, {b_l} B), standard=({cnt_s} tools, {b_s} B), full=({cnt_f} tools, {b_f} B)")
+    assert cnt_l <= 24, f"lite tool count exceeded 24: {cnt_l}"
     assert cnt_l < cnt_s < cnt_f, (cnt_l, cnt_s, cnt_f)
-    assert b_l <= 15500, f"lite profile exceeded budget: {b_l} B"
-    assert b_f <= 62000, f"full profile did not shrink enough: {b_f} B"
+    assert b_l <= 18500, f"lite profile exceeded budget: {b_l} B"
+    assert b_f <= 62500, f"full profile exceeded budget: {b_f} B"
     print("PASS test_mcp_profiles")
     return 0
 

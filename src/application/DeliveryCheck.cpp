@@ -179,41 +179,55 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
                 double peak = 0.0;
                 double sqSum = 0.0;
                 int64_t totalSamples = 0;
-                int maxPkts = 600;
-                while (maxPkts-- > 0 && av_read_frame(fmt, pkt) >= 0) {
+                // Scan ALL audio packets across the full delivered file (never stop at 600 interleaved packets),
+                // skipping video decode entirely so scanning a 30-120s AAC track takes only a few milliseconds.
+                const int64_t bucketSamples = std::max<int64_t>(1, static_cast<int64_t>(std::max(1, r.sampleRate)) * std::max(1, r.channels) / 2);
+                double bucketSq = 0.0;
+                int64_t bucketCnt = 0;
+                int totalBuckets = 0;
+                int activeBuckets = 0;
+                auto pushSample = [&](double v) {
+                    const double av = std::abs(v);
+                    peak = std::max(peak, av);
+                    sqSum += v * v;
+                    totalSamples++;
+                    bucketSq += v * v;
+                    if (++bucketCnt >= bucketSamples) {
+                        const double bRmsDb = linearToDb(std::sqrt(bucketSq / static_cast<double>(bucketCnt)));
+                        totalBuckets++;
+                        if (bRmsDb > -55.0) activeBuckets++;
+                        bucketSq = 0.0;
+                        bucketCnt = 0;
+                    }
+                };
+                while (av_read_frame(fmt, pkt) >= 0) {
                     if (pkt->stream_index == aIdx && avcodec_send_packet(adec, pkt) >= 0) {
                         while (avcodec_receive_frame(adec, frame) == 0) {
                             r.audioDecoded = true;
                             const int n = frame->nb_samples;
                             const int ch = std::max(1, frame->ch_layout.nb_channels);
                             if (frame->format == AV_SAMPLE_FMT_FLTP || frame->format == AV_SAMPLE_FMT_FLT) {
-                                for (int c = 0; c < ch; ++c) {
-                                    const float* ptr = (frame->format == AV_SAMPLE_FMT_FLTP)
-                                        ? reinterpret_cast<const float*>(frame->data[c])
-                                        : reinterpret_cast<const float*>(frame->data[0]);
-                                    if (!ptr) continue;
-                                    const int stride = (frame->format == AV_SAMPLE_FMT_FLTP) ? 1 : ch;
-                                    const int off = (frame->format == AV_SAMPLE_FMT_FLTP) ? 0 : c;
-                                    for (int i = 0; i < n; ++i) {
-                                        const double v = std::abs(static_cast<double>(ptr[i * stride + off]));
-                                        peak = std::max(peak, v);
-                                        sqSum += v * v;
-                                        totalSamples++;
+                                for (int i = 0; i < n; ++i) {
+                                    for (int c = 0; c < ch; ++c) {
+                                        const float* ptr = (frame->format == AV_SAMPLE_FMT_FLTP)
+                                            ? reinterpret_cast<const float*>(frame->data[c])
+                                            : reinterpret_cast<const float*>(frame->data[0]);
+                                        if (!ptr) continue;
+                                        const int stride = (frame->format == AV_SAMPLE_FMT_FLTP) ? 1 : ch;
+                                        const int off = (frame->format == AV_SAMPLE_FMT_FLTP) ? 0 : c;
+                                        pushSample(static_cast<double>(ptr[i * stride + off]));
                                     }
                                 }
                             } else if (frame->format == AV_SAMPLE_FMT_S16P || frame->format == AV_SAMPLE_FMT_S16) {
-                                for (int c = 0; c < ch; ++c) {
-                                    const int16_t* ptr = (frame->format == AV_SAMPLE_FMT_S16P)
-                                        ? reinterpret_cast<const int16_t*>(frame->data[c])
-                                        : reinterpret_cast<const int16_t*>(frame->data[0]);
-                                    if (!ptr) continue;
-                                    const int stride = (frame->format == AV_SAMPLE_FMT_S16P) ? 1 : ch;
-                                    const int off = (frame->format == AV_SAMPLE_FMT_S16P) ? 0 : c;
-                                    for (int i = 0; i < n; ++i) {
-                                        const double v = std::abs(static_cast<double>(ptr[i * stride + off])) / 32768.0;
-                                        peak = std::max(peak, v);
-                                        sqSum += v * v;
-                                        totalSamples++;
+                                for (int i = 0; i < n; ++i) {
+                                    for (int c = 0; c < ch; ++c) {
+                                        const int16_t* ptr = (frame->format == AV_SAMPLE_FMT_S16P)
+                                            ? reinterpret_cast<const int16_t*>(frame->data[c])
+                                            : reinterpret_cast<const int16_t*>(frame->data[0]);
+                                        if (!ptr) continue;
+                                        const int stride = (frame->format == AV_SAMPLE_FMT_S16P) ? 1 : ch;
+                                        const int off = (frame->format == AV_SAMPLE_FMT_S16P) ? 0 : c;
+                                        pushSample(static_cast<double>(ptr[i * stride + off]) / 32768.0);
                                     }
                                 }
                             }
@@ -221,11 +235,38 @@ DeliveryCheckResult verifyDeliveredFile(const std::filesystem::path& filePath,
                     }
                     av_packet_unref(pkt);
                 }
+                avcodec_send_packet(adec, nullptr);
+                while (avcodec_receive_frame(adec, frame) == 0) {
+                    r.audioDecoded = true;
+                    const int n = frame->nb_samples;
+                    const int ch = std::max(1, frame->ch_layout.nb_channels);
+                    if (frame->format == AV_SAMPLE_FMT_FLTP || frame->format == AV_SAMPLE_FMT_FLT) {
+                        for (int i = 0; i < n; ++i) {
+                            for (int c = 0; c < ch; ++c) {
+                                const float* ptr = (frame->format == AV_SAMPLE_FMT_FLTP)
+                                    ? reinterpret_cast<const float*>(frame->data[c])
+                                    : reinterpret_cast<const float*>(frame->data[0]);
+                                if (!ptr) continue;
+                                const int stride = (frame->format == AV_SAMPLE_FMT_FLTP) ? 1 : ch;
+                                const int off = (frame->format == AV_SAMPLE_FMT_FLTP) ? 0 : c;
+                                pushSample(static_cast<double>(ptr[i * stride + off]));
+                            }
+                        }
+                    }
+                }
+                if (bucketCnt > 0) {
+                    const double bRmsDb = linearToDb(std::sqrt(bucketSq / static_cast<double>(bucketCnt)));
+                    totalBuckets++;
+                    if (bRmsDb > -55.0) activeBuckets++;
+                }
                 av_frame_free(&frame);
                 av_packet_free(&pkt);
                 if (totalSamples > 0) {
                     r.audioPeakDb = linearToDb(peak);
                     r.audioRmsDb = linearToDb(std::sqrt(sqSum / static_cast<double>(totalSamples)));
+                    r.activeAudioRatio = totalBuckets > 0
+                        ? std::round((static_cast<double>(activeBuckets) / static_cast<double>(totalBuckets)) * 1000.0) / 1000.0
+                        : 0.0;
                 }
             }
             avcodec_free_context(&adec);
@@ -333,6 +374,7 @@ nlohmann::json toJson(const DeliveryCheckResult& r) {
         {"audioDecoded", r.audioDecoded},
         {"audioPeakDb", r.audioPeakDb},
         {"audioRmsDb", r.audioRmsDb},
+        {"activeAudioRatio", r.activeAudioRatio},
         {"errors", r.errors},
         {"unverifiedItems", r.unverifiedItems}
     };

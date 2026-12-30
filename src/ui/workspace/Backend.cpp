@@ -8032,6 +8032,9 @@ QString Backend::agentHandoffText() const
     return QStringLiteral("请连接独立剪辑台 bgxiong-manduo 的 MCP 服务。用户委托在剪辑台剪片时，第一步立即调用 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。若已加载该服务，直接用只读调用验证。否则在运行剪辑台的 Windows 用户环境中，展开 %LOCALAPPDATA%\\BGXiong\\Manduo\\mcp-connect 并读取其中的「接入说明.md」和「mcp.json」。目录名 Manduo 是安装标识。把配置中的服务项合并到你所用客户端，保留其他 MCP 服务。也可根据该配置启动同一 stdio 程序验证。先 initialize，再 tools/list，调用 manduo_connection_status，并读 manduo://docs/connect。按实际发现结果报告是否连通以及有哪些能力。接入目录不存在时，请先在本机 bgxiong-manduo 接入组件中运行「复制给智能体.cmd」。比格熊可关闭；当前无需令牌。远程环境不能运行本机 stdio 时请标明限制，不使用 Creator 凭证。");
 }
 
+#include "application/EditingSkills.h"
+#include "application/RuntimeRegistry.h"
+#include <shobjidl.h>
 bool Backend::copyAgentHandoff()
 {
     const auto text = agentHandoffText();
@@ -8046,6 +8049,105 @@ bool Backend::copyAgentHandoff()
     }
     refresh("无法访问剪贴板");
     return false;
+}
+
+QVariantMap Backend::agentConnectStatus(const QString& profile, const QString& allowedDir) const {
+    const QString normProfile = (profile == QStringLiteral("standard") || profile == QStringLiteral("full"))
+        ? profile : QStringLiteral("lite");
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString mcpExe = QDir::toNativeSeparators(QDir(appDir).filePath(QStringLiteral("manduo-mcp.exe")));
+    const bool mcpExists = QFileInfo::exists(mcpExe);
+
+    const QString effAllow = !allowedDir.trimmed().isEmpty()
+        ? QDir::toNativeSeparators(allowedDir.trimmed())
+        : (!projectPath().isEmpty() ? QDir::toNativeSeparators(projectPath()) : QString{});
+
+    QStringList args;
+    args << QStringLiteral("--profile") << normProfile;
+    if (!effAllow.isEmpty()) {
+        args << QStringLiteral("--allow-dir") << effAllow;
+    }
+
+    QJsonObject serverEntry;
+    serverEntry[QStringLiteral("command")] = mcpExe;
+    serverEntry[QStringLiteral("args")] = QJsonArray::fromStringList(args);
+    QJsonObject servers;
+    servers[QStringLiteral("bgxiong-manduo")] = serverEntry;
+    QJsonObject rootCfg;
+    rootCfg[QStringLiteral("mcpServers")] = servers;
+    const QString mcpServersJson = QString::fromUtf8(QJsonDocument(rootCfg).toJson(QJsonDocument::Indented)).trimmed();
+
+    QString stdioCmd = QStringLiteral("\"%1\" --profile %2").arg(mcpExe, normProfile);
+    if (!effAllow.isEmpty()) stdioCmd += QStringLiteral(" --allow-dir \"%1\"").arg(effAllow);
+    const QString httpCmd = stdioCmd + QStringLiteral(" --http --port 0");
+
+    const auto skills = manduo::application::listEditingSkills(manduo::pathFromUtf8(appDir.toStdString()));
+    QStringList skillIds;
+    for (const auto& s : skills) skillIds.push_back(QString::fromStdString(s.id));
+
+    // Read-only RuntimeRegistry check: zero process spawn, zero model downloads.
+    const auto rt = manduo::application::discoverRuntime();
+    const QString asrStatus = !rt.any2textExe.empty()
+        ? QStringLiteral("已就绪（比格熊语音识别，按需调用）")
+        : QStringLiteral("未发现本机语音组件（不影响本地剪辑，可按需配置）");
+    const QString creatorStatus = (!rt.creatorCli.empty() && !rt.creatorDataRoot.empty())
+        ? QStringLiteral("已绑定（比格熊配乐/模板服务）")
+        : QStringLiteral("未绑定（仍可独立剪辑本地素材与导入配乐）");
+
+    QVariantMap out;
+    out[QStringLiteral("profile")] = normProfile;
+    out[QStringLiteral("mcpExe")] = mcpExe;
+    out[QStringLiteral("mcpExists")] = mcpExists;
+    out[QStringLiteral("allowedDir")] = effAllow;
+    out[QStringLiteral("stdioCommand")] = stdioCmd;
+    out[QStringLiteral("httpCommand")] = httpCmd;
+    out[QStringLiteral("mcpServersJson")] = mcpServersJson;
+    out[QStringLiteral("skillCount")] = static_cast<int>(skills.size());
+    out[QStringLiteral("skillIds")] = skillIds;
+    out[QStringLiteral("asrReady")] = !rt.any2textExe.empty();
+    out[QStringLiteral("asrStatus")] = asrStatus;
+    out[QStringLiteral("creatorReady")] = (!rt.creatorCli.empty() && !rt.creatorDataRoot.empty());
+    out[QStringLiteral("creatorStatus")] = creatorStatus;
+    out[QStringLiteral("registrySource")] = QString::fromStdString(rt.source);
+    return out;
+}
+
+QString Backend::pickAgentAllowedDir(const QString& initialDir) {
+#ifdef _WIN32
+    QString chosen;
+    IFileDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        dlg->SetTitle(L"选择允许外部智能体访问的素材目录");
+        if (!initialDir.trimmed().isEmpty()) {
+            IShellItem* folderItem = nullptr;
+            const std::wstring wdir = QDir::toNativeSeparators(initialDir.trimmed()).toStdWString();
+            if (SUCCEEDED(SHCreateItemFromParsingName(wdir.c_str(), nullptr, IID_PPV_ARGS(&folderItem))) && folderItem) {
+                dlg->SetFolder(folderItem);
+                folderItem->Release();
+            }
+        }
+        if (SUCCEEDED(dlg->Show(nativeDialogOwnerHwnd()))) {
+            IShellItem* res = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&res)) && res) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(res->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    chosen = QDir::toNativeSeparators(QString::fromWCharArray(path));
+                    CoTaskMemFree(path);
+                }
+                res->Release();
+            }
+        }
+        dlg->Release();
+    }
+    return chosen;
+#else
+    (void)initialDir;
+    return {};
+#endif
 }
 
 #ifdef _WIN32

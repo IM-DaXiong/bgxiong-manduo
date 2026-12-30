@@ -18,6 +18,10 @@ struct SourceInfo {
     bool timecodeConflict{}, reelConflict{}, sourceRateKnown{};
     std::string creationTime, codecName, pixFmt, colorSpace, colorTransfer, colorPrimaries;
     bool logSuspected{};
+    bool logHistogramChecked{};
+    double lumaP05{};
+    double lumaP95{};
+    std::string recommendedLut;
 };
 std::vector<int64_t> presentationTimes(const std::filesystem::path&, const SourceInfo&);
 struct AudioStreamInfo {

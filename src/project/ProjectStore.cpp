@@ -1578,6 +1578,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     remaining.pop_back();
     persistHistory(db_.get(), remaining, pending);
     applyAliasExtrasLocked(db_.get(), before);
+    application::noteMotionHistory(db_.get(), state.revision + 1, restored.revision, true);
     application::recordMotionChanges(db_.get(),projectId_,live,restored,restored.revision,requestId,"undo");
     tx.commit();
     redo_.swap(pending);
@@ -1653,6 +1654,7 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     remaining.pop_back();
     persistHistory(db_.get(), pending, remaining);
     applyAliasExtrasLocked(db_.get(), snap);
+    application::noteMotionHistory(db_.get(), top.revision + 1, restored.revision, false);
     application::recordMotionChanges(db_.get(),projectId_,live,restored,restored.revision,requestId,"redo");
     tx.commit();
     undo_.swap(pending);

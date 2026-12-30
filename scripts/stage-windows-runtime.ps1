@@ -52,3 +52,20 @@ foreach ($required in @('manduo-app.exe', 'manduo-mcp.exe', 'manduo-cli.exe', 'p
 }
 $requiredModule = Get-ChildItem (Join-Path $payload 'lib') -Recurse -File -Filter '*avformat*.dll'
 if (-not $requiredModule) { throw 'The bundled MLT runtime lacks its FFmpeg module.' }
+
+# Bundle the 5 universal editing-skill/v1 style packs so published/installed packages work out-of-the-box.
+$skillsSrcRoot = Join-Path (Split-Path -Parent $repo) 'bgxiong-content-skills/skills'
+$bundledSkillIds = @('highlight-cinematic', 'vlog-storyteller', 'event-recap-fast', 'interview-soundbite', 'minimal-product-reel')
+if (-not (Test-Path -LiteralPath $skillsSrcRoot -PathType Container)) {
+    throw "Sibling bgxiong-content-skills/skills directory is missing: $skillsSrcRoot"
+}
+$skillsDstRoot = Join-Path $payload 'skills'
+[IO.Directory]::CreateDirectory($skillsDstRoot) | Out-Null
+foreach ($sid in $bundledSkillIds) {
+    $srcDir = Join-Path $skillsSrcRoot $sid
+    if (-not (Test-Path -LiteralPath (Join-Path $srcDir 'profile.json') -PathType Leaf)) {
+        throw "Required editing-skill/v1 pack missing profile.json: $srcDir"
+    }
+    $dstDir = Join-Path $skillsDstRoot $sid
+    Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
+}

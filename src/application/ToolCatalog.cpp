@@ -22,6 +22,7 @@
 #include "application/MotionChangeLog.h"
 #include "application/MotionProjectClient.h"
 #include "media/MediaRead.h"
+#include "media/BuiltinLuts.h"
 #include "media/ContactBoard.h"
 #include "media/FrameConvert.h"
 #include "media/QualityCheck.h"
@@ -41,6 +42,7 @@
 #ifdef MANDUO_CAPTIONS
 #include "agent/WorkspaceClient.h"
 #include <QDir>
+#include "agent/OffscreenGuiApp.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
 #include <QLockFile>
@@ -165,7 +167,10 @@ bool toolVisibleInProfile(const std::string& name, manduo::application::ToolProf
         "manduo_list_skills", "manduo_get_skill",
         "manduo_create_project", "manduo_open_project", "manduo_import_assets",
         "manduo_plan_decisions", "manduo_preview_edit", "manduo_commit_edit",
-        "manduo_review_program_frames", "manduo_export_job", "manduo_verify_delivery",
+        "manduo_attach_music", "manduo_patch_captions",
+        "manduo_review_program_frames", "manduo_export_job",
+        "manduo_job_status", "manduo_job_cancel",
+        "manduo_verify_delivery", "manduo_quality_check",
         "manduo_open_in_editor"
     };
     if (profile == ToolProfile::Lite) return kLite.count(name) > 0;
@@ -343,14 +348,14 @@ Json deliveryView(ServerState& state,const std::string& name,const Json& full) {
     summary["revision"]=full.value("revision",rev);
     for(auto k:{"runId","workspaceId","presentation","traceAnalysisId","startFrame","endFrame","done","async","progress","currentFrame","hwAccelRequested",
                 "usedHardwareDecode","usedHardwareEncode","videoCodecUsed","sha256","audioDecoded","audioPeakDb",
-                "audioRmsDb","channels","sampleRate","durationSec","unverifiedItems","firstFrameDecoded","lastFrameDecoded",
+                "audioRmsDb","activeAudioRatio","channels","sampleRate","durationSec","unverifiedItems","firstFrameDecoded","lastFrameDecoded",
                 "midFrameDecoded","path","newClipIds","timelineIssues","mediaIssues","videoCodec","audioCodec"})
         if(full.contains(k) && (!full.at(k).is_array() || full.at(k).empty() || std::string_view(k)=="unverifiedItems"))
             summary[k]=full.at(k);
     for(auto k:{"changes","newClipIds"}) if(full.contains(k)) summary[std::string(k)+"Count"]=full.at(k).size();
     if(full.contains("tempCheck")) for(auto k:{"ok","sha256"})
         if(full.at("tempCheck").contains(k)) summary["tempCheck"][k]=full.at("tempCheck").at(k);
-    if(full.contains("finalCheck")) for(auto k:{"ok","sha256","fps","width","height","audioDecoded","audioPeakDb","audioRmsDb",
+    if(full.contains("finalCheck")) for(auto k:{"ok","sha256","fps","width","height","audioDecoded","audioPeakDb","audioRmsDb","activeAudioRatio",
             "videoCodec","audioCodec","channels","sampleRate","frames","unverifiedItems"})
         if(full.at("finalCheck").contains(k)) summary["finalCheck"][k]=full.at("finalCheck").at(k);
     if(full.contains("result")) {
@@ -513,15 +518,11 @@ std::string nowIsoUtc() {
 #ifdef MANDUO_CAPTIONS
 void ensureGui() {
     if (QCoreApplication::instance()) return;
-#ifdef _WIN32
-    if (!std::getenv("QT_QPA_PLATFORM")) _putenv_s("QT_QPA_PLATFORM", "offscreen");
-#else
-    if (!std::getenv("QT_QPA_PLATFORM")) setenv("QT_QPA_PLATFORM", "offscreen", 0);
-#endif
+    manduo::agent::configureOffscreenPlatformIfUnset();
     static int s_argc = 1;
     static char s_arg0[] = "manduo-mcp";
     static char* s_argv[] = {s_arg0, nullptr};
-    static auto* s_gui = new QGuiApplication(s_argc, s_argv);
+    static QGuiApplication s_gui(s_argc, s_argv);
     (void)s_gui;
 }
 void ensureGuiForCaptions(const manduo::Sequence& seq) {
@@ -1221,7 +1222,7 @@ Json handle(const Json& request, ServerState& state) {
 })schema"),false);
 #ifdef MANDUO_HAS_MEDIA
         add("manduo_attach_music",
-            "Place an already resolved audio file on the run's music track. Returns attached true only after the commit is stored.",
+            "Place an audio file on the music track (auto-probes duration; omit runId for standalone BGM + optional dialogue ducking).",
             {{"type", "object"},
              {"properties",
               {{"runId", {{"type", "string"}}},
@@ -1234,11 +1235,19 @@ Json handle(const Json& request, ServerState& state) {
                {"durationSec", {{"type", "number"}}},
                {"durationFrames", {{"type", "integer"}}},
                {"replaceClipId", {{"type", "string"}}},
+               {"replaceExisting", {{"type", "boolean"}}},
                {"gainDb", {{"type", "number"}}},
+               {"fadeInSec", {{"type", "number"}}},
+               {"fadeOutSec", {{"type", "number"}}},
+               {"fadeInFrames", {{"type", "integer"}}},
+               {"fadeOutFrames", {{"type", "integer"}}},
+               {"duckDialogueTrackId", {{"type", "string"}}},
+               {"duckGainDb", {{"type", "number"}}},
+               {"duckFadeFrames", {{"type", "integer"}}},
                {"paid", {{"type", "boolean"}}},
                {"budgetCents", {{"type", "integer"}}},
                {"quoteCents", {{"type", "integer"}}}}},
-             {"required", Json::array({"runId", "sequenceId", "requestId", "expectedRevision", "mediaPath"})},
+             {"required", Json::array({"sequenceId", "requestId", "expectedRevision", "mediaPath"})},
              {"additionalProperties", false}},
             false);
 
@@ -1696,6 +1705,7 @@ Json handle(const Json& request, ServerState& state) {
                 auto& view = tool["inputSchema"]["properties"]["view"];
                 view = receiptView;
                 view["default"] = compactDefault(n) ? "summary" : "full";
+                if (state.profile == manduo::application::ToolProfile::Lite) view.erase("description");
             }
             tool["annotations"]["manduoBatchEdit"]=n=="manduo_preview_edit" || n=="manduo_commit_edit";
             filteredTools.push_back(std::move(tool));
@@ -2769,8 +2779,10 @@ Json handle(const Json& request, ServerState& state) {
                 auto& session = requireSession(state);
                 const auto runId = arguments.value("runId", "");
                 const auto sequenceId = arguments.value("sequenceId", "");
-                if (session->boundRunId().value_or("")!=runId ||
-                    (session->boundSequenceId() && sequenceId != *session->boundSequenceId())) {
+                const bool boundMismatch = (!runId.empty() && session->boundRunId().value_or("") != runId) ||
+                                           (runId.empty() && session->boundRunId().has_value()) ||
+                                           (session->boundSequenceId() && sequenceId != *session->boundSequenceId());
+                if (boundMismatch) {
                     result = okCall(withNext({{"ok", false},
                                               {"attached", false},
                                               {"code", "managed_write_refused"},
@@ -2806,6 +2818,24 @@ Json handle(const Json& request, ServerState& state) {
                     }
 #endif
                     auto attached = manduo::application::attachMusic(session->store(), enriched);
+                    const std::string duckDlgTrack = arguments.value("duckDialogueTrackId", std::string{});
+                    if (attached.value("ok", false) && attached.value("attached", false) &&
+                        runId.empty() && !duckDlgTrack.empty()) {
+                        manduo::application::AudioDuckRequest dreq;
+                        dreq.sequenceId = sequenceId;
+                        dreq.dialogueTrackId = duckDlgTrack;
+                        dreq.musicTrackId = attached.value("trackId", std::string{"A_music"});
+                        dreq.musicClipId = attached.value("clipId", std::string{});
+                        dreq.duckGainDb = arguments.value("duckGainDb", -12.0);
+                        dreq.fadeFrames = std::max<int64_t>(1, arguments.value("duckFadeFrames", int64_t{8}));
+                        dreq.expectedRevision = attached.value("revision", int64_t{-1});
+                        dreq.requestId = arguments.value("requestId", std::string{"bgm"}) + "-duck";
+                        auto duckRes = manduo::application::duckMusicUnderDialogue(session->store(), dreq);
+                        if (duckRes.value("ok", false) && duckRes.contains("revision")) {
+                            attached["revision"] = duckRes["revision"];
+                        }
+                        attached["ducking"] = std::move(duckRes);
+                    }
                     result = okCall(attached);
                 }
 #endif
@@ -3087,6 +3117,7 @@ Json handle(const Json& request, ServerState& state) {
                     treq.offset = arguments.value("offset", 0);
                     treq.maxProbeCount = arguments.value("maxProbeCount", 64);
                     treq.skillId = arguments.value("skillId", std::string{});
+                    treq.packageDir = executableDirectory();
                     result = okCall(manduo::application::triageFolder(treq));
                 }
             } else if (name == "manduo_list_skills") {
@@ -3128,8 +3159,30 @@ Json handle(const Json& request, ServerState& state) {
                             result = okCall({{"ok", false}, {"code", "decode_failed"}, {"message", "cannot decode frame for reframe suggestion"}});
                         } else {
                             const double cx = manduo::media::estimateHorizontalSaliencyCenter(rgb, w, h);
+                            const int targetW = std::max(1, arguments.value("targetWidth", 1080));
+                            const int targetH = std::max(1, arguments.value("targetHeight", 1920));
+                            double recScale = 1.0, recX = 0.0, recY = 0.0;
+                            if (info.width > 0 && info.height > 0) {
+                                const double seqAsp = double(targetW) / double(targetH);
+                                const double srcAsp = double(info.width) / double(info.height);
+                                if (srcAsp > seqAsp * 1.02) {
+                                    recScale = srcAsp / seqAsp;
+                                    const double maxShift = (recScale - 1.0) * double(targetW) * 0.5;
+                                    recX = std::clamp((0.5 - cx) * recScale * double(targetW), -maxShift, maxShift);
+                                } else if (seqAsp > srcAsp * 1.02) {
+                                    recScale = seqAsp / srcAsp;
+                                }
+                            }
                             result = okCall({{"ok", true}, {"frame", f}, {"sourceWidth", info.width}, {"sourceHeight", info.height},
+                                             {"targetWidth", targetW}, {"targetHeight", targetH},
                                              {"centerXNormalized", std::round(cx * 1000.0) / 1000.0},
+                                             {"recommendedTransform", {
+                                                 {"scale", std::round(recScale * 10000.0) / 10000.0},
+                                                 {"rotationDeg", 0.0},
+                                                 {"x", std::round(recX * 100.0) / 100.0},
+                                                 {"y", std::round(recY * 100.0) / 100.0},
+                                                 {"fill", false}
+                                             }},
                                              {"method", "edge_gradient_saliency"}});
                         }
                     }
@@ -3348,8 +3401,52 @@ Json handle(const Json& request, ServerState& state) {
                     }
                 }
                 const bool strict = arguments.value("strict", false);
+                manduo::application::PlanDecisionsContext planCtx;
+                planCtx.sequenceWidth = seq.width > 0 ? seq.width : 1920;
+                planCtx.sequenceHeight = seq.height > 0 ? seq.height : 1080;
+                planCtx.packageDir = executableDirectory();
+#ifdef MANDUO_HAS_MEDIA
+                const auto& decDoc = arguments.at("decisionsDoc");
+                if (decDoc.is_object() && decDoc.contains("decisions") && decDoc["decisions"].is_array()) {
+                    for (const auto& di : decDoc["decisions"]) {
+                        if (!di.is_object()) continue;
+                        const std::string aid = di.value("assetVersionId", std::string{});
+                        if (aid.empty() || planCtx.assets.count(aid)) continue;
+                        const auto rec = store.getAsset(aid);
+                        if (!rec) continue;
+                        const auto fp = resolveAssetPath(store, *rec);
+                        manduo::application::PlanAssetMeta meta;
+                        meta.filePath = fp;
+                        if (rec->width) meta.width = *rec->width;
+                        if (rec->height) meta.height = *rec->height;
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(fp, ec)) {
+                            const auto info = manduo::media::probeLocal(fp, seq.frameRate);
+                            if (info.width > 0) meta.width = info.width;
+                            if (info.height > 0) meta.height = info.height;
+                            if (info.fps.num > 0 && info.fps.den > 0) meta.fps = info.fps.toDouble();
+                            meta.logSuspected = info.logSuspected;
+                            meta.recommendedLut = info.recommendedLut;
+                        }
+                        planCtx.assets.emplace(aid, std::move(meta));
+                    }
+                }
+                planCtx.saliencyCenterFn = [](const manduo::application::PlanAssetMeta& m, int64_t inPts, manduo::Rational tb) -> double {
+                    if (m.filePath.empty() || !std::filesystem::is_regular_file(m.filePath)) return 0.5;
+                    manduo::media::Engine eng;
+                    if (!eng.ok()) return 0.5;
+                    const auto info = manduo::media::probeLocal(m.filePath);
+                    const double fps = (info.fps.num > 0 && info.fps.den > 0) ? info.fps.toDouble() : 25.0;
+                    const double tSec = (tb.num > 0 && tb.den > 0) ? (double(inPts) * double(tb.num) / double(tb.den)) : 0.0;
+                    const int64_t f = std::clamp<int64_t>(int64_t(std::llround(tSec * fps)), 0, std::max<int64_t>(0, info.frames - 1));
+                    int w = 0, h = 0;
+                    std::vector<uint8_t> rgb;
+                    if (!eng.getMediaFrameRgb(m.filePath, f, w, h, rgb, 320, 320, info.fps, true)) return 0.5;
+                    return manduo::media::estimateHorizontalSaliencyCenter(rgb, w, h);
+                };
+#endif
                 auto planned = manduo::application::RoughCutPlanner::planDecisions(
-                    arguments.at("decisionsDoc"), store.projectId(), seqId, expRev, reqId, trackId, seq.frameRate, forb, strict);
+                    arguments.at("decisionsDoc"), store.projectId(), seqId, expRev, reqId, trackId, seq.frameRate, forb, strict, &planCtx);
                 if (planned.value("ok", false)) {
                     const std::string instanceKey = manduo::pathToUtf8(store.root()) + "|" + sess->projectId();
                     const std::string planRef = "pln_" + manduo::project::sha256Bytes(instanceKey + "|" + reqId + "|" + planned["batch"].dump()).substr(0, 16);
@@ -3674,45 +3771,98 @@ Json handle(const Json& request, ServerState& state) {
                     const std::string normFmt = manduo::media::normalizeImageFormat(reqFmt);
                     if (normFmt.empty()) {
                         result = okCall({{"ok", false}, {"code", "invalid_arguments"}, {"message", "use format 'jpeg' or 'png'"}});
+                    } else if (!manduo::media::isNoopLutPreset(previewLut) &&
+                               !manduo::media::isAutoLutPreset(previewLut) &&
+                               !manduo::media::findBuiltinLut(previewLut)) {
+                        result = okCall({{"ok", false}, {"code", "invalid_arguments"}, {"message", "unknown previewLut preset: " + previewLut}});
                     } else {
                         const int maxDim = std::clamp(arguments.value("maxDimension", 480), 64, 1920);
                         const int perClip = std::clamp(arguments.value("samplesPerClip", 1), 1, 6);
                         const int maxTiles = std::clamp(arguments.value("maxTiles", 16), 1, 32);
+                        const std::string samplingStrategy = arguments.value("samplingStrategy", std::string{"stratified_chronological"});
+                        // Collect valid authorized paths first so we can sample evenly across the full list.
+                        std::vector<std::filesystem::path> rawPaths;
+                        bool denied = false;
+                        for (const auto& pv : arguments["paths"]) {
+                            if (!pv.is_string()) continue;
+                            const auto fp = manduo::pathFromUtf8(pv.get<std::string>());
+                            if (!isPathWithinAllowedDirs(fp, state.allowedDirs)) { denied = true; break; }
+                            if (std::filesystem::is_regular_file(fp)) rawPaths.push_back(fp);
+                        }
+                        if (!denied && samplingStrategy != "uniform" && samplingStrategy != "sequential") {
+                            std::sort(rawPaths.begin(), rawPaths.end());
+                        }
+                        const size_t clipBudget = static_cast<size_t>(std::max(1, (maxTiles + perClip - 1) / perClip));
+                        std::vector<std::filesystem::path> pickedPaths;
+                        if (rawPaths.size() <= clipBudget || samplingStrategy == "sequential") {
+                            pickedPaths.assign(rawPaths.begin(), rawPaths.begin() + std::min(rawPaths.size(), clipBudget));
+                        } else {
+                            // Stratified chronological selection across early/mid/late buckets.
+                            for (size_t i = 0; i < clipBudget; ++i) {
+                                const size_t pick = (i * (rawPaths.size() - 1)) / std::max<size_t>(1, clipBudget - 1);
+                                pickedPaths.push_back(rawPaths[pick]);
+                            }
+                        }
                         manduo::media::Engine eng;
                         std::vector<manduo::media::BoardTile> tiles;
                         Json tileMeta = Json::array();
-                        bool denied = false;
                         int idxNum = 0;
-                        for (const auto& pv : arguments["paths"]) {
-                            if (!pv.is_string() || static_cast<int>(tiles.size()) >= maxTiles) continue;
-                            const auto fp = manduo::pathFromUtf8(pv.get<std::string>());
-                            if (!isPathWithinAllowedDirs(fp, state.allowedDirs)) { denied = true; break; }
-                            if (!std::filesystem::is_regular_file(fp)) continue;
+                        for (const auto& fp : pickedPaths) {
+                            if (static_cast<int>(tiles.size()) >= maxTiles) break;
                             const auto info = manduo::media::probeLocal(fp);
                             if (!info.video && !info.still) continue;
                             const double fpsVal = (info.fps.num > 0 && info.fps.den > 0) ? info.fps.toDouble() : 25.0;
                             const int64_t totalF = std::max<int64_t>(1, info.frames);
+                            const manduo::media::BuiltinLutSpec* tileLut = nullptr;
+                            if (!manduo::media::isNoopLutPreset(previewLut)) {
+                                if (manduo::media::isAutoLutPreset(previewLut)) {
+                                    if (info.logSuspected) {
+                                        const std::string rec = !info.recommendedLut.empty() ? info.recommendedLut : std::string("auto_rec709");
+                                        tileLut = manduo::media::findBuiltinLut(rec);
+                                    }
+                                } else {
+                                    tileLut = manduo::media::findBuiltinLut(previewLut);
+                                }
+                            }
                             for (int s = 0; s < perClip && static_cast<int>(tiles.size()) < maxTiles; ++s) {
                                 const double frac = (perClip == 1) ? 0.35 : (0.15 + 0.70 * s / (perClip - 1));
                                 const int64_t f = std::clamp<int64_t>(static_cast<int64_t>(totalF * frac), 0, totalF - 1);
                                 int w = 0, h = 0;
                                 std::vector<uint8_t> rgb;
                                 if (!eng.ok() || !eng.getMediaFrameRgb(fp, f, w, h, rgb, maxDim, maxDim, info.fps, true)) continue;
+                                if (tileLut) manduo::media::applyCubeLutRgb24(tileLut->parsed, rgb, 1.0);
                                 ++idxNum;
                                 std::string tag = "#" + (idxNum < 10 ? std::string("0") : std::string("")) + std::to_string(idxNum);
                                 const double tSec = static_cast<double>(f) / fpsVal;
-                                char tb[24]{};
+                                double localRmsDb = -96.0;
+                                double localSpeechRatio = 0.0;
+                                bool hasActiveSpeech = false;
+                                if (info.audio && info.video) {
+                                    if (manduo::media::probeAudioWindowSpeech(fp, tSec, 0.4, localRmsDb, localSpeechRatio)) {
+                                        hasActiveSpeech = (localRmsDb > -38.0 && localSpeechRatio >= 0.35);
+                                    }
+                                }
+                                char tb[32]{};
                                 std::snprintf(tb, sizeof(tb), " %04.1fS", tSec);
                                 std::string lbl = tag + tb;
+                                const int fpsRound = static_cast<int>(std::llround(fpsVal));
                                 if (info.width >= 3840) lbl += " 4K";
+                                else if (info.height >= 1080) lbl += " HD";
+                                if (fpsRound >= 45) lbl += std::to_string(fpsRound) + "P";
                                 if (info.logSuspected) lbl += " LOG";
-                                if (info.audio) lbl += " SPK";
+                                if (hasActiveSpeech) lbl += " SPK";
                                 tiles.push_back({w, h, std::move(rgb), lbl});
                                 tileMeta.push_back({{"tileId", tag}, {"path", manduo::pathToUtf8(fp)}, {"name", manduo::pathToUtf8(fp.filename())},
                                                     {"frame", f}, {"timeSec", std::round(tSec * 100.0) / 100.0},
                                                     {"durationSec", std::round((totalF / fpsVal) * 100.0) / 100.0},
                                                     {"width", info.width}, {"height", info.height},
-                                                    {"logSuspected", info.logSuspected}, {"hasAudio", info.audio}});
+                                                    {"fps", fpsRound},
+                                                    {"logSuspected", info.logSuspected},
+                                                    {"recommendedLut", info.recommendedLut},
+                                                    {"lutApplied", tileLut ? tileLut->id : std::string{}},
+                                                    {"hasAudio", info.audio},
+                                                    {"activeSpeech", hasActiveSpeech},
+                                                    {"audioRmsDb", std::round(localRmsDb * 10.0) / 10.0}});
                             }
                         }
                         if (denied) {
@@ -3731,6 +3881,7 @@ Json handle(const Json& request, ServerState& state) {
                             const bool wrote = manduo::media::writeContactBoard(outPath, tiles, 4, labelTiles, normFmt, 80, &sw, &sh);
                             const std::string mime = manduo::media::imageMimeType(normFmt);
                             Json out = {{"ok", wrote}, {"kind", "source_frames_board"}, {"format", normFmt},
+                                        {"previewLut", previewLut}, {"samplingStrategy", samplingStrategy},
                                         {"outputPath", manduo::pathToUtf8(outPath)}, {"contactSheetPath", manduo::pathToUtf8(outPath)},
                                         {"mimeType", mime}, {"width", sw}, {"height", sh},
                                         {"tileCount", tileMeta.size()}, {"tiles", std::move(tileMeta)},
@@ -3855,14 +4006,19 @@ Json handle(const Json& request, ServerState& state) {
                     }
                 }
                 if (result.is_null()) {
+                    const std::string scanMode = arguments.value("scanMode", std::string{"auto"});
                     auto res = manduo::media::analyzeSourceAudio(targetFile, assetId,
                                                                    arguments.value("startSec", 0.0),
                                                                    arguments.value("durationSec", 0.0),
                                                                    arguments.value("buckets", includeBeats ? 256 : 64),
                                                                    arguments.value("audioStreamIndex", -1),
                                                                    arguments.value("channel", std::string{"stereo"}),
-                                                                   includeBeats);
-                    if (res.value("ok", false) && topWindows > 0 && res.contains("waveform") && res["waveform"].is_array()) {
+                                                                   includeBeats,
+                                                                   scanMode,
+                                                                   topWindows,
+                                                                   windowSec);
+                    if (res.value("ok", false) && topWindows > 0 && !res.contains("topWindows") &&
+                        res.contains("waveform") && res["waveform"].is_array()) {
                         struct WinScore { double start; double dur; double rmsDb; double speechRatio; double score; };
                         std::vector<WinScore> wins;
                         const auto& wf = res["waveform"];

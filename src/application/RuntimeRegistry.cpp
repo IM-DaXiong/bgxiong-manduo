@@ -1,9 +1,22 @@
 #include "application/RuntimeRegistry.h"
 
 #include "common/PathUtf8.h"
+#include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <random>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace manduo::application {
 namespace {
@@ -44,6 +57,55 @@ bool isValidAbsDir(const std::string& p, std::filesystem::path& out) {
         return true;
     }
     return false;
+}
+
+std::string nowIsoUtc() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[32]{};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+bool atomicWriteFile(const std::filesystem::path& target, const std::string& bytes) {
+    std::error_code ec;
+    const auto parent = target.parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    if (ec) return false;
+    std::random_device rd;
+    const auto nonce = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    const auto tmp = parent / (pathToUtf8(target.filename()) + "." + std::to_string(nonce) + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+#else
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+#endif
 }
 
 }  // namespace
@@ -117,6 +179,73 @@ RuntimeDiscovery discoverRuntime() {
     else if (fromReg) res.source = "registry";
     else res.source = "none";
     return res;
+}
+
+bool recordInheritedBindingsFromEnv(const std::filesystem::path& appDir) noexcept {
+    try {
+        const std::string disabled = getEnvUtf8("BGXIONG_DISABLE_RUNTIME_REGISTRY");
+        if (disabled == "1" || disabled == "true") return false;
+
+        std::filesystem::path any2textExe;
+        std::filesystem::path creatorCli;
+        std::filesystem::path creatorDataRoot;
+        const bool hasAny2Text = isValidAbsFile(getEnvUtf8("MANDUO_ANY2TEXT"), any2textExe);
+        const bool hasCreator = isValidAbsFile(getEnvUtf8("BGXIONG_CREATOR_CLI"), creatorCli) &&
+                                isValidAbsDir(getEnvUtf8("BGXIONG_CREATOR_DATA_ROOT"), creatorDataRoot);
+
+        std::error_code ec;
+        const bool hasManduo = !appDir.empty() &&
+                               std::filesystem::is_regular_file(appDir / "manduo-mcp.exe", ec);
+        if (!hasAny2Text && !hasCreator && !hasManduo) return false;
+
+        const auto regPath = defaultRuntimeRegistryPath();
+        if (regPath.empty()) return false;
+
+        nlohmann::json obj = nlohmann::json::object();
+        if (std::filesystem::is_regular_file(regPath, ec)) {
+            std::ifstream in(regPath, std::ios::binary);
+            if (in) {
+                auto parsed = nlohmann::json::parse(in, nullptr, false);
+                if (parsed.is_object()) obj = std::move(parsed);
+            }
+        }
+
+        const std::string ts = nowIsoUtc();
+        obj["schema"] = "bgxiong-runtime-registry/v1";
+        obj["updatedAt"] = ts;
+
+        if (hasManduo) {
+            nlohmann::json md = obj.contains("manduo") && obj["manduo"].is_object()
+                ? obj["manduo"] : nlohmann::json::object();
+            md.erase("packageRoot");
+            md["dir"] = pathToUtf8(appDir);
+            md["mcpExe"] = pathToUtf8(appDir / "manduo-mcp.exe");
+            if (std::filesystem::is_regular_file(appDir / "manduo-cli.exe", ec)) {
+                md["cliExe"] = pathToUtf8(appDir / "manduo-cli.exe");
+            }
+            if (std::filesystem::is_regular_file(appDir / "manduo-app.exe", ec)) {
+                md["appExe"] = pathToUtf8(appDir / "manduo-app.exe");
+            }
+            md["updatedAt"] = ts;
+            obj["manduo"] = std::move(md);
+        }
+        if (hasAny2Text) {
+            obj["any2text"] = {
+                {"exe", pathToUtf8(any2textExe)},
+                {"updatedAt", ts},
+            };
+        }
+        if (hasCreator) {
+            obj["creatorCli"] = {
+                {"exe", pathToUtf8(creatorCli)},
+                {"dataRoot", pathToUtf8(creatorDataRoot)},
+                {"updatedAt", ts},
+            };
+        }
+        return atomicWriteFile(regPath, obj.dump(2));
+    } catch (...) {
+        return false;
+    }
 }
 
 }  // namespace manduo::application

@@ -1,6 +1,7 @@
 #include "media/MediaRead.h"
 #include "common/PathUtf8.h"
 #include "media/AudioEnvelope.h"
+#include "media/BuiltinLuts.h"
 #include "media/ContactBoard.h"
 #include "project/Sha256.h"
 #include <algorithm>
@@ -28,39 +29,105 @@ std::string formatTimeLabel(double sec) {
     return buf;
 }
 
-void applyPreviewLutRgb(std::vector<uint8_t>& rgb, const std::string& lutName) {
-    if (lutName.empty() || lutName == "none" || lutName == "off") return;
-    // Fast procedural Rec.709 technical S-curve / lift-contrast preview transform.
-    // Decoupled from original media and export pipeline unless explicitly requested.
-    double blackLift = 0.10;
-    double whitePt = 0.88;
-    double gamma = 0.90;
-    double sat = 1.28;
-    if (lutName == "slog3_to_709") { blackLift = 0.13; whitePt = 0.86; gamma = 0.88; sat = 1.38; }
-    else if (lutName == "vlog_to_709") { blackLift = 0.12; whitePt = 0.87; gamma = 0.90; sat = 1.34; }
-    else if (lutName == "clog_to_709") { blackLift = 0.11; whitePt = 0.88; gamma = 0.92; sat = 1.30; }
-    else if (lutName == "dlogm_to_709") { blackLift = 0.09; whitePt = 0.90; gamma = 0.92; sat = 1.26; }
-    else if (lutName != "auto_rec709") { return; }
-    const double invSpan = 1.0 / std::max(0.1, whitePt - blackLift);
-    for (size_t i = 0; i + 2 < rgb.size(); i += 3) {
-        auto mapC = [&](uint8_t v) {
-            double x = std::clamp((v / 255.0 - blackLift) * invSpan, 0.0, 1.0);
-            x = std::pow(x, gamma);
-            // Smooth S-curve contrast around mid-grey
-            x = x * x * (3.0 - 2.0 * x) * 0.45 + x * 0.55;
-            return x;
-        };
-        double r = mapC(rgb[i]);
-        double g = mapC(rgb[i + 1]);
-        double b = mapC(rgb[i + 2]);
-        const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        r = std::clamp(luma + (r - luma) * sat, 0.0, 1.0);
-        g = std::clamp(luma + (g - luma) * sat, 0.0, 1.0);
-        b = std::clamp(luma + (b - luma) * sat, 0.0, 1.0);
-        rgb[i]     = static_cast<uint8_t>(std::llround(r * 255.0));
-        rgb[i + 1] = static_cast<uint8_t>(std::llround(g * 255.0));
-        rgb[i + 2] = static_cast<uint8_t>(std::llround(b * 255.0));
+bool resolvePreviewLut(const std::string& lutName, const SourceInfo& info, const BuiltinLutSpec*& outSpec, std::string& outErr) {
+    outSpec = nullptr;
+    if (isNoopLutPreset(lutName)) return true;
+    std::string chosen = lutName;
+    if (isAutoLutPreset(lutName)) {
+        chosen = (!info.recommendedLut.empty()) ? info.recommendedLut : std::string("auto_rec709");
     }
+    const auto* spec = findBuiltinLut(chosen);
+    if (!spec) {
+        outErr = "unknown previewLut preset: " + lutName;
+        return false;
+    }
+    outSpec = spec;
+    return true;
+}
+
+bool computeWindowRmsAndSpeech(AVFormatContext* raw,
+                               int streamIdx,
+                               AVCodecContext* dec,
+                               AVPacket* pkt,
+                               AVFrame* frm,
+                               int sampleRate,
+                               double tSec,
+                               double windowDurSec,
+                               int64_t maxSkippedVideoBytes,
+                               double& outRmsDb,
+                               double& outSpeechRatio) {
+    outRmsDb = -96.0;
+    outSpeechRatio = 0.0;
+    if (!raw || !dec || streamIdx < 0 || static_cast<unsigned>(streamIdx) >= raw->nb_streams) return false;
+    AVStream* st = raw->streams[streamIdx];
+    const double tb = (st->time_base.num > 0 && st->time_base.den > 0) ? av_q2d(st->time_base) : (1.0 / std::max(1, sampleRate));
+    const int64_t startOffset = st->start_time == AV_NOPTS_VALUE ? 0 : st->start_time;
+    const int64_t seekTs = startOffset + static_cast<int64_t>(std::max(0.0, tSec) / tb);
+    av_seek_frame(raw, streamIdx, seekTs, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(dec);
+
+    const int64_t wantSamples = std::max<int64_t>(1, static_cast<int64_t>(std::llround(windowDurSec * sampleRate)));
+    int64_t kept = 0;
+    int64_t skippedVideoBytes = 0;
+    double sumSq = 0.0;
+    double speechSq = 0.0;
+    // Simple 1-pole high-pass (~300Hz) + low-pass (~3400Hz) speech-band energy estimator
+    const double dt = 1.0 / std::max(8000, sampleRate);
+    const double hpAlpha = (1.0 / (2.0 * 3.14159265358979 * 300.0)) /
+                           ((1.0 / (2.0 * 3.14159265358979 * 300.0)) + dt);
+    const double lpAlpha = dt / ((1.0 / (2.0 * 3.14159265358979 * 3400.0)) + dt);
+    double prevIn = 0.0, hp = 0.0, lp = 0.0;
+
+    auto readMono = [&](const AVFrame* f, int i) -> float {
+        const auto fmt = static_cast<AVSampleFormat>(f->format);
+        const int chs = std::max(1, f->ch_layout.nb_channels);
+        auto getCh = [&](int ch) -> float {
+            switch (fmt) {
+                case AV_SAMPLE_FMT_FLTP: return reinterpret_cast<const float*>(f->extended_data[ch])[i];
+                case AV_SAMPLE_FMT_FLT: return reinterpret_cast<const float*>(f->data[0])[i * chs + ch];
+                case AV_SAMPLE_FMT_S16P: return reinterpret_cast<const int16_t*>(f->extended_data[ch])[i] / 32768.0f;
+                case AV_SAMPLE_FMT_S16: return reinterpret_cast<const int16_t*>(f->data[0])[i * chs + ch] / 32768.0f;
+                case AV_SAMPLE_FMT_S32P: return static_cast<float>(reinterpret_cast<const int32_t*>(f->extended_data[ch])[i] / 2147483648.0);
+                case AV_SAMPLE_FMT_S32: return static_cast<float>(reinterpret_cast<const int32_t*>(f->data[0])[i * chs + ch] / 2147483648.0);
+                default: return 0.0f;
+            }
+        };
+        if (chs == 1) return getCh(0);
+        return 0.5f * (getCh(0) + getCh(1));
+    };
+
+    auto drain = [&]() {
+        while (avcodec_receive_frame(dec, frm) == 0) {
+            for (int i = 0; i < frm->nb_samples && kept < wantSamples; ++i) {
+                const double x = std::clamp(static_cast<double>(readMono(frm, i)), -1.0, 1.0);
+                hp = hpAlpha * (hp + x - prevIn);
+                prevIn = x;
+                lp = lp + lpAlpha * (hp - lp);
+                sumSq += x * x;
+                speechSq += lp * lp;
+                ++kept;
+            }
+            av_frame_unref(frm);
+        }
+    };
+
+    while (kept < wantSamples && av_read_frame(raw, pkt) >= 0) {
+        if (pkt->stream_index == streamIdx) {
+            if (avcodec_send_packet(dec, pkt) == 0) drain();
+        } else {
+            skippedVideoBytes += pkt->size;
+            if (maxSkippedVideoBytes > 0 && skippedVideoBytes > maxSkippedVideoBytes) {
+                av_packet_unref(pkt);
+                break;
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (kept == 0) return false;
+    const double rms = std::sqrt(sumSq / static_cast<double>(kept));
+    outRmsDb = (rms <= 1e-9) ? -96.0 : (20.0 * std::log10(rms));
+    outSpeechRatio = (sumSq > 1e-12) ? std::clamp(speechSq / sumSq, 0.0, 1.0) : 0.0;
+    return true;
 }
 
 bool writeWavPcm16(const std::filesystem::path& path, int sampleRate, int channels,
@@ -173,6 +240,12 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
         return {{"ok", false}, {"code", "no_video_stream"}, {"message", "source media has no video stream"},
                 {"assetVersionId", assetVersionId}};
     }
+    const BuiltinLutSpec* lutSpec = nullptr;
+    std::string lutErr;
+    if (!resolvePreviewLut(previewLut, info, lutSpec, lutErr)) {
+        return {{"ok", false}, {"code", "invalid_arguments"}, {"message", lutErr},
+                {"assetVersionId", assetVersionId}};
+    }
     const auto vfrPts = info.variable ? presentationTimes(file, info) : std::vector<int64_t>{};
     std::unique_ptr<Engine> localEngine;
     Engine* engPtr = sharedEngine;
@@ -215,7 +288,7 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
                     {"message", "failed to decode source frame " + std::to_string(clamped)},
                     {"assetVersionId", assetVersionId}, {"frame", clamped}};
         }
-        applyPreviewLutRgb(rgb, previewLut);
+        if (lutSpec) applyCubeLutRgb24(lutSpec->parsed, rgb, 1.0);
         const auto imgPath = outDir / ("frame-" + std::to_string(clamped) + ext);
         if (!writeRgbImage(imgPath, w, h, rgb, normFmt, 80)) {
             return {{"ok", false}, {"code", "artifact_write_failed"}, {"message", "cannot write frame artifact"}};
@@ -404,13 +477,56 @@ nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
     };
 }
 
+bool probeAudioWindowSpeech(const std::filesystem::path& file,
+                            double tSec,
+                            double windowDurSec,
+                            double& outRmsDb,
+                            double& outSpeechRatio) {
+    outRmsDb = -96.0;
+    outSpeechRatio = 0.0;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return false;
+    AVFormatContext* raw = nullptr;
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    if (avformat_open_input(&raw, pathToUtf8(file).c_str(), nullptr, &options) < 0) {
+        av_dict_free(&options);
+        return false;
+    }
+    av_dict_free(&options);
+    auto close = [](AVFormatContext* c) { avformat_close_input(&c); };
+    std::unique_ptr<AVFormatContext, decltype(close)> ctx(raw, close);
+    if (avformat_find_stream_info(raw, nullptr) < 0) return false;
+    const int aIdx = av_find_best_stream(raw, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (aIdx < 0) return false;
+    auto* st = raw->streams[aIdx];
+    const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec) return false;
+    auto freeDec = [](AVCodecContext* c) { avcodec_free_context(&c); };
+    std::unique_ptr<AVCodecContext, decltype(freeDec)> dec(avcodec_alloc_context3(codec), freeDec);
+    if (!dec || avcodec_parameters_to_context(dec.get(), st->codecpar) < 0 ||
+        avcodec_open2(dec.get(), codec, nullptr) < 0) return false;
+    auto freePkt = [](AVPacket* p) { av_packet_free(&p); };
+    auto freeFrm = [](AVFrame* f) { av_frame_free(&f); };
+    std::unique_ptr<AVPacket, decltype(freePkt)> pkt(av_packet_alloc(), freePkt);
+    std::unique_ptr<AVFrame, decltype(freeFrm)> frm(av_frame_alloc(), freeFrm);
+    if (!pkt || !frm) return false;
+    const int sr = dec->sample_rate > 0 ? dec->sample_rate : 48000;
+    return computeWindowRmsAndSpeech(raw, aIdx, dec.get(), pkt.get(), frm.get(), sr,
+                                     tSec, std::clamp(windowDurSec, 0.1, 2.0),
+                                     12 * 1024 * 1024, outRmsDb, outSpeechRatio);
+}
+
 nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                                   const std::string& assetVersionId,
                                   double startSec,
                                   double durationSec,
                                   int buckets,
                                   int streamIndex,const std::string& channel,
-                                  bool includeBeats) {
+                                  bool includeBeats,
+                                  const std::string& scanMode,
+                                  int topWindows,
+                                  double windowSec) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
         return {{"ok", false}, {"code", "media_missing"}, {"message", "source media file not found"},
@@ -421,6 +537,135 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
         return {{"ok", false}, {"code", "no_audio_stream"}, {"message", "source media has no audio stream"},
                 {"assetVersionId", assetVersionId}};
     }
+    const double fileDur = (info.duration > 0 && info.timeBase.den > 0)
+        ? (static_cast<double>(info.duration) * info.timeBase.num / info.timeBase.den)
+        : 0.0;
+    const uintmax_t fileBytes = std::filesystem::file_size(file, ec);
+    const double spanDur = durationSec > 0.0 ? durationSec : std::max(0.0, fileDur - startSec);
+    const bool useStrided = !includeBeats && (
+        scanMode == "strided" ||
+        ((scanMode.empty() || scanMode == "auto") &&
+         fileBytes > 800ULL * 1024ULL * 1024ULL &&
+         (durationSec <= 0.0 || spanDur > 300.0)));
+
+    if (useStrided && spanDur > 5.0) {
+        AVFormatContext* raw = nullptr;
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "protocol_whitelist", "file", 0);
+        if (avformat_open_input(&raw, pathToUtf8(file).c_str(), nullptr, &options) >= 0) {
+            av_dict_free(&options);
+            auto close = [](AVFormatContext* c) { avformat_close_input(&c); };
+            std::unique_ptr<AVFormatContext, decltype(close)> ctx(raw, close);
+            if (avformat_find_stream_info(raw, nullptr) >= 0) {
+                int aIdx = streamIndex;
+                if (aIdx < 0) aIdx = av_find_best_stream(raw, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+                if (aIdx >= 0 && static_cast<unsigned>(aIdx) < raw->nb_streams &&
+                    raw->streams[aIdx]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                    auto* st = raw->streams[aIdx];
+                    const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
+                    auto freeDec = [](AVCodecContext* c) { avcodec_free_context(&c); };
+                    std::unique_ptr<AVCodecContext, decltype(freeDec)> dec(codec ? avcodec_alloc_context3(codec) : nullptr, freeDec);
+                    auto freePkt = [](AVPacket* p) { av_packet_free(&p); };
+                    auto freeFrm = [](AVFrame* f) { av_frame_free(&f); };
+                    std::unique_ptr<AVPacket, decltype(freePkt)> pkt(av_packet_alloc(), freePkt);
+                    std::unique_ptr<AVFrame, decltype(freeFrm)> frm(av_frame_alloc(), freeFrm);
+                    if (dec && pkt && frm && avcodec_parameters_to_context(dec.get(), st->codecpar) >= 0 &&
+                        avcodec_open2(dec.get(), codec, nullptr) >= 0) {
+                        const int sr = dec->sample_rate > 0 ? dec->sample_rate : 48000;
+                        // Cap seek count to ~36 anchors on huge HDD files to finish <= 5-6s while covering the full timeline.
+                        const double strideSec = std::clamp(spanDur / 36.0, 5.0, 60.0);
+                        const double probeDur = 1.5;
+                        const double tBegin = std::max(0.0, startSec);
+                        const double tEnd = tBegin + spanDur;
+                        struct SampleWin { double start; double dur; double rmsDb; double speechRatio; double score; };
+                        std::vector<SampleWin> samples;
+                        nlohmann::json waveform = nlohmann::json::array();
+                        double globalPeakDb = -96.0;
+                        double sumRmsLin = 0.0;
+                        for (double t = tBegin; t + 0.5 < tEnd; t += strideSec) {
+                            double rmsDb = -96.0, spRatio = 0.0;
+                            if (!computeWindowRmsAndSpeech(raw, aIdx, dec.get(), pkt.get(), frm.get(), sr,
+                                                           t, probeDur, 20 * 1024 * 1024, rmsDb, spRatio)) {
+                                continue;
+                            }
+                            const double wDur = std::min(windowSec > 0.0 ? windowSec : strideSec, tEnd - t);
+                            const double normEnergy = std::clamp((rmsDb + 45.0) / 35.0, 0.0, 1.0);
+                            const double score = spRatio * 0.65 + normEnergy * 0.35;
+                            globalPeakDb = std::max(globalPeakDb, rmsDb);
+                            sumRmsLin += std::pow(10.0, rmsDb / 20.0);
+                            samples.push_back({t, wDur, rmsDb, spRatio, score});
+                            waveform.push_back({
+                                {"index", samples.size() - 1},
+                                {"startSec", std::round(t * 100.0) / 100.0},
+                                {"endSec", std::round(std::min(tEnd, t + strideSec) * 100.0) / 100.0},
+                                {"peakDb", std::round(rmsDb * 10.0) / 10.0},
+                                {"rmsDb", std::round(rmsDb * 10.0) / 10.0},
+                                {"speechRatio", std::round(spRatio * 100.0) / 100.0},
+                                {"clipped", 0},
+                            });
+                        }
+                        if (!samples.empty()) {
+                            std::vector<double> dbs;
+                            dbs.reserve(samples.size());
+                            for (const auto& sw : samples) dbs.push_back(sw.rmsDb);
+                            std::sort(dbs.begin(), dbs.end());
+                            const double noiseFloorDb = dbs[dbs.size() / 5];
+                            const double avgRms = sumRmsLin / static_cast<double>(samples.size());
+                            nlohmann::json res = {
+                                {"ok", true},
+                                {"kind", "source_audio_analysis"},
+                                {"assetVersionId", assetVersionId},
+                                {"analyzer", "audio-strided-v1"},
+                                {"scanModeUsed", "strided"},
+                                {"windowsScanned", samples.size()},
+                                {"strideSec", std::round(strideSec * 100.0) / 100.0},
+                                {"durationSec", std::round(spanDur * 100.0) / 100.0},
+                                {"capabilities", {{"waveform", true}, {"peaks", true}, {"silence", true},
+                                                  {"energySpeechActivity", true}, {"beats", false}, {"mlVad", false}}},
+                                {"streamIndex", aIdx},
+                                {"channel", channel},
+                                {"sampleRate", sr},
+                                {"channels", channel == "stereo" ? std::max(1, dec->ch_layout.nb_channels) : 1},
+                                {"peakDb", std::round(globalPeakDb * 10.0) / 10.0},
+                                {"rmsDb", std::round(linearToDb(avgRms) * 10.0) / 10.0},
+                                {"noiseFloorDb", std::round(noiseFloorDb * 10.0) / 10.0},
+                                {"clippedSamples", 0},
+                                {"silenceIntervals", nlohmann::json::array()},
+                                {"speechActivityIntervals", nlohmann::json::array()},
+                                {"waveform", std::move(waveform)},
+                            };
+                            if (topWindows > 0) {
+                                std::sort(samples.begin(), samples.end(), [](const SampleWin& a, const SampleWin& b) {
+                                    return a.score > b.score;
+                                });
+                                nlohmann::json topArr = nlohmann::json::array();
+                                double covered = 0.0;
+                                const size_t take = std::min<size_t>(static_cast<size_t>(topWindows), samples.size());
+                                for (size_t i = 0; i < take; ++i) {
+                                    covered += samples[i].dur;
+                                    topArr.push_back({
+                                        {"startSec", std::round(samples[i].start * 100.0) / 100.0},
+                                        {"durationSec", std::round(samples[i].dur * 100.0) / 100.0},
+                                        {"rmsDb", std::round(samples[i].rmsDb * 10.0) / 10.0},
+                                        {"speechRatio", std::round(samples[i].speechRatio * 100.0) / 100.0},
+                                        {"score", std::round(samples[i].score * 1000.0) / 1000.0},
+                                        {"peakKind", samples[i].speechRatio >= 0.35 ? "speech" : (samples[i].rmsDb >= -18.0 ? "energy_peak" : "ambient")},
+                                    });
+                                }
+                                res["topWindows"] = std::move(topArr);
+                                res["coverageRatio"] = std::round(std::min(1.0, covered / spanDur) * 1000.0) / 1000.0;
+                                res["skippedRatio"] = std::round(std::max(0.0, 1.0 - covered / spanDur) * 1000.0) / 1000.0;
+                            }
+                            return res;
+                        }
+                    }
+                }
+            }
+        } else {
+            av_dict_free(&options);
+        }
+    }
+
     const int nBuckets = includeBeats ? std::clamp(buckets > 0 ? buckets : 256, 64, 4096)
                                       : std::clamp(buckets > 0 ? buckets : 64, 8, 2048);
     SourceTime st{}, en{};
@@ -502,6 +747,7 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
         {"kind", "source_audio_analysis"},
         {"assetVersionId", assetVersionId},
         {"analyzer", "audio-envelope-v1"},
+        {"scanModeUsed", "full"},
         {"capabilities", {{"waveform", true}, {"peaks", true}, {"silence", true},
                           {"energySpeechActivity", true}, {"beats", includeBeats}, {"mlVad", false}}},
         {"streamIndex",selected->streamIndex},{"channel",channel},
@@ -621,6 +867,14 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
 
     nlohmann::json artifacts = nlohmann::json::array();
     std::vector<BoardTile> tiles;
+    const BuiltinLutSpec* lutSpec = nullptr;
+    if (!isNoopLutPreset(previewLut)) {
+        lutSpec = findBuiltinLut(isAutoLutPreset(previewLut) ? "auto_rec709" : previewLut);
+        if (!lutSpec) {
+            return {{"ok", false}, {"code", "invalid_arguments"},
+                    {"message", "unknown previewLut preset: " + previewLut}};
+        }
+    }
     const double fpsVal = (sequence.frameRate.num > 0 && sequence.frameRate.den > 0) ? sequence.frameRate.toDouble() : 25.0;
     for (int64_t f : frames) {
         const int64_t frame = std::max<int64_t>(0, f);
@@ -630,7 +884,7 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
             return {{"ok", false}, {"code", "render_frame_failed"},
                     {"message", "failed to render program frame " + std::to_string(frame)}};
         }
-        applyPreviewLutRgb(rgb, previewLut);
+        if (lutSpec) applyCubeLutRgb24(lutSpec->parsed, rgb, 1.0);
         const auto imgPath = outDir / ("program-f" + std::to_string(frame) + ext);
         if (!writeRgbImage(imgPath, w, h, rgb, normFmt, 80)) {
             return {{"ok", false}, {"code", "artifact_write_failed"}, {"message", "cannot write program frame"}};

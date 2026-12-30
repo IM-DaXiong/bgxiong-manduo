@@ -1,10 +1,12 @@
 #include "MediaProbe.h"
 #include "common/PathUtf8.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <vector>
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -19,6 +21,147 @@ namespace {
 void quietFfmpegLogOnce() {
     static std::once_flag flag;
     std::call_once(flag, []() { av_log_set_level(AV_LOG_FATAL); });
+}
+
+std::string toLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+std::string inferRecommendedLut(const std::filesystem::path& file,
+                                AVFormatContext* raw,
+                                const SourceInfo& info) {
+    if (!info.logSuspected) return {};
+    const std::string ext = toLowerAscii(pathToUtf8(file.extension()));
+    const std::string stem = toLowerAscii(pathToUtf8(file.stem()));
+    const std::string tr = toLowerAscii(info.colorTransfer);
+    std::string metaBlob;
+    auto collectMeta = [&](const AVDictionary* dict) {
+        AVDictionaryEntry* e = nullptr;
+        while ((e = av_dict_get(dict, "", e, AV_DICT_IGNORE_SUFFIX))) {
+            if (e->key) { metaBlob += toLowerAscii(e->key); metaBlob.push_back('='); }
+            if (e->value) { metaBlob += toLowerAscii(e->value); metaBlob.push_back(';'); }
+        }
+    };
+    if (raw) {
+        collectMeta(raw->metadata);
+        if (info.streamIndex >= 0 && static_cast<unsigned>(info.streamIndex) < raw->nb_streams) {
+            collectMeta(raw->streams[info.streamIndex]->metadata);
+        }
+    }
+    if (tr.find("s-log") != std::string::npos || tr.find("slog") != std::string::npos ||
+        metaBlob.find("sony") != std::string::npos || metaBlob.find("xavc") != std::string::npos ||
+        metaBlob.find("s-log") != std::string::npos) {
+        return "slog3_to_709";
+    }
+    if (tr.find("v-log") != std::string::npos || tr.find("vlog") != std::string::npos ||
+        metaBlob.find("panasonic") != std::string::npos || metaBlob.find("v-log") != std::string::npos) {
+        return "vlog_to_709";
+    }
+    if (tr.find("c-log") != std::string::npos || tr.find("clog") != std::string::npos ||
+        metaBlob.find("canon") != std::string::npos) {
+        return "clog3_to_709";
+    }
+    if (metaBlob.find("dji") != std::string::npos || stem.rfind("dji_", 0) == 0) {
+        return "dlogm_to_709";
+    }
+    // Panasonic Lumix S1H / S5 / GH6 MOV naming heuristic ("P1000243.MOV")
+    if (ext == ".mov" && stem.size() >= 5 && stem[0] == 'p' && std::isdigit(static_cast<unsigned char>(stem[1])) &&
+        std::isdigit(static_cast<unsigned char>(stem[2]))) {
+        return "vlog_to_709";
+    }
+    // Sony A7S3 / FX3 10-bit 4:2:2 MP4 heuristic
+    if (ext == ".mp4" && info.pixFmt.find("422p10") != std::string::npos) {
+        return "slog3_to_709";
+    }
+    return "auto_rec709";
+}
+
+// Decodes a single keyframe near min(1.0s, duration * 0.2) and computes Y-plane p05/p95 in [0,1].
+// Directly samples the Y plane (no swscale needed) to stay ultra-lightweight (~2-8ms).
+bool checkSingleFrameLumaQuantiles(AVFormatContext* raw, int streamIdx, int64_t durationTicks,
+                                   double& outP05, double& outP95) {
+    if (!raw || streamIdx < 0 || static_cast<unsigned>(streamIdx) >= raw->nb_streams) return false;
+    AVStream* st = raw->streams[streamIdx];
+    const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec) return false;
+    auto freeDec = [](AVCodecContext* c) { avcodec_free_context(&c); };
+    std::unique_ptr<AVCodecContext, decltype(freeDec)> dec(avcodec_alloc_context3(codec), freeDec);
+    if (!dec || avcodec_parameters_to_context(dec.get(), st->codecpar) < 0) return false;
+    dec->thread_count = 2;
+    if (avcodec_open2(dec.get(), codec, nullptr) < 0) return false;
+
+    const double tb = (st->time_base.num > 0 && st->time_base.den > 0) ? av_q2d(st->time_base) : 1.0 / 25.0;
+    const double durSec = durationTicks > 0 ? durationTicks * tb : 0.0;
+    const double targetSec = durSec > 0.0 ? std::min(1.0, durSec * 0.20) : 0.0;
+    if (targetSec > 0.05) {
+        const int64_t seekTs = (st->start_time == AV_NOPTS_VALUE ? 0 : st->start_time) +
+                               static_cast<int64_t>(targetSec / tb);
+        av_seek_frame(raw, streamIdx, seekTs, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(dec.get());
+    }
+
+    auto freePkt = [](AVPacket* p) { av_packet_free(&p); };
+    auto freeFrm = [](AVFrame* f) { av_frame_free(&f); };
+    std::unique_ptr<AVPacket, decltype(freePkt)> pkt(av_packet_alloc(), freePkt);
+    std::unique_ptr<AVFrame, decltype(freeFrm)> frm(av_frame_alloc(), freeFrm);
+    if (!pkt || !frm) return false;
+
+    bool gotFrame = false;
+    for (int tries = 0; tries < 90 && !gotFrame && av_read_frame(raw, pkt.get()) >= 0; ++tries) {
+        if (pkt->stream_index == streamIdx && avcodec_send_packet(dec.get(), pkt.get()) >= 0) {
+            if (avcodec_receive_frame(dec.get(), frm.get()) == 0) {
+                gotFrame = true;
+            }
+        }
+        av_packet_unref(pkt.get());
+    }
+    if (!gotFrame) {
+        avcodec_send_packet(dec.get(), nullptr);
+        gotFrame = (avcodec_receive_frame(dec.get(), frm.get()) == 0);
+    }
+    if (!gotFrame || !frm->data[0] || frm->width <= 0 || frm->height <= 0) return false;
+
+    const auto* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frm->format));
+    if (!desc || desc->nb_components < 1) return false;
+    const int depth = desc->comp[0].depth;
+    const int stepBytes = desc->comp[0].step > 0 ? desc->comp[0].step : (depth > 8 ? 2 : 1);
+    const bool is16bitWord = (depth > 8 && stepBytes >= 2);
+    const double normMax = is16bitWord ? static_cast<double>((1 << depth) - 1) : 255.0;
+    const int w = frm->width;
+    const int h = frm->height;
+    const int sx = std::max(1, w / 160);
+    const int sy = std::max(1, h / 90);
+    const bool fullRange = (frm->color_range == AVCOL_RANGE_JPEG);
+
+    std::vector<double> vals;
+    vals.reserve((w / sx + 1) * (h / sy + 1));
+    for (int y = 0; y < h; y += sy) {
+        const uint8_t* row = frm->data[0] + y * frm->linesize[0];
+        for (int x = 0; x < w; x += sx) {
+            double rawVal = 0.0;
+            if (is16bitWord) {
+                const uint16_t* p16 = reinterpret_cast<const uint16_t*>(row + x * stepBytes);
+                rawVal = static_cast<double>(*p16);
+                if (depth > 8 && rawVal > normMax) rawVal = normMax;
+            } else {
+                rawVal = static_cast<double>(row[x * stepBytes]);
+            }
+            double v = rawVal / normMax;
+            if (!fullRange) {
+                // Convert limited range (16..235 / 64..940) to 0..1
+                v = std::clamp((v - (16.0 / 255.0)) / ((235.0 - 16.0) / 255.0), 0.0, 1.0);
+            }
+            vals.push_back(v);
+        }
+    }
+    if (vals.size() < 64) return false;
+    std::sort(vals.begin(), vals.end());
+    outP05 = vals[vals.size() * 5 / 100];
+    outP95 = vals[vals.size() * 95 / 100];
+    return true;
 }
 }  // namespace
 std::vector<int64_t> presentationTimes(const std::filesystem::path& file, const SourceInfo& info) {
@@ -179,6 +322,22 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
                                            out.colorTransfer == "smpte2084" ||
                                            out.colorTransfer.find("log") != std::string::npos);
         out.logSuspected = isHighBit && unknownOrLogTransfer;
+        if (isHighBit && !out.logSuspected && (out.colorTransfer == "bt709" || out.colorTransfer == "bt2020-10")) {
+            // Catch cameras like Panasonic S1H/S5 that stamp color_transfer=bt709 onto 10-bit V-Log MOVs.
+            double p05 = 0.0, p95 = 1.0;
+            const int64_t approxDur = stream->duration > 0
+                ? stream->duration
+                : (raw->duration > 0 ? av_rescale_q(raw->duration, AV_TIME_BASE_Q, stream->time_base) : 0);
+            if (checkSingleFrameLumaQuantiles(raw, stream->index, approxDur, p05, p95)) {
+                out.logHistogramChecked = true;
+                out.lumaP05 = p05;
+                out.lumaP95 = p95;
+                if (p05 >= 0.07 && (p95 - p05) <= 0.62) {
+                    out.logSuspected = true;
+                }
+            }
+        }
+        out.recommendedLut = inferRecommendedLut(file, raw, out);
     }
     out.duration = stream->duration;
     if (out.duration<=0 && raw->duration>0)

@@ -1,10 +1,13 @@
 #include "agent/HttpTransport.h"
+#include "agent/OffscreenGuiApp.h"
 #include "application/ToolCatalog.h"
 #include <cstdlib>
 #include <iostream>
 #include <string>
 
 int main(int argc, char** argv) {
+    manduo::agent::OffscreenGuiAppGuard guiGuard(argc, argv);
+
     manduo::application::ToolCatalog catalog;
     bool httpMode = false;
     manduo::agent::HttpServerOptions httpOpts;

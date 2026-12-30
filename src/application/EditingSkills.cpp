@@ -1,6 +1,7 @@
 #include "application/EditingSkills.h"
 
 #include "common/PathUtf8.h"
+#include <sqlite3.h>
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -77,9 +78,9 @@ std::vector<std::filesystem::path> skillSearchRoots(const std::filesystem::path&
 #endif
     if (!packageDir.empty()) {
         roots.push_back(packageDir / "skills");
-        // Sibling dev repo layout: .../bgxiong-manduo -> .../bgxiong-content-skills/skills
+        // Sibling dev repo layout: .../bgxiong-manduo or .../bgxiong-00-release/dev-bgxiong-manduo/.builds/<gen>
         auto cur = packageDir;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             const auto sib = cur / "bgxiong-content-skills" / "skills";
             std::error_code ec;
             if (std::filesystem::is_directory(sib, ec)) {
@@ -233,6 +234,164 @@ nlohmann::json resolveEditingSkillJson(const std::string& skillId,
         }
     }
     return {{"ok", false}, {"code", "skill_not_found"}, {"message", "editing skill not found: " + skillId}};
+}
+
+namespace {
+
+int readonlyCandidateAuthorizer(void*, int action, const char* arg1, const char*, const char*, const char*) {
+    switch (action) {
+        case SQLITE_SELECT:
+        case SQLITE_READ:
+        case SQLITE_FUNCTION:
+            return SQLITE_OK;
+        default:
+            (void)arg1;
+            return SQLITE_DENY;
+    }
+}
+
+struct SqliteHandle {
+    sqlite3* db{nullptr};
+    ~SqliteHandle() { if (db) sqlite3_close(db); }
+};
+
+bool initCandidatesSchema(sqlite3* db, std::string& outError) {
+    const char* ddl =
+        "CREATE TABLE candidates("
+        "candidate_id TEXT PRIMARY KEY,"
+        "asset_version_id TEXT NOT NULL,"
+        "source_node_id TEXT NOT NULL,"
+        "duration_sec REAL NOT NULL,"
+        "is_current INTEGER NOT NULL,"
+        "available INTEGER NOT NULL,"
+        "description TEXT,"
+        "tags_json TEXT);";
+    char* err = nullptr;
+    if (sqlite3_exec(db, ddl, nullptr, nullptr, &err) != SQLITE_OK) {
+        outError = err ? err : sqlite3_errmsg(db);
+        if (err) sqlite3_free(err);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool validateSkillCandidateSql(const std::string& sqlText, std::string& outError) {
+    if (sqlText.empty()) {
+        outError = "candidate SQL is empty";
+        return false;
+    }
+    SqliteHandle h;
+    if (sqlite3_open(":memory:", &h.db) != SQLITE_OK) {
+        outError = "failed to open in-memory sqlite";
+        return false;
+    }
+    if (!initCandidatesSchema(h.db, outError)) return false;
+    sqlite3_set_authorizer(h.db, readonlyCandidateAuthorizer, nullptr);
+    sqlite3_stmt* stmt = nullptr;
+    const char* tail = nullptr;
+    const int rc = sqlite3_prepare_v2(h.db, sqlText.c_str(), -1, &stmt, &tail);
+    if (stmt) sqlite3_finalize(stmt);
+    if (rc != SQLITE_OK) {
+        outError = sqlite3_errmsg(h.db);
+        return false;
+    }
+    if (tail) {
+        while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n' || *tail == ';') ++tail;
+        if (*tail != '\0') {
+            outError = "only a single SELECT statement is allowed";
+            return false;
+        }
+    }
+    return true;
+}
+
+nlohmann::json rankCandidatesWithSkillSql(const std::string& skillId,
+                                          const std::string& sqlText,
+                                          const std::vector<SkillCandidate>& candidates,
+                                          double targetDurationSec,
+                                          double toleranceSec,
+                                          int limit) {
+    std::string err;
+    SqliteHandle h;
+    if (sqlite3_open(":memory:", &h.db) != SQLITE_OK) {
+        return {{"ok", false}, {"code", "sqlite_open_failed"}};
+    }
+    if (!initCandidatesSchema(h.db, err)) {
+        return {{"ok", false}, {"code", "sqlite_ddl_failed"}, {"message", err}};
+    }
+    sqlite3_stmt* ins = nullptr;
+    if (sqlite3_prepare_v2(
+            h.db,
+            "INSERT INTO candidates(candidate_id,asset_version_id,source_node_id,duration_sec,is_current,available,description,tags_json)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            -1, &ins, nullptr) != SQLITE_OK) {
+        return {{"ok", false}, {"code", "sqlite_prepare_failed"}, {"message", sqlite3_errmsg(h.db)}};
+    }
+    for (const auto& c : candidates) {
+        sqlite3_reset(ins);
+        sqlite3_clear_bindings(ins);
+        sqlite3_bind_text(ins, 1, c.candidateId.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, c.assetVersionId.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 3, c.sourceNodeId.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_double(ins, 4, c.durationSec);
+        sqlite3_bind_int(ins, 5, c.isCurrent ? 1 : 0);
+        sqlite3_bind_int(ins, 6, c.available ? 1 : 0);
+        sqlite3_bind_text(ins, 7, c.description.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 8, c.tagsJson.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(ins) != SQLITE_DONE) {
+            err = sqlite3_errmsg(h.db);
+            sqlite3_finalize(ins);
+            return {{"ok", false}, {"code", "sqlite_insert_failed"}, {"message", err}};
+        }
+    }
+    sqlite3_finalize(ins);
+
+    sqlite3_set_authorizer(h.db, readonlyCandidateAuthorizer, nullptr);
+    sqlite3_stmt* stmt = nullptr;
+    const char* tail = nullptr;
+    if (sqlite3_prepare_v2(h.db, sqlText.c_str(), -1, &stmt, &tail) != SQLITE_OK) {
+        return {{"ok", false}, {"code", "invalid_skill_sql"}, {"message", sqlite3_errmsg(h.db)}};
+    }
+    if (tail) {
+        while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n' || *tail == ';') ++tail;
+        if (*tail != '\0') {
+            sqlite3_finalize(stmt);
+            return {{"ok", false}, {"code", "invalid_skill_sql"}, {"message", "only a single SELECT statement is allowed"}};
+        }
+    }
+    const int n = sqlite3_bind_parameter_count(stmt);
+    for (int i = 1; i <= n; ++i) {
+        const char* name = sqlite3_bind_parameter_name(stmt, i);
+        const std::string key = name ? name : "";
+        if (key == ":target_duration_sec") sqlite3_bind_double(stmt, i, targetDurationSec);
+        else if (key == ":tolerance_sec") sqlite3_bind_double(stmt, i, toleranceSec);
+        else if (key == ":limit") sqlite3_bind_int(stmt, i, limit);
+        else sqlite3_bind_null(stmt, i);
+    }
+
+    nlohmann::json rows = nlohmann::json::array();
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        auto textCol = [&](int idx) -> std::string {
+            const auto* p = sqlite3_column_text(stmt, idx);
+            return p ? reinterpret_cast<const char*>(p) : std::string{};
+        };
+        rows.push_back({
+            {"candidateId", textCol(0)},
+            {"assetVersionId", textCol(1)},
+            {"sourceNodeId", textCol(2)},
+            {"durationSec", sqlite3_column_double(stmt, 3)},
+            {"rank", sqlite3_column_int64(stmt, 4)},
+        });
+    }
+    sqlite3_finalize(stmt);
+    return {
+        {"ok", true},
+        {"skillId", skillId},
+        {"targetDurationSec", targetDurationSec},
+        {"rows", std::move(rows)},
+    };
 }
 
 }  // namespace manduo::application

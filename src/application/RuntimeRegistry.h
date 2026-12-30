@@ -23,4 +23,10 @@ RuntimeDiscovery discoverRuntime();
 
 std::filesystem::path defaultRuntimeRegistryPath();
 
+// Atomically records verified inherited host bindings (MANDUO_ANY2TEXT, BGXIONG_CREATOR_CLI,
+// BGXIONG_CREATOR_DATA_ROOT) and the manduo runtime directory into runtime-registry.json.
+// Preserves unrelated keys, writes zero credentials, spawns no processes, respects
+// BGXIONG_DISABLE_RUNTIME_REGISTRY=1 and BGXIONG_RUNTIME_REGISTRY.
+bool recordInheritedBindingsFromEnv(const std::filesystem::path& appDir) noexcept;
+
 }  // namespace manduo::application

@@ -17,12 +17,15 @@ using RGB = std::array<double, 3>;
 inline double clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
 
 // ITU-R BT.709 OETF with gentle highlight shoulder to preserve detail above 1.0 scene-referred.
-double linearToRec709(double x) {
+double linearToRec709(double x, double knee = 0.90) {
     if (x <= 0.0) return 0.0;
-    // Soft highlight roll-off above 0.90 linear (classic gentle filmic knee)
-    if (x > 0.90) {
-        const double over = x - 0.90;
-        x = 0.90 + 0.10 * (over / (over + 0.10));
+    // A late knee maps multiple stops of bright wedding fabric to the
+    // same 8-bit code. Reserve headroom for new S-Log3 and V-Log cubes.
+    // The curve is continuous with slope one at the knee.
+    if (x > knee) {
+        const double over = x - knee;
+        const double span = 1.0 - knee;
+        x = knee + span * (over / (over + span));
     }
     if (x < 0.018) return 4.5 * x;
     return std::clamp(1.099 * std::pow(x, 0.45) - 0.099, 0.0, 1.0);
@@ -129,9 +132,9 @@ const std::unordered_map<std::string, BuiltinLutSpec>& lutRegistry() {
             RGB lin = {slog3ToLinear(v[0]), slog3ToLinear(v[1]), slog3ToLinear(v[2])};
             lin = mulMat3(kSGamut3CineTo709, lin);
             RGB out = {
-                applyDisplayContrast(linearToRec709(std::max(0.0, lin[0]) * 1.15), 0.18),
-                applyDisplayContrast(linearToRec709(std::max(0.0, lin[1]) * 1.15), 0.18),
-                applyDisplayContrast(linearToRec709(std::max(0.0, lin[2]) * 1.15), 0.18),
+                applyDisplayContrast(linearToRec709(std::max(0.0, lin[0]) * 1.15, 0.45), 0.18),
+                applyDisplayContrast(linearToRec709(std::max(0.0, lin[1]) * 1.15, 0.45), 0.18),
+                applyDisplayContrast(linearToRec709(std::max(0.0, lin[2]) * 1.15, 0.45), 0.18),
             };
             return applyDisplaySat(out, 1.04);
         }));
@@ -146,9 +149,9 @@ const std::unordered_map<std::string, BuiltinLutSpec>& lutRegistry() {
             RGB lin = {vlogToLinear(v[0]), vlogToLinear(v[1]), vlogToLinear(v[2])};
             lin = mulMat3(kVGamutTo709, lin);
             RGB out = {
-                applyDisplayContrast(linearToRec709(std::max(0.0, lin[0]) * 1.12), 0.18),
-                applyDisplayContrast(linearToRec709(std::max(0.0, lin[1]) * 1.12), 0.18),
-                applyDisplayContrast(linearToRec709(std::max(0.0, lin[2]) * 1.12), 0.18),
+                applyDisplayContrast(linearToRec709(std::max(0.0, lin[0]) * 1.12, 0.45), 0.18),
+                applyDisplayContrast(linearToRec709(std::max(0.0, lin[1]) * 1.12, 0.45), 0.18),
+                applyDisplayContrast(linearToRec709(std::max(0.0, lin[2]) * 1.12, 0.45), 0.18),
             };
             return applyDisplaySat(out, 1.04);
         }));

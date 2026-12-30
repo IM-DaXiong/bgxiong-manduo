@@ -135,7 +135,13 @@ def exercise(proc, work, real_bundle=None):
         verify_media(card, real_bundle)
         dest = work / "program.mp4"
         success("export_job", outputPath=str(dest), captions=False, overwrite=True)
+        # A short animated title can still be fading in at the midpoint.
         n = count // 2
+        for index in dict.fromkeys((n, count*3//4, count-1, count//4, 0)):
+            with Image.open(real_bundle / video["relativePath"] / f"frame_{index:06d}.png") as sample:
+                if sample.convert("RGBA").getchannel("A").getextrema()[1] > 230:
+                    n = index
+                    break
         def pixels(index):
             return subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", str(dest),
                                             "-vf", f"select=eq(n\\,{index})", "-vframes", "1",

@@ -25,6 +25,7 @@
 #include "SourceIdentity.h"
 #include "domain/SpeedMap.h"
 #include "application/RoughCutRun.h"
+#include "application/MotionChangeLog.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
 #include <unordered_set>
@@ -373,6 +374,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     ensureBin(store.db_.get());
     ensureHistory(store.db_.get());
     manduo::application::ensureRoughCutSchema(store.db_.get());
+    manduo::application::ensureMotionSchema(store.db_.get());
     tx.commit();
     return store;
 }
@@ -630,6 +632,8 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         ensureBin(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
     }
+    manduo::application::ensureMotionSchema(store.db_.get());
+    manduo::application::reconcileMotionLog(store);
     recoverAudioStage(store.db_.get(),store.root_);
     return store;
 }
@@ -1387,6 +1391,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
     stageUndo(pending, before.revision, before, batch.requestId);
     appendHistory(db_.get(), pending);
     application::recordEditDetail(db_.get(),batch,next,detail);
+    application::recordMotionChanges(db_.get(),projectId_,before,seq,next,batch.requestId,"commit");
     if (const char* crash = std::getenv("MANDUO_TEST_CRASH")) {
         // Acceptance hook: abort without running Transaction::commit so WAL recovery
         // must restore the complete pre-transaction revision.
@@ -1573,6 +1578,8 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     remaining.pop_back();
     persistHistory(db_.get(), remaining, pending);
     applyAliasExtrasLocked(db_.get(), before);
+    application::noteMotionHistory(db_.get(), state.revision + 1, restored.revision, true);
+    application::recordMotionChanges(db_.get(),projectId_,live,restored,restored.revision,requestId,"undo");
     tx.commit();
     redo_.swap(pending);
     undo_.swap(remaining);
@@ -1647,6 +1654,8 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     remaining.pop_back();
     persistHistory(db_.get(), pending, remaining);
     applyAliasExtrasLocked(db_.get(), snap);
+    application::noteMotionHistory(db_.get(), top.revision + 1, restored.revision, false);
+    application::recordMotionChanges(db_.get(),projectId_,live,restored,restored.revision,requestId,"redo");
     tx.commit();
     undo_.swap(pending);
     redo_.swap(remaining);

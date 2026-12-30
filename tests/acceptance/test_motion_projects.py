@@ -652,6 +652,47 @@ def on_host(runtime, work, mode, isolated_root):
         (work/"preview-input.json").write_text(json.dumps(payload))
         print("updated slot",key,payload)
         return
+    if mode=="edit-placed":
+        # Run after --host place. Keep the previous media live until a guarded
+        # replacement succeeds, and require undo to restore the exact clip.
+        payload=json.loads((work/"preview-input.json").read_text())
+        ids={k:payload[k] for k in ("motionProjectId","sourceId","packagingPlanId")}
+        saved=run("motion.packaging.plan.get",ids)["data"]
+        key=next(k for k,v in saved["plan"]["cards"].items() if v.get("templateId")=="screen-inset")
+        c=McpClient(runtime/"manduo-mcp.exe",env)
+        try:
+            invoke("open_project",path=str(placement))
+            def clips():
+                tracks=invoke("dump_sequence",sequenceId=target["sequenceId"])["sequence"]["videoTracks"]
+                return {i["clipId"]:i for t in tracks for i in t["clips"]}
+            before=clips()
+            update=mcp_action("motion.packaging.plan.update",dict(**ids,expectedRevision=saved["draftRevision"],
+                expectedPlanRevision=saved["planRevision"],requestId="manduo-refresh-"+str(saved["planRevision"]),
+                changes=[dict(cardId=key,op="setProp",path="/title",value="修改画中画"+str(saved["planRevision"]))]))
+            binding=update["localReplacement"]
+            clip=binding["clipId"]
+            assert binding["assetVersionId"]==before[clip]["assetVersionId"]
+            params=dict(**ids,draftRevision=update["data"]["draftRevision"],planRevision=update["data"]["planRevision"])
+            for _ in range(75):
+                status=mcp_action("motion.packaging.preview",params)["data"]
+                if status["status"]=="ready": break
+                assert status["status"]=="rendering",status
+                time.sleep(2)
+            assert status["status"]=="ready" and before==clips()
+            apply=dict(**params,confirmedBundleId=status["bundleId"],localReplacement=binding)
+            stale={**apply,"planRevision":saved["planRevision"]}
+            assert run("local.place",stale,check=False)["code"]=="motion_revision_changed" and clips()==before
+            result=mcp_action("local.place",apply)
+            after=clips()
+            assert result["timelineChanged"] and before.keys()==after.keys()
+            assert before[clip]["assetVersionId"]!=after[clip]["assetVersionId"]
+            assert before[clip]["timeline"]==after[clip]["timeline"]
+            assert all(before[k]==after[k] for k in before if k!=clip)
+            invoke("undo",undoToken=result["undoToken"],requestId="undo-manduo-refresh-"+str(saved["planRevision"]))
+            assert clips()==before
+        finally:
+            c.close()
+        return
     if mode=="place":
         params=json.loads((work/"preview-input.json").read_text())
         for attempt in range(75):

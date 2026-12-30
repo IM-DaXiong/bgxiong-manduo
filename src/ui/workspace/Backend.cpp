@@ -1112,7 +1112,8 @@ void Backend::requestMotion(int token,const QString& request) {
                 if (input.contains("sequenceId") && input["sequenceId"]!=target)
                     return QStringLiteral(R"({"ok":false,"code":"motion_sequence_changed"})");
                 const auto action=input.find("action");
-                if (action!=input.end() && (*action=="capabilities" || *action=="local.media" || *action=="local.references"))
+                if (action!=input.end() && (*action=="capabilities" || *action=="local.media" || *action=="local.references"
+                    || *action=="local.changes" || *action=="local.changesAck" || *action=="local.sync"))
                     input["sequenceId"]=target;
             }
             return QString::fromStdString(manduo::MotionProjectClient::request(session->store(),input).dump());

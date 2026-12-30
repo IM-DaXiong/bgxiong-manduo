@@ -20,6 +20,7 @@
 #ifdef MANDUO_HAS_MEDIA
 #include "media/CutWriteback.h"
 #include "application/MotionCards.h"
+#include "application/MotionChangeLog.h"
 #include "application/MotionProjectClient.h"
 #include "media/MediaRead.h"
 #include "media/BuiltinLuts.h"
@@ -41,6 +42,7 @@
 #include "application/TimelineExchange.h"
 #ifdef MANDUO_CAPTIONS
 #include "agent/WorkspaceClient.h"
+#include <QDir>
 #include "agent/OffscreenGuiApp.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
@@ -897,7 +899,7 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or previewRef.",
             {{"type", "object"},
-             {"properties", {{"batch", slimBatchSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
+             {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", slimBatchSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
              {"additionalProperties", true}},
             false);
         add("manduo_undo", "Undo the last committed edit in this process.",
@@ -914,6 +916,12 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_sequence","Manage project sequences. Select sequenceId explicitly. Writes need requestId and expectedRevision.",
             Json::parse(R"({"type":"object","properties":{"action":{"enum":["list","new","copy","rename","configure","delete","compound","insert","dissolve","remove","move"]},"sequenceId":{"type":"string"},"name":{"type":"string"},"childId":{"type":"string"},"refId":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"fpsNum":{"type":"integer"},"fpsDen":{"type":"integer"},"begin":{"type":"integer"},"clipIds":{"type":"array","items":{"type":"string"}},"requestId":{"type":"string"},"expectedRevision":{"type":"integer"}},"required":["action"],"additionalProperties":false})"),false);
+        add("manduo_motion_changes", "Read the durable motion-card change log after a cursor. Entries cover place, move, trim, delete, restore and replace, including undo and redo.",
+            {{"type","object"},{"properties",{{"afterCursor",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",500}}},{"sequenceId",{{"type","string"}}}}},{"additionalProperties",false}},true);
+        add("manduo_motion_changes_ack", "Acknowledge motion-card change entries up to cursor so acknowledged history can be bounded.",
+            {{"type","object"},{"properties",{{"cursor",{{"type","integer"},{"minimum",0}}},{"consumer",{{"type","string"},{"minLength",1},{"maxLength",32}}}}},{"required",Json::array({"cursor"})},{"additionalProperties",false}},false);
+        add("manduo_edit_receipt", "Look up a committed edit receipt by requestId without writing. Use after a lost commit reply before any retry.",
+            {{"type","object"},{"properties",{{"requestId",{{"type","string"},{"minLength",1}}}}},{"required",Json::array({"requestId"})},{"additionalProperties",false}},true);
         add("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
             {{"type", "object"},
              {"properties",
@@ -1270,9 +1278,9 @@ Json handle(const Json& request, ServerState& state) {
                {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 200}}},
                {"cursor", {{"type", "string"}}}}}},
             true);
-        add("manduo_asset_detail", "Read full layered metadata (intentContext, generationRecord, draft, editor notes, provenance), online status and audio stream table for an asset.",
+        add("manduo_asset_detail", "Read full layered metadata (intentContext, generationRecord, draft, editor notes, provenance), online status and audio stream table for an asset. Pass sequenceId in a multi-sequence project.",
             {{"type", "object"},
-             {"properties", {{"assetVersionId", {{"type", "string"}}}, {"includeAnalysis", {{"type", "boolean"}}}}},
+             {"properties", {{"assetVersionId", {{"type", "string"}}}, {"includeAnalysis", {{"type", "boolean"}}}, {"sequenceId", {{"type", "string"}}}}},
              {"required", Json::array({"assetVersionId"})},
              {"additionalProperties", false}},
             true);
@@ -2096,10 +2104,37 @@ Json handle(const Json& request, ServerState& state) {
                                 throw std::runtime_error("managed_write_refused");
                             batchJson["runId"] = arguments.at("runId");
                         }
-                        prepareVisualEdit(state,batchJson,true);
+                        if (!arguments.contains("workspace")) prepareVisualEdit(state,batchJson,true);
                         const auto runId = batchJson.value("runId", "");
                         const auto sequenceId = batchJson.value("sequenceId", "");
-                        if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
+                        Json guardFailure;
+#ifdef MANDUO_CAPTIONS
+                        // A guarded commit binds to one visible window and never starts a managed run.
+                        if (arguments.contains("workspace") && !replayRequest(*session, batchJson)) {
+                            const auto& guard = arguments.at("workspace");
+                            const auto wid = guard.is_object() ? guard.value("workspaceId", "") : std::string{};
+                            const auto pid = guard.is_object() ? guard.value("projectId", "") : std::string{};
+                            const auto sid = guard.is_object() ? guard.value("sequenceId", "") : std::string{};
+                            if (wid.empty() || pid.empty() || sid.empty()) guardFailure = {{"ok",false},{"code","workspace_guard_invalid"}};
+                            else if (session->boundRunId()) guardFailure = {{"ok",false},{"code","workspace_managed_run"}};
+                            else {
+                                ensureGui();
+                                const auto snap = manduo::workspace::call(QString::fromStdString(wid), {{"action","status"}}, 1500);
+                                if (!snap.value("ok", false)) guardFailure = {{"ok",false},{"code","workspace_closed"}};
+                                else if (snap.value("projectId","") != pid || pid != session->projectId() ||
+                                         QDir(QString::fromStdString(snap.value("path",""))) != QDir(QString::fromStdString(manduo::pathToUtf8(session->root()))))
+                                    guardFailure = {{"ok",false},{"code","workspace_project_changed"}};
+                                else if (snap.value("sequenceId","") != sid || sid != sequenceId) guardFailure = {{"ok",false},{"code","workspace_sequence_changed"}};
+                                else if (!snap.value("runId","").empty()) guardFailure = {{"ok",false},{"code","workspace_managed_run"}};
+                                else if (snap.value("busy", false) || snap.value("analyzing", false)) guardFailure = {{"ok",false},{"code","workspace_busy"}};
+                            }
+                        }
+#else
+                        if (arguments.contains("workspace")) guardFailure = {{"ok",false},{"code","workspace_closed"}};
+#endif
+                        if (guardFailure.is_object()) {
+                            result = okCall(guardFailure);
+                        } else if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
                             result = blocked;
                         } else {
                             auto& store = session->store();
@@ -2112,6 +2147,17 @@ Json handle(const Json& request, ServerState& state) {
                             // Only fresh commits have changes. The editor reads its own durable receipt.
                             if (fullOut.value("ok",false) && !fullOut.at("changes").empty())
                                 activity.report({{"requestId",batchJson.at("requestId")}});
+                            if (fullOut.value("ok",false) && arguments.contains("workspace") && arguments.at("workspace").is_object()) {
+                                const auto wid = QString::fromStdString(arguments.at("workspace").value("workspaceId", ""));
+                                QDeadlineTimer shown(5000);
+                                Json view;
+                                do {
+                                    view = manduo::workspace::call(wid, {{"action","status"}}, 750);
+                                    if (view.value("displayedRevision", int64_t{-1}) >= fullOut.value("revision", int64_t{0})) break;
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                } while (!shown.hasExpired());
+                                fullOut["workspace"] = {{"workspaceId", wid.toStdString()}, {"displayedRevision", view.value("displayedRevision", int64_t{-1})}};
+                            }
 #endif
                             if (!runId.empty()) fullOut["runId"]=runId;
                             if (!runId.empty() && state.automaticRun==runId) {
@@ -2205,6 +2251,20 @@ Json handle(const Json& request, ServerState& state) {
                     result = okCall(commitOut((name == "manduo_undo") ? session->store().undo(token, requestId)
                                                                        : session->store().redo(token, requestId)));
                 }
+            } else if (name == "manduo_motion_changes") {
+                auto& store = requireSession(state)->store();
+                result = okCall(manduo::application::readMotionChanges(store, arguments));
+            } else if (name == "manduo_motion_changes_ack") {
+                auto& store = requireSession(state)->store();
+                if (!arguments.contains("cursor") || !arguments.at("cursor").is_number_integer())
+                    return failure(id, -32602, "cursor is required");
+                result = okCall(manduo::application::ackMotionChanges(store, arguments.at("cursor").get<int64_t>(),
+                                                                      arguments.value("consumer", "host")));
+            } else if (name == "manduo_edit_receipt") {
+                auto& store = requireSession(state)->store();
+                if (!arguments.contains("requestId") || !arguments.at("requestId").is_string())
+                    return failure(id, -32602, "requestId is required");
+                result = okCall(manduo::application::lookupEditReceipt(store, arguments.at("requestId").get<std::string>()));
             } else if (name == "manduo_dump_sequence") {
                 auto& store = requireSession(state)->store();
                 auto seq = store.loadSequence(targetId());
@@ -2908,6 +2968,9 @@ Json handle(const Json& request, ServerState& state) {
                 const auto id = arguments.at("assetVersionId").get<std::string>();
                 const bool includeAnalysis = arguments.value("includeAnalysis", false);
                 const auto rec = store.getAsset(id);
+                // Probe timing follows the requested sequence, else the preferred or only sequence.
+                if (!arguments.contains("sequenceId") && store.sequenceIds().size() > 1 && !requireSession(state)->boundSequenceId())
+                    store.preferSequence(store.sequenceIds().front());
                 if (!rec) {
                     result = okCall(withNext({{"ok", false}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}}));
                 } else {

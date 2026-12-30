@@ -236,16 +236,32 @@ Json importMotionCard(project::ProjectStore& store, const Json& request, const J
     } else {
         checkCard(!track->locked && !track->hidden, "motion_track_unavailable");
         bool matched = false;
+        int64_t replaceBegin = start, replaceEnd = start + count;
         for (const auto& clip : track->clips) {
-            if (!replacement.empty() && clip.clipId == replacement) {
-                const auto previous = store.getAsset(clip.assetVersionId);
-                checkCard(previous && previous->intent && clip.assetVersionId.starts_with("motion-") &&
-                          Json::parse(*previous->intent).at("sceneId") == sceneId &&
-                          clip.timeline.begin == start && clip.timeline.end == start + count, "motion_replace_mismatch");
-                matched = true;
-            } else {
-                checkCard(clip.timeline.end <= start || clip.timeline.begin >= start + count, "motion_overlapping_clip");
+            if (replacement.empty() || clip.clipId != replacement) continue;
+            const auto previous = store.getAsset(clip.assetVersionId);
+            checkCard(previous && previous->intent && clip.assetVersionId.starts_with("motion-") &&
+                      Json::parse(*previous->intent).at("sceneId") == sceneId, "motion_replace_mismatch");
+            const bool sameInterval = clip.timeline.begin == start && clip.timeline.end == start + count;
+            // A moved or trimmed card may be replaced only while it still plays
+            // the whole card 1:1; the replacement then keeps its current position.
+            // The original insertion frame is part of the generated card ID.
+            // Accept a moved whole card only from that original requested frame.
+            const bool wholeCard = replacement.starts_with("card-") && replacement.ends_with("-" + std::to_string(start)) &&
+                clip.sourceStart.pts == 0 && clip.timeline.end - clip.timeline.begin == count &&
+                clip.sourceEnd.pts == previous->durationTicks &&
+                clip.sourceEnd.timeBase.num == previous->timeBase.num &&
+                clip.sourceEnd.timeBase.den == previous->timeBase.den;
+            checkCard(sameInterval || wholeCard, "motion_replace_mismatch");
+            if (!sameInterval) {
+                replaceBegin = clip.timeline.begin;
+                replaceEnd = clip.timeline.end;
             }
+            matched = true;
+        }
+        for (const auto& clip : track->clips) {
+            if (!replacement.empty() && clip.clipId == replacement) continue;
+            checkCard(clip.timeline.end <= replaceBegin || clip.timeline.begin >= replaceEnd, "motion_overlapping_clip");
         }
         checkCard(replacement.empty() || matched, "motion_replace_missing");
     }

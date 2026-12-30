@@ -11,7 +11,16 @@ def main() -> int:
     env["MANDUO_SKILLS_DIR"] = str(skills_dir)
 
     with tempfile.TemporaryDirectory(prefix="manduo-skills-bad-") as raw:
-        # Inject one invalid skill (bad schema) and verify it is ignored
+        # Scope all mutable profiles to the test. Never edit a signed install.
+        env["MANDUO_SKILLS_DIR"] = raw
+        demo = Path(raw) / "demo-style"
+        demo.mkdir()
+        profile = json.loads((skills_dir/"highlight-cinematic"/"profile.json").read_text(encoding="utf-8"))
+        profile["id"] = "demo-style"
+        def write_profile(value):
+            (demo/"profile.json").write_text(json.dumps(value),encoding="utf-8")
+        write_profile(profile)
+        # Also inject a bad schema in the actual discovery root.
         bad = Path(raw) / "bad-skill"
         bad.mkdir()
         (bad / "profile.json").write_text('{"schema":"wrong","id":"bad"}', encoding="utf-8")
@@ -43,6 +52,18 @@ def main() -> int:
 
             gs_hi = json.loads(rpc(6, "tools/call", {"name": "manduo_get_skill", "arguments": {"skillId": "highlight-cinematic", "targetDurationSec": 30}})["result"]["content"][0]["text"])
             assert gs_hi.get("ok") and gs_hi["durationPreset"]["shotCount"] == [8, 14], gs_hi
+            def inspect(i):
+                result = rpc(i,"tools/call",{"name":"manduo_get_skill","arguments":{"skillId":"demo-style","targetDurationSec":30}})
+                return json.loads(result["result"]["content"][0]["text"])
+            assert inspect(7)["durationPreset"]["shotSec"] == [1.5,4.0]
+            profile["durationPresets"]["30"]["shotSec"] = [1.7,3.8]
+            write_profile(profile)
+            assert inspect(8)["durationPreset"]["shotSec"] == [1.7,3.8]
+            write_profile(dict(profile,assets={"lut":"../outside.cube"}))
+            assert not inspect(9)["ok"]
+            del profile["version"]
+            write_profile(profile)
+            assert not inspect(10)["ok"]
             print(f"PASS test_editing_skills: {len(ls['skills'])} skills discovered, prompts/list={len(pl)}, neutral fallback OK")
         finally:
             proc.terminate()

@@ -678,17 +678,29 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
     if (selected==streams.end() || (channel=="right" && selected->channels<2) ||
         (channel!="stereo" && channel!="left" && channel!="right"))
         return {{"ok",false},{"code","invalid_audio_route"},{"message","请重新选择音流或声道"}};
-    const auto env = audioEnvelope(file,assetVersionId,nBuckets,st,en,selected->streamIndex,0,0,
+    const double totalDur = durationSec > 0.0
+        ? durationSec
+        : (info.duration > 0 && info.timeBase.den > 0
+               ? static_cast<double>(info.duration) * info.timeBase.num / info.timeBase.den - startSec
+               : 0.0);
+    // UI waveform resolution must not quantize a 30 s beat to 117 ms or
+    // completely erase onsets from longer clips. Decode once at ~10 ms
+    // resolution and merge exact sample statistics for the requested view.
+    const int scale = includeBeats && totalDur > 0
+        ? static_cast<int>(std::clamp(std::ceil(totalDur * 100.0 / nBuckets), 1.0, double(16384 / nBuckets)))
+        : 1;
+    const auto fine = audioEnvelope(file,assetVersionId,nBuckets*scale,st,en,selected->streamIndex,0,0,
                                    channel=="stereo"?-1:channel=="left"?0:1);
+    std::vector<Envelope> display;
+    if (scale > 1) {
+        display.resize((fine.size()+scale-1)/scale);
+        for (size_t i=0; i<fine.size(); ++i) display[i/scale].merge(fine[i]);
+    }
+    const auto& env = scale > 1 ? display : fine;
     if (env.empty()) {
         return {{"ok", false}, {"code", "audio_decode_failed"}, {"message", "unable to compute audio envelope"}};
     }
 
-    const double totalDur = durationSec > 0.0
-        ? durationSec
-        : (info.duration > 0 && info.timeBase.den > 0
-               ? static_cast<double>(info.duration) * info.timeBase.num / info.timeBase.den
-               : 0.0);
     const double bucketDur = env.empty() ? 0.0 : (totalDur / static_cast<double>(env.size()));
 
     double globalPeak = 0.0;
@@ -764,26 +776,27 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
         {"waveform", waveform}
     };
     if (includeBeats) {
-        std::vector<double> rms(env.size(), 0.0);
+        const double beatStep = totalDur / fine.size();
+        std::vector<double> rms(fine.size(), 0.0);
         double maxRms = 0.0, sumRms = 0.0;
-        for (size_t i = 0; i < env.size(); ++i) {
-            rms[i] = env[i].rms();
+        for (size_t i = 0; i < fine.size(); ++i) {
+            rms[i] = fine[i].rms();
             maxRms = std::max(maxRms, rms[i]);
             sumRms += rms[i];
         }
-        const double meanRms = env.empty() ? 0.0 : sumRms / static_cast<double>(env.size());
+        const double meanRms = fine.empty() ? 0.0 : sumRms / static_cast<double>(fine.size());
         nlohmann::json beats = nlohmann::json::array();
         std::string bStatus = "no_beats_detected";
         double bpm = 0.0, conf = 0.0;
-        if (env.size() >= 16 && bucketDur > 0.0 && maxRms >= 0.015 && meanRms >= 0.002) {
-            std::vector<double> flux(env.size(), 0.0);
+        if (fine.size() >= 16 && beatStep > 0.0 && maxRms >= 0.015 && meanRms >= 0.002) {
+            std::vector<double> flux(fine.size(), 0.0);
             double maxFlux = 0.0, sumFlux = 0.0, zeroLag = 0.0;
-            for (size_t i = 1; i < env.size(); ++i) {
+            for (size_t i = 1; i < fine.size(); ++i) {
                 const double d = rms[i] - rms[i - 1];
                 if (d > 0.0) { flux[i] = d; maxFlux = std::max(maxFlux, d); sumFlux += d; zeroLag += d * d; }
             }
-            const int minLag = std::max(2, static_cast<int>(std::floor((60.0 / 180.0) / bucketDur)));
-            const int maxLag = std::min<int>(static_cast<int>(flux.size()) / 2, static_cast<int>(std::ceil((60.0 / 60.0) / bucketDur)));
+            const int minLag = std::max(2, static_cast<int>(std::floor((60.0 / 180.0) / beatStep)));
+            const int maxLag = std::min<int>(static_cast<int>(flux.size()) / 2, static_cast<int>(std::ceil((60.0 / 60.0) / beatStep)));
             if (zeroLag > 1e-9 && maxFlux >= 0.01 && minLag < maxLag) {
                 int bestLag = minLag;
                 double bestScore = -1.0;
@@ -792,14 +805,14 @@ nlohmann::json analyzeSourceAudio(const std::filesystem::path& file,
                     for (size_t i = 0; i + static_cast<size_t>(lag) < flux.size(); ++i) corr += flux[i] * flux[i + static_cast<size_t>(lag)];
                     if (corr / zeroLag > bestScore) { bestScore = corr / zeroLag; bestLag = lag; }
                 }
-                bpm = std::round((60.0 / (static_cast<double>(bestLag) * bucketDur)) * 10.0) / 10.0;
+                bpm = std::round((60.0 / (static_cast<double>(bestLag) * beatStep)) * 10.0) / 10.0;
                 conf = std::clamp(std::round(bestScore * 1000.0) / 1000.0, 0.0, 1.0);
-                const int minGap = std::max(2, static_cast<int>(std::floor(0.22 / bucketDur)));
+                const int minGap = std::max(2, static_cast<int>(std::floor(0.22 / beatStep)));
                 const double thresh = std::max((sumFlux / flux.size()) * 1.45, maxFlux * 0.22);
                 int lastIdx = -minGap, bNum = 0;
                 for (size_t i = 1; i + 1 < flux.size(); ++i) {
                     if (flux[i] >= thresh && flux[i] >= flux[i - 1] && flux[i] >= flux[i + 1] && static_cast<int>(i) - lastIdx >= minGap) {
-                        beats.push_back({{"timeSec", std::round((startSec + i * bucketDur) * 1000.0) / 1000.0},
+                        beats.push_back({{"timeSec", std::round((startSec + i * beatStep) * 1000.0) / 1000.0},
                                          {"strength", std::round((flux[i] / maxFlux) * 1000.0) / 1000.0},
                                          {"downbeat", (bNum % 4) == 0}});
                         lastIdx = static_cast<int>(i);

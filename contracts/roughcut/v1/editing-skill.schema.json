@@ -25,7 +25,7 @@
       "type": "object",
       "properties": {
         "highFpsSlowMo": { "enum": ["auto", "off"] },
-        "logPreviewLut": { "enum": ["none", "auto_rec709", "slog3_to_709", "vlog_to_709", "clog_to_709", "dlogm_to_709", "suggest_only"] },
+        "logPreviewLut": { "enum": ["none", "auto_rec709", "slog3_to_709", "vlog_to_709", "clog3_to_709", "dlogm_to_709", "suggest_only"] },
         "smartReframe": { "enum": ["off", "auto", "center_saliency"] }
       }
     },
@@ -46,6 +46,16 @@
         "maxDissolveRatio": { "type": "number", "minimum": 0, "maximum": 1 },
         "defaultDissolveFrames": { "type": "integer", "minimum": 0, "maximum": 120 }
       }
+    },
+    "captions": {
+      "type": "object",
+      "properties": {
+        "role": { "enum": ["title", "subtitle", "text", "name"] },
+        "size": { "type": "integer", "minimum": 1 },
+        "y": { "type": "number", "minimum": 0, "maximum": 100 },
+        "background": { "type": "boolean" }
+      },
+      "additionalProperties": false
     },
     "musicMood": { "type": "array", "items": { "type": "string" } },
     "overridesAllowedByUser": { "type": "boolean" }

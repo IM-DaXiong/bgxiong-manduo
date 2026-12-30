@@ -1,4 +1,5 @@
 #include "MusicAttach.h"
+#include "domain/CommandApply.h"
 #include "MusicBudget.h"
 #include "RoughCutRun.h"
 #include "common/PathUtf8.h"
@@ -27,7 +28,7 @@ nlohmann::json timeBaseFor(const Rational& rate) {
 
 }  // namespace
 
-nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& args) {
+nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& args, const MusicEnvelopePlanner& planEnvelope) {
     const auto runId = args.value("runId", "");
     const auto sequenceId = args.value("sequenceId", "");
     const auto requestId = args.value("requestId", "");
@@ -197,7 +198,16 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
     sound.checkBeforeCommit = [&] {
         if (!std::filesystem::is_regular_file(mediaFsPath)) throw std::runtime_error("music_missing_file");
     };
-    const auto committed = store.commit(manduo::batchFromJson(batch), &sound);
+    auto command = manduo::batchFromJson(batch);
+    nlohmann::json duck;
+    if (standalone && planEnvelope) {
+        // Measure against the proposed placement before persisting either operation.
+        auto placement = applyBatch(seq, command.operations);
+        if (!placement.ok) return {{"ok",false},{"attached",false},{"code",placement.error.code}};
+        duck = planEnvelope(placement.sequence, trackId, clipId, command.operations);
+        if (!duck.value("ok",false)) return {{"ok",false},{"attached",false},{"error",duck}};
+    }
+    const auto committed = store.commit(command, &sound);
     if (!committed.ok) {
         nlohmann::json error = {{"code", committed.error ? committed.error->code : "commit_failed"},
                                 {"message", committed.error ? committed.error->message : "commit failed"}};
@@ -222,6 +232,12 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
         {"coverage", {{"timelineEnd", timelineEnd}, {"musicFrames", frames}, {"coveredFrames", covered}}},
         {"frameRate", {{"num", seq.frameRate.num}, {"den", seq.frameRate.den}}},
     };
+    out["undoToken"] = committed.undoToken;
+    if (!duck.is_null()) {
+        duck.erase("unchangedRevision");
+        duck["revision"] = committed.newRevision;
+        out["ducking"] = std::move(duck);
+    }
     return out;
 }
 

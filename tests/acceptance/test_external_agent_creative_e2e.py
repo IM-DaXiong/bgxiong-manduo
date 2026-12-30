@@ -19,7 +19,7 @@ def call_tool(url: str, tok: str, name: str, args: dict, req_id: int, timeout: i
     assert "result" in resp, f"{name} RPC error: {resp}"
     return json.loads(resp["result"]["content"][0]["text"])
 
-def make_warm_bgm_wav(path: Path, dur_sec: float = 36.0, sr: int = 48000) -> None:
+def make_warm_bgm_wav(path: Path, dur_sec: float = 36.0, sr: int = 48000, pulse_hz: float = 1.5) -> None:
     n = int(dur_sec * sr)
     chords = [(261.63, 329.63, 392.00), (220.00, 261.63, 329.63), (174.61, 220.00, 261.63), (196.00, 246.94, 293.66)]
     buf = bytearray()
@@ -29,7 +29,7 @@ def make_warm_bgm_wav(path: Path, dur_sec: float = 36.0, sr: int = 48000) -> Non
         bar_t = t % 4.0
         env = min(1.0, bar_t / 0.12) * min(1.0, (4.0 - bar_t) / 0.25)
         sig = sum(math.sin(2.0 * math.pi * f * t) for f in chord) / len(chord)
-        pulse = 0.55 + 0.45 * math.sin(2.0 * math.pi * 1.5 * t)
+        pulse = 0.55 + 0.45 * math.sin(2.0 * math.pi * pulse_hz * t)
         s = max(-0.9, min(0.9, sig * env * pulse * 0.35))
         iv = int(s * 32767)
         buf.extend(struct.pack("<hh", iv, iv))
@@ -65,10 +65,7 @@ def main() -> int:
     mcp_exe = Path(sys.argv[1]).resolve()
     out_dir = Path(sys.argv[2]).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    import shutil
-    for sub in ("proj-a-16x9", "proj-b-9x16"):
-        if (out_dir / sub).exists():
-            shutil.rmtree(out_dir / sub)
+    assert not any((out_dir/sub).exists() for sub in ("proj-a-16x9","proj-b-9x16")), "use a fresh output directory"
     dir_a = Path(r"F:\marry\20231003-枫林香")
     dir_b = Path(r"F:\marry\20230618-老电车")
     assert mcp_exe.is_file() and dir_a.is_dir() and dir_b.is_dir()
@@ -117,11 +114,13 @@ def main() -> int:
         big_mov = dir_a / "1003-S1H" / "P1000245.MOV"
         strided_sec = None
         strided_mode = None
+        assert big_mov.is_file()
         if big_mov.is_file():
             t0 = time.monotonic()
             sa = call_tool(url, tok, "manduo_analyze_source_audio", {"filePath": str(big_mov), "topWindows": 3, "windowSec": 20}, next_id())
             strided_sec = round(time.monotonic() - t0, 2)
             strided_mode = sa.get("scanModeUsed")
+            print("audio scan",strided_sec,flush=True)
             assert sa.get("ok") and strided_mode == "strided", sa
             assert len(sa.get("topWindows", [])) == 3, sa
 
@@ -149,6 +148,7 @@ def main() -> int:
             if i < len(sony_clips): picked_a.append(sony_clips[i])
             if i < len(pan_clips): picked_a.append(pan_clips[i])
         picked_a = picked_a[:6]
+        assert len(picked_a)==6
         items_a = [{"assetVersionId": f"a{idx+1}", "alias": Path(p).name, "mediaPath": p} for idx, p in enumerate(picked_a)]
         imp_a = call_tool(url, tok, "manduo_import_assets", {"items": items_a}, next_id())
         assert imp_a.get("ok") and imp_a.get("succeededCount", len(items_a)) >= 4, imp_a
@@ -168,8 +168,7 @@ def main() -> int:
             "requestId": "p2-a-plan",
             "decisionsDoc": {
                 "skillId": "highlight-cinematic",
-                "conformSlowMo": "auto",
-                "lutPreset": "auto",
+
                 "defaultTransition": {"type": "dissolve", "durationFrames": 12, "maxRatio": 0.5},
                 "decisions": decs_a,
             },
@@ -189,10 +188,12 @@ def main() -> int:
             "gainDb": -5.0,
             "fadeOutSec": 2.0,
             "duckDialogueTrackId": "A1",
-            "duckGainDb": -10.0,
+            "skillId": "highlight-cinematic",
         }, next_id())
         assert mus_a.get("ok") and mus_a.get("attached"), mus_a
 
+        assert mus_a["revision"] == cm_a["revision"]+1 and mus_a["ducking"]["ok"], mus_a
+        print("duck",mus_a["ducking"]["activeRanges"][:4],flush=True)
         # Burned Chinese captions over HTTP MCP
         cap_a = call_tool(url, tok, "manduo_patch_captions", {
             "sequenceId": seq_a,
@@ -235,7 +236,12 @@ def main() -> int:
         # 6) Case B: 9:16 portrait reel from 20230618-老电车 (zero black bars!)
         tr_b = call_tool(url, tok, "manduo_triage_folder", {"folderPath": str(dir_b), "targetDurationSec": 15, "skillId": "minimal-product-reel"}, next_id())
         assert tr_b.get("ok"), tr_b
-        clips_b = [c["path"] for c in tr_b["candidates"] if c["role"] == "raw_clip" and c.get("probed") and c.get("durationSec", 0) >= 5][:4]
+        assert tr_b["budgetPlan"]["targetAspect"]=="9:16"
+        pool = [c for c in tr_b["candidates"] if c["role"] == "raw_clip" and c.get("probed") and c.get("durationSec", 0) >= 5]
+        shots = 8
+        assert len(pool)>=shots
+        chosen = [pool[round(i*(len(pool)-1)/(shots-1))] for i in range(shots)]
+        clips_b = [c["path"] for c in chosen]
         assert len(clips_b) >= 2, clips_b
         proj_b = out_dir / "proj-b-9x16"
         mp4_b = out_dir / "20230618-phase2-9x16-15s.mp4"
@@ -244,19 +250,32 @@ def main() -> int:
         items_b = [{"assetVersionId": f"b{i+1}", "alias": Path(p).name, "mediaPath": p} for i, p in enumerate(clips_b)]
         imp_b = call_tool(url, tok, "manduo_import_assets", {"items": items_b}, next_id())
         assert imp_b.get("ok"), imp_b
-        decs_b = [{"decisionId": f"b{i+1}", "assetVersionId": item["assetVersionId"], "sourceInPts": 1000, "sourceOutPts": 4500, "timeBase": {"num": 1, "den": 1000}, "order": i, "pictureOnly": True}
-                  for i, item in enumerate(items_b)]
+        decs_b = []
+        for i,c in enumerate(chosen):
+            fps=c["fps"]["num"]/c["fps"]["den"]
+            speed=0.4 if fps>=90 else 0.5 if fps>=47 else 1.0
+            decs_b.append(dict(decisionId=f"b{i+1}",assetVersionId=f"b{i+1}",sourceInPts=10000,
+                               sourceOutPts=10000+round(150000*speed/shots),timeBase=dict(num=1,den=10000),order=i,pictureOnly=True))
         plan_b = call_tool(url, tok, "manduo_plan_decisions", {
             "requestId": "p2-b-plan",
-            "decisionsDoc": {"skillId": "minimal-product-reel", "targetAspect": "9:16", "aspectFill": "saliency", "lutPreset": "auto", "decisions": decs_b},
+            "decisionsDoc": {"skillId": "minimal-product-reel", "decisions": decs_b},
         }, next_id())
         assert plan_b.get("ok"), plan_b
         pv_b = call_tool(url, tok, "manduo_preview_edit", {"planRef": plan_b["planRef"]}, next_id())
         assert pv_b.get("ok") and pv_b.get("previewRef"), pv_b
         cm_b = call_tool(url, tok, "manduo_commit_edit", {"previewRef": pv_b["previewRef"]}, next_id())
         assert cm_b.get("ok"), cm_b
-        exp_b = call_tool(url, tok, "manduo_export_job", {"sequenceId": seq_b, "outputPath": str(mp4_b), "codec": "h264"}, next_id())
+        music_b=call_tool(url,tok,"manduo_attach_music",dict(sequenceId=seq_b,requestId="music-b",expectedRevision=cm_b["revision"],mediaPath=str(bgm_wav),skillId="minimal-product-reel"),next_id())
+        cap_b=call_tool(url,tok,"manduo_patch_captions",dict(sequenceId=seq_b,requestId="cap-b",expectedRevision=music_b["revision"],skillId="minimal-product-reel",patches=[dict(action="insert",begin=12,end=78,text="老电车 · 沿途",visible=True)]),next_id())
+        assert cap_b["ok"],cap_b
+        exp_b = call_tool(url, tok, "manduo_export_job", {"sequenceId": seq_b, "outputPath": str(mp4_b), "captions": True, "codec": "h264"}, next_id())
         assert exp_b.get("ok") and mp4_b.is_file(), exp_b
+        ver_b=call_tool(url,tok,"manduo_verify_delivery",dict(filePath=str(mp4_b)),next_id())
+        qc_b=call_tool(url,tok,"manduo_quality_check",dict(sequenceId=seq_b,renderedMediaPath=str(mp4_b),view="full"),next_id())
+        assert ver_b["ok"] and qc_b["ok"] and ver_b["activeAudioRatio"]>0.8,(ver_b,qc_b)
+        for path,count in ((mp4_a,750),(mp4_b,375)):
+            frames=subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=nb_frames","-of","csv=p=0",path])
+            assert int(frames)==count,(path,frames)
         edges_b = check_no_black_bars_mp4(mp4_b)
         assert edges_b["width"] == 1080 and edges_b["height"] == 1920, edges_b
         assert min(edges_b["edges"].values()) > 8.0, f"black bars detected in 9:16 export: {edges_b}"
@@ -270,7 +289,7 @@ def main() -> int:
             "boardPath": board["outputPath"],
             "boardLutTiles": len(lut_applied_tiles),
             "caseA": {"mp4": str(mp4_a), "verify": ver_a, "qcOk": qc_a.get("ok"), "reviewSheet": sheet_a["contactSheetPath"], "healthMaxMs": round(health_max_ms, 1)},
-            "caseB": {"mp4": str(mp4_b), "edges": edges_b},
+            "caseB": {"verify":ver_b,"qcOk":qc_b["ok"],"mp4": str(mp4_b), "edges": edges_b},
         }
         (out_dir / "e2e_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(report, ensure_ascii=False))

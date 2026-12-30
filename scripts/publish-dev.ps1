@@ -156,7 +156,7 @@ try {
         Where-Object {
             $_.Extension -eq '.dll' -or
             $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json', 'motion-flow.json', 'manduo-prepare-v1.flag', 'director.zh-CN.json', 'speaker.py') -or
-            ($_.Name -in @('SKILL.md', 'profile.json') -and $_.FullName -like '*\skills\*')
+            ($_.Name -in @('SKILL.md', 'profile.json', 'source-lock.json') -and $_.FullName -like '*\skills\*')
         } |
         ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') })
     $receipt = [ordered]@{

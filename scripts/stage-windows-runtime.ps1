@@ -59,6 +59,8 @@ $bundledSkillIds = @('highlight-cinematic', 'vlog-storyteller', 'event-recap-fas
 if (-not (Test-Path -LiteralPath $skillsSrcRoot -PathType Container)) {
     throw "Sibling bgxiong-content-skills/skills directory is missing: $skillsSrcRoot"
 }
+$skillSourceLock = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $repo) 'bgxiong-ai-story/resources/official-skills/source-lock.json') -Raw -Encoding utf8 | ConvertFrom-Json
+$skillPins = @()
 $skillsDstRoot = Join-Path $payload 'skills'
 [IO.Directory]::CreateDirectory($skillsDstRoot) | Out-Null
 foreach ($sid in $bundledSkillIds) {
@@ -67,5 +69,27 @@ foreach ($sid in $bundledSkillIds) {
         throw "Required editing-skill/v1 pack missing profile.json: $srcDir"
     }
     $dstDir = Join-Path $skillsDstRoot $sid
+    $pin = @($skillSourceLock.assets | Where-Object { $_.name -ceq $sid })
+    if ($pin.Count -ne 1) { throw "Expected exactly one source lock for $sid" }
+    $profile = Get-Content -LiteralPath (Join-Path $srcDir 'profile.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    if ($profile.id -cne $sid -or $profile.schema -cne 'editing-skill/v1' -or $pin[0].file -cne "$sid-$($profile.version).zip") {
+        throw "Editing profile and locked archive disagree for $sid"
+    }
     Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
+    $digestText = "bgx-agent-skill-digest-v1`n"
+    $relativeFiles = [string[]]@(Get-ChildItem -LiteralPath $dstDir -File -Recurse -Force | ForEach-Object {
+        $_.FullName.Substring($dstDir.Length + 1).Replace('\','/')
+    })
+    [Array]::Sort($relativeFiles, [StringComparer]::Ordinal)
+    foreach ($relative in $relativeFiles) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $dstDir $relative) -Algorithm SHA256).Hash.ToLowerInvariant()
+        $digestText += "$hash  $relative`n"
+    }
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($digestText))).Replace('-','').ToLowerInvariant() }
+    finally { $hasher.Dispose() }
+    if ("sha256:$digest" -cne $pin[0].packageDigest) { throw "Editing skill content mismatch for $sid" }
+    $skillPins += $pin[0]
 }
+$skillReceipt = [ordered]@{ sourceCommit = $skillSourceLock.sourceCommit; assets = $skillPins }
+[IO.File]::WriteAllText((Join-Path $skillsDstRoot 'source-lock.json'), ($skillReceipt | ConvertTo-Json -Depth 5))

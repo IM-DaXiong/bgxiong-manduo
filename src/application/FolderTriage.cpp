@@ -5,6 +5,8 @@
 #include "media/MediaProbe.h"
 #include "project/Sha256.h"
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -180,7 +182,7 @@ void collectLogHintsFromNote(const std::string& preview, std::vector<std::pair<s
 std::string quickFingerprint(const std::filesystem::path& p, uintmax_t size) {
     constexpr size_t kChunk = 64 * 1024;
     std::ifstream in(p, std::ios::binary);
-    if (!in) return project::sha256Bytes(std::to_string(size)).substr(0, 16);
+    if (!in) return {};
     std::string buf;
     buf.reserve(kChunk * 2 + 32);
     buf += std::to_string(size);
@@ -188,11 +190,13 @@ std::string quickFingerprint(const std::filesystem::path& p, uintmax_t size) {
     std::vector<char> chunk(std::min<size_t>(kChunk, static_cast<size_t>(size)));
     if (!chunk.empty()) {
         in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        if (!in) return {};
         buf.append(chunk.data(), static_cast<size_t>(in.gcount()));
     }
     if (size > kChunk) {
         in.seekg(-static_cast<std::streamoff>(std::min<uintmax_t>(kChunk, size)), std::ios::end);
         in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        if (!in) return {};
         buf.append(chunk.data(), static_cast<size_t>(in.gcount()));
     }
     return project::sha256Bytes(buf).substr(0, 16);
@@ -281,12 +285,12 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     if (req.recursive) {
         for (const auto& entry : std::filesystem::recursive_directory_iterator(
                  req.folderPath, std::filesystem::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_regular_file(ec)) allFiles.push_back(entry.path());
+            if (!entry.is_symlink(ec) && entry.is_regular_file(ec)) allFiles.push_back(entry.path());
         }
     } else {
         for (const auto& entry : std::filesystem::directory_iterator(
                  req.folderPath, std::filesystem::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_regular_file(ec)) allFiles.push_back(entry.path());
+            if (!entry.is_symlink(ec) && entry.is_regular_file(ec)) allFiles.push_back(entry.path());
         }
     }
     std::sort(allFiles.begin(), allFiles.end());
@@ -351,7 +355,24 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     }
 
     std::unordered_map<std::string, std::string> seenFpToPath;
-    std::unordered_map<std::string, std::string> seenNameSizeToPath;
+    // Overlap independent small reads on large directories. Workers only write their
+    // own indexed slot. Classification and duplicate precedence stay in path order.
+    std::vector<std::string> signatures(metas.size());
+    std::vector<size_t> collisions;
+    for (size_t i=0;i<metas.size();++i)
+        if (metas[i].isVideo && videoSizeCount[metas[i].size]>1) collisions.push_back(i);
+    if (!collisions.empty()) {
+        std::atomic_size_t next{0};
+        auto read = [&] {
+            for (auto n=next.fetch_add(1);n<collisions.size();n=next.fetch_add(1)) {
+                const auto i=collisions[n];
+                signatures[i]=quickFingerprint(metas[i].path,metas[i].size);
+            }
+        };
+        std::vector<std::jthread> workers;
+        for (size_t i=1;i<std::min<size_t>(8,collisions.size());++i) workers.emplace_back(read);
+        read();
+    }
     std::map<std::string, int> roleCounts;
     std::vector<double> videoDays;
     std::vector<nlohmann::json> entries;
@@ -439,24 +460,15 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
 
         // Only seek/read file head+tail when another video shares the exact same byte size.
         const bool sizeCollides = videoSizeCount[sz] > 1;
-        const std::string nameSizeKey = toLowerAscii(fname) + "|" + std::to_string(sz);
-        std::string fpHash = sizeCollides ? quickFingerprint(fp, sz) : ("sz:" + std::to_string(sz));
+        std::string fpHash = sizeCollides ? signatures[idx] : ("sz:" + std::to_string(sz));
         std::string dupOf;
-        if (sizeCollides) {
+        if (sizeCollides && !fpHash.empty()) {
             if (auto it = seenFpToPath.find(fpHash); it != seenFpToPath.end()) {
                 dupOf = it->second;
             } else {
                 seenFpToPath[fpHash] = utf8;
             }
         }
-        if (dupOf.empty()) {
-            if (auto it2 = seenNameSizeToPath.find(nameSizeKey); it2 != seenNameSizeToPath.end()) {
-                dupOf = it2->second;
-            } else {
-                seenNameSizeToPath[nameSizeKey] = utf8;
-            }
-        }
-
         const bool looksDeliv = m.looksDelivered;
         double durationSec = 0.0;
         media::SourceInfo info;
@@ -465,7 +477,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
             ((looksDeliv && deliveredProbed < kMaxDeliveredProbes) ||
              (!looksDeliv && probeIndices.count(idx) > 0));
         if (shouldProbe) {
-            info = media::probeLocal(fp);
+            info = media::probeLocal(fp, {24,1}, true);
             probed = info.video;
             if (looksDeliv) ++deliveredProbed;
             if (probed && info.timeBase.den > 0 && info.duration > 0) {
@@ -537,7 +549,10 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     // Refine recommendedLut using context_note camera Log hints when clip is 10-bit Log.
     if (!noteLogHints.empty()) {
         for (auto& e : entries) {
-            if (!e.value("probed", false) || !e.value("logSuspected", false)) continue;
+            if (!e.value("probed", false)) continue;
+            const auto pixel = e.value("pixFmt", "");
+            if (!e.value("logSuspected", false) && pixel.find("p10") == std::string::npos &&
+                pixel.find("p12") == std::string::npos) continue;
             const std::string curLut = e.value("recommendedLut", "");
             if (!curLut.empty() && curLut != "auto_rec709") continue;
             const std::string lowName = toLowerAscii(e.value("name", ""));
@@ -546,6 +561,7 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
                     (kind == "sony" && (lowName.rfind("202", 0) == 0 || lowName.find("s") != std::string::npos)) ||
                     (kind == "canon" && lowName.rfind("mvi", 0) == 0) ||
                     (kind == "dji" && lowName.rfind("dji", 0) == 0)) {
+                    e["logSuspected"] = true;
                     e["recommendedLut"] = lut;
                     break;
                 }
@@ -610,7 +626,8 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
     nlohmann::json budget = computeBudgetPlan(req.targetDurationSec);
     if (!req.skillId.empty()) {
         const auto skill = resolveEditingSkillJson(req.skillId, req.targetDurationSec, req.packageDir);
-        if (skill.value("ok", false)) {
+        if (!skill.value("ok", false)) return skill;
+        {
             budget["skillId"] = skill.value("skillId", req.skillId);
             const auto& prof = skill.value("profile", nlohmann::json::object());
             if (prof.contains("sampling") && prof["sampling"].is_object()) {
@@ -620,14 +637,19 @@ nlohmann::json triageFolder(const FolderTriageRequest& req) {
                 budget["recommendedLut"] = prof["camera"].value("logPreviewLut", "suggest_only");
                 budget["highFpsSlowMo"] = prof["camera"].value("highFpsSlowMo", "off");
             }
-            if (prof.contains("format") && prof["format"].is_object()) {
+            if (prof.contains("defaultAspect")) {
+                budget["targetAspect"] = prof["defaultAspect"];
+            } else if (prof.contains("format") && prof["format"].is_object()) {
                 budget["targetAspect"] = prof["format"].value("defaultAspect", "16:9");
             } else if (prof.contains("aspect") && prof["aspect"].is_string()) {
                 budget["targetAspect"] = prof["aspect"].get<std::string>();
             }
             if (skill.contains("durationPreset") && skill["durationPreset"].is_object()) {
                 const auto& dp = skill["durationPreset"];
-                if (dp.contains("targetShotCount")) {
+                for (const auto key : {"shotSec","speechWeight"}) if (dp.contains(key)) budget[key] = dp[key];
+                if (dp.contains("shotCount")) {
+                    budget["recommendedShots"] = dp["shotCount"];
+                } else if (dp.contains("targetShotCount")) {
                     budget["recommendedShots"] = dp["targetShotCount"];
                 } else if (dp.contains("avgShotSec") && dp["avgShotSec"].is_number()) {
                     const double avg = std::max(0.8, dp["avgShotSec"].get<double>());

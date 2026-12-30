@@ -2,6 +2,7 @@
 #include "common/PathUtf8.h"
 #include "media/CutDetector.h"
 #include "media/FrameConvert.h"
+#include "media/ShotHardware.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <chrono>
@@ -39,9 +40,9 @@ struct DecodedRgb {
 };
 
 // Decode a set of exact 0-based presentation-order frame indices from media via FFmpeg.
-std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& media,
+std::map<int64_t, DecodedRgb> decodeFramesOnce(const std::filesystem::path& media,
                                                   const std::set<int64_t>& wantedFrames, const media::SourceClock& clock,
-                                                  int maxW, int maxH, int64_t* decoded = nullptr) {
+                                                  int maxW, int maxH, int64_t* decoded, bool& hardware) {
     std::map<int64_t, DecodedRgb> result;
     if (wantedFrames.empty()) return result;
 
@@ -85,7 +86,9 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
     auto freeCodec = [](AVCodecContext* c) { avcodec_free_context(&c); };
     std::unique_ptr<AVCodecContext, decltype(freeCodec)> dec(avcodec_alloc_context3(codec), freeCodec);
     if (!dec || avcodec_parameters_to_context(dec.get(), raw->streams[streamIdx]->codecpar) < 0) return result;
-    dec->thread_count = 0;
+    media::ShotHardware transfer;
+    hardware = hardware && transfer.attach(dec.get(), codec, raw->streams[streamIdx]->codecpar);
+    dec->thread_count = hardware ? 1 : 0;
     if (avcodec_open2(dec.get(), codec, nullptr) < 0) return result;
 
     auto freePkt = [](AVPacket* p) { av_packet_free(&p); };
@@ -137,7 +140,7 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
             if (next != wantedFrames.end() && *next == decodedIdx) {
                 ++next;
                 DecodedRgb d;
-                if (media::convertAvFrameToRgbScaled(fr.get(), maxW, maxH, d.rgb, d.width, d.height, false)) {
+                if (media::convertAvFrameToRgbScaled(transfer.read(fr.get()), maxW, maxH, d.rgb, d.width, d.height, false)) {
                     result[decodedIdx] = std::move(d);
                 }
                 // Sparse samples in a single long shot should not decode all
@@ -170,6 +173,20 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
     flushing=true;
     avcodec_send_packet(dec.get(), nullptr);
     drain();
+    return result;
+}
+
+std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& media,
+                                                  const std::set<int64_t>& wanted, const media::SourceClock& clock,
+                                                  int maxW, int maxH, int64_t* decoded = nullptr) {
+    // Only use GPU pre-roll in the batched representative scan. Preserve the
+    // software path for exact source exports and retry a failed GPU seek once.
+    bool hardware = decoded != nullptr && clock.hasExactPresentationTimes;
+    auto result = decodeFramesOnce(media, wanted, clock, maxW, maxH, decoded, hardware);
+    if (hardware && result.size() != wanted.size()) {
+        hardware = false;
+        return decodeFramesOnce(media, wanted, clock, maxW, maxH, decoded, hardware);
+    }
     return result;
 }
 

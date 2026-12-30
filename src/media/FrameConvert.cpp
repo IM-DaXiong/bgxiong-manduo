@@ -43,6 +43,15 @@ int colorspaceForFrame(const AVFrame* fr) {
 bool convertAvFrameToRgbScaled(const AVFrame* fr, int maxW, int maxH,
                                std::vector<uint8_t>& outRgb, int& outW, int& outH,
                                bool exactSize) {
+    return FrameScaler{}.convert(fr, maxW, maxH, outRgb, outW, outH, exactSize);
+}
+
+FrameScaler::~FrameScaler() {
+    sws_freeContext(context_);
+}
+
+bool FrameScaler::convert(const AVFrame* fr, int maxW, int maxH,
+                          std::vector<uint8_t>& outRgb, int& outW, int& outH, bool exactSize) {
     if (!fr || fr->width <= 0 || fr->height <= 0 || !fr->data[0]) return false;
     const int sw = fr->width;
     const int sh = fr->height;
@@ -64,16 +73,16 @@ bool convertAvFrameToRgbScaled(const AVFrame* fr, int maxW, int maxH,
     bool fullRange = (fr->color_range == AVCOL_RANGE_JPEG);
     const AVPixelFormat srcFmt = normalizeDeprecatedYuvJ(rawFmt, fullRange);
 
-    SwsContext* sws = sws_getContext(sw, sh, srcFmt, tw, th, AV_PIX_FMT_RGB24,
+    context_ = sws_getCachedContext(context_, sw, sh, srcFmt, tw, th, AV_PIX_FMT_RGB24,
                                      exactSize ? SWS_FAST_BILINEAR : SWS_BILINEAR,
                                      nullptr, nullptr, nullptr);
-    if (!sws) return false;
+    if (!context_) return false;
 
     const int* srcCoeffs = sws_getCoefficients(colorspaceForFrame(fr));
     const int* dstCoeffs = sws_getCoefficients(SWS_CS_ITU709);
     const int srcRange = fullRange ? 1 : 0;
     const int dstRange = 1;
-    sws_setColorspaceDetails(sws, srcCoeffs, srcRange, dstCoeffs, dstRange, 0, 1 << 16, 1 << 16);
+    sws_setColorspaceDetails(context_, srcCoeffs, srcRange, dstCoeffs, dstRange, 0, 1 << 16, 1 << 16);
 
     outW = tw;
     outH = th;
@@ -81,8 +90,7 @@ bool convertAvFrameToRgbScaled(const AVFrame* fr, int maxW, int maxH,
     uint8_t* dstData[4] = { outRgb.data(), nullptr, nullptr, nullptr };
     int dstStride[4] = { tw * 3, 0, 0, 0 };
 
-    const int rows = sws_scale(sws, fr->data, fr->linesize, 0, sh, dstData, dstStride);
-    sws_freeContext(sws);
+    const int rows = sws_scale(context_, fr->data, fr->linesize, 0, sh, dstData, dstStride);
     return rows > 0;
 }
 

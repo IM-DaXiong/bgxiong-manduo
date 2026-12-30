@@ -283,7 +283,7 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
         const int64_t clamped = std::clamp<int64_t>(reqFrame, 0, maxFrame);
         int w = 0, h = 0;
         std::vector<uint8_t> rgb;
-        if (!engine.getMediaFrameRgb(file, clamped, w, h, rgb, maxD, maxD, info.fps, true)) {
+        if (!engine.getMediaFrameRgb(file, clamped, w, h, rgb, maxD, maxD, info.fps, true, lutSpec != nullptr)) {
             return {{"ok", false}, {"code", "decode_failed"},
                     {"message", "failed to decode source frame " + std::to_string(clamped)},
                     {"assetVersionId", assetVersionId}, {"frame", clamped}};
@@ -319,7 +319,9 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
             if (labelTiles) {
                 if (!tilePrefix.empty()) lbl = tilePrefix + " ";
                 lbl += formatTimeLabel(static_cast<double>(clamped) / fpsVal);
-                if (info.audio) lbl += " SPK";
+                double rms=-96.0, band=0.0;
+                if (info.audio && probeAudioWindowSpeech(file, static_cast<double>(clamped)/fpsVal, 0.4, rms, band)
+                    && rms > -38.0 && band >= 0.35) lbl += " SPK";
             }
             tiles.push_back({w, h, std::move(rgb), std::move(lbl)});
         }

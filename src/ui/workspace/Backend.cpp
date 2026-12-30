@@ -155,6 +155,11 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
 }
 
 Backend::~Backend() {
+    if (agentHttp_) {
+        agentHttp_->disconnect(this);
+        agentHttp_->closeWriteChannel();
+        agentHttp_->waitForFinished(3000);
+    }
 #ifdef MANDUO_HAS_MEDIA
     if (previewTask_) previewTask_->cancelled=true;
     discardAudioPreparation();
@@ -503,7 +508,7 @@ bool Backend::copyPlainText(const QString& text) const {
     if (text.isEmpty()) return false;
     if (auto* cb = QGuiApplication::clipboard()) {
         cb->setText(text);
-        return true;
+        return cb->text().replace("\r\n", "\n") == QString(text).replace("\r\n", "\n");
     }
     return false;
 }
@@ -8034,15 +8039,25 @@ QString Backend::agentHandoffText() const
 #include "application/EditingSkills.h"
 #include "application/RuntimeRegistry.h"
 #include <shobjidl.h>
-bool Backend::copyAgentHandoff()
+bool Backend::copyAgentHandoff(const QString& profile)
 {
-    const auto text = agentHandoffText();
+    auto text = agentHandoffText();
+    if (!profile.isEmpty()) {
+        const QString transport = agentHttp_
+            ? QStringLiteral("HTTP（本机环回，使用配置内的授权头，不要回显、记录或转发令牌）")
+            : QStringLiteral("stdio（保持配置中的命令、工具档位及所有授权目录）");
+        text = QStringLiteral("请使用漫朵接入弹窗复制的 mcpServers 配置连接 bgxiong-manduo，"
+                              "方式为 %1，工具档位为 %2。保留其他服务，不修改环境变量。"
+                              "先 initialize 和 notifications/initialized，再 tools/list，调用 manduo_connection_status，"
+                              "读取 manduo://docs/connect。仅调用发现的工具。"
+                              "受托在当前窗口剪片时，若提供 manduo_begin_editing 则先通知目标窗口。"
+                              "连接验证不授权工程写入或付费。").arg(transport, profile);
+    }
     if (text.isEmpty()) {
         refresh("接入说明读取失败，请重试");
         return false;
     }
-    if (auto* cb = QGuiApplication::clipboard()) {
-        cb->setText(text);
+    if (copyPlainText(text)) {
         refresh("已复制 bgxiong-manduo 接入说明");
         return true;
     }
@@ -8050,34 +8065,48 @@ bool Backend::copyAgentHandoff()
     return false;
 }
 
-QVariantMap Backend::agentConnectStatus(const QString& profile, const QString& allowedDir) const {
+static QString agentConfig(const QJsonObject& entry) {
+    const QJsonObject servers{{"bgxiong-manduo", entry}};
+    return QString::fromUtf8(QJsonDocument(QJsonObject{{"mcpServers", servers}}).toJson(QJsonDocument::Indented)).trimmed();
+}
+
+static QString agentHttpConfig(const QString& endpoint, const QString& token) {
+    return agentConfig({{"url", endpoint}, {"headers", QJsonObject{{"Authorization", "Bearer " + token}}}});
+}
+
+QVariantMap Backend::agentConnectStatus(const QString& profile, const QStringList& allowedDirs) const {
+    if (agentHttp_) {
+        auto status = agentHttpSettings_;
+        status["httpActive"] = true;
+        status["httpStopping"] = agentStopping_;
+        status["endpoint"] = agentEndpoint_;
+        status["mcpServersJson"] = agentEndpoint_.isEmpty() ? QString() : agentHttpConfig(agentEndpoint_, "••••••");
+        status["error"] = agentHttpError_;
+        return status;
+    }
     const QString normProfile = (profile == QStringLiteral("standard") || profile == QStringLiteral("full"))
         ? profile : QStringLiteral("lite");
     const QString appDir = QCoreApplication::applicationDirPath();
     const QString mcpExe = QDir::toNativeSeparators(QDir(appDir).filePath(QStringLiteral("manduo-mcp.exe")));
-    const bool mcpExists = QFileInfo::exists(mcpExe);
+    const bool mcpExists = QFileInfo(mcpExe).isExecutable() && QFileInfo(mcpExe).isFile();
 
-    const QString effAllow = !allowedDir.trimmed().isEmpty()
-        ? QDir::toNativeSeparators(allowedDir.trimmed())
-        : (!projectPath().isEmpty() ? QDir::toNativeSeparators(projectPath()) : QString{});
-
-    QStringList args;
-    args << QStringLiteral("--profile") << normProfile;
-    if (!effAllow.isEmpty()) {
-        args << QStringLiteral("--allow-dir") << effAllow;
+    QStringList dirs, args{"--profile", normProfile};
+    const auto project = QDir::toNativeSeparators(projectPath());
+    if (!project.isEmpty()) dirs << project;
+    for (const auto& path : allowedDirs) {
+        const auto dir = QDir::toNativeSeparators(path);
+        if (!dir.isEmpty() && !dirs.contains(dir)) dirs << dir;
     }
-
-    QJsonObject serverEntry;
-    serverEntry[QStringLiteral("command")] = mcpExe;
-    serverEntry[QStringLiteral("args")] = QJsonArray::fromStringList(args);
-    QJsonObject servers;
-    servers[QStringLiteral("bgxiong-manduo")] = serverEntry;
-    QJsonObject rootCfg;
-    rootCfg[QStringLiteral("mcpServers")] = servers;
-    const QString mcpServersJson = QString::fromUtf8(QJsonDocument(rootCfg).toJson(QJsonDocument::Indented)).trimmed();
-
+    QString error;
     QString stdioCmd = QStringLiteral("\"%1\" --profile %2").arg(mcpExe, normProfile);
-    if (!effAllow.isEmpty()) stdioCmd += QStringLiteral(" --allow-dir \"%1\"").arg(effAllow);
+    for (const auto& dir : dirs) {
+        if (!QDir::isAbsolutePath(dir) || !QFileInfo(dir).isDir()) error = "目录不可用，请移除后重新选择";
+        args << "--allow-dir" << dir;
+        stdioCmd += QStringLiteral(" --allow-dir \"%1\"").arg(dir);
+    }
+    if (dirs.isEmpty()) error = "请先选择授权目录";
+    if (!mcpExists) error = "缺少 manduo-mcp.exe，请修复漫朵安装";
+    const auto mcpServersJson = agentConfig({{"command", mcpExe}, {"args", QJsonArray::fromStringList(args)}});
     const QString httpCmd = stdioCmd + QStringLiteral(" --http --port 0");
 
     const auto skills = manduo::application::listEditingSkills(manduo::pathFromUtf8(appDir.toStdString()));
@@ -8097,7 +8126,11 @@ QVariantMap Backend::agentConnectStatus(const QString& profile, const QString& a
     out[QStringLiteral("profile")] = normProfile;
     out[QStringLiteral("mcpExe")] = mcpExe;
     out[QStringLiteral("mcpExists")] = mcpExists;
-    out[QStringLiteral("allowedDir")] = effAllow;
+    out["allowedDirs"] = dirs;
+    out["projectDir"] = project;
+    out["args"] = args;
+    out["error"] = error.isEmpty() ? agentHttpError_ : error;
+    out["valid"] = error.isEmpty();
     out[QStringLiteral("stdioCommand")] = stdioCmd;
     out[QStringLiteral("httpCommand")] = httpCmd;
     out[QStringLiteral("mcpServersJson")] = mcpServersJson;
@@ -8109,6 +8142,71 @@ QVariantMap Backend::agentConnectStatus(const QString& profile, const QString& a
     out[QStringLiteral("creatorStatus")] = creatorStatus;
     out[QStringLiteral("registrySource")] = QString::fromStdString(rt.source);
     return out;
+}
+
+bool Backend::copyAgentHttpConfig() const {
+    return agentHttp_ && !agentStopping_ && !agentEndpoint_.isEmpty() && !agentToken_.isEmpty()
+        && copyPlainText(agentHttpConfig(agentEndpoint_, agentToken_));
+}
+
+void Backend::startAgentHttp(const QString& profile, const QStringList& allowedDirs) {
+    if (agentHttp_) return;
+    agentHttpError_.clear();
+    agentHttpSettings_ = agentConnectStatus(profile, allowedDirs);
+    if (!agentHttpSettings_.value("valid").toBool()) {
+        emit agentHttpChanged();
+        return;
+    }
+    auto* child = agentHttp_ = new QProcess(this);
+    child->setStandardErrorFile(QProcess::nullDevice());
+    auto finished = [this, child] {
+        if (child != agentHttp_) return;
+        if (!agentStopping_) agentHttpError_ = "本机 HTTP 服务已退出，请重新启动";
+        agentHttp_ = nullptr;
+        agentStopping_ = false;
+        agentEndpoint_.clear();
+        agentToken_.clear();
+        agentHttpSettings_.clear();
+        child->deleteLater();
+        emit agentHttpChanged();
+    };
+    connect(child, &QProcess::finished, this, finished);
+    connect(child, &QProcess::errorOccurred, this, [finished](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finished();
+    });
+    connect(child, &QProcess::readyReadStandardOutput, this, [this, child] {
+        if (child != agentHttp_ || agentStopping_ || !agentEndpoint_.isEmpty() || !child->canReadLine()) return;
+        const auto banner = QJsonDocument::fromJson(child->readLine()).object();
+        const auto port = banner.value("port").toInt();
+        const auto url = QStringLiteral("http://127.0.0.1:%1/mcp").arg(port);
+        const auto token = banner.value("bearerToken").toString();
+        if (port <= 0 || port > 65535 || banner.value("endpoint").toString() != url || token.isEmpty()
+            || !banner.value("ok").toBool()) {
+            agentHttpError_ = "本机 HTTP 服务启动失败，请重试";
+            stopAgentHttp();
+            return;
+        }
+        agentEndpoint_ = url;
+        agentToken_ = token;
+        emit agentHttpChanged();
+    });
+    QTimer::singleShot(10000, child, [this, child] {
+        if (agentHttp_ == child && !agentStopping_ && agentEndpoint_.isEmpty()) {
+            agentHttpError_ = "本机 HTTP 服务启动超时，请重试";
+            stopAgentHttp();
+        }
+    });
+    auto args = agentHttpSettings_.value("args").toStringList();
+    args << "--http" << "--port" << "0" << "--parent-stdio";
+    child->start(agentHttpSettings_.value("mcpExe").toString(), args);
+    emit agentHttpChanged();
+}
+
+void Backend::stopAgentHttp() {
+    if (!agentHttp_ || agentStopping_) return;
+    agentStopping_ = true;
+    agentHttp_->closeWriteChannel();
+    emit agentHttpChanged();
 }
 
 QString Backend::pickAgentAllowedDir(const QString& initialDir) {

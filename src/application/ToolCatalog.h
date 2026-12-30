@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <memory>
+#include <functional>
 #include <string>
 
 namespace manduo::application {
@@ -14,6 +15,7 @@ public:
     ~ToolCatalog();
     void setProfile(ToolProfile profile);
     ToolProfile profile() const noexcept;
+    void setExportStatusPump(std::function<void()> pump);
     void setAllowedDirectories(const std::vector<std::string>& dirs);
     nlohmann::json rpc(const nlohmann::json& request);
     nlohmann::json list();

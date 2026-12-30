@@ -100,12 +100,14 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
     std::string skillSlowMo;
     std::string skillLogLut;
     std::string skillReframe;
+    bool skillDissolve = false;
     double skillMaxDissolveRatio = 0.5;
     int skillDefaultDissolveFrames = 12;
     if (!skillId.empty()) {
         const auto skill = resolveEditingSkillJson(skillId, decisionsDoc.value("planTargetSeconds", 0.0),
                                                    ctx ? ctx->packageDir : std::filesystem::path{});
-        if (skill.value("ok", false)) {
+        if (!skill.value("ok", false)) return skill;
+        {
             const auto& prof = skill.value("profile", nlohmann::json::object());
             if (prof.contains("camera") && prof["camera"].is_object()) {
                 skillSlowMo = prof["camera"].value("highFpsSlowMo", std::string{});
@@ -113,6 +115,9 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
                 skillReframe = prof["camera"].value("smartReframe", std::string{});
             }
             if (prof.contains("transitions") && prof["transitions"].is_object()) {
+                const auto allowed = prof["transitions"].value("allowed", nlohmann::json::array());
+                skillDissolve = !skill.value("isNeutralDefault", false) && allowed.is_array() &&
+                    std::find(allowed.begin(), allowed.end(), "dissolve") != allowed.end();
                 skillMaxDissolveRatio = prof["transitions"].value("maxDissolveRatio", 0.5);
                 skillDefaultDissolveFrames = prof["transitions"].value("defaultDissolveFrames", 12);
             }
@@ -126,7 +131,7 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
     const bool hasExplicitTopLut = decisionsDoc.contains("lutPreset") && decisionsDoc["lutPreset"].is_string();
     const std::string topLut = hasExplicitTopLut
         ? decisionsDoc["lutPreset"].get<std::string>()
-        : (skillLogLut == "auto_rec709" ? std::string("auto") : std::string("none"));
+        : (skillLogLut.empty() || skillLogLut == "suggest_only" ? std::string("none") : skillLogLut);
 
     if (!media::isNoopLutPreset(topLut) && !media::isAutoLutPreset(topLut) && !media::findBuiltinLut(topLut)) {
         return {{"ok", false}, {"error", {{"code", "invalid_arguments"}, {"message", "unknown lutPreset: " + topLut}}}};
@@ -137,11 +142,11 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
         ? decisionsDoc["targetAspect"].get<std::string>() : std::string{};
     const std::string aspectFill = (decisionsDoc.contains("aspectFill") && decisionsDoc["aspectFill"].is_string())
         ? decisionsDoc["aspectFill"].get<std::string>()
-        : ((seqIsPortrait && (targetAspect == "9:16" || skillReframe == "auto" || skillReframe == "saliency"))
+        : ((seqIsPortrait && (targetAspect == "9:16" || skillReframe == "auto" || skillReframe == "saliency" || skillReframe == "center_saliency"))
                ? std::string("saliency")
                : std::string("off"));
 
-    bool hasDefaultTx = false;
+    bool hasDefaultTx = skillDissolve && skillDefaultDissolveFrames >= 2;
     std::string defTxType = "dissolve";
     int64_t defTxFrames = skillDefaultDissolveFrames;
     double defTxMaxRatio = skillMaxDissolveRatio;
@@ -406,7 +411,7 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
 
     // Wire transitions between consecutive clips (explicit transitionOut OR defaultTransition).
     const size_t maxDefaultTxCount = hasDefaultTx && plannedClips.size() > 1
-        ? std::max<size_t>(1, static_cast<size_t>(std::floor((plannedClips.size() - 1) * defTxMaxRatio)))
+        ? static_cast<size_t>(std::floor((plannedClips.size() - 1) * defTxMaxRatio))
         : 0;
     size_t appliedDefaultTxCount = 0;
 

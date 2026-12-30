@@ -40,5 +40,5 @@ inline int streamNumber(const std::vector<AudioStreamInfo>& streams,const AudioP
         (route.channel!="left" && route.channel!="right" && route.channel!="stereo")) return -1;
     return stream.streamIndex;
 }
-SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate={24,1});
+SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate={24,1}, bool headerOnly=false);
 }

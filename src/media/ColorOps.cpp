@@ -43,9 +43,19 @@ void gradeImage(QImage& image,const Transform& t,const project::Cube& cube) {
     const FxPoints* line[]{&f.red,&f.green,&f.blue};
     for (int c=0;c<3;++c) for (int j=0;j<256;++j)
         table[c][j]=curve(*line[c],std::clamp(j/255.*scale[c],0.,1.));
+    // Exact, frame-local RGB memoization. Alpha stays untouched and collisions
+    // recompute the original trilinear transform. No history across grade changes.
+    struct Entry { unsigned key=0; uchar r=0,g=0,b=0; };
+    std::vector<Entry> cache(cube.edge && image.width()>=320 ? 65536 : 0);
     for (int y=0;y<image.height();++y) {
         auto p=image.scanLine(y);
         for (int x=0;x<image.width();++x,p+=4) {
+            const unsigned key = 1u + ((unsigned(p[0])<<16) | (unsigned(p[1])<<8) | p[2]);
+            Entry* slot = cache.empty() ? nullptr : &cache[(key*2654435761u)>>16];
+            if (slot && slot->key==key) {
+                p[0]=slot->r; p[1]=slot->g; p[2]=slot->b;
+                continue;
+            }
             RGB v{table[0][p[0]],table[1][p[1]],table[2][p[2]]};
             if (!f.luma.empty()) {
                 const double l=.2126*v[0]+.7152*v[1]+.0722*v[2],delta=curve(f.luma,l)-l;
@@ -56,6 +66,7 @@ void gradeImage(QImage& image,const Transform& t,const project::Cube& cube) {
                 for (int c=0;c<3;++c) v[c]+=f.strength*(lut[c]-v[c]);
             }
             for (int c=0;c<3;++c) p[c]=byteOf(v[c]);
+            if (slot) *slot={key,p[0],p[1],p[2]};
         }
     }
 }

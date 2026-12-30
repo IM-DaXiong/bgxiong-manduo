@@ -194,6 +194,10 @@ def exercise(runtime, source, bundle, work):
     project = work/"project"
     manifest = json.loads((bundle/"bundle.json").read_text("utf-8"))
     scene = manifest["scenes"][0]
+    assert len(manifest["scenes"]) == 1
+    width,height = (manifest["files"][0][k] for k in ("width","height"))
+    start,end = (scene["timing"][k] for k in ("startFrame","endFrame"))
+    assert 0 <= start < end <= 500
     env = os.environ.copy()
     env.pop("BGXIONG_CREATOR_CLI",None)
     env["BGXIONG_DISABLE_RUNTIME_REGISTRY"]="1"
@@ -212,7 +216,7 @@ def exercise(runtime, source, bundle, work):
         init = c.init
         assert all(term in init["instructions"] for term in ("也可以不加","混搭","manduo_motion_project"))
         assert "manduo_motion_project" in [x["name"] for x in c.rpc("tools/list")["tools"]]
-        invoke("create_project",path=str(project),projectId=project_id,fps=25,width=640,height=360)
+        invoke("create_project",path=str(project),projectId=project_id,fps=25,width=width,height=height)
         caps = invoke("motion_project",action="capabilities")
         assert not caps["hostConnected"]
         assert invoke("import_asset",assetVersionId="base",alias="原片",mediaPath=str(source))["online"]
@@ -224,7 +228,7 @@ def exercise(runtime, source, bundle, work):
         invoke("preview_edit",batch=batch)
         target["expectedRevision"] = invoke("commit_edit",batch=batch)["revision"]
         before = dump()
-        card = invoke("import_motion_card",**target,bundleDir=str(bundle),sceneId=scene["sceneId"],startFrame=100)
+        card = invoke("import_motion_card",**target,bundleDir=str(bundle),sceneId=scene["sceneId"],startFrame=start)
         invoke("preview_edit",batch=card["batch"])
         assert before==dump() and not card["timelineChanged"]
         applied = invoke("commit_edit",batch=card["batch"])
@@ -246,7 +250,7 @@ def exercise(runtime, source, bundle, work):
         offline = invoke("motion_project",False,action="motion.storage.reconcile",**target)
         assert not offline["ok"] and offline["pending"]
         refs = offline["data"]["references"]
-        assert len(refs)==2 and refs[1]["startFrame"]==100 and refs[1]["endFrame"]==200, offline
+        assert len(refs)==2 and refs[1]["startFrame"]==start and refs[1]["endFrame"]==end, offline
         assert all(r["objectId"]==manifest["bundleId"] for r in refs)
     finally:
         c.close()
@@ -263,7 +267,7 @@ def exercise(runtime, source, bundle, work):
         invoke("export_job",outputPath=str(work/"program.mp4"),captions=False)
     finally:
         c.close()
-    inspect_render(source,work/"program.mp4",bundle,work)
+    inspect_render(source,work/"program.mp4",bundle,work,width,height)
 
 import sys
 

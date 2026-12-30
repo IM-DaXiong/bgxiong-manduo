@@ -8,6 +8,7 @@ namespace manduo::agent {
 
 struct HttpServerOptions {
     int port{0};
+    bool stopOnStdinClose{false};
     std::string token;
     application::ToolProfile profile{application::ToolProfile::Lite};
     std::vector<std::string> allowedDirs;

@@ -40,7 +40,7 @@ if(MSVC)
   target_compile_options(manduo_domain PRIVATE /utf-8 /W4 /wd4324)
 endif()
 
-add_library(manduo_project STATIC src/application/SequenceGraph.cpp src/application/EditRevert.cpp src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/SfxAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp src/application/RuntimeRegistry.cpp src/application/EditingSkills.cpp src/media/BuiltinLuts.cpp)
+add_library(manduo_project STATIC src/application/SequenceGraph.cpp src/application/EditRevert.cpp src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/SfxAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp src/application/RuntimeRegistry.cpp src/application/EditingSkills.cpp src/application/InstalledEditingSkills.cpp src/media/BuiltinLuts.cpp)
 target_compile_definitions(manduo_project PUBLIC MANDUO_APP_VERSION="${PROJECT_VERSION}")
 if(WIN32)
   target_sources(manduo_project PRIVATE src/project/FileDigest.cpp)

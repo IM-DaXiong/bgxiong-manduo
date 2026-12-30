@@ -1,5 +1,6 @@
 #include "CutDetector.h"
 #include "FrameConvert.h"
+#include "ShotHardware.h"
 #include "SourceClock.h"
 #include "common/PathUtf8.h"
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <deque>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -109,19 +111,6 @@ struct FrameFeature {
     double meanLuma{0.0};
     MotionGrid motion{};
 };
-
-static inline uint8_t clampU8(int v) {
-    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
-
-static inline void yuvToRgb(int y, int u, int v, uint8_t& r, uint8_t& g, uint8_t& b) {
-    const int c = y - 16;
-    const int d = u - 128;
-    const int e = v - 128;
-    r = clampU8((298 * c + 409 * e + 128) >> 8);
-    g = clampU8((298 * c - 100 * d - 208 * e + 128) >> 8);
-    b = clampU8((298 * c + 516 * d + 128) >> 8);
-}
 
 static FrameFeature extractFeatureFromRgb(const uint8_t* rgb, int w, int h, int stride, int64_t idx, int64_t relPts) {
     FrameFeature f;
@@ -228,7 +217,8 @@ static PairDelta compareFeatures(const FrameFeature& a, const FrameFeature& b) {
 
 bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
                               std::vector<FrameFeature>& outFeatures, int64_t rangeIn, int64_t rangeOut,
-                              int64_t& decoded, const CutProgress* progress, const std::function<void()>& advance) {
+                              int64_t& decoded, const CutProgress* progress, const std::function<void()>& advance,
+                              bool& tryHardware) {
     AVFormatContext* raw = nullptr;
     AVDictionary* options = nullptr;
     av_dict_set(&options, "protocol_whitelist", "file", 0);
@@ -246,8 +236,14 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
     if (!codec) return false;
     auto closeDec = [](AVCodecContext* ctx) { avcodec_free_context(&ctx); };
     std::unique_ptr<AVCodecContext, decltype(closeDec)> dec(avcodec_alloc_context3(codec), closeDec);
-    if (!dec || avcodec_parameters_to_context(dec.get(), st->codecpar) < 0 ||
-        avcodec_open2(dec.get(), codec, nullptr) < 0) {
+    if (!dec || avcodec_parameters_to_context(dec.get(), st->codecpar) < 0) return false;
+    ShotHardware transfer;
+    const bool hardware = tryHardware && transfer.attach(dec.get(), codec, st->codecpar);
+    tryHardware = hardware;
+    // FFmpeg defaults to a single decoder thread here. Keep frame delivery ordered
+    // and cap reference-frame memory, especially for 4K 10-bit sources.
+    dec->thread_count = hardware ? 1 : std::clamp(int(std::thread::hardware_concurrency() / 2), 1, 12);
+    if (avcodec_open2(dec.get(), codec, nullptr) < 0) {
         return false;
     }
 
@@ -257,6 +253,7 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
     std::unique_ptr<AVFrame, decltype(freeFr)> fr(av_frame_alloc(), freeFr);
     if (!pkt || !fr) return false;
 
+    FrameScaler scaler;
     std::vector<uint8_t> thumbRgb;
     int tw = 0, th = 0;
     int64_t frameIndex = 0;
@@ -289,7 +286,8 @@ bool decodeFeaturesWithFfmpeg(const std::filesystem::path& media, const SourceCl
                 av_frame_unref(fr.get());
                 continue;
             }
-            if (!convertAvFrameToRgbScaled(fr.get(), 64, 36, thumbRgb, tw, th, true)) {
+            const auto* picture = transfer.read(fr.get());
+            if (!scaler.convert(picture, 64, 36, thumbRgb, tw, th, true)) {
                 formatUnsupported = true;
                 av_frame_unref(fr.get());
                 return false;
@@ -526,7 +524,6 @@ bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const Source
     // Five deltas on either side need six past frames. A quiet delta resets the
     // gradual-transition scan. Exclude flash carry from the preceding delta too.
     constexpr int64_t context = 6;
-    const auto decodeIn = std::max(rangeIn, first - context);
     auto emitSpan = [&](int64_t until) {
         CutReport part;
         classifyBoundaries(features, threshold, part);
@@ -552,8 +549,20 @@ bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const Source
         emitSpan(features[i].frameIndex);
         features.erase(features.begin(), features.begin() + (i - context));
     };
-    if (!decodeFeaturesWithFfmpeg(media, clock, features, decodeIn, rangeOut,
-                                  report.decodedFrames, progress, advance) || features.empty()) return false;
+    auto decode = [&](bool& hardware) {
+        features.clear();
+        return decodeFeaturesWithFfmpeg(media, clock, features, std::max(rangeIn, first - context),
+                                         rangeOut, report.decodedFrames, progress, advance, hardware)
+            && !features.empty() && (rangeOut < 0 || features.back().frameIndex + 1 == rangeOut);
+    };
+    bool hardware = true;
+    if (!decode(hardware)) {
+        // A driver can fail after opening. Resume at the last committed boundary,
+        // including the same look-behind, without replaying prefixed marks.
+        if (!hardware || (progress && progress->cancelled())) return false;
+        hardware = false;
+        if (!decode(hardware)) return false;
+    }
     if (!progress) classifyBoundaries(features, threshold, report);
     else {
         if (progress->cancelled() || features.back().frameIndex + 1 != rangeOut) return false;

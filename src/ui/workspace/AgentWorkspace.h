@@ -337,14 +337,28 @@ class AgentWorkspace final : public QObject {
                 if (op=="status") reply(socket,snapshot());
                 else if (op=="openProject") {
                     const auto targetPath = request.value("path").toString();
-                    if (directoryPending_ || editor_.importing() || editor_.canvasBusy() || editor_.agentRunActive())
-                        reply(socket,{{"ok",false},{"code","workspace_busy"}});
-                    else if (targetPath.isEmpty() || !QDir(targetPath).exists())
-                        reply(socket,{{"ok",false},{"code","project_not_found"}});
-                    else if (editor_.openProject(targetPath))
-                        reply(socket,snapshot());
-                    else
-                        reply(socket,{{"ok",false},{"code","open_failed"},{"message",editor_.statusText()}});
+                    const auto sequence = request.value("sequenceId").toString();
+                    QString reason;
+                    if (directoryPending_ || !preparationId_.isEmpty() || assets_ || analysis_ ||
+                        editor_.playing() || editor_.switchBlockedByBusy(&reason))
+                        return reply(socket,{{"ok",false},{"code","workspace_busy"}});
+                    if (targetPath.isEmpty() || !QDir(targetPath).exists())
+                        return reply(socket,{{"ok",false},{"code","project_not_found"}});
+                    if (!editor_.projectPath().isEmpty()) {
+                        if (QFileInfo(targetPath) != QFileInfo(editor_.projectPath()))
+                            return reply(socket,{{"ok",false},{"code","workspace_changed"}});
+                    } else if (!editor_.openProject(targetPath)) {
+                        return reply(socket,{{"ok",false},{"code","open_failed"},{"message",editor_.statusText()}});
+                    }
+                    if (!sequence.isEmpty() && snapshot().value("sequenceId").toString() != sequence &&
+                        !editor_.sequenceAction("switch", {{"childId",sequence}}))
+                        return reply(socket,{{"ok",false},{"code","sequence_unavailable"}});
+                    if (auto* window = editor_.workspaceWindow_.data()) {
+                        if (window->visibility() == QWindow::Minimized) window->showNormal();
+                        window->raise();
+                        window->requestActivate();
+                    }
+                    reply(socket,snapshot());
                 }
                 else if (op=="prepareEditing") prepare(socket,request);
                 else if (op=="confirmRun") confirm(socket,request);

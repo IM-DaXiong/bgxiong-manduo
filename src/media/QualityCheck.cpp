@@ -1,5 +1,6 @@
 #include "QualityCheck.h"
 #include "AudioEnvelope.h"
+#include "MediaProbe.h"
 #include "common/PathUtf8.h"
 
 extern "C" {
@@ -35,6 +36,7 @@ std::vector<QualityIssue> scanTimelineQuality(const Sequence& seq,
 
     // 1. Check missing / offline media on referenced clips.
     std::error_code ec;
+    std::unordered_map<std::string, SourceInfo> probes;
     auto checkTracks = [&](const std::vector<Track>& tracks) {
         for (const auto& t : tracks) {
             for (const auto& c : t.clips) {
@@ -51,6 +53,24 @@ std::vector<QualityIssue> scanTimelineQuality(const Sequence& seq,
                         fp = pathFromUtf8(*it->second.originalPath);
                     path = pathToUtf8(fp);
                     missing = fp.empty() || !std::filesystem::exists(fp, ec);
+                }
+                if (!missing && t.kind==TrackKind::Video && !t.muted && c.transform.effects.cube.empty() &&
+                    c.transform.effects.luma.empty() && c.transform.effects.red.empty() &&
+                    c.transform.effects.green.empty() && c.transform.effects.blue.empty() &&
+                    c.transform.brightness==0 && c.transform.contrast==1 && c.transform.saturation==1) {
+                    auto [probe, fresh] = probes.try_emplace(path);
+                    if (fresh) probe->second = probeLocal(pathFromUtf8(path));
+                    if (probe->second.logSuspected) {
+                        QualityIssue q;
+                        q.category = "ungraded_log_suspect";
+                        q.issueId = makeIssueId(q.category, c.timeline.begin, c.timeline.end) + "-" + c.clipId;
+                        q.revision=seq.revision;
+                        q.range=c.timeline;
+                        q.disposition=opts.intentionalIds.count(q.issueId) ? "intentional" : "needs_human_review";
+                        q.evidence={{"clipId",c.clipId},{"assetVersionId",c.assetVersionId},
+                                    {"recommendedLut",probe->second.recommendedLut}};
+                        issues.push_back(std::move(q));
+                    }
                 }
                 if (missing) {
                     QualityIssue q;

@@ -12,10 +12,12 @@
 #include <QTcpSocket>
 #include <QUuid>
 #include <atomic>
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <iostream>
 #include <mutex>
+#include <limits>
 #include <thread>
 
 namespace manduo::agent {
@@ -142,6 +144,58 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
     std::atomic_bool busy{false};
     std::atomic<size_t> queuedCount{0};
 
+    auto dispatch = [&](RpcWorkItem item) {
+        nlohmann::json resp;
+        std::string errorMsg;
+        try {
+            resp = catalog.rpc(item.payload);
+        } catch (const std::exception& ex) {
+            errorMsg = ex.what();
+        } catch (...) {
+            errorMsg = "internal_error";
+        }
+
+
+        const QByteArray sessionHeader = item.sessionId.empty()
+            ? QByteArray()
+            : QByteArray("Mcp-Session-Id: ") + QByteArray::fromStdString(item.sessionId) + "\r\n";
+
+        QMetaObject::invokeMethod(app, [sock = item.sock, resp = std::move(resp), errorMsg = std::move(errorMsg), sessionHeader]() {
+            if (!sock || sock->state() != QAbstractSocket::ConnectedState) return;
+            if (!errorMsg.empty()) {
+                const nlohmann::json err = {
+                    {"jsonrpc", "2.0"},
+                    {"id", nullptr},
+                    {"error", {{"code", -32603}, {"message", errorMsg}}},
+                };
+                writeHttpResponse(sock, 500, "Internal Server Error",
+                                  QByteArray::fromStdString(err.dump()), "application/json", sessionHeader);
+                return;
+            }
+            if (resp.is_null()) {
+                writeHttpResponse(sock, 202, "Accepted", "", "application/json", sessionHeader);
+                return;
+            }
+            writeHttpResponse(sock, 200, "OK",
+                              QByteArray::fromStdString(resp.dump()), "application/json", sessionHeader);
+        }, Qt::QueuedConnection);
+    };
+    catalog.setExportStatusPump([&] {
+        RpcWorkItem status;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            auto it=std::find_if(queue.begin(),queue.end(),[](const RpcWorkItem& work) {
+                const auto& rpc=work.payload;
+                return rpc.contains("method") && rpc["method"]=="tools/call" && rpc.contains("params")
+                    && rpc["params"].contains("name") && rpc["params"]["name"]=="manduo_job_status";
+            });
+            if (it==queue.end()) return;
+            status=std::move(*it);
+            queue.erase(it);
+            queuedCount.store(queue.size());
+        }
+        dispatch(std::move(status));
+    });
     std::thread worker([&]() {
         while (true) {
             RpcWorkItem item;
@@ -154,40 +208,8 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
                 queuedCount.store(queue.size());
                 busy.store(true);
             }
-            nlohmann::json resp;
-            std::string errorMsg;
-            try {
-                resp = catalog.rpc(item.payload);
-            } catch (const std::exception& ex) {
-                errorMsg = ex.what();
-            } catch (...) {
-                errorMsg = "internal_error";
-            }
+            dispatch(std::move(item));
             busy.store(false);
-
-            const QByteArray sessionHeader = item.sessionId.empty()
-                ? QByteArray()
-                : QByteArray("Mcp-Session-Id: ") + QByteArray::fromStdString(item.sessionId) + "\r\n";
-
-            QMetaObject::invokeMethod(app, [sock = item.sock, resp = std::move(resp), errorMsg = std::move(errorMsg), sessionHeader]() {
-                if (!sock || sock->state() != QAbstractSocket::ConnectedState) return;
-                if (!errorMsg.empty()) {
-                    const nlohmann::json err = {
-                        {"jsonrpc", "2.0"},
-                        {"id", nullptr},
-                        {"error", {{"code", -32603}, {"message", errorMsg}}},
-                    };
-                    writeHttpResponse(sock, 500, "Internal Server Error",
-                                      QByteArray::fromStdString(err.dump()), "application/json", sessionHeader);
-                    return;
-                }
-                if (resp.is_null()) {
-                    writeHttpResponse(sock, 202, "Accepted", "", "application/json", sessionHeader);
-                    return;
-                }
-                writeHttpResponse(sock, 200, "OK",
-                                  QByteArray::fromStdString(resp.dump()), "application/json", sessionHeader);
-            }, Qt::QueuedConnection);
         }
     });
 
@@ -266,13 +288,25 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
         }
     });
 
+    // Only the desktop-owned server inherits a dedicated stdin pipe. Closing it
+    // also covers parent exit. Standalone HTTP keeps its normal independent lifetime.
+    std::thread parent;
+    if (opts.stopOnStdinClose) {
+        parent = std::thread([app] {
+            std::cin.ignore(std::numeric_limits<std::streamsize>::max());
+            QMetaObject::invokeMethod(app, &QCoreApplication::quit, Qt::QueuedConnection);
+        });
+    }
     const int rc = app->exec();
+    server.close();
+    if (parent.joinable()) parent.join();
     {
         std::lock_guard<std::mutex> lock(queueMutex);
         stopping = true;
     }
     queueCv.notify_all();
     if (worker.joinable()) worker.join();
+    catalog.setExportStatusPump({});
     return rc;
 }
 

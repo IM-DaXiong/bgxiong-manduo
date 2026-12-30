@@ -1893,6 +1893,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
     stopPreview();
     stopListening();
     closeSourceProducer();
+    graphHasCube_ = false;
     if (tractor_) {
         mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
         tractor_ = nullptr;
@@ -2226,6 +2227,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             }
             const bool isVideo = track.kind == TrackKind::Video;
             const auto& tr = clip.transform;
+            if (!tr.effects.cube.empty()) graphHasCube_ = true;
 #ifdef MANDUO_STILL_IMAGE
             // Apply static geometry with the same renderer as keyed geometry. The
             // stock affine filter can return unchanged frames on this MLT build.
@@ -2754,6 +2756,10 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         }
         mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
         mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", vcodec.c_str());
+        // Pass graded RGB directly to the encoder conversion. The default packed
+        // YUV422 intermediate rounds and subsamples chroma before H.264's 4:2:0.
+        if (graphHasCube_ && !prores && !hevc)
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "mlt_image_format", "rgba");
         if (prores) {
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "yuv422p10le");
             mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vprofile", "2");
@@ -3111,7 +3117,7 @@ bool Engine::prepareSource(int width,int height,Rational rate) {
 }
 
 bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
-                              int maxW, int maxH, Rational rate, bool randomAccess) {
+                              int maxW, int maxH, Rational rate, bool randomAccess, bool gradedPreview) {
 #ifdef MANDUO_STILL_IMAGE
     const auto suffix=QString::fromStdString(media.extension().string()).toLower();
     if (suffix==".png" || suffix==".jpeg" || suffix==".jpg") {
@@ -3131,7 +3137,7 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
     auto current = static_cast<mlt_profile>(sourceProfile_);
     if (rate.num <= 0) rate = {profile->frame_rate_num,profile->frame_rate_den};
-    if (!sourceProducer_ || sourcePath_ != media || !current ||
+    if (!sourceProducer_ || gradedSource_ != gradedPreview || sourcePath_ != media || !current ||
         current->frame_rate_num != rate.num || current->frame_rate_den != rate.den) {
         closeSourceProducer();
         current = mlt_profile_clone(profile);
@@ -3141,7 +3147,10 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
         current->frame_rate_den = int(rate.den);
         const auto resource = posixPath(media);
         if (!hwAccel_.empty()) applyHwAccelEnvironment();
-        auto* producer = mlt_factory_producer(current, "avformat", resource.c_str());
+        // Grade the same normalized input as a timeline clip. Keep raw probes,
+        // proxy generation and non-graded thumbnail paths on direct avformat.
+        gradedSource_ = gradedPreview;
+        auto* producer = mlt_factory_producer(current, gradedPreview ? "loader-nogl" : "avformat", resource.c_str());
         if (!producer) return false;
         sourceProducer_ = producer;
         sourcePath_ = media;
@@ -3160,6 +3169,20 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     if (!fr) return false;
     int w = (maxW > 0) ? maxW : profile->width;
     int h = (maxH > 0) ? maxH : profile->height;
+    if (gradedPreview) {
+        // The caller's square is a bounding box, never a letterboxed canvas.
+        const auto props = MLT_PRODUCER_PROPERTIES(prod);
+        const int nativeW = mlt_properties_get_int(props, "meta.media.width");
+        const int nativeH = mlt_properties_get_int(props, "meta.media.height");
+        if (nativeW > 0 && nativeH > 0) {
+            const double fit = std::min({1.0, double(w) / nativeW, double(h) / nativeH});
+            w = std::max(2, int(nativeW * fit) & ~1);
+            h = std::max(2, int(nativeH * fit) & ~1);
+            current->display_aspect_num = current->width = w;
+            current->display_aspect_den = current->height = h;
+        }
+        mlt_properties_set(MLT_FRAME_PROPERTIES(fr), "consumer.rescale", "bilinear");
+    }
     const bool ok = readRgb(fr,profile,w,h,rgb,sourceScaler_,maxW,maxH);
     width = w;
     height = h;

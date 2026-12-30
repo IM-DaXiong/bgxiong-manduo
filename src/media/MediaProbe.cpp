@@ -210,7 +210,7 @@ std::vector<int64_t> presentationTimes(const std::filesystem::path& file, const 
     result.push_back(info.duration);
     return result;
 }
-SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
+SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate, bool headerOnly) {
     quietFfmpegLogOnce();
     SourceInfo out;
     std::error_code ec;
@@ -223,6 +223,14 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
     if (rc<0) return out;
     auto close = [](AVFormatContext* ctx){ avformat_close_input(&ctx); };
     std::unique_ptr<AVFormatContext,decltype(close)> context(raw,close);
+    // For directory triage MOV/MP4 already carries timing in the sample tables.
+    // Avoid packet scans and 4K histogram decoding across a whole directory.
+    const bool fast = headerOnly && raw->iformat && std::string_view(raw->iformat->name).starts_with("mov");
+    if (fast) {
+        raw->probesize = 65536;
+        raw->max_analyze_duration = 1;
+        raw->fps_probe_size = 0;
+    }
     if (avformat_find_stream_info(raw,nullptr)<0) return out;
     const int a = av_find_best_stream(raw,AVMEDIA_TYPE_AUDIO,-1,-1,nullptr,0);
     const int v = av_find_best_stream(raw,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
@@ -322,7 +330,7 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
                                            out.colorTransfer == "smpte2084" ||
                                            out.colorTransfer.find("log") != std::string::npos);
         out.logSuspected = isHighBit && unknownOrLogTransfer;
-        if (isHighBit && !out.logSuspected && (out.colorTransfer == "bt709" || out.colorTransfer == "bt2020-10")) {
+        if (!fast && isHighBit && !out.logSuspected && (out.colorTransfer == "bt709" || out.colorTransfer == "bt2020-10")) {
             // Catch cameras like Panasonic S1H/S5 that stamp color_transfer=bt709 onto 10-bit V-Log MOVs.
             double p05 = 0.0, p95 = 1.0;
             const int64_t approxDur = stream->duration > 0

@@ -365,10 +365,13 @@ public:
     Q_INVOKABLE void saveCanvas();
     Q_INVOKABLE bool requestCanvasClose();
     Q_INVOKABLE void resolveCanvasChange(const QString& action);
-    Q_INVOKABLE bool copyAgentHandoff();
+    Q_INVOKABLE bool copyAgentHandoff(const QString& profile = {});
     Q_INVOKABLE QString agentHandoffText() const;
     Q_INVOKABLE QVariantMap agentConnectStatus(const QString& profile = QStringLiteral("lite"),
-                                               const QString& allowedDir = {}) const;
+                                               const QStringList& allowedDirs = {}) const;
+    Q_INVOKABLE void startAgentHttp(const QString& profile, const QStringList& allowedDirs);
+    Q_INVOKABLE void stopAgentHttp();
+    Q_INVOKABLE bool copyAgentHttpConfig() const;
     Q_INVOKABLE QString pickAgentAllowedDir(const QString& initialDir = {});
     Q_INVOKABLE QString captionData() const;
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence={});
@@ -488,6 +491,7 @@ public:
     Q_INVOKABLE QString exchangeDirectory();
     Q_INVOKABLE void requestMotion(int token,const QString& request);
 signals:
+    void agentHttpChanged();
     void multicamFinished(const QString& resultJson);
     void workspaceToolFinished(const QString& tool,const QString& resultJson);
     void motionFinished(int token,const QString& response);
@@ -856,6 +860,10 @@ private:
     };
     QList<RenderJob> renders_;
     int nextRender_{},runningRender_{};
+    QProcess* agentHttp_{};
+    QVariantMap agentHttpSettings_;
+    QString agentEndpoint_, agentToken_, agentHttpError_;
+    bool agentStopping_{};
     QProcess* exportWorker_{};
     void startRender();
     void endRender(bool success);

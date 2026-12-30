@@ -1,4 +1,5 @@
 #include "application/EditingSkills.h"
+#include "application/InstalledEditingSkills.h"
 
 #include "common/PathUtf8.h"
 #include <sqlite3.h>
@@ -44,9 +45,8 @@ bool isSafeRelativeAsset(const std::string& rel, const std::filesystem::path& ba
     auto baseCanon = std::filesystem::weakly_canonical(baseDir, ec);
     auto targetCanon = std::filesystem::weakly_canonical(baseDir / rp, ec);
     if (ec) return false;
-    const std::string bs = pathToUtf8(baseCanon);
-    const std::string ts = pathToUtf8(targetCanon);
-    return ts.rfind(bs, 0) == 0;
+    auto relative = targetCanon.lexically_relative(baseCanon);
+    return !relative.empty() && !relative.is_absolute() && *relative.begin() != "..";
 }
 
 std::string extractFrontmatterDesc(const std::string& md) {
@@ -70,8 +70,6 @@ std::string extractFrontmatterDesc(const std::string& md) {
 
 std::vector<std::filesystem::path> skillSearchRoots(const std::filesystem::path& packageDir) {
     std::vector<std::filesystem::path> roots;
-    const std::string envDir = getEnvStr("MANDUO_SKILLS_DIR");
-    if (!envDir.empty()) roots.push_back(pathFromUtf8(envDir));
 #ifdef _WIN32
     const std::string localAppData = getEnvStr("LOCALAPPDATA");
     if (!localAppData.empty()) roots.push_back(pathFromUtf8(localAppData) / "BGXiong" / "skills");
@@ -143,9 +141,31 @@ bool validateEditingSkillProfile(const nlohmann::json& profile,
                                  const std::filesystem::path& skillDir,
                                  std::string& outError) {
     if (!profile.is_object()) { outError = "profile must be an object"; return false; }
+    for (const auto key : {"schema", "id", "version", "displayName"}) {
+        if (!profile.contains(key) || !profile[key].is_string()) { outError = std::string("missing or invalid ") + key; return false; }
+    }
+    for (const auto key : {"camera","audio","sampling","transitions","durationPresets","captions","assets"}) {
+        if (profile.contains(key) && !profile[key].is_object()) { outError = std::string("invalid ") + key; return false; }
+    }
+    auto validField = [&](const char* group, const char* field, auto valid) {
+        return !profile.contains(group) || !profile[group].contains(field) || valid(profile[group][field]);
+    };
+    auto text = [](const auto& v){return v.is_string();};
+    auto range = [](double low,double high){return [=](const auto& v){return v.is_number() && v>=low && v<=high;};};
+    if (!validField("audio","duckingDb",range(-40,0)) || !validField("audio","targetLufs",range(-30,-6)) ||
+        !validField("transitions","maxDissolveRatio",range(0,1)) ||
+        !validField("transitions","defaultDissolveFrames",range(0,120)) ||
+        !validField("camera","logPreviewLut",text) || !validField("camera","highFpsSlowMo",text) ||
+        !validField("camera","smartReframe",text) || !validField("sampling","preferredStrategy",text) ||
+        !validField("captions","size",[](const auto& v){return v.is_number_integer() && v>0;}) ||
+        !validField("captions","role",[](const auto& v){return v=="title" || v=="subtitle" || v=="name" || v=="text";}) ||
+        !validField("captions","y",range(0,100)) || !validField("captions","background",[](const auto& v){return v.is_boolean();})) {
+        outError="invalid editing profile parameters";
+        return false;
+    }
     if (profile.value("schema", "") != "editing-skill/v1") { outError = "schema must be editing-skill/v1"; return false; }
     const std::string id = profile.value("id", "");
-    if (id.size() < 2 || id.size() > 64) { outError = "invalid skill id length"; return false; }
+    if (id.size() < 2 || id.size() > 64 || id.front() == '-' || id.front() == '_') { outError = "invalid skill id length"; return false; }
     for (char c : id) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
         if (!ok) { outError = "skill id must be lowercase alphanumeric, '-' or '_'"; return false; }
@@ -155,7 +175,7 @@ bool validateEditingSkillProfile(const nlohmann::json& profile,
     if (profile.contains("assets") && profile["assets"].is_object()) {
         for (const auto& [k, v] : profile["assets"].items()) {
             (void)k;
-            if (v.is_string() && !isSafeRelativeAsset(v.get<std::string>(), skillDir)) {
+            if (!v.is_string() || !isSafeRelativeAsset(v.get<std::string>(), skillDir)) {
                 outError = "unsafe asset path rejected";
                 return false;
             }
@@ -168,35 +188,54 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
     std::vector<EditingSkillInfo> out;
     std::set<std::string> seenIds;
     std::error_code ec;
-    for (const auto& root : skillSearchRoots(packageDir)) {
-        if (!std::filesystem::is_directory(root, ec)) continue;
-        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-            if (!entry.is_directory(ec)) continue;
-            const auto profPath = entry.path() / "profile.json";
-            if (!std::filesystem::is_regular_file(profPath, ec)) continue;
-            const std::string raw = readTextFile(profPath);
-            auto prof = nlohmann::json::parse(raw, nullptr, false);
-            std::string err;
-            if (prof.is_discarded() || !validateEditingSkillProfile(prof, entry.path(), err)) continue;
-            const std::string id = prof.value("id", "");
-            if (seenIds.count(id)) continue;
-            seenIds.insert(id);
-
-            EditingSkillInfo info;
-            info.id = id;
-            info.version = prof.value("version", "1.0.0");
-            info.displayName = prof.value("displayName", id);
-            info.dir = entry.path();
-            info.profile = std::move(prof);
-            const auto mdPath = entry.path() / "SKILL.md";
-            if (std::filesystem::is_regular_file(mdPath, ec)) {
-                info.skillMarkdown = readTextFile(mdPath);
-                info.description = extractFrontmatterDesc(info.skillMarkdown);
-            }
-            info.hasSqlRules = std::filesystem::is_regular_file(entry.path() / "resources" / "select-candidates.sql", ec);
-            out.push_back(std::move(info));
+    auto append = [&](const std::filesystem::path& dir) {
+        const auto profPath = dir / "profile.json";
+        if (!std::filesystem::is_regular_file(profPath, ec)) return;
+        const std::string raw = readTextFile(profPath);
+        auto prof = nlohmann::json::parse(raw, nullptr, false);
+        std::string err;
+        if (prof.is_discarded() || !validateEditingSkillProfile(prof, dir, err)) return;
+        for (const auto seconds : {"15","30","60","120"}) {
+            const auto rel = std::string("presets/pacing-") + seconds + "s.json";
+            if (!std::filesystem::exists(dir / rel, ec)) continue;
+            if (!isSafeRelativeAsset(rel,dir)) return;
+            auto preset = nlohmann::json::parse(readTextFile(dir / rel), nullptr, false);
+            if (!preset.is_object()) return;
+            prof["durationPresets"][seconds] = std::move(preset);
         }
+        const std::string id = prof.value("id", "");
+        if (seenIds.count(id)) return;
+        seenIds.insert(id);
+
+        EditingSkillInfo info;
+        info.id = id;
+        info.version = prof.value("version", "1.0.0");
+        info.displayName = prof.value("displayName", id);
+        info.dir = dir;
+        info.profile = std::move(prof);
+        const auto mdPath = dir / "SKILL.md";
+        if (std::filesystem::is_regular_file(mdPath, ec)) {
+            info.skillMarkdown = readTextFile(mdPath);
+            info.description = extractFrontmatterDesc(info.skillMarkdown);
+        }
+        info.hasSqlRules = std::filesystem::is_regular_file(dir / "resources" / "select-candidates.sql", ec);
+        out.push_back(std::move(info));
+    };
+    auto appendRoot = [&](const std::filesystem::path& root) {
+        if (!std::filesystem::is_directory(root, ec)) return;
+        std::filesystem::directory_iterator it(root, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (it->is_directory(ec)) append(it->path());
+        }
+    };
+    // Explicit developer override, live Creator registry, then offline copies.
+    const auto overrideDir = getEnvStr("MANDUO_SKILLS_DIR");
+    if (!overrideDir.empty()) appendRoot(pathFromUtf8(overrideDir));
+    for (const auto& [name, dir] : installedEditingSkills()) {
+        if (dir.empty()) seenIds.insert(name);
+        else append(dir);
     }
+    for (const auto& root : skillSearchRoots(packageDir)) appendRoot(root);
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     return out;
 }

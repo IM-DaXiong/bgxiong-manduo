@@ -1,6 +1,7 @@
 #pragma once
 #include "application/Session.h"
 #include "AgentRunMonitor.h"
+#include "ThumbnailSchedule.h"
 #include "ProxyQueue.h"
 #include "project/ProjectStore.h"
 #include <QCache>
@@ -15,6 +16,7 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <QThreadPool>
 #include <QUrl>
 #include <QTemporaryFile>
 #include <QElapsedTimer>
@@ -125,7 +127,7 @@ public:
     void setWorkspaceWindow(QQuickWindow* window) { workspaceWindow_=window; }
     bool preparingTrailer() const { return preparingTrailer_; }
     void finishTrailerPreparation();
-    ~Backend() override { cancelProjectCopy(); cancelRelink(); cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); proxyQueue_.close(); }
+    ~Backend() override;
     QString voiceState() const {return voiceLabel_;}
     Q_INVOKABLE QStringList voiceDevices() const;
     Q_INVOKABLE bool beginVoice(const QString& name,int count,int delay,bool retake);
@@ -179,6 +181,7 @@ public:
     Q_INVOKABLE QString reviseShotAnalysisJson(const QString& reqJson);
     Q_INVOKABLE QString exportShotFramesJson(const QString& reqJson);
     bool framesReady() const { return framesReady_; }
+    int monitorImageIndex(bool program) const { return monitorIndex_[program]; }
     QImage programFrame() const { return programFrame_; }
     QImage sourceFrame() const { return sourceFrame_; }
     QString programFrameUrl() const { return programUrl_; }
@@ -484,6 +487,7 @@ signals:
     void transformPreviewReady(int token,bool hasAbove);
     void projectChanged();
     void playingChanged();
+    void playbackStarted();
     void recoveryChanged();
     void recoveryInspected(QString original,QString points);
     void packageInspected(QString original,QString report);
@@ -566,7 +570,8 @@ private:
     void rebuildEngine(bool deferProgram = false);
     void pullFrames(bool playback = false);
     QImage blankProgramFrame();
-    void publishMonitorFrame(bool program, QImage frame);
+    int monitorIndex_[2]{-1,-1};
+    void publishMonitorFrame(bool program, QImage frame, int index=-1);
     QString thumbCacheDir() const;
     QString cachedThumbUrl(const manduo::project::AssetVersionRecord& rec) const;
     QHash<QString,int> thumbUsers_;
@@ -575,6 +580,8 @@ private:
     QStringList binInfoQueue_;
     bool binInfoRunning_{};
     void nextBinInfo();
+    std::shared_ptr<ThumbnailSchedule> thumbnails_=std::make_shared<ThumbnailSchedule>();
+    QThreadPool stripPool_;
     QSet<QString> pendingStrips_;
     const manduo::Sequence& viewSequence() const;
     int labelRevision_{};
@@ -589,6 +596,8 @@ private:
     void nextThumb();
     bool writeAssetThumb(const manduo::project::AssetVersionRecord& rec);
     void applyShuttleTimer();
+    void startPlaybackClock();
+    void startAudition();
     bool placeDrop(const manduo::Sequence& seq, const QString& track, const QString& paired,
                    const std::string& asset, manduo::HalfOpenRange range, manduo::SourceTime start,
                    manduo::SourceTime end, bool audio, bool linked);
@@ -758,7 +767,10 @@ private:
     QString sourceUrl_;
     quint64 monitorFrameRevision_{0};
     QTimer playTimer_, auditionTimer_;
-    QElapsedTimer clock_;
+    bool auditionPending_=false;
+    QElapsedTimer clock_, levelClock_;
+    QMetaObject::Connection monitorSync_, monitorLatch_, monitorPresented_;
+    qint64 videoSamples_=0, sampleAt_=0, lastSync_=0;
     QString outputDevice_;
     double busPeak_=0,busLufs_=-200;
     QVariantMap mixLevels_;
@@ -791,6 +803,16 @@ private:
     void tickPlayback();
     void updateSourceLength();
 #ifdef MANDUO_HAS_MEDIA
+    struct AudioPreparation;
+    AudioPreparation* audioPreparation_=nullptr;
+    QThreadPool listeningPool_;
+    bool outputDriverPrepared_=false;
+    QTimer prepareTimer_;
+    void discardAudioPreparation(bool replacing=false);
+    void prepareMonitorAudio(bool play);
+    void pollMonitorAudio(AudioPreparation* job);
+    manduo::Sequence listeningSequence(bool program,int end) const;
+    void queueMonitorAudio();
     std::unique_ptr<manduo::media::Engine> listener_;
     // Committed gains since the immutable scrub/preview graph was built.
     std::unordered_map<manduo::Id, double> programGainEdits_;
@@ -826,6 +848,8 @@ private:
     quint64 scrubContext_{0};
     quint64 programScrubSerial_{0};
     bool asyncMonitor(bool program) const;
+    void prepareSourceWindow();
+    void primeMonitor(bool program,int frame,bool forward);
     void requestPicture(bool program,bool draft);
     bool draftPicture_[2]{};
     bool sourceDragging_{false};

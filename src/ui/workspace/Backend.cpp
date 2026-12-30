@@ -9,6 +9,7 @@
 #include "application/TimelineExchange.h"
 #endif
 #include "Backend.h"
+#include "MonitorStart.h"
 #include "AgentWorkspace.h"
 #include "application/MotionProjectClient.h"
 #ifdef MANDUO_HAS_MEDIA
@@ -21,9 +22,12 @@
 #include "media/ProxyFrame.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "media/MonitorReader.h"
+#include "MonitorBuffer.h"
+#include "media/PlaybackTrace.h"
 #include <atomic>
 #endif
 #include <QThreadPool>
+#include <QScreen>
 #include "domain/PlayheadRipple.h"
 #include <QtEndian>
 #include "CaptionAsr.h"
@@ -148,7 +152,37 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
     return out;
 }
 
+Backend::~Backend() {
+#ifdef MANDUO_HAS_MEDIA
+    discardAudioPreparation();
+    listeningPool_.waitForDone();
+#endif
+    cancelProjectCopy();
+    cancelRelink();
+    cancelRecognition();
+    releaseInput();
+    if (processing_) processing_->store(true);
+    // A static pool could still be writing pending strips during Qt teardown.
+    // Do not run a backlog of stale requests after this workspace closes.
+    stripPool_.clear();
+    thumbnails_->close();
+    stripPool_.waitForDone();
+    proxyQueue_.close();
+}
+
 Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparingTrailer_(prepareTrailer) {
+    stripPool_.setMaxThreadCount(1);
+#ifdef MANDUO_HAS_MEDIA
+    listeningPool_.setMaxThreadCount(1);
+    prepareTimer_.setSingleShot(true);
+    connect(&prepareTimer_,&QTimer::timeout,this,[this] {
+        if (!playing_ && !shuttleRate_ && !sourceDragging_ && !programDragging_)
+            prepareMonitorAudio(false);
+    });
+    connect(this,&Backend::activeMonitorChanged,this,&Backend::queueMonitorAudio);
+    connect(this,&Backend::marksChanged,this,&Backend::queueMonitorAudio);
+    connect(this,&Backend::projectChanged,this,&Backend::queueMonitorAudio);
+#endif
     connect(&voiceTimer_,&QTimer::timeout,this,&Backend::voiceTick);
     agentPoll_.setInterval(200);
     if (!preparingTrailer_) new AgentWorkspace(*this);
@@ -198,7 +232,17 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
     auditionTimer_.setSingleShot(true);
     connect(&auditionTimer_, &QTimer::timeout, this, &Backend::pause);
     playTimer_.setTimerType(Qt::PreciseTimer);
-    connect(&playTimer_, &QTimer::timeout, this, &Backend::tickPlayback);
+    connect(&playTimer_, &QTimer::timeout, this, [this] {
+        if (!monitorSync_ || !workspaceWindow_ || !workspaceWindow_->isExposed()) {
+            tickPlayback();
+            return;
+        }
+        // An update issued during animation can be coalesced with the
+        // current sync. Re-arm it from the event loop if a refresh is late.
+        const auto elapsed=clock_.nsecsElapsed()-lastSync_;
+        if (elapsed>8000000) workspaceWindow_->update();
+        if (elapsed>120000000) tickPlayback();
+    });
     loadActionCatalog();
     loadSkinFromStores();
     if (!preparingTrailer_) loadRecentProjects();
@@ -478,7 +522,9 @@ void Backend::refresh(const QString& status) {
 #ifdef MANDUO_HAS_MEDIA
 struct Backend::ScrubGraph {
     manduo::media::MonitorReader reader;
+    MonitorBuffer buffer[2];
     std::atomic<quint64> generation[2]{};
+    std::atomic_bool preparingSeek{};
     manduo::Sequence sequence;
     manduo::media::MediaInputs paths,originals;
     int64_t length = 0;
@@ -538,6 +584,7 @@ void Backend::rebuildEngine(bool deferProgram) {
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
     if (scrubGraph_) for (auto& epoch:scrubGraph_->generation) ++epoch;
+    discardAudioPreparation();
     scrubGraph_.reset();
     // A proxy can change without an edit, selection or playhead change.
     if (transformWanted_) emit transformPreviewInvalidated();
@@ -667,6 +714,16 @@ void Backend::rebuildEngine(bool deferProgram) {
         buildPendingProgram();
         return;
     }
+    // Race the two visible monitor heads with the required graph build.
+    // Never wait for these workers on project open or on asset selection.
+    if (workspaceWindow_ && workspaceWindow_->isExposed() && !preparingTrailer_ &&
+        asyncMonitor(true) && scrubGraph_->sequence.frameRate.toDouble()>=48) {
+        if (activeMonitor_=="program" && programLength_>0) {
+            prepareMonitorAudio(false);
+            primeMonitor(true,playhead_,true);
+        }
+        prepareSourceWindow();
+    }
     ensureProgramGraph();
     updateSourceLength();
     // An empty program has nothing to play. Arm the source without autoplay.
@@ -679,8 +736,17 @@ void Backend::rebuildEngine(bool deferProgram) {
     // Prepare the same decoder used by transport while displaying the
     // opening frame. Do not reopen the first GOP on the first play command.
     if (asyncMonitor(true) && asyncMonitor(false) && (programGraphReady_ || !hasTimelineClips)) {
-        requestPicture(true,false);
-        requestPicture(false,false);
+        // Selection can change again in the same event turn. Do not
+        // submit a texture from the opening selection after that change.
+        for (bool program : {true,false}) {
+            const auto serial=program ? programScrubSerial_ : sourceScrubSerial_;
+            QTimer::singleShot(0,this,[this,program,serial,context=scrubContext_] {
+                if (context!=scrubContext_ || !asyncMonitor(program) ||
+                    serial!=(program ? programScrubSerial_ : sourceScrubSerial_)) return;
+                if (playing_ && program==(activeMonitor_=="program")) return;
+                requestPicture(program,false);
+            });
+        }
     } else pullFrames();
     } catch (const std::exception& ex) {
         framesReady_ = false;
@@ -761,7 +827,8 @@ void Backend::buildPendingProgram() {
 }
 #endif
 
-void Backend::publishMonitorFrame(bool program, QImage frame) {
+void Backend::publishMonitorFrame(bool program, QImage frame, int index) {
+    monitorIndex_[program]=frame.isNull() ? -1 : index;
     auto& image = program ? programFrame_ : sourceFrame_;
     auto& url = program ? programUrl_ : sourceUrl_;
     image = std::move(frame);
@@ -1114,6 +1181,15 @@ bool Backend::redo() {
     return result.ok;
 }
 
+void Backend::startAudition() {
+    auditionPending_=false;
+    auditionTimer_.start(400);
+#ifdef MANDUO_HAS_MEDIA
+    if (listener_) refresh(monitor_[activeMonitor_=="program"].level() > 0
+        ? QStringLiteral("正在试听当前片段") : QStringLiteral("当前监听已静音，请点击扬声器恢复"));
+#endif
+}
+
 void Backend::togglePlay() {
     if (playing_ || shuttleRate_ != 0) {
         pause();
@@ -1153,6 +1229,9 @@ void Backend::monitorOptions(bool program, int loop, int volume, bool muted) {
     auto& option = monitor_[program];
     bool restart = option.loop != loop;
     option = {loop, std::clamp(volume, 0, 100), muted};
+#ifdef MANDUO_HAS_MEDIA
+    if (restart && !playing_) queueMonitorAudio();
+#endif
     if (!playing_ || program != (activeMonitor_ == "program")) return;
     if (restart) applyShuttleTimer();
 #ifdef MANDUO_HAS_MEDIA
@@ -1192,13 +1271,273 @@ void Backend::clearMarks() {
     if (playing_ && activeMonitor_=="source") applyShuttleTimer();
 }
 
+#ifdef MANDUO_HAS_MEDIA
+manduo::Sequence Backend::listeningSequence(bool program,int end) const {
+    auto seq = scrubGraph_->sequence;
+    if (program) {
+        const auto& saved=viewSequence();
+        seq.masterGainDb=saved.masterGainDb;
+        for (auto* tracks:{&seq.audioTracks,&seq.videoTracks}) for (auto& t:*tracks)
+            if (auto* applied=manduo::findTrack(saved,t.trackId)) {
+                t.gainDb=applied->gainDb;t.pan=applied->pan;t.solo=applied->solo;t.muted=applied->muted;
+            }
+        // A later play, seek or device change needs the saved gains without
+        // modifying a snapshot that the picture workers may still be using.
+        if (!programGainEdits_.empty() || !programGainCurves_.empty()) {
+            for (auto& track : seq.audioTracks) for (auto& clip : track.clips) {
+                const auto edit = programGainEdits_.find(clip.clipId);
+                if (edit != programGainEdits_.end()) clip.audio.gainDb = edit->second;
+                const auto curve = programGainCurves_.find(clip.clipId);
+                if (curve != programGainCurves_.end()) clip.transform = curve->second;
+            }
+        }
+    }
+    else {
+        seq.frameRate = sourceRate_;
+        seq.masterGainDb=0;
+        seq.videoTracks.clear();
+        seq.audioTracks.clear();
+        manduo::Track audio;
+        audio.trackId = "A1";
+        audio.kind = manduo::TrackKind::Audio;
+        audio.clips.push_back({"source","input","A1",{0,end},sourceFromFrames(0,seq.frameRate),
+                               sourceFromFrames(end,seq.frameRate)});
+        audio.clips.front().audio=sourceRoute(selectedAssetId_.toStdString());
+        seq.audioTracks.push_back(audio);
+    }
+    return seq;
+}
+
+struct Backend::AudioPreparation : QTimer {
+    explicit AudioPreparation(Backend* owner) : QTimer(owner) {}
+    MonitorStart key;
+    std::weak_ptr<ScrubGraph> graph;
+    std::shared_ptr<std::atomic_bool> cancelled=std::make_shared<std::atomic_bool>(false);
+    QFuture<std::unique_ptr<manduo::media::Engine>> result;
+    QElapsedTimer elapsed;
+    std::unique_ptr<manduo::media::Engine> ready;
+    bool requested=false,headReady=false,claimed=false,opened=false;
+};
+
+void Backend::discardAudioPreparation(bool replacing) {
+    prepareTimer_.stop();
+    auto* job=std::exchange(audioPreparation_,nullptr);
+    if (!job) return;
+    job->stop();
+    job->cancelled->store(true);
+    if (!replacing) thumbnails_->setPlaying(false);
+    // Destroy even a completed, unclaimed graph away from the UI. Serialize
+    // teardown with the next build because MLT closes under its cache lock.
+    if (job->ready)
+        (void)QtConcurrent::run(&listeningPool_,[old=std::move(job->ready)]() mutable { old.reset(); });
+    else if (!job->claimed && job->result.isValid())
+        (void)QtConcurrent::run(&listeningPool_,[old=std::move(job->result)]() mutable {
+            if (old.isFinished() && !old.isCanceled()) old.takeResult();
+        });
+    job->deleteLater();
+}
+
+void Backend::queueMonitorAudio() {
+    // Coalesce selection/seek signals and let the current edit commit its
+    // gain/automation overlays before taking an immutable snapshot.
+    if (!playing_ && !shuttleRate_ && workspaceWindow_ && !preparingTrailer_)
+        prepareTimer_.start(24);
+}
+
+void Backend::prepareMonitorAudio(bool play) {
+    const bool program=activeMonitor_=="program";
+    if (!session_ || !asyncMonitor(program) || (!program && selectedMediaKind()=="image")) {
+        discardAudioPreparation();
+        return;
+    }
+    const auto rate=program ? scrubGraph_->sequence.frameRate : sourceRate_;
+    const auto loop=monitor_[program].loop;
+    const auto range=MonitorStart::range(program?programLength_:sourceLength_,
+        program?programIn_:markIn_,program?programOut_:markOut_,loop);
+    if (range.end<=range.begin || (!play && (rate.toDouble()<48 || !workspaceWindow_ ||
+                                              !workspaceWindow_->isExposed()))) {
+        discardAudioPreparation();
+        return;
+    }
+    const int pos=play ? clockStart_ : range.forward(program ? playhead_ : sourcePlayhead_);
+    const auto asset=program ? std::string{} : selectedAssetId_.toStdString();
+    MonitorStart key{range,pos,program,loop!=0,session_->store().currentRevision(),asset,
+                     program ? std::filesystem::path{} : sourceMedia_,rate,
+                     program ? manduo::AudioParams{} : sourceRoute(asset)};
+    auto* job=audioPreparation_;
+    if (job && (job->graph.lock()!=scrubGraph_ || job->key!=key ||
+                (play && (job->claimed || job->result.isCanceled())))) {
+        discardAudioPreparation(true);
+        job=nullptr;
+    }
+    if (!outputDriverPrepared_) {
+        outputDriverPrepared_=true;
+        if (!play) {
+            (void)QtConcurrent::run(&listeningPool_,[device=outputDevice_.toStdString()] {
+                manduo::media::Engine::prepareOutputDriver(device);
+            });
+        }
+    }
+    if (!job) {
+        job=audioPreparation_=new AudioPreparation(this);
+        job->key=key;
+        job->graph=scrubGraph_;
+        auto seq=listeningSequence(program,range.end);
+        auto inputs=program ? scrubGraph_->originals :
+            manduo::media::MediaInputs{{"input",{sourceMedia_,"audio",true}}};
+        job->result=QtConcurrent::run(&listeningPool_,[seq=std::move(seq),inputs=std::move(inputs),key,cancelled=job->cancelled]() mutable
+            -> std::unique_ptr<manduo::media::Engine> {
+            if (cancelled->load()) return {};
+            auto engine=std::make_unique<manduo::media::Engine>();
+            if (!key.program && !key.frame && !key.loop && key.route==manduo::AudioParams{} &&
+                engine->ok() && engine->primeMp4Stereo(key.path,key.bounds.end,key.rate))
+                return engine;
+            engine->setMediaInputs(std::move(inputs));
+            engine->setMinFrames(key.bounds.end);
+            if (!engine->ok() || !engine->buildGraph(seq,{},key.program,key.frame) ||
+                cancelled->load() || !engine->primeListening(key.frame,key.bounds.begin,key.bounds.end,key.loop)) return {};
+            return engine;
+        });
+        connect(job,&QTimer::timeout,this,[this,job] {
+            if (audioPreparation_==job) pollMonitorAudio(job);
+        });
+        job->setTimerType(Qt::PreciseTimer);
+    } else {
+        if (!play) return;
+    }
+    job->requested=play;
+    job->elapsed.start();
+    thumbnails_->setPlaying(true);
+    job->start(play?4:8);
+    // Use the next event-loop turn when already prepared. Keep the periodic
+    // check for real work in flight, and let a synchronous pause win.
+    if (play) QTimer::singleShot(0,job,[this,job] {
+        if (audioPreparation_==job) pollMonitorAudio(job);
+    });
+}
+
+void Backend::pollMonitorAudio(AudioPreparation* job) {
+    const auto& key=job->key;
+    const bool program=key.program;
+    const bool visible=workspaceWindow_ && workspaceWindow_->isExposed();
+    if (!job->requested) {
+        // A short warm-up is enough. Leave the exact paused image in place,
+        // then allow background work even if the user never presses Play.
+        if (job->elapsed.elapsed()>=650 || !visible) {
+            job->stop();
+            thumbnails_->setPlaying(false);
+        } else workspaceWindow_->update();
+        return;
+    }
+    const auto restart=[this] {
+        const bool audition=auditionPending_;
+        applyShuttleTimer();
+        if (audition && playing_) {
+            if (audioPreparation_ && audioPreparation_->requested) auditionPending_=true;
+            else startAudition();
+        }
+    };
+    if (!playing_) { discardAudioPreparation(); return; }
+    if (!session_ || job->graph.lock()!=scrubGraph_ || !asyncMonitor(program) ||
+        program!=(activeMonitor_=="program")) {
+        restart();
+        return;
+    }
+    auto& buffer=scrubGraph_->buffer[program];
+    if (visible) {
+        if (!job->headReady) {
+            const auto first=buffer.lookup(key.frame,false);
+            if (!first.isNull()) {
+                job->headReady=true;
+                const auto& current=program ? programFrame_ : sourceFrame_;
+                // Keep an exact still until the playback clock publishes
+                // its first live texture. Do not upload that texture twice.
+                if (monitorIndex_[program]!=key.frame || current.isNull())
+                    requestPicture(program,true);
+            }
+        }
+        workspaceWindow_->update();
+    }
+
+    using Trace=manduo::media::PlaybackTrace;
+    auto* trace=Trace::capture.load();
+    if (!job->claimed && job->result.isFinished()) {
+        job->claimed=true;
+        job->ready=job->result.takeResult();
+        if (job->ready) {
+            const auto stamp=trace ? Trace::now() : 0;
+            job->opened=job->ready->openListeningDevice(outputDevice_.toStdString());
+            if (trace) trace->closes.put({stamp,"deviceOpen",key.frame,0,Trace::now()-stamp,0,0});
+        }
+    }
+    const bool graph=!job->ready || job->ready->listeningUsesGraph();
+    const bool blocked=thumbnails_->blocksPlayback(graph);
+    const bool runway=buffer.ready(key.frame,clockEnd_);
+    const bool needImage=visible && !job->headReady;
+    if (trace) {
+        const int pending=(!job->claimed) | (blocked<<1) | (!runway<<2) | (needImage<<3);
+        trace->closes.put({Trace::now(),"prepareWait",key.frame,pending,
+            job->elapsed.nsecsElapsed()/1000,graph,!thumbnails_->idle()});
+    }
+    if (!job->claimed || blocked) return;
+    // A cached head and contiguous pictures are the actual inputs to
+    // the sync latch. Counting unrelated window swaps delayed warm starts.
+    if (job->elapsed.elapsed()<500 && (!runway || needImage)) return;
+    if (session_->store().currentRevision()!=key.revision ||
+        (!program && (key.asset!=selectedAssetId_.toStdString() || key.path!=sourceMedia_ ||
+                      key.rate!=sourceRate_ || key.route!=sourceRoute(key.asset)))) {
+        restart();
+        return;
+    }
+    job->stop();
+    audioPreparation_=nullptr;
+    auto ready=std::move(job->ready);
+    const bool opened=job->opened;
+    job->deleteLater();
+    if (!ready) {
+        refresh(tr("无法读取声音，请检查原片并重新选择音流与声道"));
+    } else if (opened && ready->resumeListening(monitor_[program].level())) {
+        listener_=std::move(ready);
+        if (program) {
+            listener_->setListenMix(viewSequence());
+            for (const auto& [id,gain]:programGainEdits_) listener_->setListenClipGain(id,gain);
+            for (const auto& [id,curve]:programGainCurves_) listener_->setListenClipAutomation(id,curve);
+        }
+    } else refresh(QStringLiteral("无法监听，请在「更多播放选项 → 音频输出」中选择设备"));
+    startPlaybackClock();
+    if (auditionPending_) startAudition();
+}
+#endif
+
 void Backend::applyShuttleTimer() {
+    auditionPending_=false;
     auditionTimer_.stop();
     playTimer_.stop();
+    disconnect(monitorLatch_);
+    disconnect(monitorPresented_);
+    disconnect(monitorSync_);
+    monitorSync_={};
 #ifdef MANDUO_HAS_MEDIA
+    prepareTimer_.stop();
+    if (playing_ || shuttleRate_!=1) discardAudioPreparation();
     const bool wasPlaying=playing_;
     if (media_) media_->stopPreview();
-    listener_.reset();
+    if (listener_ && clockFps_>=48 && asyncMonitor(activeMonitor_=="program")) {
+        // Stop callbacks and join the decoder before reporting pause. Only
+        // release the detached MLT graph in the background, ahead of any
+        // subsequent pre-roll on the same serial worker.
+        using Trace=manduo::media::PlaybackTrace;
+        auto* trace=Trace::capture.load();
+        const auto stamp=trace ? Trace::now() : 0;
+        listener_->stopListening();
+        if (trace) trace->closes.put({stamp,"deviceClose",0,0,Trace::now()-stamp,0,0});
+        (void)QtConcurrent::run(&listeningPool_,[old=std::move(listener_),trace]() mutable {
+            const auto stamp=trace ? Trace::now() : 0;
+            old.reset();
+            if (trace) trace->closes.put({stamp,"graphClose",0,0,Trace::now()-stamp,0,0});
+        });
+    } else listener_.reset();
+    if (!audioPreparation_) thumbnails_->setPlaying(false);
     busPeak_=0;busLufs_=-200;
     mixLevels_.clear();meterClock_.invalidate();emit mixLevelsChanged();
     peaks_[0] = peaks_[1] = 0;
@@ -1210,13 +1549,14 @@ void Backend::applyShuttleTimer() {
     const int first=program ? programIn_ : markIn_;
     const int last=program ? programOut_ : markOut_;
     const int duration=program ? programLength_ : sourceLength_;
-    const bool range=option.loop==2 && last>first && first<duration;
-    clockBegin_=range ? first : 0;
-    clockEnd_=range ? std::min(last,duration) : duration;
+    const auto range=MonitorStart::range(duration,first,last,option.loop);
+    clockBegin_=range.begin;
+    clockEnd_=range.end;
     if (!session_ || !shuttleRate_ || clockEnd_ <= clockBegin_) {
         playing_ = false;
         shuttleRate_ = 0;
 #ifdef MANDUO_HAS_MEDIA
+        discardAudioPreparation();
         if (wasPlaying && session_ && asyncMonitor(program))
             requestPicture(program,false);
 #endif
@@ -1243,46 +1583,27 @@ void Backend::applyShuttleTimer() {
     clockStart_ = pos;
     playedSamples_ = 0;
 #ifdef MANDUO_HAS_MEDIA
+    if (shuttleRate_==1 && asyncMonitor(program)) {
+        scrubGraph_->buffer[!program].suspend();
+        if (!program) scrubGraph_->buffer[false].select(sourceMedia_,sourceRate_);
+        primeMonitor(program,pos,true);
+    }
     if (shuttleRate_ == 1 && scrubGraph_ && (program || (!sourceMedia_.empty() && selectedMediaKind()!="image"))) {
         if (program && !asyncMonitor(true) && !scrubGraph_->videoRanges.empty()) {
             ensureProgramGraph();
             if (programGraphReady_) media_->startPreview(pos+1,clockEnd_,960);
         }
+        if (clockFps_>=48 && asyncMonitor(program)) {
+            prepareMonitorAudio(true);
+            playing_=true;
+            emit playingChanged();
+            return;
+        }
+        discardAudioPreparation();
         auto engine = std::make_unique<manduo::media::Engine>();
-        auto seq = scrubGraph_->sequence;
-        if (program) {
-            engine->setMediaInputs(scrubGraph_->originals);
-            const auto& saved=viewSequence();
-            seq.masterGainDb=saved.masterGainDb;
-            for (auto* tracks:{&seq.audioTracks,&seq.videoTracks}) for (auto& t:*tracks)
-                if (auto* applied=manduo::findTrack(saved,t.trackId)) {
-                    t.gainDb=applied->gainDb;t.pan=applied->pan;t.solo=applied->solo;t.muted=applied->muted;
-                }
-            // A later play, seek or device change needs the saved gains without
-            // modifying a snapshot that the picture workers may still be using.
-            if (!programGainEdits_.empty() || !programGainCurves_.empty()) {
-                for (auto& track : seq.audioTracks) for (auto& clip : track.clips) {
-                    const auto edit = programGainEdits_.find(clip.clipId);
-                    if (edit != programGainEdits_.end()) clip.audio.gainDb = edit->second;
-                    const auto curve = programGainCurves_.find(clip.clipId);
-                    if (curve != programGainCurves_.end()) clip.transform = curve->second;
-                }
-            }
-        }
-        else {
-            seq.frameRate = sourceRate_;
-            seq.masterGainDb=0;
-            seq.videoTracks.clear();
-            seq.audioTracks.clear();
-            manduo::Track audio;
-            audio.trackId = "A1";
-            audio.kind = manduo::TrackKind::Audio;
-            audio.clips.push_back({"source","input","A1",{0,clockEnd_},sourceFromFrames(0,seq.frameRate),
-                                   sourceFromFrames(clockEnd_,seq.frameRate)});
-            audio.clips.front().audio=sourceRoute(selectedAssetId_.toStdString());
-            seq.audioTracks.push_back(audio);
-            engine->setMediaInputs({{"input",{sourceMedia_,"audio",true}}});
-        }
+        auto seq=listeningSequence(program,clockEnd_);
+        if (program) engine->setMediaInputs(scrubGraph_->originals);
+        else engine->setMediaInputs({{"input",{sourceMedia_,"audio",true}}});
         if (engine->ok() && !engine->buildGraph(seq, {}, program))
             refresh(tr("无法读取声音，请检查原片并重新选择音流与声道"));
         else if (engine->ok() && engine->listen(pos, clockBegin_, clockEnd_, option.loop != 0, option.level(), outputDevice_.toStdString()))
@@ -1290,13 +1611,45 @@ void Backend::applyShuttleTimer() {
         else refresh(QStringLiteral("无法监听，请在「更多播放选项 → 音频输出」中选择设备"));
     }
 #endif
-    clock_.restart();
-    playing_ = true;
-#ifdef MANDUO_HAS_MEDIA
-    if (asyncMonitor(program)) requestPicture(program,true);
-#endif
-    playTimer_.start(4);
+    playing_=true;
+    startPlaybackClock();
     emit playingChanged();
+}
+
+void Backend::startPlaybackClock() {
+    clock_.restart();
+#ifdef MANDUO_HAS_MEDIA
+    const bool program=activeMonitor_=="program";
+    if (asyncMonitor(program)) requestPicture(program,true);
+    if (shuttleRate_==1 && clockFps_>=48 && asyncMonitor(program) && workspaceWindow_) {
+        videoSamples_=sampleAt_=lastSync_=0;
+        // Sample the device just before Qt synchronizes the scene. Keep a
+        // timer for minimized/occluded windows where animation may stop.
+        auto pending=std::make_shared<std::atomic_bool>(true);
+        monitorLatch_=connect(workspaceWindow_,&QQuickWindow::beforeSynchronizing,this,[pending] {
+            pending->store(false);
+        },Qt::DirectConnection);
+        // During a slow presentation (including window activation), a
+        // request from afterAnimating can be folded into that same frame.
+        // Re-arm from the GUI queue after the swap. Only afterAnimating
+        // samples the clock, so this cannot consume another picture.
+        monitorPresented_=connect(workspaceWindow_,&QQuickWindow::frameSwapped,this,[this] {
+            if (playing_ && monitorSync_ && workspaceWindow_ && workspaceWindow_->isExposed())
+                workspaceWindow_->update();
+        },Qt::QueuedConnection);
+        monitorSync_=connect(workspaceWindow_,&QQuickWindow::afterAnimating,this,[this,pending] {
+            lastSync_=clock_.nsecsElapsed();
+            // More than one animation callback may precede a scene sync.
+            // Don't overwrite the image waiting to be sampled by Qt.
+            if (!pending->exchange(true)) tickPlayback();
+            if (playing_ && workspaceWindow_ && workspaceWindow_->isExposed())
+                workspaceWindow_->update();
+        });
+        workspaceWindow_->update();
+    }
+#endif
+    playTimer_.start(monitorSync_?8:4);
+    emit playbackStarted();
 }
 
 qint64 Backend::deviceSamples() const {
@@ -1322,11 +1675,24 @@ void Backend::tickPlayback() {
     if (listener_) {
         const auto samples = listener_->listenSamples();
         if (samples >= 0) {
+            auto visible=samples;
+            if (monitorSync_) {
+                // Smooth the 512-sample device callbacks. Follow actual
+                // consumption, never advance through a starved audio buffer.
+                const auto now=clock_.nsecsElapsed();
+                const auto elapsed=std::llround((now-sampleAt_)*48000./1.e9);
+                sampleAt_=now;
+                videoSamples_=std::clamp<qint64>(videoSamples_+elapsed,
+                    std::max<qint64>(0,samples-1024),samples);
+                const auto* screen=workspaceWindow_ ? workspaceWindow_->screen() : nullptr;
+                visible=MonitorStart::presentationSamples(videoSamples_,samples,
+                    screen && workspaceWindow_->isExposed() ? screen->refreshRate() : 0.,clockFps_);
+            }
             playedSamples_ = samples;
             // A callback ending exactly on a boundary has not read the next frame yet.
             const auto span = std::llround((clockEnd_-clockStart_) * 48000. / clockFps_);
             next = !monitor_[program].loop && samples>=span ? clockEnd_ :
-                clockStart_ + qint64(std::max<qint64>(0,samples-1) * clockFps_ / 48000.);
+                clockStart_ + qint64(std::max<qint64>(0,visible-1) * clockFps_ / 48000.);
             busPeak_=listener_->busPeak();busLufs_=listener_->momentaryLufs();
             if (program && (!meterClock_.isValid() || meterClock_.elapsed()>=40)) {
                 meterClock_.start();
@@ -1338,8 +1704,11 @@ void Backend::tickPlayback() {
                 }
                 emit mixLevelsChanged();
             }
-            for (int i=0;i<2;++i) peaks_[i] = listener_->listenPeak(i);
-            emit levelsChanged();
+            if (clockFps_<48 || !levelClock_.isValid() || levelClock_.elapsed()>=20) {
+                levelClock_.restart();
+                for (int i=0;i<2;++i) peaks_[i] = listener_->listenPeak(i);
+                emit levelsChanged();
+            }
         } else {
             listener_.reset();
             refresh(QStringLiteral("监听已中断，请在「更多播放选项 → 音频输出」中重选设备"));
@@ -1356,6 +1725,15 @@ void Backend::tickPlayback() {
     const qint64 length = clockEnd_ - clockBegin_;
     if (monitor_[program].loop && length > 0)
         next = clockBegin_ + ((next - clockBegin_) % length + length) % length;
+    // Present consecutive frames while a faster display can catch up.
+    // Opening the audio device and switching to live textures can take
+    // several refreshes at startup. Do not skip the opening pictures for
+    // that transient delay. Never let the queue grow after a real stall.
+    if (monitorSync_ && !monitor_[program].loop && pos<clockEnd_-1 && next>pos+1) {
+        const bool starting=pos>=clockStart_ && pos-clockStart_<clockFps_*.5;
+        const double budget=starting ? .120 : .060;
+        if (next-pos-1<=clockFps_*budget) next=pos+1;
+    }
     const bool done = next >= clockEnd_ || next < clockBegin_;
     const int target = int(std::clamp<qint64>(next, clockBegin_, clockEnd_-1));
     if (pos != target) {
@@ -1474,7 +1852,26 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
         else emit sourcePlayheadChanged();
     }
 #ifdef MANDUO_HAS_MEDIA
+    if (scrubGraph_ && reversed) scrubGraph_->preparingSeek=false;
     requestPicture(program,dragging);
+    // A cached draft leaves the serial interactive reader free. On a
+    // backwards turn prepare the start of a long GOP while the user drags.
+    if (!program && reversed && direction<0 && dragging && asyncMonitor(false) &&
+        !scrubInFlight_ && !pendingSourceScrub_ && !pendingProgramScrub_ &&
+        monitorIndex_[false]==requested) {
+        scrubInFlight_=true;
+        scrubGraph_->preparingSeek=true;
+        auto* worker=new QFutureWatcher<void>(this);
+        connect(worker,&QFutureWatcher<void>::finished,this,[this,worker] {
+            worker->deleteLater();
+            scrubInFlight_=false;
+            renderPendingScrub();
+        });
+        worker->setFuture(QtConcurrent::run([graph=scrubGraph_,file=sourceMedia_,rate=sourceRate_,requested] {
+            graph->reader.prepareReverseSeek(file,rate,requested,[&]{return !graph->preparingSeek.load();});
+            graph->preparingSeek=false;
+        }));
+    }
 #endif
 }
 
@@ -1486,8 +1883,46 @@ bool Backend::asyncMonitor(bool program) const {
         largeCfr_ && !sourceMedia_.empty() && proxyFile_.isEmpty();
 }
 
+void Backend::prepareSourceWindow() {
+    if (!session_ || !scrubGraph_ || sourceMedia_.empty() || !proxyFile_.isEmpty() ||
+        !workspaceWindow_ || !workspaceWindow_->isExposed() || preparingTrailer_) return;
+    const auto rate=scrubGraph_->sequence.frameRate;
+    const auto rec=session_->store().getAsset(selectedAssetId_.toStdString());
+    if (!rec || rate.toDouble()<48 || std::max(rec->width.value_or(0),rec->height.value_or(0))<3840)
+        return;
+    // Speculate only for the selected file. MonitorReader verifies the CFR
+    // and buffer.select discards the window if the real probe disagrees.
+    auto& buffer=scrubGraph_->buffer[false];
+    buffer.select(sourceMedia_,rate);
+    buffer.prime(sourcePlayhead_,rec->frames(rate),true,
+        [file=sourceMedia_,rate](auto& reader,int n,int limit,const auto& obsolete) {
+            return reader.source(file,rate,n,limit,obsolete);
+        });
+}
+
+void Backend::primeMonitor(bool program,int frame,bool forward) {
+    auto& buffer=scrubGraph_->buffer[program];
+    if (program) {
+        buffer.prime(frame,programLength_,forward,
+            [weak=std::weak_ptr(scrubGraph_)](auto& reader,int n,int limit,const auto& obsolete) {
+                auto graph=weak.lock();
+                return graph ? reader.program(graph->sequence,graph->paths,n,limit,obsolete) : QImage{};
+            });
+    } else {
+        buffer.prime(frame,sourceLength_,forward,
+            [file=sourceMedia_,rate=sourceRate_](auto& reader,int n,int limit,const auto& obsolete) {
+                return reader.source(file,rate,n,limit,obsolete);
+            });
+    }
+}
+
 void Backend::requestPicture(bool program,bool draft) {
     if (!scrubGraph_) return;
+    if (!playing_ && program==(activeMonitor_=="program")) {
+        if (!draft) queueMonitorAudio();
+        else if (sourceDragging_ || programDragging_) discardAudioPreparation();
+    }
+    if (!draft || playing_ || program) scrubGraph_->preparingSeek=false;
     if (!draft || !draftPicture_[program]) ++scrubGraph_->generation[program];
     draftPicture_[program]=draft;
     ++(program ? programScrubSerial_ : sourceScrubSerial_);
@@ -1500,13 +1935,43 @@ void Backend::requestPicture(bool program,bool draft) {
         }
         return;
     }
-    (program ? pendingProgramScrub_ : pendingSourceScrub_) = true;
-    renderPendingScrub();
+    auto& pending=program ? pendingProgramScrub_ : pendingSourceScrub_;
+    if (asyncMonitor(program)) {
+        const int frame=program ? playhead_ : sourcePlayhead_;
+        auto& buffer=scrubGraph_->buffer[program];
+        if (!program) buffer.select(sourceMedia_,sourceRate_);
+        const bool forward=playing_ && shuttleRate_==1 && program==(activeMonitor_=="program");
+        if (forward) primeMonitor(program,frame,true);
+        else if (!draft) buffer.suspend(frame);
+        auto image=buffer.lookup(frame,!playing_);
+        const bool keepStill=!program && !playing_ && !draft && monitorIndex_[false]==frame &&
+            std::max(sourceFrame_.width(),sourceFrame_.height())>960;
+        if (!image.isNull() && !keepStill) {
+            // An older in-flight draft must not paint over this cache hit.
+            ++scrubGraph_->generation[program];
+            pending=false;
+            publishMonitorFrame(program,std::move(image),frame);
+            if (program) { programBlank_=false; framesReady_=true; }
+            emit framesChanged();
+            if (draft) return;
+        }
+    }
+    scrubGraph_->preparingSeek=false;
+    pending=true;
+    if (!draft && !playing_ && asyncMonitor(program)) {
+        QTimer::singleShot(0,this,&Backend::renderPendingScrub);
+    } else renderPendingScrub();
 }
 
 void Backend::renderPendingScrub() {
     if (scrubInFlight_ || !scrubGraph_ || (!pendingProgramScrub_ && !pendingSourceScrub_)) return;
     const bool program = pendingProgramScrub_ && (!pendingSourceScrub_ || activeMonitor_ == "program");
+    // Keep the other monitor's cached preview during playback. Its exact
+    // still is pending and will be serviced on pause.
+    if (playing_ && program!=(activeMonitor_=="program") && asyncMonitor(program) &&
+        !draftPicture_[program] && monitorIndex_[program]==(program?playhead_:sourcePlayhead_)) return;
+    if (playing_ && audioPreparation_ && !draftPicture_[program] &&
+        program==(activeMonitor_=="program")) return;
     (program ? pendingProgramScrub_ : pendingSourceScrub_) = false;
     const int frame = program ? playhead_ : sourcePlayhead_;
     const auto context = scrubContext_;
@@ -1516,7 +1981,7 @@ void Backend::renderPendingScrub() {
     const int previewLimit = draft && (program || largeCfr_) ? 960 : 0;
     scrubInFlight_ = true;
     auto* worker = new QFutureWatcher<QImage>(this);
-    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft] {
+    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program, draft, frame] {
         const auto image = worker->result();
         worker->deleteLater();
         scrubInFlight_ = false;
@@ -1526,7 +1991,23 @@ void Backend::renderPendingScrub() {
         const bool valid=context==scrubContext_ && scrubGraph_ &&
             epoch==scrubGraph_->generation[program];
         if (valid && (latest || (draft && !image.isNull()))) {
-            publishMonitorFrame(program, image);
+            if (!draft && !playing_ && !image.isNull() && asyncMonitor(program)) {
+                // Start only after exact presentation. Racing a second reader
+                // through the same GOP makes a long seek dramatically slower.
+                QTimer::singleShot(32,this,[this,program,serial,context,frame] {
+                    if (!playing_ && context==scrubContext_ && asyncMonitor(program) &&
+                        serial==(program ? programScrubSerial_ : sourceScrubSerial_))
+                        primeMonitor(program,frame,false);
+                });
+            }
+            // Re-selecting the same asset may return the same cached still.
+            // Suppress only an identical source texture, never a new seek.
+            if (!program && !draft && !image.isNull() && monitorIndex_[false]==frame &&
+                sourceFrame_.cacheKey()==image.cacheKey()) {
+                renderPendingScrub();
+                return;
+            }
+            publishMonitorFrame(program, image, frame);
             if (program) {
                 programBlank_ = false;
                 framesReady_ = !image.isNull();
@@ -1545,6 +2026,9 @@ void Backend::renderPendingScrub() {
                 image=graph->reader.program(graph->sequence,graph->paths,frame,previewLimit,obsolete);
             else if (!program && randomAccess)
                 image=graph->reader.source(source,rate,frame,previewLimit,obsolete);
+            if (!previewLimit && image.format()==QImage::Format_RGB888 &&
+                std::max(image.width(),image.height())>=3840 && !obsolete())
+                return image.convertToFormat(QImage::Format_RGB32);
             if (!image.isNull() || obsolete()) return image;
             if (!graph->engine) graph->engine = std::make_unique<manduo::media::Engine>();
             if (program) graph->preparePicture(frame);
@@ -1909,7 +2393,8 @@ void Backend::proxyAction(const QString& action) {
 void Backend::selectAsset(const QString& assetVersionId) {
     if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (playing_) pause();
-    if (selectedAssetId_ != assetVersionId) {
+    const bool sameSelection=selectedAssetId_==assetVersionId;
+    if (!sameSelection) {
         requestThumb(audioDemand_,false);
         audioDemand_.clear();
         clearProxySelection();
@@ -1919,14 +2404,18 @@ void Backend::selectAsset(const QString& assetVersionId) {
     selectedAssetId_ = assetVersionId;
     if (!assetVersionId.isEmpty()) lastSelectionSource_ = QStringLiteral("asset");
 #ifdef MANDUO_HAS_MEDIA
+    const auto previousMedia=sourceMedia_;
     sourceMedia_.clear();
     if (session_) {
         if (auto rec = session_->store().getAsset(assetVersionId.toStdString()); rec && rec->originalPath)
             sourceMedia_ = manduo::pathFromUtf8(*rec->originalPath);
+        prepareSourceWindow();
         updateSourceLength();
         if (asyncMonitor(false)) {
-            publishMonitorFrame(false,{});
-            emit framesChanged();
+            if (!sameSelection || previousMedia!=sourceMedia_) {
+                publishMonitorFrame(false,{});
+                emit framesChanged();
+            }
             requestPicture(false,false);
         } else pullFrames();
     }
@@ -3732,11 +4221,11 @@ bool Backend::invokeAction(const QString& actionId) {
             refresh(QStringLiteral("请先选择可试听的素材或时间线片段"));
             return false;
         }
-        auditionTimer_.start(400);
 #ifdef MANDUO_HAS_MEDIA
-        if (listener_) refresh(monitor_[activeMonitor_=="program"].level() > 0
-            ? QStringLiteral("正在试听当前片段") : QStringLiteral("当前监听已静音，请点击扬声器恢复"));
+        if (audioPreparation_ && audioPreparation_->requested) auditionPending_=true;
+        else
 #endif
+            startAudition();
         return true;
     }
     if (command == "arrangeByShot") return arrangeByShot();
@@ -5516,13 +6005,6 @@ QString Backend::assetThumbPath(const QString& assetVersionId) const {
 }
 
 #ifdef MANDUO_HAS_MEDIA
-static QThreadPool* stripPool() {
-    static QThreadPool pool;
-    static const bool configured=[] {pool.setMaxThreadCount(1);return true;}();
-    Q_UNUSED(configured)
-    return &pool;
-}
-
 static QImage waveform(const QString& path, const QString& hash, QSize size, const QString& accent,
                        manduo::SourceTime from={},manduo::SourceTime to={},bool timeline=false,
                        int offset=0,int fullWidth=0,const manduo::AudioParams& route={},
@@ -5569,7 +6051,8 @@ static QImage waveform(const QString& path, const QString& hash, QSize size, con
 #endif
 
 static bool generateThumb(const manduo::project::AssetVersionRecord& rec, const QString& dir,
-                          manduo::Rational fps,const QString& accent,const manduo::AudioParams& route) {
+                          manduo::Rational fps,const QString& accent,const manduo::AudioParams& route,
+                          std::shared_ptr<ThumbnailSchedule> schedule={}) {
     QString mediaPath;
     if (rec.originalPath) mediaPath = QString::fromStdString(*rec.originalPath);
     if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath)) return false;
@@ -5582,6 +6065,8 @@ static bool generateThumb(const manduo::project::AssetVersionRecord& rec, const 
                      accent,{},{},false,0,0,route);
         painted=!img.isNull();
     } else {
+        ThumbnailSchedule::Decode background(schedule);
+        if (!background.continueWork()) return false;
         manduo::media::Engine engine;
         auto* media_=&engine;
         if (engine.prepareSource(kBinThumbW,kBinThumbH,fps)) {
@@ -5759,8 +6244,8 @@ void Backend::nextThumb() {
             nextThumb();
         });
         const auto route=rec->kind==manduo::project::MediaKind::Audio?sourceRoute(rec->assetVersionId):manduo::AudioParams{};
-        task->setFuture(QtConcurrent::run([rec,dir,fps,accent,route] {
-            try { return generateThumb(*rec,dir,fps,accent,route); } catch (...) { return false; }
+        task->setFuture(QtConcurrent::run([rec,dir,fps,accent,route,schedule=thumbnails_] {
+            try { return generateThumb(*rec,dir,fps,accent,route,schedule); } catch (...) { return false; }
         }));
         break;
     }
@@ -7972,6 +8457,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath) || (defer && pendingStrips_.contains(outPath))) return {};
     // Snapshot values only. The session can close or change while decoding.
     const auto make=[outPath,mediaPath,accent,width,height,offset,fullWidth,audioClip,clip=*clip,rate=seq.frameRate,
+                     schedule=defer?thumbnails_:nullptr,
                      hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
         try {
             auto save=[&](const QImage& strip) {
@@ -8002,7 +8488,8 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
             QImage img(width,height,QImage::Format_RGB888);
             img.fill(QColor("#2a2e36"));
             QPainter p(&img);
-            // This decoder belongs exclusively to the strip worker, never the source monitor.
+            // The guard must outlive the MLT decoder, including its close.
+            ThumbnailSchedule::Decode background(schedule);
             manduo::media::Engine decoder;
             bool decoded=false;
             std::optional<manduo::SpeedMap> sm;
@@ -8012,6 +8499,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                 sm.emplace(clip.speed, u0, u1);
             }
             for (int i=firstTile; i<=lastTile; ++i) {
+                if (!background.continueWork()) return false;
                 const double fraction=double(i*tileW)/fullWidth;
                 const int64_t fr = sm
                     ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip.timeline.duration()) * fraction)))
@@ -8035,7 +8523,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
         watcher->deleteLater();
         if (watcher->result() && stripClips_.contains(clipId.toStdString())) emit stripReady(clipId);
     });
-    watcher->setFuture(QtConcurrent::run(stripPool(),make));
+    watcher->setFuture(QtConcurrent::run(&stripPool_,make));
 #endif
     return {};
 }

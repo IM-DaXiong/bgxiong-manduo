@@ -2277,21 +2277,28 @@ static int runTooltipSelfTest(QQuickWindow& window, const QString& evidence) {
     return 0;
 }
 
+#include "RealCadenceSelfTest.inc"
+
 class MonitorImageProvider final : public QQuickImageProvider {
 public:
-    explicit MonitorImageProvider(const Backend& backend)
-        : QQuickImageProvider(QQuickImageProvider::Image), backend_(backend) {}
+    MonitorImageProvider(const Backend& backend,std::shared_ptr<RealCadenceTrace> trace)
+        : QQuickImageProvider(QQuickImageProvider::Image), backend_(backend),trace_(std::move(trace)) {}
 
     QImage requestImage(const QString& id, QSize* size, const QSize&) override {
         const auto frame = id.startsWith("transform/") ? backend_.transformLayer(id.section('/',1,1)) :
             id.startsWith("cut/") ? backend_.trimImage(id.startsWith("cut/right/")) :
             id.startsWith(QLatin1String("program/")) ? backend_.programFrame() : backend_.sourceFrame();
+        if(trace_ && (id.startsWith("program/") || id.startsWith("source/"))) {
+            const bool program=id.startsWith("program/");
+            trace_->fetched(program,backend_.monitorImageIndex(program),frame.width());
+        }
         if (size) *size = frame.size();
         return frame;
     }
 
 private:
     const Backend& backend_;
+    std::shared_ptr<RealCadenceTrace> trace_;
 };
 
 #include "TrailerStartup.inc"
@@ -3362,7 +3369,10 @@ int main(int argc, char* argv[]) {
     });
     AutoAudio audioTask;
     QQmlApplicationEngine engine;
-    engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend));
+    const int realTest=arguments.indexOf("--self-test-real-cadence");
+    if(realTest>=0 && (realTest!=1 || testRoot.isEmpty()))return 571;
+    auto cadence=realTest>=0?std::make_shared<RealCadenceTrace>():nullptr;
+    engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend,cadence));
     engine.addImportPath(QCoreApplication::applicationDirPath());
     engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
     // Resources may be at :/Manduo (older prefix) or :/qt/qml/Manduo (QTP0001).
@@ -3406,6 +3416,7 @@ int main(int argc, char* argv[]) {
         auto *win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         auto *flow = win ? win->findChild<QQuickItem*>("workspaceFlow") : nullptr;
         if (!flow) return 2;
+        if(cadence)return realCadence(backend,win,flow,testRoot,arguments.mid(2),cadence);
         QObject::connect(&backend,&Backend::agentReadActivity,flow,[flow]{
             const auto text=flow->property("readSummary").toString();
             if (!text.isEmpty()) std::cerr<<"[read] "<<text.toStdString()<<std::endl;

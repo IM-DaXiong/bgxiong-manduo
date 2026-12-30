@@ -1,4 +1,6 @@
 #include "Engine.h"
+#include "AudioEnvelope.h"
+#include "PlaybackTrace.h"
 #include "MediaProbe.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1407,7 +1409,12 @@ int Engine::pumpFrames(int count) {
 }
 
 void Engine::closeSourceProducer() {
-    if (sourceProducer_) mlt_producer_close(reinterpret_cast<mlt_producer>(sourceProducer_));
+    if (sourceProducer_) {
+        auto* trace=PlaybackTrace::capture.load();
+        const auto start=trace ? PlaybackTrace::now() : 0;
+        mlt_producer_close(reinterpret_cast<mlt_producer>(sourceProducer_));
+        if (trace) trace->closes.put({start,"close",0,0,PlaybackTrace::now()-start,0,0});
+    }
     sourceProducer_ = nullptr;
     if (sourceProfile_) mlt_profile_close(static_cast<mlt_profile>(sourceProfile_));
     sourceProfile_ = nullptr;
@@ -1423,8 +1430,32 @@ namespace {
 // Only the decoder touches MLT. The real-time callback consumes interleaved
 // stereo without locks, file I/O or allocations. Silence on underrun does
 // not advance the edit clock.
+// SDL2 subsystem reference counting is shared by recording, enumeration
+// and the monitor. Only lifecycle operations participate in this lock.
+static std::mutex audioLifecycle;
+
+static SDL_AudioSpec monitorFormat() {
+    SDL_AudioSpec spec{};
+    spec.freq = 48000;
+    spec.channels = 2;
+    spec.samples = 512;
+    spec.format = AUDIO_F32SYS;
+    return spec;
+}
+
 struct MonitorStream {
+    PlaybackTrace* trace=PlaybackTrace::capture.load();
+    static int64_t cycles() {
+#ifdef _WIN32
+        ULONG64 ticks=0;
+        QueryThreadCycleTime(GetCurrentThread(),&ticks);
+        return static_cast<int64_t>(ticks);
+#else
+        return 0;
+#endif
+    }
     static constexpr int capacity = 16384;
+    bool independent=false;
     bool liveGains = false;
     std::atomic<int64_t> pulse{-1};
     // ITU-R BS.1770 K-weighting at 48 kHz. The 400 ms window is
@@ -1452,18 +1483,25 @@ struct MonitorStream {
     SDL_AudioDeviceID device = 0;
     std::thread decoder;
     double fps = 0;
-    int origin = 0;
+    int pos = 0, begin = 0, end = 0;
+    int64_t producedFrames = 0;
+    bool loop = false;
     ~MonitorStream() {
         stopping = true;
-        if (device) SDL_CloseAudioDevice(device);
+        if (device) {
+            std::lock_guard lock(audioLifecycle);
+            SDL_CloseAudioDevice(device);
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        }
         if (decoder.joinable()) decoder.join();
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     static void SDLCALL consume(void* context, Uint8* bytes, int size) {
         auto& self = *static_cast<MonitorStream*>(context);
+        const auto stamp=self.trace ? PlaybackTrace::now() : 0;
         auto* dst = reinterpret_cast<float*>(bytes);
         const auto first = self.read.load();
-        const auto count = std::min<int64_t>(size / 8, self.written.load() - first);
+        const auto available=self.written.load()-first;
+        const auto count = std::min<int64_t>(size / 8, available);
         const float level = self.gain.load();
         float peak[2]{},bus=0;
         std::memset(bytes,0,size);
@@ -1489,21 +1527,30 @@ struct MonitorStream {
         self.maxBus=std::max(self.maxBus.load(),bus);
         if (first+count>=19200) self.lufs=float(-.691+10*std::log10(std::max(1.e-20,self.sum/19200)));
         self.read = first + count;
+        if (self.trace) self.trace->callbacks.put({stamp,"callback",first,available,
+            PlaybackTrace::now()-stamp,size/8,count});
     }
-    void fill(mlt_producer producer, int begin, int end, bool loop) {
-        int pos = origin;
-        int64_t producedFrames = 0;
-        while (!stopping) {
+    void fill(mlt_producer producer, bool prime) {
+        while (!stopping && pos<end) {
             int n = mlt_audio_calculate_frame_samples(float(fps),48000,producedFrames++);
             if (n <= 0 || n > capacity) { failed = true; return; }
             const auto offset = written.load();
             // Already mixed samples cannot follow a clip fader. Queue at most
             // three SDL blocks plus the frame being decoded for live mixes.
             const auto ahead = liveGains ? std::min(capacity - n, 3 * 512) : capacity - n;
+            // Prime only to the regular queue limit. No device can consume
+            // while priming. Preserve the sample phase at fractional rates.
+            if (prime && offset>ahead) { --producedFrames; return; }
+            int64_t longest=0;
             while (offset - read.load() > ahead) {
                 if (stopping) return;
+                const auto before=trace ? PlaybackTrace::now() : 0;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (trace) longest=std::max(longest,PlaybackTrace::now()-before);
             }
+            const auto start=trace ? PlaybackTrace::now() : 0;
+            const auto queued=trace ? offset-read.load() : 0;
+            const auto cpu=trace ? cycles() : 0;
             mlt_frame frame = nullptr;
             if (mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &frame, 0) || !frame) {
                 if (frame) mlt_frame_close(frame);
@@ -1513,7 +1560,9 @@ struct MonitorStream {
             void* data = nullptr;
             mlt_audio_format fmt = mlt_audio_f32le;
             int rate = 48000, channels = 2, samples = n;
+            const auto fetched=trace ? PlaybackTrace::now() : 0;
             const int rc = mlt_frame_get_audio(frame,&data,&fmt,&rate,&channels,&samples);
+            const auto mixed=trace ? PlaybackTrace::now() : 0;
             if (rc || !data || rate!=48000 || samples<=0 || channels<1 ||
                 (fmt!=mlt_audio_f32le && fmt!=mlt_audio_float && fmt!=mlt_audio_s16)) {
                 mlt_frame_close(frame);
@@ -1531,6 +1580,11 @@ struct MonitorStream {
             }
             mlt_frame_close(frame);
             written = offset+n;
+            if (trace) {
+                const auto done=PlaybackTrace::now();
+                trace->mixes.put({start,"mix",offset,queued,done-start,fetched-start,mixed-fetched});
+                trace->mixes.put({done,"write",offset+n,offset+n-read.load(),longest,cycles()-cpu,pos});
+            }
             if (++pos == end) {
                 if (!loop) return;
                 pos = begin;
@@ -1631,6 +1685,7 @@ float Engine::listenPeak(int channel) const {
 }
 
 std::vector<std::string> Engine::inputDevices() {
+    std::lock_guard lock(audioLifecycle);
     std::vector<std::string> names;
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
     const auto count=SDL_GetNumAudioDevices(1);
@@ -1641,6 +1696,7 @@ std::vector<std::string> Engine::inputDevices() {
 }
 
 unsigned Engine::startInput(const std::string& name) {
+    std::lock_guard lock(audioLifecycle);
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
     SDL_AudioSpec spec{};
     spec.freq=48000;
@@ -1659,12 +1715,14 @@ int Engine::readInput(unsigned device,char* bytes,unsigned size) {
 }
 
 void Engine::stopInput(unsigned device) {
+    std::lock_guard lock(audioLifecycle);
     if (!device) return;
     SDL_CloseAudioDevice(device);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 std::vector<std::string> Engine::outputDevices() {
+    std::lock_guard lock(audioLifecycle);
     std::vector<std::string> names;
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
     const int count = SDL_GetNumAudioDevices(0);
@@ -1674,30 +1732,146 @@ std::vector<std::string> Engine::outputDevices() {
     return names;
 }
 
+void Engine::prepareOutputDriver(const std::string& device) {
+#ifdef _WIN32
+    // WASAPI pays a process-cold cost on the first actual format open,
+    // even after enumeration. Never reserve a route across an edit or use
+    // a live callback here. Play resolves the current device independently.
+    std::lock_guard lock(audioLifecycle);
+    if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) return;
+    const auto* driver=SDL_GetCurrentAudioDriver();
+    if (driver && std::strcmp(driver,"wasapi")==0) {
+        auto* trace=PlaybackTrace::capture.load();
+        const auto before=trace ? PlaybackTrace::now() : 0;
+        auto spec=monitorFormat();
+        const auto id=SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
+        if (trace) trace->closes.put({before,"pausedOpen",0,0,PlaybackTrace::now()-before,
+            id && SDL_GetAudioDeviceStatus(id)==SDL_AUDIO_PAUSED,id ? SDL_GetQueuedAudioSize(id) : 0});
+        if (id) SDL_CloseAudioDevice(id);
+    }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+#else
+    (void)device;
+#endif
+}
+
 bool Engine::listen(int start, int begin, int end, bool loop, double volume, const std::string& device) {
+    return setupListening(start,begin,end,loop,false) && startListening(volume,device);
+}
+
+bool Engine::primeMp4Stereo(const std::filesystem::path& file,int end,Rational rate) {
+    if (listener_ || end<=0 || rate.num<=0 || rate.den<=0 ||
+        (file.extension()!=".mp4" && file.extension()!=".MP4")) return false;
+    auto s=std::make_unique<MonitorStream>();
+    s->independent=true;
+    s->fps=rate.toDouble();
+    s->end=end;
+    const int64_t span=std::llround(end*48000./s->fps);
+    s->decoder=std::thread([stream=s.get(),file,rate,end,span] {
+        try {
+            auto put=[&](const float* block,int count) {
+                const auto offset=stream->written.load();
+                if (stream->stopping || offset+count>span) return false;
+                while (offset+count-stream->read.load()>MonitorStream::capacity) {
+                    if (stream->stopping) return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                for (int i=0;i<count;++i) {
+                    auto& dst=stream->ring[(offset+i)%MonitorStream::capacity];
+                    dst[0]=block?block[2*i]:0.f;
+                    dst[1]=block?block[2*i+1]:0.f;
+                }
+                stream->written=offset+count;
+                return true;
+            };
+            if (!streamMonitorStereo(file,{end,{rate.den,rate.num}},put) || !stream->written) {
+                stream->failed=true;
+                return;
+            }
+            // End of the audio track may precede the last video picture.
+            while (!stream->stopping && stream->written<span) {
+                if (!put(nullptr,int(std::min<int64_t>(1024,span-stream->written)))) break;
+            }
+        } catch (...) {stream->failed=true;}
+    });
+    // Reject unsupported layouts on the preparation worker. Never install an
+    // empty ring as the playback clock when the demuxer cannot start.
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(80);
+    while (!s->written && !s->failed && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!s->written || s->failed) return false;
+    listener_=s.release();
+    return true;
+}
+
+bool Engine::primeListening(int start, int begin, int end, bool loop) {
+    return setupListening(start,begin,end,loop,true);
+}
+
+bool Engine::setupListening(int start, int begin, int end, bool loop, bool prime) {
     stopListening();
     if (!tractor_ || !profile_ || start<begin || start>=end || !completeGraph_) return false;
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
     auto s = std::make_unique<MonitorStream>();
     s->liveGains = !clipGains_.empty();
-    s->origin = start;
+    s->pos = start;
+    s->begin = begin;
+    s->end = end;
+    s->loop = loop;
     s->fps = mlt_profile_fps(static_cast<mlt_profile>(profile_));
-    s->gain = float(std::clamp(volume,0.,1.));
-    SDL_AudioSpec spec{};
-    spec.freq = 48000;
-    spec.channels = 2;
-    spec.samples = 512;
-    spec.format = AUDIO_F32SYS;
-    spec.callback = MonitorStream::consume;
-    spec.userdata = s.get();
-    s->device = SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
-    if (!s->device) return false;
     auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
     mlt_producer_seek(producer,start);
     mlt_producer_set_speed(producer,1.);
-    s->decoder = std::thread(&MonitorStream::fill,s.get(),producer,begin,end,loop);
+    if (prime) {
+        s->fill(producer,true);
+        if (s->failed || !s->written) return false;
+    }
+    listener_=s.release();
+    return true;
+}
+
+bool Engine::listeningUsesGraph() const {
+    auto* s=static_cast<const MonitorStream*>(listener_);
+    return !s || !s->independent;
+}
+
+bool Engine::startListening(double volume, const std::string& device) {
+    return openListeningDevice(device) && resumeListening(volume);
+}
+
+// Only called after Play. SDL starts paused, so video pre-roll and
+// acquiring the device may overlap without advancing the sample clock.
+bool Engine::openListeningDevice(const std::string& device) {
+    auto* s=static_cast<MonitorStream*>(listener_);
+    if (!s || s->device) return false;
+    const auto before=s->trace ? PlaybackTrace::now() : 0;
+    std::unique_lock lock(audioLifecycle);
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
+    const auto initialized=s->trace ? PlaybackTrace::now() : 0;
+    auto spec=monitorFormat();
+    spec.callback = MonitorStream::consume;
+    spec.userdata = s;
+    s->device = SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
+    if (s->trace) {
+        const auto opened=PlaybackTrace::now();
+        s->trace->closes.put({before,"audioInit",0,0,initialized-before,0,0});
+        s->trace->closes.put({initialized,"audioOpen",0,0,opened-initialized,s->device!=0,0});
+    }
+    if (!s->device) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return false;
+    }
+    return true;
+}
+
+bool Engine::resumeListening(double volume) {
+    auto* s=static_cast<MonitorStream*>(listener_);
+    if (!s || !s->device || SDL_GetAudioDeviceStatus(s->device)!=SDL_AUDIO_PAUSED) return false;
+    s->gain = float(std::clamp(volume,0.,1.));
+    if (!s->decoder.joinable()) {
+        auto producer=mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
+        s->decoder=std::thread(&MonitorStream::fill,s,producer,false);
+    }
     SDL_PauseAudioDevice(s->device,0);
-    listener_ = s.release();
     return true;
 }
 
@@ -1713,7 +1887,7 @@ Engine::~Engine() {
 }
 
 bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesystem::path>& extraAudio,
-                        bool liveClipGains) {
+                        bool liveClipGains, int monitorStart) {
     if (!original.nested.empty()) {error_="复合片段需要先从原工程冻结，请重新导出";return false;}
     if (!ok_) return false;
     stopPreview();
@@ -1769,6 +1943,27 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             if (!layer.clips.empty()) expanded.push_back(std::move(layer));
         }
         *lanes=std::move(expanded);
+    }
+    const bool monitoring=monitorStart>=0;
+    int warmed=0;
+    if (monitoring) {
+        // Video-only producers still open their codecs at every cut in MLT.
+        // Retain track state (including solo), independent video sound and
+        // every audio transition, but omit silent lanes in the listening graph.
+        sequence.captions.clear();
+        sequence.adjustments.clear();
+        const bool hasAudioLane=std::any_of(sequence.audioTracks.begin(),sequence.audioTracks.end(),
+            [](const auto& t) {
+                return std::any_of(t.clips.begin(),t.clips.end(),[](const auto& c){return c.enabled;});
+            });
+        if (hasAudioLane) for (auto& track:sequence.videoTracks) {
+            const bool audible=std::any_of(track.clips.begin(),track.clips.end(),[this](const auto& c) {
+                const auto it=media_.find(c.assetVersionId);
+                return c.enabled && !c.pictureOnly && !c.linkGroupId &&
+                       (it==media_.end() || it->second.hasAudio);
+            });
+            if (!audible) track.clips.clear();
+        }
     }
     const int width = sequence.width ? sequence.width : 1920;
     const int height = sequence.height ? sequence.height : 1080;
@@ -1890,11 +2085,21 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     continue;
                 }
             }
+            // Audio routing has already probed this MP4. The ordinary loader
+            // opens, analyses and closes the entire movie, then repeats that
+            // work at first read. Keep the loader's conversion filters, but
+            // defer the one avformat open to the actual listening producer.
+            auto suffix=it->second.path.extension().u8string();
+            for (auto& c:suffix) if (c>=u8'A' && c<=u8'Z') c+=u8'a'-u8'A';
+            const bool deferredAudio=monitoring && playsSound && track.kind==TrackKind::Audio &&
+                (!clip.speed || clip.speed->keys.empty()) &&
+                suffix==u8".mp4";
+            const auto input=deferredAudio ? "avformat-novalidate:"+resource : resource;
             mlt_producer prod =
 #ifdef MANDUO_STILL_IMAGE
                 (it->second.kind=="image" || useProxy) ? pictureProducer(profile,it->second.path,it->second.proxy) :
 #endif
-                mlt_factory_producer(profile, "loader-nogl", resource.c_str());
+                mlt_factory_producer(profile, "loader-nogl", input.c_str());
             if (prod && !hwAccel_.empty()) {
                 mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "hwaccel", hwAccel_.c_str());
             }
@@ -2014,7 +2219,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                 mlt_playlist_blank(list, static_cast<mlt_position>(clip.timeline.begin - position - 1));
             const auto in = static_cast<mlt_position>(start);
             const auto out = static_cast<mlt_position>(end - 1);
-            if (still || (useProxy && !hasSpeed)) {
+            if (still || deferredAudio || (useProxy && !hasSpeed)) {
                 mlt_properties_set_position(properties,"length",out+1);
                 mlt_properties_set(properties,"eof","pause");
                 mlt_producer_set_in_and_out(prod,0,out);
@@ -2051,6 +2256,25 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     ++failed;
                     log << " affine-unavailable:" << clip.clipId;
                 }
+            }
+            // Warm the source cache before any channel/gain filter is
+            // attached. Do not extend the live, already-mixed sample queue.
+            if (monitoring && playsSound && !isVideo && !hasSpeed && warmed<6 &&
+                clip.timeline.begin>monitorStart &&
+                clip.timeline.begin-monitorStart<=20.*sequence.frameRate.toDouble()) {
+                ++warmed;
+                mlt_properties_set_int(properties,"mute_on_pause",0);
+                mlt_producer_seek(prod,in);
+                mlt_frame first=nullptr;
+                if (!mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod),&first,0) && first) {
+                    void* data=nullptr;
+                    mlt_audio_format format=mlt_audio_f32le;
+                    int hz=48000,channels=2;
+                    int samples=mlt_audio_calculate_frame_samples(float(sequence.frameRate.toDouble()),hz,in);
+                    mlt_frame_get_audio(first,&data,&format,&hz,&channels,&samples);
+                }
+                if (first) mlt_frame_close(first);
+                mlt_producer_seek(prod,in);
             }
             if (playsSound && clip.audio.channel!="stereo") {
                 auto route=mlt_filter_new();

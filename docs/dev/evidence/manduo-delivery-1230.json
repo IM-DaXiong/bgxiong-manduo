@@ -1,0 +1,913 @@
+{
+  "sourceCommit": "2dd7b218e04e8ee55f084668c68f803e173fbb0d",
+  "sourceDirty": false,
+  "programs": {
+    "manduo-cli.exe": "74DC3FC64BA1A4D7A68B52F419D47D9909B0214E1C32D215C3D3DF3AED181CB1",
+    "manduo-app.exe": "D3FEB1A77C04B861038888339754644ED7D692FB9C3E99C5121A0035607A235C",
+    "manduo-mcp.exe": "7E97F53C57B561FBEB64BFC36436167F22973AB73091FDDCD55D20C739DD38F3"
+  },
+  "generation": "aa5ec197786d420c815557656e991226",
+  "styles": [
+    {
+      "style": "event-recap-fast",
+      "version": "1.0.2",
+      "fps": 30,
+      "shots": 10,
+      "speech": 2,
+      "strategy": "audio_peak",
+      "captions": {
+        "background": true,
+        "role": "title",
+        "size": 64,
+        "y": 24
+      },
+      "grade": [
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "vlog_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "vlog_to_709",
+        "vlog_to_709"
+      ],
+      "case": "event-recap-fast",
+      "sources": [
+        "dbf0976ca05a",
+        "ee48dd05dcc6",
+        "1d633f185446",
+        "5a6383b358d4",
+        "a527f857f58a",
+        "8fac7f9f3e4b",
+        "4aac3f8b13b7",
+        "4aac3f8b13b7",
+        "85106a913660",
+        "da8be5eb4532"
+      ],
+      "movie": {
+        "sha256": "cfb5ac707c19a5f2078ed6d4ab6e8b5cf9100c345881701ae008d0c889b53c13",
+        "frames": 450,
+        "fps": {
+          "den": 1,
+          "num": 30
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -0.4629845014527828,
+        "audioRmsDb": -22.168791797224358,
+        "durationSec": 15.018667
+      },
+      "gainDb": -5,
+      "duck": [
+        {
+          "begin": 90,
+          "end": 135
+        },
+        {
+          "begin": 315,
+          "end": 360
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 1277926,
+      "exportSeconds": 108.563
+    },
+    {
+      "style": "",
+      "version": null,
+      "fps": 25,
+      "shots": 5,
+      "speech": 2,
+      "strategy": "stratified_chronological",
+      "captions": null,
+      "grade": [
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "case": "free",
+      "sources": [
+        "4aac3f8b13b7",
+        "1d633f185446",
+        "1d633f185446",
+        "8fac7f9f3e4b",
+        "a527f857f58a"
+      ],
+      "movie": {
+        "sha256": "4dd1e9964d55a9b614f5c96a6523d888d652a469eeccde1837542788b633d940",
+        "frames": 375,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -2.02434273597849,
+        "audioRmsDb": -20.667312010411575,
+        "durationSec": 15.018667
+      },
+      "gainDb": -6,
+      "duck": [
+        {
+          "begin": 75,
+          "end": 150
+        },
+        {
+          "begin": 225,
+          "end": 300
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 32475,
+      "exportSeconds": 50.172
+    },
+    {
+      "style": "",
+      "version": null,
+      "fps": 25,
+      "shots": 30,
+      "speech": 12,
+      "strategy": "stratified_chronological",
+      "captions": null,
+      "grade": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "case": "free120",
+      "sources": [
+        "4aac3f8b13b7",
+        "1d633f185446",
+        "1d633f185446",
+        "8fac7f9f3e4b",
+        "a527f857f58a",
+        "dbf0976ca05a",
+        "330c0cb2ddee",
+        "5a6383b358d4",
+        "4aac3f8b13b7",
+        "ee48dd05dcc6",
+        "330c0cb2ddee",
+        "85106a913660",
+        "8fac7f9f3e4b",
+        "da8be5eb4532",
+        "85106a913660",
+        "da8be5eb4532",
+        "a527f857f58a",
+        "4aac3f8b13b7",
+        "dbf0976ca05a",
+        "1d633f185446",
+        "a527f857f58a",
+        "5a6383b358d4",
+        "dbf0976ca05a",
+        "ee48dd05dcc6",
+        "5a6383b358d4",
+        "ee48dd05dcc6",
+        "1d633f185446",
+        "330c0cb2ddee",
+        "8fac7f9f3e4b",
+        "8fac7f9f3e4b"
+      ],
+      "movie": {
+        "sha256": "7cb59627b37e415b4793d55030e015a58e626c49bf8a4cf5cf3a9125d365a443",
+        "frames": 3000,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -1.0029488107361302,
+        "audioRmsDb": -22.428927640189578,
+        "durationSec": 120.0
+      },
+      "gainDb": -6,
+      "duck": [
+        {
+          "begin": 100,
+          "end": 200
+        },
+        {
+          "begin": 300,
+          "end": 400
+        },
+        {
+          "begin": 600,
+          "end": 700
+        },
+        {
+          "begin": 800,
+          "end": 900
+        },
+        {
+          "begin": 1100,
+          "end": 1200
+        },
+        {
+          "begin": 1300,
+          "end": 1400
+        },
+        {
+          "begin": 1600,
+          "end": 1700
+        },
+        {
+          "begin": 1800,
+          "end": 1900
+        },
+        {
+          "begin": 2100,
+          "end": 2200
+        },
+        {
+          "begin": 2300,
+          "end": 2400
+        },
+        {
+          "begin": 2600,
+          "end": 2700
+        },
+        {
+          "begin": 2800,
+          "end": 2900
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 70552,
+      "exportSeconds": 423.656
+    },
+    {
+      "style": "",
+      "version": null,
+      "fps": 25,
+      "shots": 15,
+      "speech": 6,
+      "strategy": "stratified_chronological",
+      "captions": null,
+      "grade": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "case": "free60",
+      "sources": [
+        "4aac3f8b13b7",
+        "1d633f185446",
+        "1d633f185446",
+        "8fac7f9f3e4b",
+        "a527f857f58a",
+        "dbf0976ca05a",
+        "330c0cb2ddee",
+        "5a6383b358d4",
+        "4aac3f8b13b7",
+        "ee48dd05dcc6",
+        "330c0cb2ddee",
+        "85106a913660",
+        "8fac7f9f3e4b",
+        "da8be5eb4532",
+        "85106a913660"
+      ],
+      "movie": {
+        "sha256": "4c106291c8456d39907e47990fd8c228ece211e5c595727e236f844112d12fb7",
+        "frames": 1500,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -1.9887983249849173,
+        "audioRmsDb": -22.467649864387415,
+        "durationSec": 60.010667
+      },
+      "gainDb": -6,
+      "duck": [
+        {
+          "begin": 100,
+          "end": 200
+        },
+        {
+          "begin": 300,
+          "end": 400
+        },
+        {
+          "begin": 600,
+          "end": 700
+        },
+        {
+          "begin": 800,
+          "end": 900
+        },
+        {
+          "begin": 1100,
+          "end": 1200
+        },
+        {
+          "begin": 1300,
+          "end": 1400
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 44640,
+      "exportSeconds": 192.468
+    },
+    {
+      "style": "highlight-cinematic",
+      "version": "1.0.2",
+      "fps": 25,
+      "shots": 8,
+      "speech": 2,
+      "strategy": "motion_sharpness",
+      "captions": {
+        "background": false,
+        "role": "title",
+        "size": 56,
+        "y": 78
+      },
+      "grade": [
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "vlog_to_709",
+        "vlog_to_709",
+        "vlog_to_709"
+      ],
+      "case": "highlight-cinematic",
+      "sources": [
+        "dbf0976ca05a",
+        "ee48dd05dcc6",
+        "4aac3f8b13b7",
+        "5a6383b358d4",
+        "a527f857f58a",
+        "8fac7f9f3e4b",
+        "85106a913660",
+        "8fac7f9f3e4b"
+      ],
+      "movie": {
+        "sha256": "5ad79f5f3f6b0cf11b0ddcc5cd6288716dc30f1316a592032a33cd32cc332d1e",
+        "frames": 375,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -1.8644216008150218,
+        "audioRmsDb": -21.653384035600837,
+        "durationSec": 15.018667
+      },
+      "gainDb": -5,
+      "duck": [
+        {
+          "begin": 94,
+          "end": 141
+        },
+        {
+          "begin": 234,
+          "end": 281
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 1029103,
+      "exportSeconds": 102.359
+    },
+    {
+      "style": "interview-soundbite",
+      "version": "1.0.2",
+      "fps": 25,
+      "shots": 4,
+      "speech": 4,
+      "strategy": "speech_anchor",
+      "captions": {
+        "background": true,
+        "role": "subtitle",
+        "size": 46,
+        "y": 85
+      },
+      "grade": [
+        "slog3_to_709",
+        "slog3_to_709",
+        "vlog_to_709",
+        "vlog_to_709"
+      ],
+      "case": "interview-soundbite",
+      "sources": [
+        "1d633f185446",
+        "4aac3f8b13b7",
+        "8fac7f9f3e4b",
+        "da8be5eb4532"
+      ],
+      "movie": {
+        "sha256": "738ac5d7c2a10b442aa017acd58487f7242f603899de5812de1e27120fde92b1",
+        "frames": 375,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -0.5227636971069409,
+        "audioRmsDb": -18.657226719692805,
+        "durationSec": 15.018667
+      },
+      "gainDb": -7,
+      "duck": [
+        {
+          "begin": 0,
+          "end": 375
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 529357,
+      "exportSeconds": 54.953
+    },
+    {
+      "style": "minimal-product-reel",
+      "version": "1.0.2",
+      "fps": 30,
+      "shots": 8,
+      "speech": 2,
+      "strategy": "motion_sharpness",
+      "captions": {
+        "background": false,
+        "role": "title",
+        "size": 52,
+        "y": 20
+      },
+      "grade": [
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "vlog_to_709",
+        "vlog_to_709",
+        "vlog_to_709"
+      ],
+      "case": "minimal-product-reel",
+      "sources": [
+        "dbf0976ca05a",
+        "ee48dd05dcc6",
+        "4aac3f8b13b7",
+        "5a6383b358d4",
+        "a527f857f58a",
+        "8fac7f9f3e4b",
+        "85106a913660",
+        "8fac7f9f3e4b"
+      ],
+      "movie": {
+        "sha256": "8a552c2fc263b16508456a07a65ae12b6fdff71b9fd3fbcd13a1776bfdbb486f",
+        "frames": 450,
+        "fps": {
+          "den": 1,
+          "num": 30
+        },
+        "width": 360,
+        "height": 640,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -1.7418286009807236,
+        "audioRmsDb": -21.65788590776071,
+        "durationSec": 15.018667
+      },
+      "gainDb": -5,
+      "duck": [
+        {
+          "begin": 112,
+          "end": 169
+        },
+        {
+          "begin": 281,
+          "end": 338
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 1028581,
+      "exportSeconds": 117.063
+    },
+    {
+      "style": "",
+      "version": null,
+      "fps": 25,
+      "shots": 7,
+      "speech": 3,
+      "strategy": "stratified_chronological",
+      "captions": null,
+      "grade": [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "case": "stdio30",
+      "sources": [
+        "4aac3f8b13b7",
+        "1d633f185446",
+        "1d633f185446",
+        "8fac7f9f3e4b",
+        "a527f857f58a",
+        "330c0cb2ddee",
+        "dbf0976ca05a"
+      ],
+      "movie": {
+        "sha256": "f1876660d438762add78fb75d01a1d90a2b3ddace5112cb72646e94eb5301e29",
+        "frames": 750,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 1920,
+        "height": 1080,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -2.0491095544853177,
+        "audioRmsDb": -21.0921798936114,
+        "durationSec": 30.016
+      },
+      "gainDb": -6,
+      "duck": [
+        {
+          "begin": 107,
+          "end": 214
+        },
+        {
+          "begin": 321,
+          "end": 429
+        },
+        {
+          "begin": 536,
+          "end": 643
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 38368,
+      "exportSeconds": 133.734
+    },
+    {
+      "style": "vlog-storyteller",
+      "version": "1.0.2",
+      "fps": 25,
+      "shots": 6,
+      "speech": 4,
+      "strategy": "speech_anchor",
+      "captions": {
+        "background": true,
+        "role": "subtitle",
+        "size": 40,
+        "y": 82
+      },
+      "grade": [
+        "slog3_to_709",
+        "slog3_to_709",
+        "slog3_to_709",
+        "vlog_to_709",
+        "slog3_to_709",
+        "vlog_to_709"
+      ],
+      "case": "vlog-storyteller",
+      "sources": [
+        "1d633f185446",
+        "dbf0976ca05a",
+        "4aac3f8b13b7",
+        "8fac7f9f3e4b",
+        "ee48dd05dcc6",
+        "da8be5eb4532"
+      ],
+      "movie": {
+        "sha256": "fedb929ee9d57b7abc9b97d448def65c2f8569c7ab447e5a92b37465751f533b",
+        "frames": 375,
+        "fps": {
+          "den": 1,
+          "num": 25
+        },
+        "width": 640,
+        "height": 360,
+        "activeAudioRatio": 1.0,
+        "audioPeakDb": -0.5932951440365595,
+        "audioRmsDb": -19.681474905664246,
+        "durationSec": 15.018667
+      },
+      "gainDb": -5,
+      "duck": [
+        {
+          "begin": 0,
+          "end": 62
+        },
+        {
+          "begin": 125,
+          "end": 250
+        },
+        {
+          "begin": 312,
+          "end": 375
+        }
+      ],
+      "callCount": 15,
+      "logBytes": 778713,
+      "exportSeconds": 73.828
+    }
+  ],
+  "creative-final": {
+    "scanSec": 5.7,
+    "healthMs": 16.0,
+    "edges": {
+      "width": 1080,
+      "height": 1920,
+      "edges": {
+        "top": 237.1,
+        "bottom": 219.25,
+        "left": 103.6,
+        "right": 103.45
+      }
+    },
+    "caseA": {
+      "sha256": "e1f3a9bcf798bf0983615c46d0929363147ea149c80b2a3eaf00385a795cf2d9",
+      "frames": 750,
+      "fps": {
+        "den": 1,
+        "num": 25
+      },
+      "width": 1920,
+      "height": 1080,
+      "activeAudioRatio": 1.0,
+      "audioPeakDb": -14.144036575285257,
+      "audioRmsDb": -27.05648113645085,
+      "durationSec": 30.016
+    },
+    "caseB": {
+      "sha256": "9c4ab0cfe58b0927086c84a73db3b5a7ef55dee39ad1ca2fe2216bd5c393e13b",
+      "frames": 375,
+      "fps": {
+        "den": 1,
+        "num": 25
+      },
+      "width": 1080,
+      "height": 1920,
+      "activeAudioRatio": 1.0,
+      "audioPeakDb": -15.234642149463408,
+      "audioRmsDb": -27.365477101154973,
+      "durationSec": 15.018667
+    }
+  },
+  "creative4": {
+    "scanSec": 1.52,
+    "healthMs": 47.0,
+    "edges": {
+      "width": 1080,
+      "height": 1920,
+      "edges": {
+        "top": 237.1,
+        "bottom": 219.25,
+        "left": 103.6,
+        "right": 103.45
+      }
+    },
+    "caseA": {
+      "sha256": "e1f3a9bcf798bf0983615c46d0929363147ea149c80b2a3eaf00385a795cf2d9",
+      "frames": 750,
+      "fps": {
+        "den": 1,
+        "num": 25
+      },
+      "width": 1920,
+      "height": 1080,
+      "activeAudioRatio": 1.0,
+      "audioPeakDb": -14.144036575285257,
+      "audioRmsDb": -27.05648113645085,
+      "durationSec": 30.016
+    },
+    "caseB": {
+      "sha256": "9c4ab0cfe58b0927086c84a73db3b5a7ef55dee39ad1ca2fe2216bd5c393e13b",
+      "frames": 375,
+      "fps": {
+        "den": 1,
+        "num": 25
+      },
+      "width": 1080,
+      "height": 1920,
+      "activeAudioRatio": 1.0,
+      "audioPeakDb": -15.234642149463408,
+      "audioRmsDb": -27.365477101154973,
+      "durationSec": 15.018667
+    }
+  },
+  "creative5": {
+    "scanSec": 1.81,
+    "healthMs": 16.0,
+    "edges": {
+      "width": 1080,
+      "height": 1920,
+      "edges": {
+        "top": 219.97,
+        "bottom": 204.9,
+        "left": 100.98,
+        "right": 98.25
+      }
+    },
+    "caseA": {
+      "sha256": "278df439b959a151508e0bd80fa7ee0d87ee5dcf1b363642971ef770cdc765f4",
+      "frames": 750,
+      "fps": {
+        "den": 1,
+        "num": 25
+      },
+      "width": 1920,
+      "height": 1080,
+      "activeAudioRatio": 1.0,
+      "audioPeakDb": -14.144036575285257,
+      "audioRmsDb": -27.05648113645085,
+      "durationSec": 30.016
+    },
+    "caseB": {
+      "sha256": "fe68df42d15ef6b9fd64330f9023582e401951a9055ffaf4a4d74cef9a4e1efb",
+      "frames": 375,
+      "fps": {
+        "den": 1,
+        "num": 25
+      },
+      "width": 1080,
+      "height": 1920,
+      "activeAudioRatio": 1.0,
+      "audioPeakDb": -15.234642149463408,
+      "audioRmsDb": -27.365477101154973,
+      "durationSec": 15.018667
+    }
+  },
+  "motion-final": "809cb1a4e74c48271478577c9d1b7580b7726eb26d42ae86eb044a6e1124d4d1",
+  "motion4": "809cb1a4e74c48271478577c9d1b7580b7726eb26d42ae86eb044a6e1124d4d1",
+  "motion6": "809cb1a4e74c48271478577c9d1b7580b7726eb26d42ae86eb044a6e1124d4d1",
+  "cameraSourceCommit": "791dd452e2f882d548685617bd45fb85d070b0dd",
+  "cameraMatches": [
+    {
+      "file": "20231003_S33306.MP4",
+      "lut": "slog3_to_709",
+      "sourceFrame": 251,
+      "sourceTime": 5.02,
+      "exportFrame": 0,
+      "size": [
+        1080,
+        1920,
+        3
+      ],
+      "mae": 3.832134291409465,
+      "channels": [
+        3.969562114197531,
+        3.122364486882716,
+        4.404476273148148
+      ],
+      "boardMean": [
+        143.95911410108025,
+        143.2560980902778,
+        107.28591531635803
+      ],
+      "exportMean": [
+        142.2196802662037,
+        143.65529031635802,
+        107.37146122685185
+      ],
+      "meanDelta": [
+        1.739433834876536,
+        0.3991922260802312,
+        0.08554591049382054
+      ],
+      "sha256": "3f1a153f2a65240945cc7689ee262c74e9dff35fd7ba3a48dc65d886d037dea0"
+    },
+    {
+      "file": "P1000243.MOV",
+      "lut": "vlog_to_709",
+      "sourceFrame": 1772,
+      "sourceTime": 35.44,
+      "exportFrame": 0,
+      "size": [
+        1080,
+        1920,
+        3
+      ],
+      "mae": 3.076028002829218,
+      "channels": [
+        3.393755787037037,
+        3.2370717592592593,
+        2.597256462191358
+      ],
+      "boardMean": [
+        130.17186680169752,
+        121.72076485339507,
+        103.8932171103395
+      ],
+      "exportMean": [
+        127.90895495756173,
+        120.08243441358024,
+        103.38906732253086
+      ],
+      "meanDelta": [
+        2.262911844135786,
+        1.6383304398148226,
+        0.5041497878086432
+      ],
+      "sha256": "a67dc5ce23c0fbde3b517d703291ee86e143535158a4fa7019ac28377bcfea38"
+    }
+  ],
+  "histograms": [
+    "20230618_S39408.MP4 none 100 [ 65.  79. 160. 166.] extreme 0.0",
+    "20230618_S39408.MP4 slog3_to_709 100 [ 38.  60. 232. 233.] extreme 0.0",
+    "20230618_S39478.MP4 none 722 [ 39.  80. 166. 171.] extreme 0.0",
+    "20230618_S39478.MP4 slog3_to_709 722 [ 11.  63. 236. 238.] extreme 0.0",
+    "PS1_2386.MOV none 294 [ 39.  44. 185. 197.] extreme 0.0",
+    "PS1_2386.MOV vlog_to_709 294 [  7.  11. 245. 249.] extreme 0.0"
+  ],
+  "scope": {
+    "styles": "incremental camera tests before highlight revision, except stdio30 from 607ea05",
+    "creative4": "910dc11",
+    "creative5": "791dd45",
+    "motion4": "910dc11"
+  },
+  "profileBytes": {
+    "lite": 18014,
+    "standard": 26733,
+    "full": 62199
+  },
+  "tests": [
+    "sfx_attach 0",
+    "mcp_profiles 0",
+    "installed_skills 0",
+    "http_mcp 0",
+    "http_captions_export 0",
+    "roughcut_rules 0",
+    "runtime_registry 0",
+    "beat_detection 0",
+    "editing_skills 0",
+    "speech_attach 0",
+    "asr_catalog 0",
+    "episode_review 0",
+    "mcp_workflow_fixes 0",
+    "rulepack_update 0",
+    "mcp_toolchain_opt 0"
+  ],
+  "parity": "PASS 88 tools; CLI/MCP round trips 1/4; response bytes 845 845 seconds 0.13 0.039 24 clips/export/verify/status 4018 903 593 439",
+  "replaySeconds": 132.0734071,
+  "director": {
+    "sha256": "f349f297e5b99e08868708231581726194533ee777eb2ce091c176ca85e34cac",
+    "frames": 375,
+    "fps": {
+      "den": 1,
+      "num": 25
+    },
+    "width": 1080,
+    "height": 1920,
+    "activeAudioRatio": 1.0,
+    "audioPeakDb": -15.155296651905184,
+    "audioRmsDb": -27.526019508699605,
+    "durationSec": 15.018667
+  }
+}

@@ -2,60 +2,154 @@
 #include "application/RuntimeRegistry.h"
 #include <QFileInfo>
 #include <QProcess>
+#include <QUuid>
+#include <set>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #endif
 
 namespace manduo::application {
+namespace {
 using Json=nlohmann::json;
-static Json failure(const std::string& code) {
+Json failure(const std::string& code) {
     return {{"ok",false},{"code",code},{"timelineChanged",false}};
 }
 
-// The host supplies both absolute paths. Never infer a data domain from PATH, the
-// open project, agent arguments, or another running user session.
-Json creatorProcess(QStringList cmd, const std::string& input,bool raw) {
-    QFileInfo exe(qEnvironmentVariable("BGXIONG_CREATOR_CLI"));
-    QFileInfo root(qEnvironmentVariable("BGXIONG_CREATOR_DATA_ROOT"));
-    if (!exe.isAbsolute() || !exe.isFile() || !root.isAbsolute() || !root.isDir()) {
-        const auto disc = discoverRuntime();
-        if (!disc.creatorCli.empty() && !disc.creatorDataRoot.empty()) {
-            exe = QFileInfo(QString::fromStdWString(disc.creatorCli.wstring()));
-            root = QFileInfo(QString::fromStdWString(disc.creatorDataRoot.wstring()));
+// Resolve once for discovery and execution. Never infer a data domain from PATH,
+// the open project, agent arguments, or another running user session.
+struct Host {
+    QFileInfo exe{qEnvironmentVariable("BGXIONG_CREATOR_CLI")};
+    QFileInfo root{qEnvironmentVariable("BGXIONG_CREATOR_DATA_ROOT")};
+    Host() {
+        if (exe.filePath().isEmpty() && root.filePath().isEmpty()) {
+            auto runtime=discoverRuntime();
+            exe=QFileInfo(QString::fromStdWString(runtime.creatorCli.wstring()));
+            root=QFileInfo(QString::fromStdWString(runtime.creatorDataRoot.wstring()));
         }
     }
-    if (!exe.isAbsolute() || !exe.isFile() || !root.isAbsolute() || !root.isDir())
-        return failure("motion_host_unbound");
-    QProcess process;
+    Json api(const QString& entry,const Json& args,bool planning=false) const {
+        if (!exe.isAbsolute() || !exe.isFile() || !root.isAbsolute() || !root.isDir())
+            return failure("motion_host_unbound");
+        QProcess process;
 #ifdef Q_OS_WIN
-    process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
-        args->flags |= CREATE_NO_WINDOW;
-    });
+        process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
+            args->flags |= CREATE_NO_WINDOW;
+        });
 #endif
-    process.setWorkingDirectory(exe.absolutePath());
-    process.start(exe.absoluteFilePath(), QStringList{"--data-root", root.absoluteFilePath(), "--json"} + cmd);
-    if (!process.waitForStarted(4000)) return failure("motion_host_unavailable");
-    if (!input.empty()) process.write(input.data(), qint64(input.size()));
-    process.closeWriteChannel();
-    const bool planning=cmd.value(0)=="call" && (cmd.value(1)=="motion.packaging.plan.create"
-        || cmd.value(1)=="motion.packaging.plan.reselect");
-    // The host allows 300 seconds for inference. Leave time to return its receipt.
-    if (!process.waitForFinished(planning ? 315000 : 30000)) {
-        process.kill();
-        process.waitForFinished(2000);
-        return failure("motion_outcome_unknown");
+        process.setWorkingDirectory(exe.absolutePath());
+        process.start(exe.absoluteFilePath(),{"--data-root",root.absoluteFilePath(),"--json","api",entry,"--file","-"});
+        if (!process.waitForStarted(4000)) return failure("motion_host_unavailable");
+        const auto input=args.dump();
+        process.write(input.data(),qint64(input.size()));
+        process.closeWriteChannel();
+        if (!process.waitForFinished(planning ? 315000 : 30000)) {
+            process.kill();
+            process.waitForFinished(2000);
+            return failure("motion_outcome_unknown");
+        }
+        auto response=Json::parse(process.readAllStandardOutput().toStdString(),nullptr,false);
+        if (process.exitStatus()!=QProcess::NormalExit || !response.is_object() ||
+            !response.contains("structuredContent") || !response.at("structuredContent").is_object() ||
+            !response.contains("isError") || !response.at("isError").is_boolean() ||
+            (process.exitCode()!=0 && response.at("isError")!=true))
+            return failure("motion_host_invalid_reply");
+        return response;
     }
-    auto response = Json::parse(process.readAllStandardOutput().toStdString(), nullptr, false);
-    if (response.is_object() && response.contains("structuredContent") && !response.at("structuredContent").is_object())
-        return failure("motion_host_invalid_reply");
-    if (!raw && response.is_object() && response.contains("structuredContent"))
-        response = response.at("structuredContent").get<Json>();
-    if (!response.is_object()) return failure("motion_host_invalid_reply");
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        response["ok"] = false;
-        if (!response.contains("code")) response["code"] = "motion_host_call_failed";
+    Json discover(const QString& entry,const Json& query) const {
+        auto reply=api(entry,query);
+        if(!reply.contains("structuredContent"))return reply;
+        auto& sc=reply.at("structuredContent");
+        if(reply.at("isError")==true || !sc.contains("programVersion") || sc.at("programVersion")!=1 ||
+           !sc.contains("catalogRev") || !sc.at("catalogRev").is_string() ||
+           sc.at("catalogRev").get_ref<const std::string&>().empty())
+            return failure("motion_host_invalid_reply");
+        return {{"ok",true},{"data",std::move(sc)}};
     }
-    return response;
+};
 }
 
+Json creatorFind(const Json& filters) {
+    Host host;
+    Json query=filters;
+    auto first=host.discover("find",query);
+    if(!first.value("ok",false) || !first.at("data").contains("operations")) return first;
+    auto& data=first.at("data");
+    if(!data.at("operations").is_array())return failure("motion_host_invalid_reply");
+    std::set<std::string> seen;
+    auto cursor=data.value("nextCursor",Json{});
+    while(!cursor.is_null() && cursor!="") {
+        if(!cursor.is_string() || !seen.insert(cursor.get<std::string>()).second)
+            return failure("motion_host_invalid_reply");
+        query["cursor"]=cursor;
+        auto page=host.discover("find",query);
+        if(!page.value("ok",false))return page;
+        auto& next=page.at("data");
+        if(next.at("catalogRev")!=data.at("catalogRev") || !next.contains("operations") ||
+           !next.at("operations").is_array() || next.at("operations").empty())
+            return failure("motion_host_invalid_reply");
+        for(auto& row:next.at("operations")) data.at("operations").push_back(std::move(row));
+        cursor=next.value("nextCursor",Json{});
+    }
+    data.erase("nextCursor");
+    return first;
+}
+
+Json creatorRules(const std::string& catalogRev,const Json& query) {
+    Json input=query;
+    input["view"]="rules";
+    input["catalogRev"]=catalogRev;
+    auto rules=Host{}.discover("describe",input);
+    if(rules.value("ok",false) && rules.at("data").at("catalogRev")!=catalogRev)
+        return failure("motion_host_invalid_reply");
+    return rules;
+}
+
+Json creatorProcess(const std::string& operation,Json args,bool media,bool readOnly) {
+    if(!args.is_object())return failure("motion_invalid_params");
+    auto context=args.value("callContext",Json::object());
+    if(!context.is_object())return failure("motion_invalid_params");
+    args.erase("callContext");
+    auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    if(context.contains("hostIdempotencyKey")) {
+        const auto& key=context.at("hostIdempotencyKey");
+        if(!key.is_string() || key.get_ref<const std::string&>().empty())return failure("motion_invalid_params");
+        id=key.get<std::string>();
+        context.erase("hostIdempotencyKey");
+    }
+    if(!context.contains("schemaVersion")) context["schemaVersion"]=4;
+    if(!context.contains("mode")) context["mode"]="execute";
+    if(!context.contains("includeImageContent")) context["includeImageContent"]=false;
+    Host host;
+    auto version=host.discover("describe",{{"view","version"}});
+    if(!version.value("ok",false))return version;
+    const auto& rev=version.at("data").at("catalogRev");
+    const Json step={{"id","s"},{"op",operation},{"args",{{"$literal",std::move(args)}}}};
+    const Json program={{"programVersion",1},{"catalogRev",rev},{"programId",id},
+        {"callContext",std::move(context)},{"steps",Json::array({step})},{"return",{{"$ref","s#"}}}};
+    const bool planning=operation=="motion.packaging.plan.create" || operation=="motion.packaging.plan.reselect";
+    auto response=host.api(readOnly?"read":"run",program,planning);
+    if(!response.contains("structuredContent"))return response;
+    const auto& sc=response.at("structuredContent");
+    if(!sc.contains("programId") || sc.at("programId")!=id || !sc.contains("catalogRev") ||
+       sc.at("catalogRev")!=rev || !sc.contains("state") || !sc.contains("steps") ||
+       !sc.at("steps").is_array() || sc.at("steps").size()!=1)
+        return failure("motion_host_invalid_reply");
+    const auto& result=sc.at("steps").front();
+    if(!result.is_object() || !result.contains("id") || result.at("id")!="s" ||
+       !result.contains("op") || result.at("op")!=operation)
+        return failure("motion_host_invalid_reply");
+    if(sc.at("state")=="unknown")return failure("motion_outcome_unknown");
+    if(sc.at("state")=="failed" && response.at("isError")==true && sc.contains("error") &&
+       sc.at("error").is_object())return {{"ok",false},{"error",sc.at("error")}};
+    if(response.at("isError")!=false || (sc.at("state")!="succeeded" && sc.at("state")!="pending") ||
+       !result.contains("state") || result.at("state")!=sc.at("state") || !sc.contains("output"))
+        return failure("motion_host_invalid_reply");
+    Json out={{"ok",true},{"data",sc.at("output")}};
+    if(result.contains("request"))out["request"]=result.at("request");
+    if(media) {
+        if(!response.contains("content") || !response.at("content").is_array())return failure("motion_host_invalid_reply");
+        out["content"]=std::move(response.at("content"));
+    }
+    return out;
+}
 }

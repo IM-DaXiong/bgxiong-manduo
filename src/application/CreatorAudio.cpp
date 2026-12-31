@@ -25,10 +25,8 @@ J readArtifact(Scope& s,const J& args,const J& ref,QTemporaryFile& file,const st
     for(;;) {
         if(cancel || !s.live())return fail("managed_write_refused");
         auto raw=call(method,req,true,s.kind=="music");
-        if(!raw.contains("structuredContent"))return fail(raw.value("code","invalid_audio_reply"));
-        const auto& envelope=raw.at("structuredContent");
-        if(!envelope.value("ok",false))return envelope;
-        const auto& d=envelope.at("data");
+        if(!raw.value("ok",false))return raw;
+        const auto& d=raw.at("data");
         if(size<0) {
             size=d.at("bytes").get<int64_t>();
             mime=d.at("mime").get<std::string>();
@@ -62,7 +60,7 @@ J readArtifact(Scope& s,const J& args,const J& ref,QTemporaryFile& file,const st
 }
 
 J call(const std::string& method,const J& args,bool raw,bool music) {
-    auto out=creatorProcess({"call",QString::fromStdString(method),"--file","-"},args.dump(),raw);
+    auto out=creatorProcess(method,args,raw);
     if(out.contains("code") && out.at("code").is_string()) {
         const auto error=out.at("code").get<std::string>();
         if(error.starts_with("motion_")) {
@@ -206,11 +204,10 @@ J bridge(Session& session,const J& a,const std::atomic<bool>& cancel,bool music)
     const auto item=methods.find(action);
     if(action=="rules") {
         if(!p.empty() && (p.size()!=1 || !p.contains("cursor")))return fail("invalid_arguments");
-        auto search=call("capabilities.search",{{"query","audio.candidate.review"}},false,music);
+        auto search=creatorFind({{"query","audio.candidate.review"}});
         if(!search.value("ok",false))return search;
-        p["catalogRevision"]=search.at("data").at("catalogRevision");
         p["ruleIds"]=J::array({"audioCandidates"});
-        return call("capabilities.rules.get",p,false,music);
+        return creatorRules(search.at("data").at("catalogRev").get<std::string>(),p);
     }
     if(action=="models" || action=="describe" || action=="voice" || action=="voices" || action=="segment") {
         if(item==methods.end()) return fail("invalid_audio_action");

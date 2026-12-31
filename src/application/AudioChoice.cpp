@@ -244,12 +244,13 @@ J choice(Scope& s,const J& args,const J& ref,const std::atomic<bool>& cancel) {
         p["source"]=ref;
         if(action=="inspect") return call("audio.candidate.inspect",p);
         auto reply=call("audio.candidate.review",p,true);
-        if(!reply.contains("structuredContent")) return reply.value("ok",false)?fail("audio_review_unavailable"):reply;
-        auto result=reply.at("structuredContent");
-        if(!result.value("ok",false)) return result;
+        if(!reply.value("ok",false))return reply;
+        auto content=std::move(reply.at("content"));
+        reply.erase("content");
+        auto result=std::move(reply);
         const auto& d=result.at("data");
         if(!d.contains("evidenceRef") || d.at("evidenceRef").empty()) return fail("audio_review_unavailable");
-        for(auto& part:reply.at("content")) if(part.value("type","")=="resource" && part.at("resource").contains("blob")) {
+        for(auto& part:content) if(part.value("type","")=="resource" && part.at("resource").contains("blob")) {
             if(result.contains("_resource")) return fail("invalid_review");
             result["_resource"]=part.at("resource");
         }

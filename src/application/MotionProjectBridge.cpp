@@ -31,8 +31,8 @@ Json failure(const std::string& code) {
     return {{"ok",false},{"code",code},{"timelineChanged",false}};
 }
 
-Json creator(QStringList cmd,const std::string& input={}) {
-    return application::creatorProcess(cmd,input,false);
+Json creator(const std::string& operation,Json args) {
+    return application::creatorProcess(operation,std::move(args),false,Client::readOnlyAction(operation));
 }
 
 Json media(Store& store, const Sequence& seq) {
@@ -180,7 +180,7 @@ Json sync(Store& store, const Sequence& seq, int64_t revision, bool send, bool o
     request.erase("sequenceId");
     if (request.at("reason").is_null()) request.erase("reason");
     request["requestId"] = id;
-    auto result = creator({"call","motion.storage.reconcile","--file","-"},request.dump());
+    auto result = creator("motion.storage.reconcile",request);
     out["host"] = result;
     if (!result.value("ok",false) || !result.contains("data") || !result.at("data").contains("referenceRevision")
         || result["data"].value("released",0) != 0 || result["data"].value("markedUnknown",0) != 0
@@ -399,21 +399,20 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         if (!args.contains("projectId") || !args.contains("sequenceId") || !args.contains("expectedRevision")
             || !args.at("expectedRevision").is_number_integer()) return failure("motion_target_required");
     }
-    auto catalog = creator({"tools","--domain","motion"});
+    auto catalog=application::creatorFind({{"domain","motion"}});
     std::set<std::string> allowed;
-    if (catalog.contains("tools") && catalog["tools"].is_array() && catalog.value("ok",true)) {
-        for (const auto& tool : catalog["tools"]) {
-            auto name = tool.at("toolId").get<std::string>();
-            if (isAllowedHostAction(name) && (!readonly || (readOnlyAction(name) && !tool.value("mutates",true))))
+    bool freeze=false;
+    if(catalog.value("ok",false) && catalog.at("data").contains("operations") &&
+       catalog.at("data").at("operations").is_array()) {
+        for(const auto& op:catalog.at("data").at("operations")) {
+            if(!op.is_object() || !op.contains("operationId") || !op.at("operationId").is_string())continue;
+            const auto name=op.at("operationId").get<std::string>();
+            if(name=="motion.asset.freeze")freeze=true;
+            if(isAllowedHostAction(name) && (!readonly || (readOnlyAction(name) && op.contains("mutates") && op.at("mutates")==false)))
                 allowed.insert(name);
         }
     }
-    if (allowed.contains("motion.packaging.media.index")) {
-        bool freeze = false;
-        for (const auto& tool : catalog["tools"])
-            if (tool.at("toolId") == "motion.asset.freeze") freeze = true;
-        if (!freeze) allowed.erase("motion.packaging.media.index");
-    }
+    if(!freeze)allowed.erase("motion.packaging.media.index");
     const bool automaticAvailable=allowed.contains("motion.packaging.capabilities") && allowed.contains("motion.project.open") && allowed.contains("motion.project.get")
         && allowed.contains("motion.packaging.media.index") && allowed.contains("motion.packaging.plan.create")
         && allowed.contains("motion.packaging.preview") && allowed.contains("motion.packaging.preflight");
@@ -475,7 +474,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             return failure("motion_select_assets");
         const auto pid = params.at("motionProjectId").get<std::string>();
         if (!allowed.contains("motion.project.get")) return failure("motion_tool_unavailable");
-        const auto current=creator({"call","motion.project.get","--file","-"},Json{{"motionProjectId",pid}}.dump());
+        const auto current=creator("motion.project.get",Json{{"motionProjectId",pid}});
         if (!current.value("ok",false)) return current;
         const auto& projectInfo=current.at("data").at("project");
         if (projectInfo.at("hostKind")!="manduo" || projectInfo.at("externalProjectUid")!=externalProjectId(store)
@@ -490,8 +489,8 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             const auto asset=store.getAsset(id);
             if (!asset || !asset->originalPath || !asset->sha256) return failure("motion_asset_unavailable");
             if (store.currentRevision()!=revision) return failure("motion_revision_changed");
-            const auto frozen=creator({"call","motion.asset.freeze","--file","-"},
-                Json{{"kind",asset->kindName()},{"path",*asset->originalPath}}.dump());
+            const auto frozen=creator("motion.asset.freeze",
+                Json{{"kind",asset->kindName()},{"path",*asset->originalPath}});
             if (!frozen.value("ok",false)) return frozen;
             const auto& binding=frozen.at("data");
             if (binding.at("sha256")!=*asset->sha256) return failure("motion_asset_changed");
@@ -544,8 +543,8 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             params["target"]["timelineUid"]=seqId;
         } else if (place) {
             if (!allowed.contains("motion.project.get")) return failure("motion_tool_unavailable");
-            const auto current=creator({"call","motion.project.get","--file","-"},
-                Json{{"motionProjectId",params.at("motionProjectId")}}.dump());
+            const auto current=creator("motion.project.get",
+                Json{{"motionProjectId",params.at("motionProjectId")}});
             if (!current.value("ok",false)) return current;
             const auto& project=current.at("data").at("project");
             if (project.at("hostKind")!="manduo" || project.at("externalProjectUid")!=externalProjectId(store)
@@ -558,7 +557,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         }
     }
     if (store.currentRevision()!=revision) return failure("motion_revision_changed");
-    auto result = creator({"call",QString::fromStdString(action),"--file","-"},params.dump());
+    auto result = creator(action,params);
     if (!result.value("ok",false) || !result.contains("data"))
         return result.value("ok",false) ? failure("motion_host_invalid_reply") : result;
     if (store.currentRevision() != revision)
@@ -605,7 +604,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         if (confirmed!=result["data"].at("bundleId").get<std::string>()) return failure("motion_preview_changed");
         if (!allowed.contains("motion.packaging.preflight")) return failure("motion_tool_unavailable");
         params["mode"]="renderOnly";
-        const auto check=creator({"call","motion.packaging.preflight","--file","-"},params.dump());
+        const auto check=creator("motion.packaging.preflight",params);
         if (!check.value("ok",false)) return check;
         if (check.at("data").value("blocked",true) || check.at("data").at("bundleId")!=confirmed)
             return failure("motion_preview_changed");

@@ -13,4 +13,5 @@ inline constexpr char receiptViewSchemaText[] = { @receipt_view_schema_bytes@ };
 inline constexpr char editingSkillSchemaText[] = { @editing_skill_schema_bytes@ };
 inline constexpr char pythonSchemaText[] = { @python_schema_bytes@ };
 inline constexpr char pythonWireText[] = { @python_wire_bytes@ };
+inline constexpr char pythonComponentText[] = { @python_component_bytes@ };
 inline constexpr char programSchemaText[] = { @program_schema_bytes@ };

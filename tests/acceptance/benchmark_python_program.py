@@ -30,7 +30,19 @@ ROOT.mkdir(parents=True, exist_ok=False)
 PROJECT = ROOT/"synth"
 subprocess.run([CANDIDATE.with_name("manduo-cli.exe"),"create",PROJECT,"PY31"], env=test_env(ROOT), check=True, stdout=-1)
 records = []
-expected = []
+def tracks(kind, count):
+    return [dict(trackId=kind[0].upper()+str(i+1), index=i, kind=kind, clips=[], gainDb=0.0,
+                 hidden=False, locked=False, muted=False, name="", pan=0.0, solo=False, target=False)
+            for i in range(count)]
+
+
+# The fixture is created by manduo-cli. Neither measured route is the oracle.
+expected = ["PY31", 0, ["seq-1"],
+            dict(sequenceId="seq-1", name="Sequence 1", revision=0, width=1920, height=1080,
+                 frameRate=dict(num=25,den=1), colorSpace="Rec.709", audioChannels=2,
+                 audioSampleRate=48000, videoTracks=tracks("video",2), audioTracks=tracks("audio",3),
+                 adjustments=[], captions=[], markers=[], masterGainDb=0.0, nested=[]),
+            "bgxiong-manduo"]
 modes = ["json-baseline","json-new","python-new"]
 
 
@@ -58,6 +70,7 @@ def start(mode,stack):
 
 
 def record(mode,client,phase,i):
+    before=perf_counter()
     key=uuid4().hex
     if mode==modes[2]:
         p=client.script(key,SCRIPT,TARGET,inputs={"steps":STEPS})
@@ -67,10 +80,9 @@ def record(mode,client,phase,i):
     body=client.call("read",p,"succeeded")
     out=body["output"]
     assert out[:3]==["PY31",0,["seq-1"]] and out[-1]=="bgxiong-manduo",out
-    if not expected:
-        expected.extend(out)
     assert out==expected,(out,expected)
-    row=dict(mode=mode,phase=phase,iteration=i,ms=client.ms,startAndOpenMs=client.open_ms if phase=="cold" else 0,
+    row=dict(mode=mode,phase=phase,iteration=i,ms=(perf_counter()-before)*1000,lastRpcMs=client.ms,
+             startAndOpenMs=client.open_ms if phase=="cold" else 0,
              resultBytes=client.size,steps=len(body["steps"]),catalogRev=client.version["catalogRev"],
              rulesRev=client.version["rulesRev"])
     if phase=="cold":

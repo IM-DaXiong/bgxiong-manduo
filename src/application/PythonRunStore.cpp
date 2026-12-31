@@ -123,6 +123,10 @@ bool RunStore::claim(Json& row) {
 }
 void RunStore::update(Json& row,bool cancel) {
     Transaction tx(db.get());
+    updateInTransaction(row,cancel);
+    tx.commit();
+}
+void RunStore::updateInTransaction(Json& row,bool cancel) {
     const auto rev=row.at("rev").get<int>();
     row["rev"]=rev+1;
     auto state=row.at("state").get<std::string>();
@@ -133,7 +137,6 @@ void RunStore::update(Json& row,bool cancel) {
         auto cp=sql("INSERT INTO checkpoints(ref,rev,data) VALUES (?,?,?)",{row.at("runRef"),std::to_string(rev+1),pack(row.at("checkpoint"))});
         check(sqlite3_step(cp.get()),db.get(),"checkpoint");
     }
-    tx.commit();
 }
 void RunStore::cancel(const Json& row) {
     auto s=sql("UPDATE runs SET cancel=1 WHERE scope=? AND ref=? AND state='running'",{scope,row.at("runRef")});
@@ -154,6 +157,20 @@ void RunStore::begin(const Json& row,const std::string& child,const std::string&
 void RunStore::settle(const Json& row,const std::string& child,const Json& value) {
     auto s=sql("UPDATE batches SET result=? WHERE ref=? AND child=? AND result IS NULL",{pack(value),row.at("runRef"),child});
     check(sqlite3_step(s.get()),db.get(),"receipt");require(sqlite3_changes(db.get())==1,"PROGRAM_UNKNOWN");
+}
+void RunStore::finishBatch(Json& row,const std::string& child,const Json& value,bool writes) {
+    if(writes) {
+        // Keep the independent durable receipt after real effects.
+        settle(row,child,value);
+        update(row);
+        return;
+    }
+    // A read-only response and its visible step list become durable together.
+    // The admission record remains committed before executing any operation.
+    Transaction tx(db.get());
+    settle(row,child,value);
+    updateInTransaction(row,false);
+    tx.commit();
 }
 Json RunStore::workflow(const Json& ref) const {
     auto s=sql("SELECT data FROM workflows WHERE scope=? AND id=? AND ver=? AND digest=? AND enabled=1",

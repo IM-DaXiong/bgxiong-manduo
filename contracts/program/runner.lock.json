@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "platform": "windows-x64",
-  "sha256": "1669c9e23294833bf0e15793b980278e6d8d9285196f51c0c641b6474960a077",
+  "sha256": "f6c9ba95dd1000b3a0fedde5e78af4c2836e0fcea1c43693f57660f9ea9bbe44",
   "pythonVersion": "3.12.13-20260310",
-  "sdkSha256": "3d80b66310f90e21a189ebf91aabf2305542d104b0a603c59dd00221ad01911a",
+  "sdkSha256": "b77d8a452954db2dec8cc5b590c57a143aa78fb3135b8ae15e57b3f1d72a36d6",
   "sdkFiles": [
     {
       "path": "bgxiong/__init__.py",
@@ -16,7 +16,7 @@
     },
     {
       "path": "bgxiong/_worker.py",
-      "sha256": "b2abe842d0bea862faa86128022aaa3773b616bb6eea92643266095094db4ad6"
+      "sha256": "a7e66a1e636c472fc619260a4f610bc7068ad1010b8d41d3056f5c809483e226"
     },
     {
       "path": "bgxiong/assets.py",

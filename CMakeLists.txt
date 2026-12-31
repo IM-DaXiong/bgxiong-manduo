@@ -71,6 +71,7 @@ add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
   src/application/PythonSession.cpp
   src/application/PythonContract.cpp
   src/application/PythonRuntime.cpp
+  src/application/PythonWorkerPool.cpp
   src/application/PythonRunStore.cpp
   src/application/PythonWorkflows.cpp
   src/application/ReviewSheet.cpp
@@ -103,6 +104,10 @@ function(manduo_embed_text_bytes file_path out_var)
 endfunction()
 manduo_embed_text_bytes("${guide}" guide_bytes)
 configure_file(src/agent/guide.h.in generated/guide.h @ONLY)
+# MSVC can localize /showIncludes differently from Ninja's configured prefix.
+# Make guide-only changes an explicit input to the embedded MCP resource.
+set_property(SOURCE src/application/ToolCatalog.cpp APPEND PROPERTY
+  OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/guide.h")
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/edit-batch.schema.json" edit_batch_schema_bytes)
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/event.schema.json" event_schema_bytes)
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/run.schema.json" run_schema_bytes)
@@ -139,8 +144,14 @@ if(WIN32)
   target_link_libraries(manduo_tools PRIVATE crypt32)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${program_dir}/runner.lock.json")
+set(python_component_bytes 0)
 if(EXISTS "${program_dir}/runner.lock.json")
   file(READ "${program_dir}/runner.lock.json" runner_lock)
+  string(JSON runner_version GET "${runner_lock}" version)
+  if(NOT runner_version STREQUAL "0.2.0")
+    message(FATAL_ERROR "Manduo requires a READY-capable Python component (0.2.0)")
+  endif()
+  manduo_embed_text_bytes("${program_dir}/runner.lock.json" python_component_bytes)
   string(JSON runner_sha GET "${runner_lock}" sha256)
   string(JSON install_sha GET "${runner_lock}" installerSha256)
   target_compile_definitions(manduo_tools PRIVATE MANDUO_PY_INSTALL_SHA="${install_sha}" MANDUO_RUNNER_SHA="${runner_sha}")

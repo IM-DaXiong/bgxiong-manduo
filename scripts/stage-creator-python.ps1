@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $lockFile = Join-Path $repo 'contracts/program/runner.lock.json'
 $lock = [IO.File]::ReadAllText($lockFile) | ConvertFrom-Json
-if ($lock.schemaVersion -ne 1 -or $lock.platform -ne 'windows-x64' -or
+if ($lock.schemaVersion -ne 1 -or $lock.version -cne '0.2.0' -or $lock.platform -ne 'windows-x64' -or
     $lock.pythonVersion -ne '3.12.13-20260310' -or !$lock.sdkFiles) { throw 'Invalid Python component lock.' }
 # A standalone build can use a previously verified bundle. No live network or PATH discovery.
 $bundle = Join-Path $Build 'creator-python'

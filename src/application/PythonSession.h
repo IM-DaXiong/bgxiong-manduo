@@ -12,7 +12,9 @@ Json runtime();
 void prepareRuntime(const Catalog&,bool interactive);
 using Handler=std::function<Json(const Json&)>;
 Json reviewSheet(Catalog&,Json&,const std::string&,const Json&,const Handler&);
-Json runIsolated(const Json& request,const Handler& handler,const std::function<bool()>& cancelled);
+Json runIsolated(const Json& request,const Handler& handler,const std::function<bool()>& cancelled,
+                 bool shortLived,const std::function<void()>& beforeSend);
+void stopPythonWorkers();
 Json failed(const Catalog&,const Json&,const std::string&,const std::string& phase="admit");
 std::string requestDigest(const Json&);
 std::string scopeOf(const Catalog&);

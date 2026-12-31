@@ -1,9 +1,11 @@
 #include "PythonSession.h"
+#include "PythonWorkerPool.h"
 #include "RuntimeRegistry.h"
 #include "project/Sha256.h"
 #include "contracts.h"
 #include "common/PathUtf8.h"
 #include <fstream>
+#include <iostream>
 #if defined(MANDUO_CAPTIONS) && defined(_WIN32) && defined(MANDUO_RUNNER_SHA)
 #define PYTHON_WINDOWS
 #include "agent/WorkspaceClient.h"
@@ -146,32 +148,67 @@ void prepareRuntime(const Catalog& c,bool interactive) {
     throw Error("RUNTIME_REQUIRED");
 }
 
-Json runIsolated(const Json& request,const Handler& handler,const std::function<bool()>& cancelled) {
+Json runIsolated(const Json& request,const Handler& handler,const std::function<bool()>& cancelled,
+                 bool shortLived,const std::function<void()>& beforeSend) {
 #ifdef PYTHON_WINDOWS
+    QDeadlineTimer limit(60000);
+    QElapsedTimer elapsed;
+    elapsed.start();
     const auto exe=component("bgx-python-runner.exe");
-    PinnedFile pin(exe,MANDUO_RUNNER_SHA);
     const auto python=interpreter();
     require(!python.isEmpty(),"RUNTIME_REQUIRED");
-    QProcess proc;
-    start(proc,exe,{"--python",python,"--sdk",component("sdk")});
-    QDeadlineTimer limit(60000);
+    const auto sdk=component("sdk");
+    const auto check=[&] {
+        require(!limit.hasExpired(),"LIMIT_EXCEEDED");
+        return cancelled();
+    };
+    const auto prepare=[exe,python,sdk](const std::function<bool()>& interrupted) {
+        auto worker=std::make_unique<PythonWorker>();
+        worker->pinnedRunner=std::make_shared<PinnedFile>(exe,MANDUO_RUNNER_SHA);
+        auto& proc=worker->process;
+        start(proc,exe,{"--python",python,"--sdk",sdk});
+        const QByteArray ready="{\"type\":\"ready\",\"version\":1}\n";
+        while(!proc.canReadLine()) {
+            require(!interrupted(),"CANCELLED");
+            require(proc.state()!=QProcess::NotRunning,"ISOLATION_UNAVAILABLE");
+            require(proc.bytesAvailable()<=ready.size(),"FRAME_INVALID");
+            proc.waitForReadyRead(50);
+        }
+        require(proc.readLine()==ready && proc.bytesAvailable()==0,"FRAME_INVALID");
+        return worker;
+    };
+    // The experimental spare remains opt-in pending complete workload acceptance.
+    // A single-use CLI never owns or consumes a spare.
+    const bool prewarm=!shortLived && qEnvironmentVariable("MANDUO_PYTHON_PREWARM")=="1";
+    auto worker=prewarm?takeWorker(python,check):WorkerPtr{};
+    const bool spare=bool(worker);
+    if(!worker)worker=prepare(check);
+    // The executable handle is pinned by the worker throughout its lifetime.
+    // On a hot handoff also verify that the installed SDK has not been replaced.
+    if(spare) {
+        static const auto lock=Json::parse(pythonComponentText);
+        for(const auto& item:lock.at("sdkFiles")) {
+            const auto path=QDir(sdk).filePath(QString::fromStdString(item.at("path").get<std::string>()));
+            require(project::sha256File(std::filesystem::path(path.toStdWString()))==item.at("sha256").get<std::string>(),
+                    "COMPONENT_INVALID");
+        }
+    }
+    auto& proc=worker->process;
+    require(proc.state()==QProcess::Running && proc.bytesAvailable()==0,"ISOLATION_UNAVAILABLE");
+    beforeSend();
+    require(!check(),"CANCELLED");
+    std::clog<<"PY_READY host=manduo spare="<<spare<<" elapsedMs="<<elapsed.elapsed()<<'\n';
     auto send=[&](const Json& v) {
         auto line=QByteArray::fromStdString(v.dump());
         require(line.size()<=frameSize,"LIMIT_EXCEEDED");
         line.append('\n');
         require(proc.write(line)==line.size(),"BRIDGE_CLOSED");
     };
-    struct ProcessGuard {
-        QProcess& proc;
-        ~ProcessGuard() {
-            if(proc.state()!=QProcess::NotRunning) {
-                proc.closeWriteChannel();if(!proc.waitForFinished(200)){proc.kill();proc.waitForFinished(2000);}
-            }
-        }
-    } cleanup{proc};
     static const auto wire=Json::parse(pythonWireText);
     send(request);
+    if(prewarm)prepareSpare(python,prepare);
     for(unsigned n=0;n<=maxSteps;++n) {
+        require(!limit.hasExpired(),"LIMIT_EXCEEDED");
         while(!proc.canReadLine()) {
             require(!cancelled(),"CANCELLED");
             require(!limit.hasExpired() && proc.bytesAvailable()<=frameSize,"LIMIT_EXCEEDED");
@@ -183,14 +220,18 @@ Json runIsolated(const Json& request,const Handler& handler,const std::function<
         auto frame=decode(line.toStdString());
         require(!frame.is_discarded() && matches(wire,frame),"FRAME_INVALID");
         if(frame.at("type")=="error" || frame.at("type")=="end") {
-            require((proc.state()==QProcess::NotRunning || proc.waitForFinished(2000)) &&
+            require((proc.state()==QProcess::NotRunning || proc.waitForFinished(int(qMin<qint64>(2000,limit.remainingTime())))) &&
                 proc.exitStatus()==QProcess::NormalExit && proc.exitCode()==0 &&
                 proc.readAllStandardOutput().isEmpty(),"BRIDGE_CLOSED");
+            require(!limit.hasExpired(),"LIMIT_EXCEEDED");
+            std::clog<<"PY_PROCESS_END host=manduo elapsedMs="<<elapsed.elapsed()<<'\n';
             return frame;
         }
         require(!cancelled(),"CANCELLED");
         require(request.at("mode")!="check","FRAME_INVALID");
-        send({{"ok",true},{"value",handler(frame)}});
+        auto response=handler(frame);
+        require(!check(),"CANCELLED");
+        send({{"ok",true},{"value",std::move(response)}});
     }
     throw Error("LIMIT_EXCEEDED");
 #else

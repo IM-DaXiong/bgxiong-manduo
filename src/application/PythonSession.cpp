@@ -134,9 +134,11 @@ Json business(Catalog& c,RunStore& store,Json& row,const Json& frame,bool review
     if(ready.at("state")!="checked")throw Error(ready.at("error").at("code").get<std::string>());
     row["ordinal"]=seq;
     store.begin(row,child,effect,steps,writes);
+    const auto dispatched=std::chrono::steady_clock::now();
     bool pending=writes;
     try {
         auto result=execute(c,writes?"manduo_run":"manduo_read",prog);
+        const auto returned=std::chrono::steady_clock::now();
         for(auto& step:result.at("steps")) {
             step["batch"]=seq;
             step["childProgramId"]=child;
@@ -146,9 +148,12 @@ Json business(Catalog& c,RunStore& store,Json& row,const Json& frame,bool review
                 for(auto key:{"jobId","taskId","runId"})if(step.contains(key))row["pendingTaskRefs"].push_back(step.at(key));
             row["steps"].push_back(step);
         }
-        store.settle(row,child,{{"state",result.at("state")},{"steps",result.at("steps")}});
-        store.update(row);
+        store.finishBatch(row,child,{{"state",result.at("state")},{"steps",result.at("steps")}},writes);
         pending=false;
+        std::clog<<"PY_TIMING host=manduo trace="<<row.at("runRef").get_ref<const std::string&>().substr(0,12)
+                 <<" ordinal="<<seq<<" admissionUs="<<std::chrono::duration_cast<std::chrono::microseconds>(dispatched-start).count()
+                 <<" nativeUs="<<std::chrono::duration_cast<std::chrono::microseconds>(returned-dispatched).count()
+                 <<" receiptUs="<<std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-returned).count()<<'\n';
         logEvent("PY_BATCH",row,start);
         if(review && !writes && result.at("state")=="failed")throw Error("FRAME_UNAVAILABLE");
         if(result.at("state")!="succeeded"){
@@ -249,7 +254,10 @@ Json executeScript(Catalog& c,const std::string& entry,const Json& p) {
         launch["mode"]=entry=="manduo_read"?"read":entry=="manduo_check"?"check":"run";
         if(entry=="manduo_check") {
             auto r=base(c,p);
-            auto terminal=runIsolated(launch,{},c.pythonInterrupted);
+            auto terminal=runIsolated(launch,{},c.pythonInterrupted,c.shortLived,[&] {
+                checkTarget(c,input,false);
+                if(input.contains("workflowRef"))RunStore(c,false).workflow(input.at("workflowRef"));
+            });
             if(terminal.at("type")=="error"){r["applied"]=Json::array();workerError(r,terminal);return r;}
             r["state"]="checked";r["dynamicCallsUnchecked"]=true;return r;
         }
@@ -302,7 +310,12 @@ Json executeScript(Catalog& c,const std::string& entry,const Json& p) {
             return business(c,*store,row,frame);
         };
         logEvent("PY_RUNTIME",row,start);
-        auto terminal=runIsolated(launch,handle,cancelled);
+        auto terminal=runIsolated(launch,handle,cancelled,c.shortLived,[&] {
+            checkTarget(c,input,false);
+            require(row.at("binding")==requestDigest(c.projectBinding()),"ACCESS_CHANGED");
+            if(input.contains("workflowRef"))store->workflow(input.at("workflowRef"));
+            if(resume)require(launch.contains("checkpoint") && row.at("checkpointRevision")==c.projectRevision(),"STALE_CONTINUATION");
+        });
         if(terminal.at("type")=="error")workerError(row,terminal);
         else {row["state"]="succeeded";row["output"]=terminal.at("output");}
     } catch(const EndRun&) {

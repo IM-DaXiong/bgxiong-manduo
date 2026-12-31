@@ -2,6 +2,7 @@
 #include "agent/OffscreenGuiApp.h"
 #include "application/ToolCatalog.h"
 #include "application/ProgramExpr.h"
+#include "application/PythonSession.h"
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -13,6 +14,9 @@
 
 int main(int argc, char** argv) try {
     manduo::agent::OffscreenGuiAppGuard guiGuard(argc, argv);
+    struct IdleCleanup {
+        ~IdleCleanup() { manduo::program::python::stopPythonWorkers(); }
+    } workerCleanup;
 
     manduo::application::ToolCatalog catalog;
     bool httpMode = false;

@@ -9,6 +9,7 @@ class RunStore {
     std::string scope;
     std::string pack(const Json&) const;
     Json unpack(const std::string&) const;
+    void updateInTransaction(Json&,bool cancel);
     project::StmtPtr sql(const char*,const std::vector<std::string>&) const;
 public:
     explicit RunStore(const Catalog&,bool create);
@@ -19,6 +20,7 @@ public:
     bool cancelled(const Json&) const;
     void begin(const Json&,const std::string&,const std::string&,const Json&,bool);
     void settle(const Json&,const std::string&,const Json&);
+    void finishBatch(Json&,const std::string&,const Json&,bool writes);
     Json workflow(const Json&) const;
     Json list() const;
     static Json version(const Catalog&);

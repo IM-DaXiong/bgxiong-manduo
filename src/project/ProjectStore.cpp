@@ -742,6 +742,11 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
                           "SELECT track_id,kind,track_index,locked,muted,gain_db,name,hidden,solo,target,pan FROM track LEFT JOIN track_state USING(track_id) LEFT JOIN track_balance USING(track_id) WHERE sequence_id=? "
                           "ORDER BY kind, track_index");
     bindText(tracks.get(), 1, sequenceId);
+    // Rebind one VM for all tracks in this read. Its lifetime ends with the snapshot.
+    auto clips = prepare(db,
+                         "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
+                         "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
+                         "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id),(SELECT params FROM clip_routing r WHERE r.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
     while (sqlite3_step(tracks.get()) == SQLITE_ROW) {
         Track t;
         t.trackId = columnText(tracks.get(), 0);
@@ -755,10 +760,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         t.target=sqlite3_column_int(tracks.get(),9)!=0;
         t.pan=sqlite3_column_double(tracks.get(),10);
         t.gainDb = sqlite3_column_double(tracks.get(), 5);
-        auto clips = prepare(db,
-                             "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
-                             "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id),(SELECT params FROM clip_routing r WHERE r.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
+        check(sqlite3_reset(clips.get()), db, "reset track query");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;

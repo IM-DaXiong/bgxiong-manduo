@@ -126,7 +126,8 @@ def main():
         revision_conflict = payload(extra_by[5])
         assert revision_conflict["ok"] is False and revision_conflict["error"]["code"] == "revision_conflict", revision_conflict
         assert revision_conflict["error"]["expected"] == 0 and revision_conflict["error"]["actual"] == 2, revision_conflict
-        assert payload(extra_by[7])["code"]=="invalid_arguments"
+        assert payload(extra_by[7])["code"]=="INVALID_ARGUMENTS"
+        assert payload(extra_by[7])["error"]["argumentPath"]=="/batch/operations"
         assert payload(extra_by[6])["revision"] == 2
         print("PASS: MCP write tools share ProjectStore with CLI; split visible after reopen")
 

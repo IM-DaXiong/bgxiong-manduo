@@ -889,7 +889,13 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         require(catalog.operations.emplace(name,Operation{name,description,std::move(schema),effect,std::move(callback)}).second,
                 "DUPLICATE_OPERATION");
     };
-    static const auto edits=Json::parse(editBatchSchemaText);
+    static const auto edits=[] {
+        auto batch=Json::parse(editBatchSchemaText);
+        // Both executable operations require a nonempty batch. The shared
+        // document schema also describes intermediate plans, which can be empty.
+        batch.at("properties").at("operations")["minItems"]=1;
+        return batch;
+    }();
     bind("manduo_open_project", "Open an existing project. Pass runId to bind an existing rough-cut run.",
             {{"type", "object"},
              {"properties", {{"path", {{"type", "string"}}}, {"runId", {{"type", "string"}}}}},

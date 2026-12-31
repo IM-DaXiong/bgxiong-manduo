@@ -6,6 +6,10 @@ namespace manduo::program {
 enum class Effect { Read, Open, Preview, Commit, Mixed, Host, Job };
 Effect classify(const std::string&,bool);
 const char* effectName(Effect);
+struct ArgumentError : Error {
+    explicit ArgumentError(std::string path) : Error("INVALID_ARGUMENTS"), pointer(std::move(path)) {}
+    std::string pointer;
+};
 struct Operation {
     std::string name,description;
     Json schema;

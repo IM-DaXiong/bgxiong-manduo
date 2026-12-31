@@ -111,12 +111,14 @@ def main() -> int:
                     assert abs(f["width"] - f["height"] * ratio) <= max(2, 2 * ratio), f
             # Deprecated ppm must be rejected
             bad = call_cli(cli, proj, "manduo_read_source_frames", {"assetVersionId": aid, "frames": [5], "format": "ppm"})
-            assert bad.get("ok") is False and bad.get("code") == "invalid_arguments", bad
+            assert bad.get("ok") is False and bad.get("code") == "INVALID_ARGUMENTS", bad
+            assert bad["error"]["argumentPath"] == "/format", bad
         # Check real version (never 0.0.0) and verify_delivery clean error
         upd = call_cli(cli, proj, "manduo_update_status", {})
         assert upd.get("currentVersion") != "0.0.0", upd
         vd_bad = call_cli(cli, proj, "manduo_verify_delivery", {})
-        assert vd_bad.get("ok") is False and vd_bad.get("code") == "invalid_arguments", vd_bad
+        assert vd_bad.get("ok") is False and vd_bad.get("code") == "INVALID_ARGUMENTS", vd_bad
+        assert vd_bad["error"]["argumentPath"] == "/filePath", vd_bad
     print(f"PASS test_10bit_frames ({len(samples)} clips, version={upd.get('currentVersion')})")
     return 0
 

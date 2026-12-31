@@ -129,6 +129,20 @@ def seed():
     assert got['revision']==1
     print('PASS S00 private seed',rows[-1]['arguments']['batch']['requestId'])
 
+def legacy_envelopes():
+    old=json.loads((BASE/'full.jsonl').read_text(encoding='utf8').splitlines()[1])['result']['tools']
+    assert len({row['name'] for row in old})==88
+    for profile in ('full','lite','standard'):
+        with Client(profile=profile) as c:
+            c.refresh()
+            for tool in old:
+                for entry in ('find','describe','check','read','run'):
+                    result=c.invoke(entry,name=tool['name'],arguments={})
+                    assert result['protocolError']['code']==-32602,(entry,result)
+            assert c.invoke('describe',view='version')['catalogRev']==c.rev
+            print('PASS',profile,'88 legacy envelopes rejected by each of the five entries')
+
+
 def profiles():
     old=json.loads((BASE/'full.jsonl').read_text(encoding='utf8').splitlines()[1])['result']['tools']
     assert len(old)==88
@@ -147,8 +161,24 @@ def profiles():
             assert {t['name'] for t in truth}==ids
             for old_op in truth:
                 key=old_op['name']
+                prior=old_op['inputSchema']
                 if key not in ('manduo_preview_edit','manduo_commit_edit'):
-                    assert by_id[key]==old_op['inputSchema'],key
+                    assert by_id[key]==prior,key
+                    continue
+                expanded=json.loads(json.dumps(prior))
+                # The old envelope ignored misspellings. Both program operations
+                # reject fields outside their declared payload before dispatch.
+                assert prior['additionalProperties'] is True
+                expanded['additionalProperties']=False
+                prop=expanded['properties']
+                schema=json.loads((contracts.parent/'roughcut/v1/edit-batch.schema.json').read_bytes())
+                assert schema['required']==prop['batch']['required']
+                assert prop['batch']['properties']['operations']['minItems']==1
+                schema['properties']['operations']['minItems']=1
+                prop['batch']=schema
+                ticket='planRef' if key=='manduo_preview_edit' else 'previewRef'
+                expanded['oneOf']=[{'required':['batch']},{'required':[ticket]}]
+                assert by_id[key]==expanded,key
             page=c.invoke('find',limit=9)
             first=page['nextCursor']
             seen=[]
@@ -211,7 +241,14 @@ def chain():
         assert inspect['state']=='checked',inspect
         assert inspect['steps'][1]['dependencies']==['p']
         assert c.program('ro',[dict(preview,when=False)],entry='read')['error']['code']=='READ_ONLY'
-        assert c.program('bad',[step('a','commit_edit',batch=edits),step('b','commit_edit',batch=dict(edits,operations=[dict(op='splitClip')]))])['error']['code']=='INVALID_ARGUMENTS'
+        bad=c.program('bad',[step('a','commit_edit',batch=edits),step('b','commit_edit',batch=dict(edits,operations=[dict(op='splitClip')]))])
+        assert bad['error']['code']=='INVALID_ARGUMENTS' and bad['error']['argumentPath']=='/batch/operations/0',bad
+        for op in ('preview_edit','commit_edit'):
+            for entry in ('check','run'):
+                empty=dict(id='b',op='manduo_'+op,args={'$literal':{'batch':dict(edits,operations=[])}})
+                failure=c.program('empty-'+entry+'-'+op,[step('a','commit_edit',batch=edits),empty],entry=entry)
+                assert failure['steps'][0]['state']=='notStarted' and failure['error']['stepId']=='b',failure
+                assert failure['error']['code']=='INVALID_ARGUMENTS' and failure['error']['argumentPath']=='/batch/operations',failure
         assert c.program('bad-ref',[step('a','commit_edit',batch=edits),dict(id='x',let={'$ref':'z#'})])['error']['code']=='EXPR_REFERENCE'
         assert readback(c,1)==initial
         ticket=expect_success(c.program('preview',[preview]))['previewRef']

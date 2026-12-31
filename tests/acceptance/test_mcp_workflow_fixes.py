@@ -2,7 +2,7 @@
 
 Covers:
 1. manduo_create_project honors fps / fpsNum / fpsDen / frameRate / width / height.
-2. manduo_preview_edit without projectId returns structured invalid_arguments error.
+2. manduo_preview_edit without projectId returns structured INVALID_ARGUMENTS error.
 3. manduo_attach_music auto-probes real WAV (no durationSec required), sets kind=audio & hasAudio=true,
    and exports non-silent stereo audio.
 4. manduo_run_finish / manduo_run_stop clears session run binding (no managed_write_refused).
@@ -157,12 +157,13 @@ def main() -> None:
         seq = c.operation("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"]
         assert seq["frameRate"] == {"num": 25, "den": 1}, seq
 
-        # 2. preview_edit missing projectId -> clean invalid_arguments
+        # 2. preview_edit missing projectId -> clean INVALID_ARGUMENTS
         r_bad_prev = c.operation("manduo_preview_edit", {
             "batch": {"sequenceId": "seq-1", "requestId": "bad-1", "expectedRevision": 0, "operations": []},
         })
-        assert r_bad_prev["ok"] is False and r_bad_prev.get("code") == "invalid_arguments", r_bad_prev
-        assert "projectId" in r_bad_prev.get("message", ""), r_bad_prev
+        assert r_bad_prev["ok"] is False and r_bad_prev.get("code") == "INVALID_ARGUMENTS", r_bad_prev
+        assert r_bad_prev["error"]["stepId"] == "s" and r_bad_prev["error"]["argumentPath"] == "/batch/projectId", r_bad_prev
+        assert "projectId" in r_bad_prev["error"]["message"], r_bad_prev
 
         tools = {t["operationId"]: t["inputSchema"]["properties"]
                  for t in pc.operations(c.rpc)}
@@ -175,8 +176,10 @@ def main() -> None:
             ("manduo_review_program_frames", {"frames": []}, "frames"),
         ]:
             refused = c.operation(tool, args)
-            assert refused["ok"] is False and refused["code"] == "invalid_arguments", refused
-            assert field in refused["message"] and not ({"previewRef", "jobId"} & refused.keys()), refused
+            assert refused["ok"] is False and refused["code"] == "INVALID_ARGUMENTS", refused
+            assert refused["error"]["stepId"] == "s"
+            assert refused["error"]["argumentPath"] == ("/frames" if field == "frames" else "/batch/operations"), refused
+            assert field in refused["error"]["message"] and not ({"previewRef", "jobId"} & refused.keys()), refused
         assert c.operation("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"] == seq
 
         # Import video & insert two clips with a 10-frame gap [25, 35)

@@ -200,7 +200,8 @@ def exercise(proc, work, real_bundle=None):
     reject("motion_frame_digest")
     fixture(bundle)
     reject("motion_scene_id", sceneId="../card")
-    reject("motion_replace_missing", replaceClipId="")
+    reject("INVALID_ARGUMENTS", replaceClipId="")
+    reject("motion_replace_missing", replaceClipId="missing-card")
     manifest_path = bundle / "bundle.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["digest"] = "0" * 64

@@ -159,7 +159,7 @@ def main() -> int:
 
         # Reject passing both batch and planRef
         both_prv = client.operation("manduo_preview_edit", {"batch": plan["batch"], "planRef": plan_ref})
-        assert not both_prv["ok"] and both_prv["code"] == "invalid_arguments", both_prv
+        assert not both_prv["ok"] and both_prv["code"] == "INVALID_ARGUMENTS" and both_prv["error"]["stepId"] == "s", both_prv
 
         prv = client.operation("manduo_preview_edit", {"planRef": plan_ref})
         assert prv["ok"] and prv.get("previewRef"), prv
@@ -167,7 +167,7 @@ def main() -> int:
 
         # Reject passing both batch and previewRef
         both_cm = client.operation("manduo_commit_edit", {"batch": plan["batch"], "previewRef": preview_ref})
-        assert not both_cm["ok"] and both_cm["code"] == "invalid_arguments", both_cm
+        assert not both_cm["ok"] and both_cm["code"] == "INVALID_ARGUMENTS" and both_cm["error"]["stepId"] == "s", both_cm
 
         cm_sum = client.operation("manduo_commit_edit", {"previewRef": preview_ref, "view": "summary"})
         assert cm_sum["ok"] and cm_sum["view"] == "summary" and cm_sum.get("receiptRef"), cm_sum

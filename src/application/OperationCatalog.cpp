@@ -17,15 +17,21 @@ static bool typeMatches(const Json& type,const Json& v) {
 }
 // Only the keywords used by the pinned program and native edit contracts.
 // Dynamic expressions defer their value checks, never their enclosing shape.
-bool matches(const Json& s,const Json& v,bool allowExpr) {
+static bool matchesValue(const Json& s,const Json& v,bool allowExpr,std::string* pointer) {
+    // Report only names from the public schema and array indices. Alternative
+    // branches and unknown keys never echo arbitrary input in diagnostics.
+    auto failAt=[&](const std::string& field) {
+        if(pointer) pointer->insert(0,(Json::json_pointer{} / field).to_string());
+        return false;
+    };
     if(allowExpr && expression(v)) {
-        if(v.contains("$literal")) return matches(s,v.at("$literal"),false);
+        if(v.contains("$literal")) return matchesValue(s,v.at("$literal"),false,pointer);
         return true;
     }
     if(s.contains("$ref")) {
         static const auto edits=Json::parse(editBatchSchemaText);
         const auto ref=s.at("$ref").get<std::string>();
-        return ref.starts_with("#/") && matches(edits.at(Json::json_pointer(ref.substr(1))),v,allowExpr);
+        return ref.starts_with("#/") && matchesValue(edits.at(Json::json_pointer(ref.substr(1))),v,allowExpr,pointer);
     }
     if(s.contains("type") && !typeMatches(s.at("type"),v)) return false;
     if(s.contains("const") && (v!=s.at("const") || v.is_number_float()!=s.at("const").is_number_float())) return false;
@@ -41,17 +47,17 @@ bool matches(const Json& s,const Json& v,bool allowExpr) {
     }
     if(v.is_object()) {
         if(s.contains("required")) for(const auto& field:s.at("required"))
-            if(!v.contains(field.get<std::string>())) return false;
+            if(!v.contains(field.get<std::string>())) return failAt(field.get_ref<const std::string&>());
         if(s.contains("properties")) for(auto& [key,value]:v.items()) {
             const auto& props=s.at("properties");
             if(props.contains(key)) {
-                if(!matches(props.at(key),value,allowExpr)) return false;
+                if(!matchesValue(props.at(key),value,allowExpr,pointer)) return failAt(key);
             } else if(!s.value("additionalProperties",true)) return false;
         }
     } else if(v.is_array()) {
         if(v.size()<s.value("minItems",size_t(0)) || v.size()>s.value("maxItems",SIZE_MAX)) return false;
-        if(s.contains("items")) for(const auto& item:v)
-            if(!matches(s.at("items"),item,allowExpr)) return false;
+        if(s.contains("items")) for(size_t i=0;i<v.size();++i)
+            if(!matchesValue(s.at("items"),v.at(i),allowExpr,pointer)) return failAt(std::to_string(i));
     } else if(v.is_number()) {
         if(s.contains("minimum") && v<s.at("minimum")) return false;
         if(s.contains("maximum") && v>s.at("maximum")) return false;
@@ -70,8 +76,13 @@ bool matches(const Json& s,const Json& v,bool allowExpr) {
     }
     return true;
 }
+bool matches(const Json& s,const Json& v,bool allowExpr) {
+    return matchesValue(s,v,allowExpr,nullptr);
+}
 void Operation::check(const Json& args,bool isStatic) const {
-    require(args.is_object() && !expression(args) && matches(schema,args,isStatic),"INVALID_ARGUMENTS");
+    std::string pointer;
+    if(!args.is_object() || expression(args) || !matchesValue(schema,args,isStatic,&pointer))
+        throw ArgumentError(std::move(pointer));
     if(effect==Effect::Open && name!="manduo_import_directory") require(args.at("path").is_string() && !args.at("path").get_ref<const std::string&>().empty(),"INVALID_PATH");
     for(auto field:{"runId","skillId","workspaceId","projectId","sequenceId","action","mode","accountId","selectionRef"})
         if(args.contains(field)) require(!expression(args.at(field)),"DYNAMIC_SCOPE");

@@ -130,6 +130,10 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
         result["state"]=uncertain || code=="PROGRAM_UNKNOWN" ? "unknown" : code=="CANCELLED" ? "cancelled" : "failed";
         result["error"]["code"]=code;
         result["error"]["stepId"]=id;
+        if(const auto* bad=dynamic_cast<const ArgumentError*>(&e); bad && !bad->pointer.empty()) {
+            result["error"]["argumentPath"]=bad->pointer;
+            result["error"]["message"]="Invalid argument at "+bad->pointer;
+        }
         for(auto& step:summary) if(step.at("state")=="checked") step["state"]=step.at("id")==id ? result.at("state") : Json("notStarted");
     }
     if(journal && !uncertain) {

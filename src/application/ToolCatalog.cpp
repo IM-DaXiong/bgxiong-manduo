@@ -17,10 +17,10 @@
 #include "project/JsonCodec.h"
 #include "domain/SpeedMap.h"
 #include "project/Sha256.h"
+#include "application/MotionChangeLog.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "media/CutWriteback.h"
 #include "application/MotionCards.h"
-#include "application/MotionChangeLog.h"
 #include "application/MotionProjectClient.h"
 #include "media/MediaRead.h"
 #include "media/BuiltinLuts.h"
@@ -1387,6 +1387,7 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                {"extensions", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"required", Json::array({"folderPath"})}},
             true);
+#ifdef MANDUO_HAS_MEDIA
         add("manduo_triage_folder", "Zero-hash header-only folder triage: classifies raw clips, delivered edits, long recordings, duplicates, sidecars, clock drift, and computes a targetDurationSec sampling budget.",
             {{"type", "object"},
              {"properties",
@@ -1402,15 +1403,18 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                {"skillId", {{"type", "string"}}}}},
              {"required", Json::array({"folderPath"})}},
             true);
+#endif
         add("manduo_list_skills", "List installed editing-skill/v1 packs plus the neutral freeform default.", emptyObjectSchema(), true);
         add("manduo_get_skill", "Load an editing-skill/v1 pack (SKILL.md + profile.json + optional durationPreset). Omit skillId for neutral freeform defaults.",
             {{"type", "object"},
              {"properties", {{"skillId", {{"type", "string"}}}, {"targetDurationSec", {{"type", "number"}}}}}},
             true);
+#ifdef MANDUO_HAS_MEDIA
         add("manduo_suggest_reframe", "Estimate a lightweight 16:9 to 9:16 horizontal safe-crop center offset (0..1) without heavy ML dependencies.",
             {{"type", "object"},
              {"properties", {{"assetVersionId", {{"type", "string"}}}, {"path", {{"type", "string"}}}, {"frame", {{"type", "integer"}, {"minimum", 0}}}}}},
             true);
+#endif
         add("manduo_open_in_editor", "Open a project in a running Manduo desktop window or launch manduo-app.exe if closed.",
             {{"type", "object"},
              {"properties", {{"projectPath", {{"type", "string"}}}, {"sequenceId", {{"type", "string"}}}, {"launchIfClosed", {{"type", "boolean"}}}}}},
@@ -3220,6 +3224,7 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                 scanTracks(seq.videoTracks);
                 scanTracks(seq.audioTracks);
                 result = okCall({{"ok", true}, {"sequenceId", seq.sequenceId}, {"revision", seq.revision}, {"matches", matches}});
+#ifdef MANDUO_HAS_MEDIA
             } else if (name == "manduo_triage_folder") {
                 const auto folder = manduo::pathFromUtf8(arguments.at("folderPath").get<std::string>());
                 if (!isPathWithinAllowedDirs(folder, state.allowedDirs)) {
@@ -3239,6 +3244,7 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                     treq.packageDir = executableDirectory();
                     result = okCall(manduo::application::triageFolder(treq));
                 }
+#endif
             } else if (name == "manduo_list_skills") {
                 const auto skills = manduo::application::listEditingSkills(executableDirectory());
                 Json arr = Json::array();
@@ -3253,6 +3259,7 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                     arguments.value("skillId", std::string{}),
                     arguments.value("targetDurationSec", 0.0),
                     executableDirectory()));
+#ifdef MANDUO_HAS_MEDIA
             } else if (name == "manduo_suggest_reframe") {
                 std::filesystem::path p;
                 if (arguments.contains("path") && arguments["path"].is_string()) {
@@ -3306,6 +3313,7 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                         }
                     }
                 }
+#endif
             } else if (name == "manduo_open_in_editor") {
                 std::string projPath = arguments.value("projectPath", std::string{});
                 if (projPath.empty() && state.session) projPath = manduo::pathToUtf8(state.session->store().root());

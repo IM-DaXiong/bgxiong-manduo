@@ -62,7 +62,7 @@ $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $installer = Join-Path $output ($config.installer.Replace('{version}', $Version))
 if (Test-Path -LiteralPath $installer) { throw "Choose an empty installer output: $installer" }
 
-& (Join-Path $PSScriptRoot 'stage-windows-runtime.ps1') -Build $Build -MediaPrefix $MediaPrefix -MediaDependencyRoot $MediaDependencyRoot -Payload $payload
+& (Join-Path $PSScriptRoot 'stage-windows-runtime.ps1') -Build $Build -MediaPrefix $MediaPrefix -MediaDependencyRoot $MediaDependencyRoot -Payload $payload -Release
 
 Copy-Item -LiteralPath (Join-Path $repo 'prototype/mcp-handoff.txt'), (Join-Path $PSScriptRoot 'register-mcp.ps1') -Destination $payload
 # Resolve by ASCII wildcard: Windows PowerShell 5.1 misreads non-ASCII literals in this UTF-8 file without BOM.
@@ -81,7 +81,7 @@ Get-ChildItem -LiteralPath (Join-Path $MediaDependencyRoot 'share') -Directory |
 }
 $requiredFiles = @(
     Get-ChildItem -LiteralPath $payload -Recurse -File |
-        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json') } |
+        Where-Object { $_.Extension -eq '.dll' -or $_.FullName -like '*\creator-python\*' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json') } |
         ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') }
 )
 $receipt = @{
@@ -90,7 +90,8 @@ $receipt = @{
             'manduo-cli.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-cli.exe')).Hash
             'manduo-mcp.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-mcp.exe')).Hash
         }
-    sourceCommit = $commit
+    pythonLockSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'creator-python/runner.lock.json')).Hash
+        sourceCommit = $commit
     schemaVersion = 1
     sourceDirty = [bool]$changes
     version = $Version

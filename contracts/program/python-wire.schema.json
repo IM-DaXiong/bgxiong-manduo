@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "properties": {
+    "type": {
+      "enum": [
+        "call",
+        "batch",
+        "checkpoint",
+        "end",
+        "error"
+      ]
+    },
+    "op": {
+      "type": "string"
+    },
+    "args": {
+      "type": "object"
+    },
+    "effectId": {
+      "type": "string"
+    },
+    "steps": {
+      "type": "array"
+    },
+    "message": {
+      "type": "string"
+    },
+    "line": {
+      "type": "integer"
+    },
+    "code": {
+      "type": "string"
+    },
+    "data": {},
+    "output": {}
+  },
+  "required": [
+    "type"
+  ]
+}

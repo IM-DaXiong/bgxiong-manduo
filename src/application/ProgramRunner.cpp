@@ -1,4 +1,5 @@
 #include "ProgramRunner.h"
+#include "PythonSession.h"
 #include "ProgramJournal.h"
 #include <memory>
 
@@ -6,6 +7,7 @@ namespace manduo::program {
 Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
     if(entry=="manduo_find" || entry=="manduo_describe") return catalog.describe(program,entry=="manduo_find");
     require(entry=="manduo_read" || entry=="manduo_run" || entry=="manduo_check","UNKNOWN_TOOL");
+    if(program.contains("scriptVersion"))return python::executeScript(catalog,entry,program);
     require(matches(schema(),program),"INVALID_PROGRAM");
     require(program.at("catalogRev")==catalog.revision,"STALE_CATALOG");
     require(program.value("rulesRev",catalog.rulesRevision)==catalog.rulesRevision,"STALE_RULES");

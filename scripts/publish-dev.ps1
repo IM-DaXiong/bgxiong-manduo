@@ -154,7 +154,7 @@ try {
     $exe = Join-Path $payload 'manduo-app.exe'
     $required = @(Get-ChildItem -LiteralPath $payload -Recurse -File |
         Where-Object {
-            $_.Extension -eq '.dll' -or
+            $_.Extension -eq '.dll' -or $_.FullName -like '*\creator-python\*' -or
             $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json', 'motion-flow.json', 'manduo-prepare-v1.flag', 'director.zh-CN.json', 'speaker.py') -or
             ($_.Name -in @('SKILL.md', 'profile.json', 'source-lock.json') -and $_.FullName -like '*\skills\*')
         } |
@@ -166,6 +166,7 @@ try {
             'manduo-cli.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-cli.exe')).Hash
             'manduo-mcp.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-mcp.exe')).Hash
         }
+        pythonLockSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'creator-python/runner.lock.json')).Hash
         sourceCommit = $commit
         sourceDirty = $dirty
         executableSha256 = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()

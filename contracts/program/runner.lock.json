@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.0",
+  "platform": "windows-x64",
+  "sha256": "1669c9e23294833bf0e15793b980278e6d8d9285196f51c0c641b6474960a077",
+  "pythonVersion": "3.12.13-20260310",
+  "sdkSha256": "3d80b66310f90e21a189ebf91aabf2305542d104b0a603c59dd00221ad01911a",
+  "sdkFiles": [
+    {
+      "path": "bgxiong/__init__.py",
+      "sha256": "d20116975293588c32df6a4882e81119f4bd057f821d84d563b018a3de5e7175"
+    },
+    {
+      "path": "bgxiong/_operations.py",
+      "sha256": "7b4c773fceca155f3516e1b8ce09acb50f54f1b7247ce2572d38c8626ae1974b"
+    },
+    {
+      "path": "bgxiong/_worker.py",
+      "sha256": "b2abe842d0bea862faa86128022aaa3773b616bb6eea92643266095094db4ad6"
+    },
+    {
+      "path": "bgxiong/assets.py",
+      "sha256": "a30bc6aed790a753056433d1a1567b99ed0d7b92716d0640c2a96aacfef6012c"
+    },
+    {
+      "path": "bgxiong/batch.py",
+      "sha256": "83addefe7662a515516034ef1008b786cd9643e06cc3b8d22eecea9a9d5eb0f4"
+    },
+    {
+      "path": "bgxiong/clips.py",
+      "sha256": "bcaf78fc69045662940a35d9a387e184e827121e86bee2633f44eb0a9d25fec8"
+    },
+    {
+      "path": "bgxiong/edits.py",
+      "sha256": "318a4dd1351a10b1808d3d21c1080c1f28ca3677f8c10682d0bdd939f5a5b67e"
+    },
+    {
+      "path": "bgxiong/errors.py",
+      "sha256": "9cc5bd8b04cc044c628628bdcec980ae4f512383e544d0806f01892f55fdbf8a"
+    },
+    {
+      "path": "bgxiong/media.py",
+      "sha256": "efe486a16e28aa5f400ccd0f574bdb7bbe7daac4e9ff7aada03d553f35b8abda"
+    },
+    {
+      "path": "bgxiong/ops.py",
+      "sha256": "21eba1ec9a29f0b3c54db31a0a99ccd1f4776bb471aacc78ff0949375b9f056d"
+    },
+    {
+      "path": "bgxiong/paging.py",
+      "sha256": "bdf050d90e42859816f4bd29262f743044781a6652a967716a7543416f180b7f"
+    },
+    {
+      "path": "bgxiong/project.py",
+      "sha256": "7d92524daccfdd3a1affec26ddfde2f2afb6468f057a5edc55269b681dcd8d78"
+    },
+    {
+      "path": "bgxiong/protocol.py",
+      "sha256": "cb97fd35eca0dc40811821cf2ce4824f50d22deb5c4a454b6a04f227e8dd6cee"
+    },
+    {
+      "path": "bgxiong/review.py",
+      "sha256": "f9a528ec5d24ebdf8af95c8756f9968d7180194ad0c0e4915433d995f34817cd"
+    },
+    {
+      "path": "bgxiong/story.py",
+      "sha256": "d6997840c78a13701591b95646b3cd72b646ca3d0f45fee2156610e19331b901"
+    },
+    {
+      "path": "bgxiong/tasks.py",
+      "sha256": "e5451a243114d4dc519b4927de0ebaf88b97b9be6cb628b8f4d8557f4456b18a"
+    },
+    {
+      "path": "bgxiong/timeline.py",
+      "sha256": "f2cbe909fd5146eb4bbbbee2ec7ac62ba4c347570c0aca386629215cc9e3e8b3"
+    },
+    {
+      "path": "bgxiong/workflows.py",
+      "sha256": "68fa025ee511901bcb46fcfe229ef94cbfbf999bd87cfb11caa860d2fd0fcd4d"
+    }
+  ],
+  "installerSha256": "1f7ab52564e0f97a3f8788dae7d0f7ef6df966809eb7d040b62b4386e8793045"
+}

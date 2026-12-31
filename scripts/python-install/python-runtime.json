@@ -1,0 +1,37 @@
+{
+    "sourceDir": null,
+    "schemaVersion":  1,
+    "runtimeId":  "python-windows-x64",
+    "platform":  "windows-x64",
+    "version":  "3.12.13-20260310",
+    "builtAt":  "2026-07-14T03:50:46Z",
+    "totalBytes":  45928901,
+    "archiveFileName":  "cpython-3.12.13+20260310-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "archiveUrl":  "https://r.bgxiong.com/client/ai-story/runtimes/Python/cpython-3.12.13+20260310-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "archiveSha256":  "b9f9d17a11944c13a3a2798c8b48ec861b2f10710dc345094f567beed4271427",
+    "files":  [
+                  {
+                      "path":  "python.exe",
+                      "bytes":  91648,
+                      "sha256":  "68308e2072245172146c395943c668e65c7f4a0c7e0685f35dd78ca8598b36f9"
+                  },
+                  {
+                      "path":  "python312.dll",
+                      "bytes":  6971904,
+                      "sha256":  "3e9525acc98713b213cd0bb975b6a327625fefe0694e5c80749e6e0ee24f86a9"
+                  },
+                  {
+                      "path":  "Lib/venv/__init__.py",
+                      "bytes":  26750,
+                      "sha256":  "976ba2fbc7b22cd2ed315d679aef096d8ddadebbc65492cf892ff29e41860c58"
+                  },
+                  {
+                      "path":  "Lib/ensurepip/__init__.py",
+                      "bytes":  9445,
+                      "sha256":  "90f6c76cd9ef7ed6daa198bb9ef771139683487f1b061211be7aa511831b2028"
+                  }
+              ],
+    "requiredFiles":  [
+                          "python.exe"
+                      ]
+}

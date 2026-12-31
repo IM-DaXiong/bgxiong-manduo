@@ -1,0 +1,200 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "scriptVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "action": {
+      "enum": [
+        "execute",
+        "status",
+        "page",
+        "cancel",
+        "resume",
+        "workflow.save",
+        "workflow.retire"
+      ]
+    },
+    "language": {
+      "const": "python"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 131072
+    },
+    "programId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "catalogRev": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rulesRev": {
+      "type": "string",
+      "minLength": 1
+    },
+    "apiRev": {
+      "type": "string",
+      "minLength": 1
+    },
+    "runRef": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cursor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "continuation": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requestDigest": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expectedSourceDigest": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "callContext": {
+      "type": "object"
+    },
+    "target": {
+      "type": "object"
+    },
+    "inputs": {
+      "type": "object"
+    },
+    "workflowRef": {
+      "type": "object"
+    },
+    "baseWorkflowRef": {
+      "type": "object"
+    },
+    "inputSchema": {
+      "type": "object"
+    },
+    "expectedRevision": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": [
+    "scriptVersion",
+    "action",
+    "programId"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "action": {
+          "const": "execute"
+        }
+      },
+      "required": [
+        "language",
+        "catalogRev",
+        "rulesRev",
+        "apiRev",
+        "target"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "source"
+          ]
+        },
+        {
+          "required": [
+            "workflowRef"
+          ]
+        }
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "status"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "runRef"
+          ]
+        },
+        {
+          "required": [
+            "requestDigest",
+            "target"
+          ]
+        }
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "cancel"
+        }
+      },
+      "required": [
+        "runRef"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "page"
+        }
+      },
+      "required": [
+        "runRef",
+        "cursor"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "resume"
+        }
+      },
+      "required": [
+        "runRef",
+        "continuation",
+        "expectedRevision"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "workflow.save"
+        }
+      },
+      "required": [
+        "runRef",
+        "name",
+        "inputSchema",
+        "expectedSourceDigest"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "workflow.retire"
+        }
+      },
+      "required": [
+        "workflowRef"
+      ]
+    }
+  ]
+}

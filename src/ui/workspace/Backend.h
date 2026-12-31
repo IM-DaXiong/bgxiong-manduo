@@ -487,10 +487,14 @@ public:
     Q_INVOKABLE bool startMulticam(const QString& request) { return runWorkspaceTool("multicam",request); }
     Q_INVOKABLE void cancelMulticam() { cancelWorkspaceTool("multicam"); }
     Q_INVOKABLE bool runWorkspaceTool(const QString& tool,const QString& request);
+    Q_INVOKABLE void pythonAnswer(bool allowed) { emit pythonAnswered(allowed); }
     Q_INVOKABLE void cancelWorkspaceTool(const QString& tool);
     Q_INVOKABLE QString exchangeDirectory();
     Q_INVOKABLE void requestMotion(int token,const QString& request);
 signals:
+    void pythonRequested(QVariantMap request);
+    void pythonAnswered(bool allowed);
+    void pythonDismiss();
     void agentHttpChanged();
     void multicamFinished(const QString& resultJson);
     void workspaceToolFinished(const QString& tool,const QString& resultJson);

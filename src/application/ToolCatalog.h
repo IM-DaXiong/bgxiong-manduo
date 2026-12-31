@@ -16,6 +16,8 @@ public:
     void setProfile(ToolProfile profile);
     ToolProfile profile() const noexcept;
     bool isExportStatusRead(const nlohmann::json& request) const;
+    void setPrincipal(const std::string& bearer);
+    std::function<bool()> exchangeDisconnect(std::function<bool()> probe);
     void setExportStatusPump(std::function<void()> pump);
     void setAllowedDirectories(const std::vector<std::string>& dirs);
     nlohmann::json rpc(const nlohmann::json& request);

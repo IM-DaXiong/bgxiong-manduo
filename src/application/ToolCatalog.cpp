@@ -1,4 +1,5 @@
 #include "application/ProgramRunner.h"
+#include "application/PythonSession.h"
 #include "application/ProgramJournal.h"
 #include "domain/RateMap.h"
 #include "application/RoughCutPlanner.h"
@@ -146,6 +147,7 @@ bool isPathWithinAllowedDirs(const std::filesystem::path& target, const std::vec
     std::transform(ts.begin(), ts.end(), ts.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 #endif
     for (const auto& dir : allowedDirs) {
+        if(dir.empty()) continue;
         const auto canonRoot = std::filesystem::weakly_canonical(manduo::pathFromUtf8(dir), ec);
         if (ec) continue;
         std::string rs = manduo::pathToUtf8(canonRoot);
@@ -276,6 +278,9 @@ struct ServerState {
         importId.clear();
     }
     bool initialized{false};
+    bool pythonTools=false;
+    std::string principal="local";
+    std::function<bool()> disconnected;
     std::atomic<bool> cancelled{false};
     manduo::application::ToolProfile profile{manduo::application::ToolProfile::Full};
     std::vector<std::string> allowedDirs;
@@ -2121,6 +2126,45 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         }
         return (args.contains("batch")?args.at("batch"):args).value("requestId","");
     };
+    catalog.principal=state.principal;
+    catalog.workspaceAvailable=[](const std::string& id){
+#ifdef MANDUO_CAPTIONS
+        const auto reply=manduo::workspace::call(QString::fromStdString(id),{{"action","status"}},500);
+        return reply.value("ok",false) && reply.value("workspaceId","")==id;
+#else
+        (void)id;
+        return false;
+#endif
+    };
+    catalog.pythonInterrupted=[&state] {
+        if(state.exportStatusPump)state.exportStatusPump();
+        return state.cancelled.load() || (state.disconnected && state.disconnected());
+    };
+    catalog.projectRevision=[&state]() -> Json {
+        if(!state.session)return nullptr;
+        return state.session->store().currentRevision();
+    };
+    catalog.projectBinding=[&state]() -> Json {
+        if(!state.session && !state.commandProject.empty()){
+            // Check and recovery must not open a mutable Session or migrate an old project.
+            const auto path=manduo::pathFromUtf8(state.commandProject);
+            require(state.allowedDirs.empty() || isPathWithinAllowedDirs(path,state.allowedDirs),"DIRECTORY_NOT_AUTHORIZED");
+            sqlite3* raw=nullptr;
+            auto rc=sqlite3_open_v2(manduo::pathToUtf8(path/"project.manduo").c_str(),&raw,SQLITE_OPEN_READONLY,nullptr);
+            manduo::project::DbPtr db(raw);
+            require(rc==SQLITE_OK,"TARGET_MISMATCH");
+            auto id=manduo::project::prepare(raw,"SELECT project_id FROM project LIMIT 1");
+            require(sqlite3_step(id.get())==SQLITE_ROW,"TARGET_MISMATCH");
+            return {{"kind","project"},{"id",manduo::project::columnText(id.get(),0)},
+                    {"path",state.commandProject},{"workspaceId",state.workspaceId}};
+        }
+        if(!state.session) return {{"kind","host"}};
+        return {{"kind","project"},{"id",state.session->projectId()},
+                {"path",manduo::pathToUtf8(state.session->root())},{"workspaceId",state.workspaceId}};
+    };
+    catalog.pythonAuthorized=[&state](const Json& args){
+        return pathsAuthorized(args,state.allowedDirs.empty()?std::vector<std::string>{""}:state.allowedDirs);
+    };
     catalog.cancelled=[&state] {return state.cancelled.load();};
     catalog.authorized=[&state](const Json& args){return state.allowedDirs.empty() || pathsAuthorized(args,state.allowedDirs);};
     if(!state.commandProject.empty()) {
@@ -2178,6 +2222,15 @@ public:
             catalog.revision.clear();
         }
         catalog.seal(catalogScope(state));
+        catalog.scopeCurrent=[&s,initial=catalog.sealedScope] {return catalogScope(s)==initial;};
+        catalog.rulesCurrent=[&s,&catalog] {
+            if(!catalog.operations.contains("manduo_get_skill"))return true;
+            Json live=Json::array();
+            for(auto& skill:manduo::application::listEditingSkills(executableDirectory(),&s.profileCache,
+                    manduo::application::EditingSkillView::RuleSources))
+                live.push_back(Json::array({std::move(skill.profile),std::move(skill.skillMarkdown),skill.programCompatible}));
+            return live==catalog.ruleSources;
+        };
     }
     ~CatalogLease() {
         current->media->clear();
@@ -2204,13 +2257,15 @@ Json handle(const Json& request, ServerState& state) {
                   {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run. For a requested visual edit, run manduo_begin_editing first. Do not prepare an editor for a status query. See manduo://docs/connect."},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
         result["_meta"]=nextVersion(CatalogLease(state).get());
+        state.pythonTools=params.value("capabilities",Json::object()).contains("manduoPython") &&
+            params.at("capabilities").at("manduoPython")==1;
         state.initialized = true;
     } else if (method == "ping") {
         result = Json::object();
     } else if (!state.initialized) {
         return failure(id, -32002, "Initialize first");
     } else if (method == "tools/list") {
-        result=manduo::program::tools();
+        result=manduo::program::tools(state.pythonTools);
     } else if (method == "tools/call") {
         const auto name=params.value("name","");
         if(name!="manduo_find" && name!="manduo_describe" && name!="manduo_check" &&
@@ -2226,7 +2281,8 @@ Json handle(const Json& request, ServerState& state) {
             // session revision as MCP transport metadata, including after binds.
             catalog.seal(catalogScope(state));
             result["_meta"]=nextVersion(catalog);
-            if(body.value("state","")=="failed" || body.value("state","")=="unknown") result["isError"]=true;
+            if(body.contains("scriptVersion")) result["structuredContent"]=body;
+            if(body.value("state","")=="cancelled" || body.value("state","")=="failed" || body.value("state","")=="unknown") result["isError"]=true;
             if(std::any_of(catalog.media->begin(),catalog.media->end(),[](const Json& part){return part.value("type","")=="resource";}))
                 result["structuredContent"]=std::move(body);
             for(auto& part:*catalog.media) result["content"].push_back(std::move(part));
@@ -2349,6 +2405,14 @@ void ToolCatalog::setProfile(ToolProfile profile) {
     state_->profile=profile;
 }
 ToolProfile ToolCatalog::profile() const noexcept { return state_->profile; }
+void ToolCatalog::setPrincipal(const std::string& bearer) {
+    state_->principal="http/"+manduo::project::sha256Bytes(bearer);
+    state_->idleCatalog.reset();
+}
+std::function<bool()> ToolCatalog::exchangeDisconnect(std::function<bool()> probe) {
+    state_->disconnected.swap(probe);
+    return probe;
+}
 void ToolCatalog::setExportStatusPump(std::function<void()> pump) { state_->exportStatusPump=std::move(pump); }
 void ToolCatalog::setAllowedDirectories(const std::vector<std::string>& dirs) { state_->allowedDirs = dirs; }
 void ToolCatalog::cancel() noexcept { state_->cancelled.store(true); }
@@ -2364,8 +2428,14 @@ bool ToolCatalog::isExportStatusRead(const Json& request) const {
         if(!state_->initialized || request.at("jsonrpc")!="2.0" || !request.contains("id") ||
            request.at("method")!="tools/call") return false;
         const auto& params=request.at("params");
-        if(params.at("name")!="manduo_read") return false;
         const auto& program=params.at("arguments");
+        if(program.contains("scriptVersion")){
+            auto action=program.at("action");
+            if(action!="status" && action!="page" && action!="cancel")return false;
+            manduo::program::python::validate(params.at("name").get<std::string>(),program);
+            return true;
+        }
+        if(params.at("name")!="manduo_read") return false;
         const auto& steps=program.at("steps");
         if(steps.size()!=1 || steps.at(0).at("op")!="manduo_job_status" || steps.at(0).contains("when")) return false;
         const auto& raw=steps.at(0).at("args");

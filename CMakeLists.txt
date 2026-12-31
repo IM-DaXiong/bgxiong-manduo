@@ -68,6 +68,12 @@ endif()
 add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
   src/application/ProgramExpr.cpp
   src/application/ProgramRunner.cpp
+  src/application/PythonSession.cpp
+  src/application/PythonContract.cpp
+  src/application/PythonRuntime.cpp
+  src/application/PythonRunStore.cpp
+  src/application/PythonWorkflows.cpp
+  src/application/ReviewSheet.cpp
   src/application/ProgramJournal.cpp
   src/application/OperationCatalog.cpp
   src/application/OperationDispatch.cpp)
@@ -118,7 +124,8 @@ string(JSON program_version GET "${program_lock}" programVersion)
 if(NOT program_version STREQUAL "1")
   message(FATAL_ERROR "Unsupported Manduo program version")
 endif()
-foreach(input schema.json vectors.json)
+foreach(input schema.json vectors.json python.schema.json python-wire.schema.json python-vectors.json)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${program_dir}/${input}")
   string(JSON expected GET "${program_lock}" sha256 "${input}")
   file(SHA256 "${program_dir}/${input}" actual)
   if(NOT actual STREQUAL expected)
@@ -126,6 +133,18 @@ foreach(input schema.json vectors.json)
   endif()
 endforeach()
 manduo_embed_text_bytes("${program_dir}/schema.json" program_schema_bytes)
+manduo_embed_text_bytes("${program_dir}/python.schema.json" python_schema_bytes)
+manduo_embed_text_bytes("${program_dir}/python-wire.schema.json" python_wire_bytes)
+if(WIN32)
+  target_link_libraries(manduo_tools PRIVATE crypt32)
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${program_dir}/runner.lock.json")
+if(EXISTS "${program_dir}/runner.lock.json")
+  file(READ "${program_dir}/runner.lock.json" runner_lock)
+  string(JSON runner_sha GET "${runner_lock}" sha256)
+  string(JSON install_sha GET "${runner_lock}" installerSha256)
+  target_compile_definitions(manduo_tools PRIVATE MANDUO_PY_INSTALL_SHA="${install_sha}" MANDUO_RUNNER_SHA="${runner_sha}")
+endif()
 configure_file(src/agent/contracts.h.in generated/contracts.h @ONLY)
 target_include_directories(manduo_tools PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
@@ -303,6 +322,8 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdWorkspaceFlow.qml
       src/ui/shared/qml/MdProjectLibrary.qml
       src/ui/workspace/qml/Main.qml
+      src/ui/workspace/qml/MdPythonInstall.qml
+      src/ui/workspace/qml/MdPythonWorkflowConfirm.qml
       src/ui/workspace/qml/ShotReview.qml
       src/ui/workspace/qml/MdAgentConnectDialog.qml
       src/ui/shared/qml/MdMulticam.qml

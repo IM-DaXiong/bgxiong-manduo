@@ -31,11 +31,19 @@ struct Catalog {
     std::shared_ptr<Json> media=std::make_shared<Json>(Json::array());
     std::function<bool(const Json&)> authorized;
     std::function<bool()> cancelled;
+    std::function<Json()> projectBinding;
+    std::function<Json()> projectRevision;
+    std::function<bool()> pythonInterrupted;
+    std::string principal;
+    std::function<bool(const Json&)> pythonAuthorized;
+    std::function<bool()> scopeCurrent;
+    std::function<bool()> rulesCurrent;
+    std::function<bool(const std::string&)> workspaceAvailable;
     Json describe(const Json& args, bool find=false) const;
     const Operation& resolve(const std::string& name) const;
     void seal(const std::string& scope);
 };
 const Json& schema();
 bool matches(const Json& schema, const Json& value, bool allowExpr=false);
-Json tools();
+Json tools(bool python=false);
 }

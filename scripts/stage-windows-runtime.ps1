@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Build,
     [Parameter(Mandatory)][string]$MediaPrefix,
     [Parameter(Mandatory)][string]$MediaDependencyRoot,
-    [Parameter(Mandatory)][string]$Payload
+    [Parameter(Mandatory)][string]$Payload,
+    [switch]$Release
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -50,6 +51,7 @@ foreach ($required in @('manduo-app.exe', 'manduo-mcp.exe', 'manduo-cli.exe', 'p
         throw "The Windows runtime is missing $required"
     }
 }
+& (Join-Path $PSScriptRoot 'stage-creator-python.ps1') -Build $Build -Payload $Payload -Release:$Release
 $requiredModule = Get-ChildItem (Join-Path $payload 'lib') -Recurse -File -Filter '*avformat*.dll'
 if (-not $requiredModule) { throw 'The bundled MLT runtime lacks its FFmpeg module.' }
 

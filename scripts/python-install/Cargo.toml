@@ -1,0 +1,13 @@
+[package]
+name = "manduo-python-install"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bgx-component-download-core = {path="../../../bgxiong-ai-story/packages/component-download-core"}
+flate2 = "1"
+tar = "0.4"
+serde_json = "1"
+tokio = {version="1", features=["rt","net","time"]}
+tempfile = "3"

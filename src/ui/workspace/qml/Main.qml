@@ -8,6 +8,16 @@ import Manduo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
+    MdPythonInstall { id: pythonInstall; parent: Overlay.overlay; anchors.centerIn: parent }
+    MdPythonWorkflowConfirm { id: pythonWorkflow; parent: Overlay.overlay; anchors.centerIn: parent }
+    Connections {
+        target: backend
+        function onPythonRequested(request) {
+            if (request.kind === "install") pythonInstall.open()
+            else { pythonWorkflow.info = request; pythonWorkflow.open() }
+        }
+        function onPythonDismiss() { pythonInstall.close(); pythonWorkflow.close() }
+    }
     MdEditReview {
         id: reviewDialog
         agentActivity: agentBar

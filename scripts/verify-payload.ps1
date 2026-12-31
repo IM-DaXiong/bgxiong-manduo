@@ -23,5 +23,22 @@ function Test-ManduoPayload([string]$Payload) {
         (Get-FileHash -LiteralPath (Join-Path $Payload 'speaker.py')).Hash -ne $r.speakerSha256) {
         throw 'Manduo speaker verification digest mismatch.'
     }
+    # Older generations retain their original verification during rollback.
+    if ($r.pythonLockSha256) {
+        $root = Join-Path $Payload 'creator-python'
+        $lockFile = Join-Path $root 'runner.lock.json'
+        if ((Get-FileHash -LiteralPath $lockFile).Hash -ne $r.pythonLockSha256) { throw 'Python component lock changed.' }
+        $lock = [IO.File]::ReadAllText($lockFile) | ConvertFrom-Json
+        if ((Get-FileHash -LiteralPath (Join-Path $root 'bgx-python-runner.exe')).Hash -ne $lock.sha256 -or
+            (Get-FileHash -LiteralPath (Join-Path $root 'manduo-python-install.exe')).Hash -ne $lock.installerSha256) {
+            throw 'Python executable digest mismatch.'
+        }
+        foreach ($file in $lock.sdkFiles) {
+            if ($file.path -cnotmatch '^bgxiong/[a-zA-Z0-9_]+\.py$' -or
+                (Get-FileHash -LiteralPath (Join-Path $root ('sdk/' + $file.path))).Hash -ne $file.sha256) {
+                throw 'Python SDK digest mismatch.'
+            }
+        }
+    }
     return $r
 }

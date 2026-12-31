@@ -1,4 +1,5 @@
 #include "OperationCatalog.h"
+#include "PythonRunStore.h"
 #include "project/Sha256.h"
 #include "contracts.h"
 #include <regex>
@@ -146,11 +147,42 @@ static const Json& describeInput() {
     return input;
 }
 Json Catalog::describe(const Json& args,bool find) const {
-    require(matches(find?findInput():describeInput(),args),"INVALID_ARGUMENTS");
+    if(args.contains("view") && args.at("view")=="workflows")return python::workflows(*this,args);
+    const bool py=args.contains("view") && args.at("view")=="python";
+    if(py) {
+        auto q=args;
+        if(find)q.erase("view"); else q["view"]="schema";
+        if(q.contains("symbols")) {
+            require(!find && q.at("symbols").is_array() && !q.contains("ids"),"INVALID_ARGUMENTS");
+            auto& ids=q["ids"]=Json::array();
+            for(auto& value:q.at("symbols")){
+                require(value.is_string(),"INVALID_ARGUMENTS");
+                auto name=value.get<std::string>();
+                if(name.starts_with("ops."))name.erase(0,4);
+                ids.push_back(name);
+            }
+            q.erase("symbols");
+        }
+        require(matches(find?findInput():describeInput(),q),"INVALID_ARGUMENTS");
+    } else require(matches(find?findInput():describeInput(),args),"INVALID_ARGUMENTS");
     auto ids=args.value("ids",std::vector<std::string>{});
+    if(py && args.contains("symbols")) for(const auto& value:args.at("symbols")) {
+        auto name=value.get<std::string>();
+        ids.push_back(name.starts_with("ops.")?name.substr(4):name);
+    }
     for(auto& id:ids) resolve(id);
     Json out={{"catalogRev",revision},{"programVersion",1},{"rulesRev",rulesRevision},{"limits",schema().at("x-limits")}};
-    if(!find && args.at("view")=="version") { require(!args.contains("cursor"),"INVALID_CURSOR"); return out; }
+    if(!find && args.at("view")=="version") {
+        require(!args.contains("cursor"),"INVALID_CURSOR");
+        out["python"]=python::capabilities();
+        try {
+            out["python"]["workflowRev"]=python::RunStore::version(*this);
+        } catch(const std::exception&) {
+            // Corruption of optional script storage must not disable legacy discovery.
+            out["python"]["workflowRev"]=nullptr;
+        }
+        return out;
+    }
     if(!find && args.at("view")=="rules") { require(!args.contains("cursor"),"INVALID_CURSOR"); out["rules"]=rules; return out; }
     const std::string q=args.value("query","");
     Json query=args;
@@ -174,6 +206,14 @@ Json Catalog::describe(const Json& args,bool find) const {
             row["inputSchema"]=entry.schema;
             row["result"]={{"data","output"},{"status","state"},{"failure","error.nativeCode"}};
         }
+        if(py) {
+            row["symbol"]="ops."+name;
+            row["signature"]="ops."+name+"(*, effect_id=None, **args)";
+            row["example"]="ops.call('"+name+"', args"+(entry.effect==Effect::Read?"":", effect_id='step-1'")+")";
+            row["requiresEffectId"]=entry.effect!=Effect::Read;
+            row["requiresTarget"]="hostOrBoundProject";
+            out["apiRev"]=python::apiRev;
+        }
         bytes+=row.dump().size();
         if(!records.empty() && (bytes>256*1024 || records.size()>=limit)) {
             out["nextCursor"]=token(name);
@@ -184,7 +224,7 @@ Json Catalog::describe(const Json& args,bool find) const {
     require(!skipping,"INVALID_CURSOR");
     return out;
 }
-Json tools() {
+Json tools(bool scripts) {
     Json result=Json::array();
     auto add=[&](const char* name,const char* desc,const Json& input,bool ro=true) {
         result.push_back({{"name",name},{"description",desc},{"inputSchema",input},{"annotations",{{"readOnlyHint",ro}}}});
@@ -194,6 +234,19 @@ Json tools() {
     add("manduo_check","Statically check all steps without execution.",schema());
     add("manduo_read","Evaluate a read-only program.",schema());
     add("manduo_run","Run an ordered program against the authorized session.",schema(),false);
+    if(scripts) {
+        result.at(0)["inputSchema"]["properties"]["view"]={{"enum",{"python","workflows"}}};
+        auto& props=result.at(1)["inputSchema"]["properties"];
+        props["query"]={{"type","string"}};
+        props["view"]["enum"].push_back("python");props["view"]["enum"].push_back("workflows");
+        props["symbols"]=props.at("ids");
+        for(size_t i=2;i<5;++i){
+            auto ext=python::scriptSchema();
+            ext["properties"]["action"]["enum"]=i==2?Json::array({"execute"}):i==3?
+                Json::array({"execute","status","page"}):Json::array({"execute","resume","cancel","workflow.save","workflow.retire"});
+            result.at(i)["inputSchema"]={{"type","object"},{"oneOf",Json::array({schema(),ext})}};
+        }
+    }
     return {{"tools",std::move(result)}};
 }
 }

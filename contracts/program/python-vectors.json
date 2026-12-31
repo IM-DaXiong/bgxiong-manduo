@@ -1,0 +1,75 @@
+[
+  {
+    "entry": "creator_read",
+    "input": {
+      "scriptVersion": 1,
+      "action": "execute",
+      "language": "python",
+      "catalogRev": "sample",
+      "rulesRev": "sample",
+      "apiRev": "py31.1",
+      "programId": "sample",
+      "target": {
+        "kind": "host"
+      },
+      "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))"
+    },
+    "ok": true
+  },
+  {
+    "entry": "creator_run",
+    "input": {
+      "scriptVersion": 1,
+      "action": "execute",
+      "language": "python",
+      "catalogRev": "sample",
+      "rulesRev": "sample",
+      "apiRev": "py31.1",
+      "programId": "sample",
+      "target": {
+        "kind": "host"
+      },
+      "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))",
+      "steps": []
+    },
+    "ok": false
+  },
+  {
+    "entry": "creator_check",
+    "input": {
+      "scriptVersion": 1,
+      "action": "execute",
+      "language": "python",
+      "catalogRev": "sample",
+      "rulesRev": "sample",
+      "apiRev": "py31.1",
+      "programId": "sample",
+      "target": {
+        "kind": "host"
+      },
+      "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))",
+      "workflowRef": {}
+    },
+    "ok": false
+  },
+  {
+    "entry": "creator_read",
+    "input": {
+      "scriptVersion": 1,
+      "programId": "a",
+      "runRef": "r",
+      "action": "cancel"
+    },
+    "ok": false
+  },
+  {
+    "entry": "creator_run",
+    "input": {
+      "scriptVersion": 1,
+      "programId": "a",
+      "runRef": "r",
+      "action": "cancel"
+    },
+    "ok": true
+  }
+]

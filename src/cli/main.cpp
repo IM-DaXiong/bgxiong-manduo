@@ -82,7 +82,7 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
         {"read","manduo_read"},{"run","manduo_run"}};
     if(argc<3 || !entries.contains(argv[2])) return fail("unknown_entry","Expected find, describe, check, read or run");
     const auto& entry=entries.at(argv[2]);
-    std::string project;
+    std::string project,sourceFile,inputsFile,target,programId;
     Json input;
     bool supplied=false,selected=false,profile=false;
     std::vector<std::string> dirs;
@@ -94,7 +94,11 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
             if(supplied) return fail("conflicting_inputs","Choose one JSON input");
             supplied=true;
             input=parseInput(flag=="--file" ? slurp(item) : item);
-        } else if(flag=="--project" && !selected && !item.empty()) {
+        } else if(flag=="--source-file" && sourceFile.empty() && !item.empty()) sourceFile=item;
+        else if(flag=="--inputs-file" && inputsFile.empty() && !item.empty()) inputsFile=item;
+        else if(flag=="--target" && target.empty() && !item.empty()) target=item;
+        else if(flag=="--program-id" && programId.empty() && !item.empty()) programId=item;
+        else if(flag=="--project" && !selected && !item.empty()) {
             selected=true;
             project=item;
         } else if(flag=="--profile" && !profile) {
@@ -103,14 +107,29 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
         } else if(flag=="--allow-dir" && !item.empty()) dirs.push_back(item);
         else return fail("invalid_argument",flag);
     }
+    catalog.setAllowedDirectories(dirs);
+    catalog.setCommandProject(project);
+    if(!sourceFile.empty() || !inputsFile.empty() || !target.empty() || !programId.empty()) {
+        if(supplied || sourceFile.empty() || target.empty() || programId.empty() || (sourceFile=="-"&&inputsFile=="-") ||
+           entry=="manduo_find" || entry=="manduo_describe")
+            return fail("invalid_source","Use --source-file, --program-id and --target host|project:ID|workspace:ID");
+        Json binding={{"kind","host"}};
+        if(target.starts_with("project:")&&target.size()>8)binding={{"kind","project"},{"id",target.substr(8)}};
+        else if(target.starts_with("workspace:")&&target.size()>10)binding={{"kind","workspace"},{"id",target.substr(10)}};
+        else if(target!="host")return fail("invalid_target","Expected host, workspace:ID or project:ID");
+        const auto live=catalog.api("manduo_describe",{{"view","version"}});
+        input={{"scriptVersion",1},{"language","python"},{"action","execute"},{"source",slurp(sourceFile)},
+               {"programId",programId},{"target",binding},{"apiRev",live.at("python").at("apiRev")},
+               {"catalogRev",live.at("catalogRev")},{"rulesRev",live.at("rulesRev")}};
+        if(!inputsFile.empty()) input["inputs"]=parseInput(slurp(inputsFile));
+        supplied=true;
+    }
     if(!supplied) {
         if(entry=="manduo_find") input=Json::object();
         else if(entry=="manduo_describe") input={{"view","version"}};
         else return fail("input_required","Use --file or --args");
     }
     if(!input.is_object()) return fail("invalid_input","Expected an object");
-    catalog.setAllowedDirectories(dirs);
-    catalog.setCommandProject(project);
     auto result=catalog.api(entry,input);
     std::cout<<result.dump()<<'\n';
     auto state=result.value("state","");

@@ -325,6 +325,27 @@ class AgentWorkspace final : public QObject {
         reply(socket,snapshot());
     }
     QHash<QString,QTimer*> timeouts_;
+    QPointer<QLocalSocket> pythonPeer_;
+    void pythonConfirm(QLocalSocket* socket,const QJsonObject& request) {
+        auto session=editor_.session_;
+        const auto kind=request.value("kind").toString();
+        if(!session || pythonPeer_ || editor_.projectId()!=request.value("projectId").toString() ||
+           QDir(editor_.projectPath())!=QDir(request.value("path").toString()) ||
+           (kind!="install" && kind!="workflow.save" && kind!="workflow.retire"))
+            return reply(socket,{{"ok",false},{"code","ACCESS_CHANGED"}});
+        pythonPeer_=socket;
+        const auto rev=editor_.revision();
+        connect(socket,&QLocalSocket::disconnected,this,[this,socket]{
+            if(pythonPeer_==socket){pythonPeer_.clear();emit editor_.pythonDismiss();}
+        });
+        connect(&editor_,&Backend::pythonAnswered,socket,[this,socket,session,rev](bool ok){
+            if(pythonPeer_!=socket)return;
+            pythonPeer_.clear();
+            ok=ok && editor_.session_==session && editor_.revision()==rev;
+            reply(socket,{{"ok",ok},{"code",ok?"OK":"CANCELLED"}});
+        });
+        emit editor_.pythonRequested(request.toVariantMap());
+    }
     void accept(QLocalSocket* socket) {
         socket->setReadBufferSize(manduo::workspace::maxLine);
         connect(socket,&QLocalSocket::disconnected,socket,&QObject::deleteLater);
@@ -335,6 +356,7 @@ class AgentWorkspace final : public QObject {
             const auto op=request.value("action").toString();
             try {
                 if (op=="status") reply(socket,snapshot());
+                else if (op=="pythonConfirm") pythonConfirm(socket,request);
                 else if (op=="openProject") {
                     const auto targetPath = request.value("path").toString();
                     const auto sequence = request.value("sequenceId").toString();

@@ -91,6 +91,7 @@ struct RpcWorkItem {
     QPointer<QTcpSocket> sock;
     std::string sessionId;
     nlohmann::json payload;
+    std::shared_ptr<std::atomic_bool> disconnected;
 };
 
 }  // namespace
@@ -110,6 +111,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
     std::string token = opts.token;
     if (token.empty()) token = newSessionId();
     catalog.setProfile(opts.profile);
+    catalog.setPrincipal(token);
     if (!opts.allowedDirs.empty()) catalog.setAllowedDirectories(opts.allowedDirs);
 
     QTcpServer server;
@@ -148,6 +150,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
     auto dispatch = [&](RpcWorkItem item) {
         nlohmann::json resp;
         std::string errorMsg;
+        auto previous=catalog.exchangeDisconnect([closed=item.disconnected] {return closed->load();});
         try {
             resp = catalog.rpc(item.payload);
         } catch (const std::exception& ex) {
@@ -157,6 +160,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
         }
 
 
+        catalog.exchangeDisconnect(std::move(previous));
         const QByteArray sessionHeader = item.sessionId.empty()
             ? QByteArray()
             : QByteArray("Mcp-Session-Id: ") + QByteArray::fromStdString(item.sessionId) + "\r\n";
@@ -221,9 +225,11 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
         while (QTcpSocket* sock = server.nextPendingConnection()) {
             auto buf = std::make_shared<QByteArray>();
             auto dispatched = std::make_shared<bool>(false);
+            auto closed=std::make_shared<std::atomic_bool>(false);
+            QObject::connect(sock, &QTcpSocket::disconnected, sock, [closed]{closed->store(true);});
             QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
             QObject::connect(sock, &QTcpSocket::readyRead, sock,
-                             [sock, buf, dispatched, expectedAuth, &opts, &busy, &queuedCount,
+                             [sock, buf, dispatched, closed, expectedAuth, &opts, &busy, &queuedCount,
                               &queueMutex, &queueCv, &queue, corsHeaders]() {
                 if (*dispatched) return;
                 buf->append(sock->readAll());
@@ -279,7 +285,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
 
                 {
                     std::lock_guard<std::mutex> lock(queueMutex);
-                    queue.push_back(RpcWorkItem{QPointer<QTcpSocket>(sock), std::move(sessionId), std::move(parsed)});
+                    queue.push_back(RpcWorkItem{QPointer<QTcpSocket>(sock), std::move(sessionId), std::move(parsed), closed});
                     queuedCount.store(queue.size());
                 }
                 queueCv.notify_one();

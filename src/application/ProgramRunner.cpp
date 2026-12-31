@@ -16,7 +16,9 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
     auto& summary=result.at("steps");
     Expressions expr;
     bool writes=false,opens=false,host=false;
-    std::vector<const Operation*> plan;
+    struct Step {const Operation* op; const Json* constant;};
+    std::vector<Step> plan;
+    plan.reserve(steps.size());
     std::string id;
     bool uncertain=false,pending=false,hadFailure=false,prepared=false;
     const bool independent=program.value("onError","stop")=="continueIndependent";
@@ -30,16 +32,14 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 expr.validate(step.at("when")).expect(Json::value_t::boolean);
             }
             const Operation* op=nullptr;
+            const Json* constant=nullptr;
             Json status={{"id",id},{"state","checked"}};
             if(step.contains("op")) {
                 op=&catalog.resolve(step.at("op").get<std::string>());
                 const auto& raw=step.at("args");
-                expr.validate(raw).expect(Json::value_t::object);
-                // A literal argument object is fully known before execution.
-                // Validate it without reinterpreting any nested data as expressions.
-                const bool literal=raw.contains("$literal");
-                const auto& args=literal?raw.at("$literal"):raw;
-                op->check(args,!literal);
+                constant=expr.validateArguments(raw);
+                const auto& args=constant?*constant:raw;
+                op->check(args,!constant);
                 if(args.contains("skillId") && (op->name=="manduo_attach_music" ||
                    op->name=="manduo_patch_captions" || op->name=="manduo_read_source_frames"))
                     require(program.contains("rulesRev"),"RULES_REV_REQUIRED");
@@ -60,7 +60,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                                     "INDEPENDENCE_NOT_PROVEN");
             status["dependencies"]=expr.dependencies;
             summary.push_back(std::move(status));
-            plan.push_back(op);
+            plan.push_back({op,constant});
             expr.defined.insert(id);
         }
         id.clear();
@@ -78,9 +78,17 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 continue;
             }
             Json value;
-            if(const auto* op=plan[i]) {
-                auto args=expr.eval(step.at("args"));
-                op->check(args,false);
+            if(const auto* op=plan[i].op) {
+                // Only borrow schema-checked values from this immutable program.
+                // A computed value must still pass the real operation schema.
+                Json evaluated;
+                const auto* input=plan[i].constant;
+                if(!input) {
+                    evaluated=expr.eval(step.at("args"));
+                    op->check(evaluated,false);
+                    input=&evaluated;
+                }
+                const auto& args=*input;
                 require(catalog.authorized(args),"DIRECTORY_NOT_AUTHORIZED");
                 const auto effect=op->effective(args);
                 require(entry!="manduo_read" || effect==Effect::Read,"READ_ONLY");
@@ -90,7 +98,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 }
                 if(effect!=Effect::Read) {
                     if(!journal) journal=catalog.admit(program,opens || host);
-                    journal->executing(id,args,catalog.identity(*op,args));
+                    journal->executing(id,args,catalog.requestId(*op,args));
                     uncertain=true;
                 }
                 value=op->execute(args);

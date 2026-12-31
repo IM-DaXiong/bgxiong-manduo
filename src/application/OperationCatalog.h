@@ -27,7 +27,7 @@ struct Catalog {
     Json rules=Json::array();
     bool shortLived=false;
     std::function<void()> prepareSession;
-    std::function<Json(const Operation&,const Json&)> identity;
+    std::function<std::string(const Operation&,const Json&)> requestId;
     std::shared_ptr<Json> media=std::make_shared<Json>(Json::array());
     std::function<bool(const Json&)> authorized;
     std::function<bool()> cancelled;

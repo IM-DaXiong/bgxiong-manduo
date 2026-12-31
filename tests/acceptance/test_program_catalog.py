@@ -109,6 +109,20 @@ for profile,allowed in [('full',False),('standard',False),('lite',False),('full'
         request["steps"][0]["args"]={"$literal":dict(skillId=skill)}
         again,_=call("read",**request)
         assert again["output"]==result["output"]
+        # A dependency-free expression may still need evaluation. Computed
+        # fields must be checked against the same native schema after eval.
+        def style_step(duration):
+            return dict(id="s",op="manduo_get_skill",args=dict(skillId=skill,targetDurationSec=duration))
+        plain,_=call("read",**dict(request,steps=[style_step(60)]))
+        for expr in ({"$literal":60},{"$add":[15,45]}):
+            computed,_=call("read",**dict(request,steps=[style_step(expr)]))
+            assert computed["state"]=="succeeded" and computed["output"]==plain["output"]
+        dynamic=dict(request,steps=[dict(id="duration",let=False),style_step({"$ref":"duration#"})])
+        assert call("check",**dynamic)[0]["state"]=="checked"
+        invalid,_=call("read",**dynamic)
+        assert invalid["state"]=="failed" and invalid["error"]["code"]=="INVALID_ARGUMENTS"
+        assert invalid["error"]["stepId"]=="s" and invalid["error"]["argumentPath"]=="/targetDurationSec"
+        print("PASS native argument reuse, nested literals and computed schema rejection")
         def literal_check(op,args):
             row=pc.instruction("s","manduo_"+op,{"$literal":args})
             return call("check",**dict(request,steps=[row]))[0]

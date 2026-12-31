@@ -85,7 +85,10 @@ def host_index():
         assert c.program("host-cas",[changed])["error"]["code"]=="PROGRAM_CONFLICT"
     with sqlite3.connect((ROOT/"manduo-program.sqlite").as_uri()+"?mode=ro",uri=True) as db:
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        assert db.execute("PRAGMA journal_mode").fetchone()==("wal",)
+        assert db.execute("SELECT state,step FROM program_control WHERE id='host-cas'").fetchall()==[("settled","s")]
         assert db.execute("SELECT count(*) FROM program_effect WHERE id='host-cas'").fetchone()==(1,)
+        assert db.execute("SELECT state,step FROM program_effect WHERE id='host-cas'").fetchone()==("succeeded","s")
     print("PASS host CAS, connection reuse, process reopen and payload conflict")
 
 

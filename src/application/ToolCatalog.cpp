@@ -2114,12 +2114,12 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         {{"type","object"},{"properties",{{"snapshot",{{"type","object"},{"required",{"sequence","media"}}}},
         {"outputPath",{{"type","string"}}}}},{"required",{"snapshot","outputPath"}},{"additionalProperties",false}},false);
 #endif
-    catalog.identity=[&state](const Operation& op,const Json& args) {
+    catalog.requestId=[&state](const Operation& op,const Json& args) {
         if(op.name=="manduo_commit_edit" && args.contains("previewRef")) {
             auto found=state.previews.find(args.at("previewRef").get<std::string>());
-            if(found!=state.previews.end()) return Json{{"batch",found->second.batch}};
+            if(found!=state.previews.end()) return found->second.batch.value("requestId","");
         }
-        return args;
+        return (args.contains("batch")?args.at("batch"):args).value("requestId","");
     };
     catalog.cancelled=[&state] {return state.cancelled.load();};
     catalog.authorized=[&state](const Json& args){return state.allowedDirs.empty() || pathsAuthorized(args,state.allowedDirs);};
@@ -2193,7 +2193,8 @@ Json handle(const Json& request, ServerState& state) {
     if (!request.contains("id")) return nullptr;
     const auto& id = request["id"];
     const auto method = request["method"].get<std::string>();
-    const auto params = request.value("params", Json::object());
+    static const Json emptyObject=Json::object();
+    const auto& params = request.contains("params")?request.at("params"):emptyObject;
     if (!params.is_object()) return failure(id, -32602, "Expected object params");
     Json result;
     if (method == "initialize") {
@@ -2216,20 +2217,19 @@ Json handle(const Json& request, ServerState& state) {
            name!="manduo_read" && name!="manduo_run")
             return failure(id,-32602,"Unknown tool or unsupported arguments");
         try {
-            const auto scope=catalogScope(state);
             CatalogLease lease(state);
             auto& catalog=lease.get();
-            auto body=manduo::program::execute(catalog,name,params.value("arguments",Json::object()));
+            const auto& arguments=params.contains("arguments")?params.at("arguments"):emptyObject;
+            auto body=manduo::program::execute(catalog,name,arguments);
             result=encodeToolResult(body);
             // Keep the program response bound to its input. Supply the next
             // session revision as MCP transport metadata, including after binds.
-            const auto after=catalogScope(state);
-            if(after!=scope) catalog.seal(after);
+            catalog.seal(catalogScope(state));
             result["_meta"]=nextVersion(catalog);
-            if(std::any_of(catalog.media->begin(),catalog.media->end(),[](const Json& part){return part.value("type","")=="resource";}))
-                result["structuredContent"]=body;
-            for(auto& part:*catalog.media) result["content"].push_back(std::move(part));
             if(body.value("state","")=="failed" || body.value("state","")=="unknown") result["isError"]=true;
+            if(std::any_of(catalog.media->begin(),catalog.media->end(),[](const Json& part){return part.value("type","")=="resource";}))
+                result["structuredContent"]=std::move(body);
+            for(auto& part:*catalog.media) result["content"].push_back(std::move(part));
         } catch(const manduo::program::Error& error) {
             return failure(id,-32602,error.what());
         }
@@ -2311,7 +2311,9 @@ Json handle(const Json& request, ServerState& state) {
     } else {
         return failure(id, -32601, "Method not found");
     }
-    return {{"jsonrpc", "2.0"}, {"id", id}, {"result", result}};
+    Json response={{"jsonrpc","2.0"},{"id",id}};
+    response["result"]=std::move(result);
+    return response;
 }
 
 } // namespace

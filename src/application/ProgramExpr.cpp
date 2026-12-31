@@ -91,6 +91,13 @@ void Expressions::Shape::expect(Kind expected) const {
 void Expressions::Shape::sortable() const {
     if(kind!=Kind::string) expect(Kind::number_integer);
 }
+const Json* Expressions::validateArguments(const Json& node) {
+    sawOperator=false;
+    validate(node).expect(Kind::object);
+    if(node.contains("$literal")) return &node.at("$literal");
+    // A nested $literal, even without dependencies, must still be unwrapped.
+    return sawOperator ? nullptr : &node;
+}
 Expressions::Shape Expressions::validate(const Json& n, bool inCollection, unsigned depth) {
     require(depth<=64,"EXPR_BUDGET");
     if(depth==0) require(n.dump().size()<=8388608,"EXPR_BUDGET");
@@ -99,6 +106,7 @@ Expressions::Shape Expressions::validate(const Json& n, bool inCollection, unsig
         for(const auto& child:n) validate(child,inCollection,depth+1);
         return shapeOf(n);
     }
+    sawOperator=true;
     require(n.size()==1,"EXPR_INVALID");
     const auto& key=n.begin().key();
     const auto& val=n.begin().value();

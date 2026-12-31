@@ -42,7 +42,21 @@ static bool matchesValue(const Json& s,const Json& v,bool allowExpr,std::string*
     if(s.contains("if") && matches(s.at("if"),v,false) && s.contains("then") && !matches(s.at("then"),v,allowExpr)) return false;
     for(auto key:{"oneOf","anyOf"}) if(s.contains(key)) {
         size_t count=0;
-        for(const auto& part:s.at(key)) if(matches(part,v,allowExpr)) ++count;
+        const auto op=v.find("op");
+        for(const auto& part:s.at(key)) {
+            // Edit batches have many alternatives with a literal op. Only
+            // skip provably disjoint branches. Computed selectors, $refs and
+            // overlapping alternatives still use the full matcher.
+            if(op!=v.end() && op->is_string() && !part.contains("$ref")) {
+                const auto props=part.find("properties");
+                if(props!=part.end()) {
+                    const auto tag=props->find("op");
+                    if(tag!=props->end() && !tag->contains("$ref") && tag->contains("const")
+                       && tag->at("const")!=*op) continue;
+                }
+            }
+            if(matches(part,v,allowExpr)) ++count;
+        }
         if(!count || (key==std::string_view("oneOf") && count!=1)) return false;
     }
     if(v.is_object()) {

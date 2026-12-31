@@ -3,9 +3,26 @@
 #include "project/Sha256.h"
 #include "project/Schema.h"
 #include "common/PathUtf8.h"
+#include <algorithm>
+#include <chrono>
 
 namespace manduo::program {
 using namespace manduo::project;
+
+static DbPtr openHostIndex(const std::string& path) {
+    // Concurrent WAL initialization can return BUSY without invoking the busy
+    // handler. Retry the unopened index only, before any admission or dispatch.
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    for (int delay = 1; ; delay = std::min(delay * 2, 16)) {
+        try {
+            return openDb(path);
+        } catch (const SqliteError& error) {
+            if (error.code != SQLITE_BUSY || Clock::now() >= deadline) throw;
+            sqlite3_sleep(delay);
+        }
+    }
+}
 
 Journal::Journal(HostIndex& host,sqlite3* db,const std::string& instance,const Json& program)
     : db_(db), id_(program.at("programId").get<std::string>()), digest_(sha256Bytes(program.dump())) {
@@ -16,7 +33,7 @@ Journal::Journal(HostIndex& host,sqlite3* db,const std::string& instance,const J
         const auto path=pathToUtf8(dir/"manduo-program.sqlite");
         if(!host.connection || host.path!=path) {
             std::filesystem::create_directories(dir);
-            auto connection=openDb(path);
+            auto connection=openHostIndex(path);
             // Keep the default checkpoints, locking and durability. On VFSes
             // supporting persistent WAL, reuse its files across CLI processes.
             int persist=1;
@@ -54,7 +71,7 @@ void Journal::settle() {
     require(sqlite3_changes(db_)==1,"PROGRAM_UNKNOWN");
 }
 
-void Journal::executing(const std::string& step,const Json& args,const Json& identity) {
+void Journal::executing(const std::string& step,const Json& args,const std::string& requestId) {
     Transaction tx(db_);
     auto cas=prepare(db_,"UPDATE program_control SET state='executing',step=? WHERE scope=? AND id=? AND digest=? "
                          "AND step=? AND state='admitted'");
@@ -65,7 +82,7 @@ void Journal::executing(const std::string& step,const Json& args,const Json& ide
     auto insert=prepare(db_,"INSERT INTO program_effect(scope,id,step,args_hash,request_id) VALUES (?,?,?,?,?)");
     bindText(insert.get(),1,scope_); bindText(insert.get(),2,id_); bindText(insert.get(),3,step);
     bindText(insert.get(),4,sha256Bytes(args.dump()));
-    bindText(insert.get(),5,identity.contains("batch")?identity.at("batch").value("requestId",""):identity.value("requestId",""));
+    bindText(insert.get(),5,requestId);
     check(sqlite3_step(insert.get()),db_,"record step");
     tx.commit();
     last_=step;

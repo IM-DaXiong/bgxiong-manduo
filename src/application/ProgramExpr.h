@@ -23,6 +23,8 @@ public:
         void sortable() const;
     };
     Shape validate(const Json& node, bool inCollection=false, unsigned depth=0);
+    // Returns a borrowed, immutable object only when no evaluation is required.
+    const Json* validateArguments(const Json& node);
     Json eval(const Json& node);
     void store(const std::string& id, Json value);
     Json finish(const Json& node);
@@ -38,5 +40,6 @@ private:
     using Clock=std::chrono::steady_clock;
     Clock::duration remainingTime=std::chrono::seconds(2);
     Clock::time_point deadline;
+    bool sawOperator=false;
 };
 }

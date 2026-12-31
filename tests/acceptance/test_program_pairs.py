@@ -1,4 +1,12 @@
-"""CP31 deterministic pair tests. No model or product account is used."""
+"""CP31 deterministic pair tests. No model or product account is used.
+
+Run the compact 13 and 15 examples against independent MCP binaries:
+  python tests/acceptance/test_program_pairs.py OLD_DIR NEW_DIR S00_DIR NEW_OUT 13,15 cold,warm 1 3 --compact
+
+Each directory must be fresh for a given case and iteration. Inspect steps.jsonl
+in NEW_OUT/*-new for the exact programs and replies. Omit --compact for the
+original calling pattern. The frozen --compose comparison remains unchanged.
+"""
 from pathlib import Path
 import hashlib
 import json
@@ -161,23 +169,84 @@ def case13(c):
     c.end()
 
 
-def case15(c):
+def case13_compact(c):
+    """Forward native undo tokens inside one program and return only clip bounds."""
+    c.begin(13)
+    imported = c.create(24, defer_import=True)
+    insert = batch('mcp-ins', 0, clip('clip-m', 0, 96, 0, 24))
+    split = batch('mcp-split', 1, dict(op='splitClip', clipId='clip-m',
+                                      atTimelineFrame=48, rightClipId='clip-m-b'))
+
+    def dump(key):
+        return step(key, 'dump_sequence', sequenceId='seq-1')
+
+    def bounds(key):
+        track = {'$ref': key + '#/sequence/videoTracks/0/clips'}
+        return {'$map': [track, {'$item': '/timeline'}]}
+
+    steps = [
+        imported, step('insert', 'commit_edit', batch=insert),
+        *composed_edit('split', split), dump('edited'),
+        step('undo', 'undo', undoToken={'$ref': 'splitc#/undoToken'}, requestId='undo'),
+        dump('before'),
+        step('redo', 'redo', undoToken={'$ref': 'undo#/undoToken'}, requestId='redo'),
+        dump('after'),
+    ]
+    result = checked_program(c, steps, dict(split=1), {
+        'undoRevision': {'$ref': 'undo#/revision'},
+        'redoRevision': {'$ref': 'redo#/revision'},
+        'edited': bounds('edited'), 'before': bounds('before'), 'after': bounds('after'),
+    })
+    pair = [dict(begin=0, end=48), dict(begin=48, end=96)]
+    assert result['edited'] == pair
+    assert result['undoRevision'] == 3 and result['before'] == [dict(begin=0, end=96)]
+    assert result['redoRevision'] == 4 and result['after'] == pair
+    assert c.reopen() == 4 and c.program([dump('saved')], bounds('saved')) == pair
+    assert c.count == 4 and c.ops == 13
+    c.end()
+
+
+def case15(c, compact=False):
     c.begin(15)
-    c.create()
-    c.apply('init',0,clip('wide',0,100,8),clip('second',100,200,125))
-    before=c.dump()
-    lock=dict(op='setTrackLock',trackId='A1',locked=True)
-    replace=clip('overlay',25,75,243)
-    replace['op']='overwriteClip'
-    c.call('commit_edit',False,batch=batch('refuse',1,lock,replace))
-    assert c.dump()==before and c.call('project_status')['revision']==1
-    c.apply('replace',1,replace)
-    after=c.dump()
+    staged = c.new and compact
+    imported = c.create(defer_import=staged)
+    clips = [clip('wide', 0, 100, 8), clip('second', 100, 200, 125)]
+
+    def dump():
+        return step('d', 'dump_sequence', sequenceId='seq-1')
+
+    def apply_snapshot(key, revision, items, prefix=()):
+        if not staged:
+            c.apply(key, revision, *items)
+            return c.dump()
+        edit = composed_edit(key, batch(key, revision, *items))
+        result = checked_program(c, [*prefix, *edit, dump()], {key: revision},
+                                 {'sequence': {'$ref': 'd#/sequence'}})
+        return result['sequence']
+
+    before = apply_snapshot('init', 0, clips, [imported] if staged else [])
+    lock = dict(op='setTrackLock', trackId='A1', locked=True)
+    replace = clip('overlay', 25, 75, 243)
+    replace['op'] = 'overwriteClip'
+
+    # Keep the expected refusal separate so execution cannot fall through to
+    # the replacement until the unchanged sequence and revision are verified.
+    failure = c.call('commit_edit', False, batch=batch('refuse', 1, lock, replace))
+    assert failure['error']['code'] == 'source_audio_track_unavailable' and failure['error']['index'] == 1
+    if staged:
+        state = c.program([dump(), step('s', 'project_status')],
+                          {'sequence': {'$ref': 'd#/sequence'}, 'revision': {'$ref': 's#/revision'}})
+        assert state['sequence'] == before and state['revision'] == 1
+    else:
+        assert c.dump() == before and c.call('project_status')['revision'] == 1
+    after = apply_snapshot('replace', 1, [replace])
     def rows(track):
         return [(v['timeline'],v['sourceStart'],v['sourceEnd'],v['linkGroupId']) for v in tracks(after,track)]
     assert rows('A1')==rows('V1') and len(rows('V1'))==4
     assert [v['sourceStart']['pts'] for v in tracks(after,'V1')]==[8,243,83,125]
     assert c.reopen()==2 and c.dump()==after
+    if staged:
+        assert c.count == 7 and c.ops == 15
     c.end()
 
 
@@ -347,7 +416,11 @@ def main():
                     root = out/f'{name}-{mode}-{number}-{"new" if new else "old"}'
                     case=Pair(candidate if new else original,new,source,root,mode=='warm')
                     try:
-                        if name in ('12','18') and '--compose' in sys.argv[9:]:
+                        if name=='13' and new and '--compact' in sys.argv[9:]:
+                            case13_compact(case)
+                        elif name=='15' and '--compact' in sys.argv[9:]:
+                            case15(case,compact=True)
+                        elif name in ('12','18') and '--compose' in sys.argv[9:]:
                             globals()['case'+name](case,compose=True)
                         else:
                             globals()['case'+name](case)

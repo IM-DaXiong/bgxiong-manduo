@@ -714,7 +714,7 @@ struct NativeActions {
         Json runtimeObj = {{"media", runtimeMedia}, {"decoder", compiledMedia ? "avformat" : "none"}};
         if (!mltPrefixStr.empty()) runtimeObj["mltPrefix"] = mltPrefixStr;
         if (!runtimeDetail.empty()) runtimeObj["detail"] = runtimeDetail;
-        const auto catalog=operationCatalog(state);
+        const auto catalog=buildCatalog(state);
         Json ids=Json::array();
         for(const auto& [op,entry]:catalog.operations) ids.push_back(op);
         result = okCall({{"ok", true},

@@ -251,6 +251,7 @@ struct AsyncExportTask {
 struct ServerState {
     bool shortLived=false;
     std::string commandProject;
+    std::unique_ptr<manduo::program::Catalog> idleCatalog;
 #ifdef MANDUO_CAPTIONS
     std::unordered_map<std::string, std::unique_ptr<AsyncShotTask>> asyncShots;
     bool attaching=false;
@@ -820,7 +821,7 @@ Json exportSnapshot(const Json& snapshot,const std::string& outputPath) {
 // Keep every validation constraint inline. Only documentation moves to the
 // profile-scoped resource. Do not erase a property actually named description.
 constexpr auto toolReferenceUri = "manduo://docs/tools.json";
-manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly=false);
+manduo::program::Catalog buildCatalog(ServerState& state);
 #include "application/NativeActions.inc"
 
 std::string catalogScope(const ServerState& state) {
@@ -840,7 +841,7 @@ Json nextVersion(const manduo::program::Catalog& catalog) {
     return {{"programVersion",1},{"nextCatalogRev",catalog.revision},{"rulesRev",catalog.rulesRevision}};
 }
 
-manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
+manduo::program::Catalog buildCatalog(ServerState& state) {
     using namespace manduo::program;
     Catalog catalog;
     auto bind=[&](const std::string& name, const char* description, Json schema, Effect effect,
@@ -2105,13 +2106,6 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
         {{"type","object"},{"properties",{{"snapshot",{{"type","object"},{"required",{"sequence","media"}}}},
         {"outputPath",{{"type","string"}}}}},{"required",{"snapshot","outputPath"}},{"additionalProperties",false}},false);
 #endif
-    catalog.shortLived=state.shortLived;
-    if(catalog.operations.contains("manduo_get_skill")) {
-        for(const auto& skill:manduo::application::listEditingSkills(executableDirectory()))
-            catalog.rules.push_back({{"skillId",skill.id},{"version",skill.version},{"updateRequired",!skill.programCompatible},
-                {"revision",manduo::project::sha256Bytes(Json::array({skill.profile,skill.skillMarkdown}).dump())},
-                {"operationId","manduo_get_skill"}});
-    }
     catalog.identity=[&state](const Operation& op,const Json& args) {
         if(op.name=="manduo_commit_edit" && args.contains("previewRef")) {
             auto found=state.previews.find(args.at("previewRef").get<std::string>());
@@ -2129,7 +2123,6 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
             state.session=SessionRegistry::instance().openExisting(path);
         };
     }
-    catalog.seal(catalogScope(state));
     catalog.admit=[&state](const Json& input,bool open) {
         auto* store=open?nullptr:&requireSession(state)->store();
         auto key=store ? manduo::pathToUtf8(std::filesystem::weakly_canonical(store->root()))+"|"+store->projectId() : "host";
@@ -2144,6 +2137,45 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
     };
     return catalog;
 }
+
+// A connection owns its operation bindings. A nested export-status pump
+// borrows a separate catalog so it cannot overwrite the outer media buffer.
+class CatalogLease {
+    ServerState& state;
+    std::unique_ptr<manduo::program::Catalog> current;
+public:
+    explicit CatalogLease(ServerState& s):state(s),current(std::move(s.idleCatalog)) {
+        if(!current)current=std::make_unique<manduo::program::Catalog>(buildCatalog(s));
+        auto& catalog=*current;
+        catalog.shortLived=state.shortLived;
+        // Resolve the live installation on every request, including an in-place
+        // file replacement with the same size, mtime and advertised version.
+        Json sources=Json::array();
+        if(catalog.operations.contains("manduo_get_skill")) {
+            for(auto& skill:manduo::application::listEditingSkills(executableDirectory()))
+                sources.push_back(Json::array({std::move(skill.profile),std::move(skill.skillMarkdown),skill.programCompatible}));
+        }
+        if(sources!=catalog.ruleSources) {
+            Json rules=Json::array();
+            for(const auto& row:sources) {
+                const auto& profile=row.at(0);
+                rules.push_back({{"skillId",profile.at("id")},{"version",profile.at("version")},
+                    {"updateRequired",!row.at(2).get<bool>()},
+                    {"revision",manduo::project::sha256Bytes(Json::array({profile,row.at(1)}).dump())},
+                    {"operationId","manduo_get_skill"}});
+            }
+            catalog.rules=std::move(rules);
+            catalog.ruleSources=std::move(sources);
+            catalog.revision.clear();
+        }
+        catalog.seal(catalogScope(state));
+    }
+    ~CatalogLease() {
+        current->media->clear();
+        state.idleCatalog=std::move(current);
+    }
+    manduo::program::Catalog& get() const {return *current;}
+};
 
 Json handle(const Json& request, ServerState& state) {
     if (!request.is_object() || !request.contains("method") || !request["method"].is_string() ||
@@ -2161,7 +2193,7 @@ Json handle(const Json& request, ServerState& state) {
                   {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
                   {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run. For a requested visual edit, run manduo_begin_editing first. Do not prepare an editor for a status query. See manduo://docs/connect."},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
-        result["_meta"]=nextVersion(operationCatalog(state));
+        result["_meta"]=nextVersion(CatalogLease(state).get());
         state.initialized = true;
     } else if (method == "ping") {
         result = Json::object();
@@ -2176,7 +2208,8 @@ Json handle(const Json& request, ServerState& state) {
             return failure(id,-32602,"Unknown tool or unsupported arguments");
         try {
             const auto scope=catalogScope(state);
-            auto catalog=operationCatalog(state,name=="manduo_read");
+            CatalogLease lease(state);
+            auto& catalog=lease.get();
             auto body=manduo::program::execute(catalog,name,params.value("arguments",Json::object()));
             result=encodeToolResult(body);
             // Keep the program response bound to its input. Supply the next
@@ -2209,7 +2242,7 @@ Json handle(const Json& request, ServerState& state) {
     } else if (method == "resources/read") {
         const auto uri = params.value("uri", "");
         if (uri == toolReferenceUri) {
-            const auto detailed=operationCatalog(state).describe({{"view","schema"}});
+            const auto detailed=CatalogLease(state).get().describe({{"view","schema"}});
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/json"},
                                                 {"text", detailed.dump()}}})}};
         } else if (uri == guideUri) {
@@ -2300,7 +2333,10 @@ ToolCatalog::ToolCatalog() : state_(std::make_unique<Impl>()) {
 }
 
 ToolCatalog::~ToolCatalog()=default;
-void ToolCatalog::setProfile(ToolProfile profile) { state_->profile = profile; }
+void ToolCatalog::setProfile(ToolProfile profile) {
+    if(state_->profile!=profile)state_->idleCatalog.reset();
+    state_->profile=profile;
+}
 ToolProfile ToolCatalog::profile() const noexcept { return state_->profile; }
 void ToolCatalog::setExportStatusPump(std::function<void()> pump) { state_->exportStatusPump=std::move(pump); }
 void ToolCatalog::setAllowedDirectories(const std::vector<std::string>& dirs) { state_->allowedDirs = dirs; }
@@ -2324,7 +2360,8 @@ bool ToolCatalog::isExportStatusRead(const Json& request) const {
         const auto& args=steps.at(0).at("args");
         const auto id=args.at("jobId").get<std::string>();
         if(id.empty() || id.starts_with("job-sa-")) return false;
-        auto catalog=operationCatalog(*state_);
+        CatalogLease lease(*state_);
+        auto& catalog=lease.get();
         catalog.resolve("manduo_job_status").check(args,false);
         auto checked=manduo::program::execute(catalog,"manduo_check",program);
         return checked.at("state")=="checked" && checked.at("steps").at(0).at("effect")=="read";
@@ -2333,12 +2370,14 @@ bool ToolCatalog::isExportStatusRead(const Json& request) const {
 void ToolCatalog::setCommandProject(const std::string& path) {
     if(path.empty() || path=="-") return;
     if(state_->session || !state_->commandProject.empty()) throw program::Error("AMBIGUOUS_PROJECT");
+    state_->idleCatalog.reset();
     state_->commandProject=pathToUtf8(std::filesystem::weakly_canonical(std::filesystem::absolute(pathFromUtf8(path))));
 }
 
 Json ToolCatalog::api(const std::string& entry,const Json& input) {
     state_->shortLived=true;
-    auto catalog=operationCatalog(*state_,entry=="manduo_read");
+    CatalogLease lease(*state_);
+    auto& catalog=lease.get();
     auto result=program::execute(catalog,entry,input);
     if(!catalog.media->empty()) result["content"]=std::move(*catalog.media);
     return result;
@@ -2358,7 +2397,8 @@ static Json literalParameters(const Json& input) {
 }
 Json ToolCatalog::single(const std::string& operationId,const Json& args) {
     state_->shortLived=true;
-    auto catalog=operationCatalog(*state_);
+    CatalogLease lease(*state_);
+    auto& catalog=lease.get();
     catalog.resolve(operationId);
     unsigned char random[16];
     sqlite3_randomness(sizeof(random),random);

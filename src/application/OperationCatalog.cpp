@@ -95,11 +95,13 @@ const Operation& Catalog::resolve(const std::string& name) const {
     return it->second;
 }
 void Catalog::seal(const std::string& scope) {
+    if(!revision.empty() && scope==sealedScope)return;
     rulesRevision=project::sha256Bytes(rules.dump());
     Json signature=Json::array({scope,schema(),rulesRevision});
     for(auto& [name,entry]:operations)
         signature.push_back(Json::array({name,effectName(entry.effect),entry.description,entry.schema}));
     revision=project::sha256Bytes(signature.dump());
+    sealedScope=scope;
 }
 static const Json& findInput() {
     static const auto input=Json::parse(R"({"type":"object","properties":{"query":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false})");

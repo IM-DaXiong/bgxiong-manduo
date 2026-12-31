@@ -1,8 +1,9 @@
 """Offline PY31 bridge acceptance. Use the native fixture only, never a live Creator host."""
-import hashlib, json, subprocess, sys
+import hashlib, json, shutil, sqlite3, subprocess, sys
 from pathlib import Path
 from array import array
 from program_pairs import clip, batch, tracks
+from test_episode_metadata import compute_metadata_digest, canonical_json
 from test_python_program import Client, test_env
 
 EXE,FIX,OUT = (Path(v).resolve() for v in sys.argv[1:4])
@@ -29,13 +30,42 @@ class Episode(Client):
         self.p=subprocess.Popen([EXE,"--profile","full"],cwd=OUT,stdin=-1,stdout=-1,text=True,encoding="utf8",env=ENV)
         self.init()
 
+def wire_digest(snapshot):
+    # Manduo hashes only the keys that were actually transmitted.
+    fields=("assetVersionId","playOrder","stage","intentContext","generationRecord","draft")
+    body={"contextSchemaVersion":snapshot["contextSchemaVersion"], "episodeContext":snapshot["episodeContext"],
+          "versions":[{k:v[k] for k in fields if k in v}
+                      for v in sorted(snapshot["versions"],key=lambda item:item["assetVersionId"])]}
+    return hashlib.sha256(canonical_json(body).encode()).hexdigest()
+
+def verify_context(c, context, snapshot):
+    ep=snapshot["episodeContext"]
+    for section in ["slots","scenes","characters"]:
+        page=c.native("get_episode_context",contextId=context,section=section)
+        assert page["items"]==ep["episodeSlots" if section=="slots" else section],page
+    summary=c.native("get_episode_context",contextId=context,section="summary")["summary"]
+    assert summary["scriptSourceDigest"]==ep["scriptSourceDigest"] and summary["episodeSummary"] is None
+    text=""
+    cursor=None
+    while True:
+        args=dict(contextId=context,section="script",limit=12)
+        if cursor:args["cursor"]=cursor
+        page=c.native("get_episode_context",**args)
+        text+=page["text"]
+        cursor=page["nextCursor"]
+        if not cursor:break
+    assert text==ep["episodeScript"]
+
 with Episode() as c:
     bad=c.script("missing","def main(i): pass",{"kind":"project","id":"a"*64})
     assert c.call("read",bad,"failed")["error"]["code"]=="TARGET_MISMATCH"
     assert not PROJECT.exists()
     c.native("create_project",path=str(PROJECT),projectId="a"*64,name="PY31",width=320,height=240,fpsNum=25,fpsDen=1)
     c.refresh()
+    fields=c.call("describe",dict(view="schema",ids=["manduo_import_canvas"]))["operations"][0]["inputSchema"]["properties"]
+    assert "bindProjectMedia" in fields and "contextSchemaVersion" in fields
     versions=[]
+    slots=[]
     ops=[]
     for n,color in enumerate(("red","blue")):
         name="v"+str(n)
@@ -43,15 +73,35 @@ with Episode() as c:
         command("ffmpeg","-v","error","-f","lavfi","-i",f"color=c={color}:s=320x240:r=25:d=1",
                 "-f","lavfi","-i",f"sine=frequency={440*(1+n)}:sample_rate=48000:duration=1",
                 "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-ac","2","-ar","48000",file)
-        versions.append(dict(assetVersionId=name,sourceNodeId="node-"+name,alias=name,
+        versions.append(dict(assetVersionId=name,sourceNodeId="node-"+name,alias=color,sourceVersionId="sv-"+name,
+                             shotIndex=n+1,canvasId="canvas-test",canvasKind="segment",episodeId="episode-test",available=True,
                              mediaKind="video",relativeMediaPath="media/"+file.name,
                              mediaPath=str(file),durationPts=25,timeBase=dict(num=1,den=25),width=320,height=240,
                              hasAudio=True,audioSampleRate=48000,audioChannels=2,isCurrent=True,playOrder=n+1,stage="completed"))
+        slots.append(dict(playOrder=n+1,sourceNodeId="node-"+name,title=color,missingReason=None,assetVersionId=name,
+                          sourceVersionId="sv-"+name,stage="completed",mediaStatus="available"))
         ops.append(dict(clip("seg"+str(n),25*n,25*n+25,0),assetVersionId=name))
-    snap=dict(schemaVersion=2,projectId="a"*64,canvasKind="segment",canvasId="canvas-test",episodeId="episode-test",
-              name="PY31",partial=True,unavailable=[],versions=versions)
-    imp=c.native("import_canvas",snapshot=snap,bindProjectMedia=True)
-    assert imp["boundProjectMedia"] and imp["imported"]==2,imp
+    text="红色镜头。\n蓝色镜头，测试非 ASCII 字符𠀀。"
+    ep=dict(storyId="story-test",storyName="PY31",episodeId="episode-test",episodeTitle="Synthetic",
+            storyDescription="PY31",episodeSummary=None,episodeOrder=1,episodeScript=text,redacted=False,
+            scriptSourceDigest=hashlib.sha256(text.encode()).hexdigest(),
+            scenes=[dict(sceneId="sc",order=1,title="scene",summary="intro")],
+            dialogue=[dict(trackId="t1",sceneId="sc",speaker="S",text="hello",order=1,isNarration=False)],
+            characters=[dict(id="ch1",name="S",notes=None)],episodeSlots=slots)
+    snap=dict(schemaVersion=2,contextSchemaVersion=1,projectId="a"*64,canvasKind="segment",canvasId="canvas-test",
+              episodeId="episode-test",name="PY31",snapshotId="b"*64,partial=True,refreshCurrent=False,
+              unavailable=[],episodeContext=ep,versions=versions)
+    # Match attach_snapshot_context in the producer. Missing and null are distinct on the wire.
+    for v in versions:
+        for key in ["playOrder","stage","intentContext","generationRecord","draft"]:
+            v.setdefault(key,None)
+    snap["metadataDigest"]=compute_metadata_digest(snap)
+    assert wire_digest(snap)==snap["metadataDigest"]
+    imp=c.native("import_canvas",snapshot=snap,bindProjectMedia=True,contextSchemaVersion=1)
+    assert imp["boundProjectMedia"] and imp["imported"]==2 and imp["metadataDigest"]==snap["metadataDigest"],imp
+    assert set(imp["acceptedVersionIds"])=={"v0","v1"}
+    verify_context(c,imp["contextId"],snap)
+    print("PASS frozen episode context",snap["metadataDigest"])
     before=c.native("project_status")["revision"]
     pre=c.native("preview_edit",batch=dict(batch("insert",before,*ops), projectId="a"*64))
     assert bounds(c)==[]
@@ -62,12 +112,13 @@ with Episode() as c:
     assert bounds(c)==[]
     redo=c.native("redo",undoToken=undo["undoToken"],requestId="redo")
     assert bounds(c)==expected and redo["revision"]==before+3
-    print("PASS target guard, bound project media, preview, commit, undo and redo",before,redo["revision"])
+    print("PASS target guard, episode import and digest, preview, commit, undo and redo",before,redo["revision"])
 
 with Client(EXE,OUT,env=ENV) as c:
     c.native("open_project",path=str(PROJECT))
     c.refresh()
     assert bounds(c)==expected
+    verify_context(c,imp["contextId"],snap)
     out=OUT/"cpu.mp4"
     exported=c.native("export_job",sequenceId="seq-1",outputPath=str(out),codec="h264",hwAccel="off",width=320,height=240)
     assert out.is_file(),exported
@@ -112,3 +163,27 @@ assert not speech("quote",params,FIX,projectId="wrong")["ok"]
 assert not speech("generate",params,FIX)["ok"]
 assert (OUT/"programs.jsonl").stat().st_size==size
 print("PASS native audio preflight and quote fixture, no cross-project or unapproved submission")
+
+# Isolated negative control. Never retry an unknown effect or reuse its project.
+bad_project=OUT/"missing-keys"
+with Episode() as c:
+    c.native("create_project",path=str(bad_project),projectId="a"*64,name="Negative",width=320,height=240,fpsNum=25,fpsDen=1)
+    c.refresh()
+    bad=json.loads(json.dumps(snap))
+    for v in bad["versions"]:
+        for key in ("intentContext","generationRecord","draft"):
+            del v[key]
+        path=bad_project/v["relativeMediaPath"]
+        shutil.copyfile(v["mediaPath"],path)
+        v["mediaPath"]=str(path)
+    assert compute_metadata_digest(bad)==snap["metadataDigest"] and wire_digest(bad)!=bad["metadataDigest"]
+    program=dict(programVersion=1,programId="invalid-digest",catalogRev=c.version["catalogRev"],
+                 rulesRev=c.version["rulesRev"],steps=[dict(id="i",op="manduo_import_canvas",
+                 args=dict(snapshot=bad,bindProjectMedia=True,contextSchemaVersion=1))],**{"return":{"$ref":"i#"}})
+    failure=c.call("run",program)
+    assert failure["state"] in ("unknown","failed") and failure["error"]["code"] in ("OPERATION_EXCEPTION","NATIVE_ERROR"),failure
+    assert c.native("project_status")["revision"]==0 and not bounds(c)
+with sqlite3.connect((bad_project/"project.manduo").as_uri()+"?mode=ro",uri=True) as db:
+    assert db.execute("select count(*) from episode_context").fetchone()==(0,)
+    assert db.execute("select count(*) from asset_version").fetchone()==(0,)
+print("PASS omitted-key control",failure["state"],failure["error"]["code"],wire_digest(bad))

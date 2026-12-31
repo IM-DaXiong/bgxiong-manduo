@@ -101,7 +101,7 @@ class Pair:
         return json.loads(result['content'][0]['text'])
 
     def run(self, steps, output, entry='run', program_id=None):
-        self.ops += len(steps)
+        self.ops += sum("op" in s for s in steps)
         return self.invoke(entry,programVersion=1,programId=program_id or uuid4().hex,catalogRev=self.rev,
                            rulesRev=self.rules,steps=steps,**{'return':output})
 
@@ -125,11 +125,14 @@ class Pair:
             assert data.get('ok') == expected, (op,str(data)[:480])
         return data
 
-    def create(self, fps=25):
+    def create(self, fps=25, defer_import=False):
         self.call('create_project',path=str(self.project),projectId='mcp-p1',name='CP31',
                   fpsNum=fps,fpsDen=1,width=640,height=360)
         source = self.source/('clip.mp4' if fps==24 else 'httpM/video.mp4')
-        self.call('import_asset',assetVersionId='camera',alias='camera',mediaPath=str(source))
+        args=dict(assetVersionId='camera',alias='camera',mediaPath=str(source))
+        if defer_import:
+            return step('import','import_asset',**args)
+        self.call('import_asset',**args)
 
     def reopen(self):
         self.close()

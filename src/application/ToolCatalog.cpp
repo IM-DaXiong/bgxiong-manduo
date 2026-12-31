@@ -252,6 +252,8 @@ struct ServerState {
     bool shortLived=false;
     std::string commandProject;
     std::unique_ptr<manduo::program::Catalog> idleCatalog;
+    manduo::program::HostIndex hostIndex;
+    manduo::application::EditingProfileCache profileCache;
 #ifdef MANDUO_CAPTIONS
     std::unordered_map<std::string, std::unique_ptr<AsyncShotTask>> asyncShots;
     bool attaching=false;
@@ -2133,7 +2135,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                 if(sqlite3_step(uid.get())==SQLITE_ROW) key+="|"+manduo::project::columnText(uid.get(),0);
             }
         }
-        return std::make_unique<Journal>(store?store->raw():nullptr,key,input);
+        return std::make_unique<Journal>(state.hostIndex,store?store->raw():nullptr,key,input);
     };
     return catalog;
 }
@@ -2152,7 +2154,7 @@ public:
         // file replacement with the same size, mtime and advertised version.
         Json sources=Json::array();
         if(catalog.operations.contains("manduo_get_skill")) {
-            for(auto& skill:manduo::application::listEditingSkills(executableDirectory()))
+            for(auto& skill:manduo::application::listEditingSkills(executableDirectory(),&state.profileCache))
                 sources.push_back(Json::array({std::move(skill.profile),std::move(skill.skillMarkdown),skill.programCompatible}));
         }
         if(sources!=catalog.ruleSources) {

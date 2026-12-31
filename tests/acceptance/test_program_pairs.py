@@ -68,9 +68,26 @@ def case11(c):
             app.wait(timeout=10)
 
 
-def case12(c):
+def composed_edit(key,request):
+    return [step(key+'p','preview_edit',batch=request),
+            step(key+'s','project_status'),
+            step(key+'c','commit_edit',previewRef={'$ref':key+'p#/previewRef'})]
+
+
+def checked_program(c,steps,expected,outputs):
+    # Project only information used for assertions. Check the preview and
+    # intermediate project revisions for every edit, including in one request.
+    revisions={key:[{'$ref':key+suffix+'#/revision'} for suffix in 'psc'] for key in expected}
+    answer=c.program(steps,dict(revisions=revisions,**outputs))
+    for key,n in expected.items():
+        assert answer['revisions'][key]==[n,n,n+1]
+    return answer
+
+
+def case12(c,compose=False):
     c.begin(12)
-    c.create()
+    staged=c.new and compose
+    imported=c.create(defer_import=staged)
     cursor = 0
     ops=[]
     for i in range(100):
@@ -79,7 +96,10 @@ def case12(c):
         # The fixture has 375 source frames. All selected ranges stay inside it.
         ops.append(clip('seg-'+str(src),cursor,cursor+length,src*3))
         cursor+=length
-    c.apply('order',0,*ops)
+    if staged:
+        checked_program(c,[imported,*composed_edit('order',batch('order',0,*ops))],{'order':0},{})
+    else:
+        c.apply('order',0,*ops)
     assert c.reopen()==1
     seq=c.dump()
     videos,audio=tracks(seq,'V1'),tracks(seq,'A1')
@@ -92,14 +112,29 @@ def case12(c):
     c.end()
     c.begin(14)
     if c.new:
-        short=c.program([step('d','dump_sequence',sequenceId='seq-1')],
-            {'$filter':[{'$ref':'d#/sequence/videoTracks/0/clips'},
-                        {'$lt':[{'$sub':[{'$item':'/timeline/end'},{'$item':'/timeline/begin'}]},3]}]})
+        selected={'$filter':[{'$ref':'d#/sequence/videoTracks/0/clips'},
+                  {'$lt':[{'$sub':[{'$item':'/timeline/end'},{'$item':'/timeline/begin'}]},3]}]}
+    if staged:
+        transform={k:{'$item':'/transform/'+k} for k in videos[0]['transform']}
+        transform['brightness']=.1
+        request=batch('short',1)
+        request['operations']={'$map':[{'$ref':'short#'},
+                               dict(op='setTransform',clipId={'$item':'/clipId'},transform=transform)]}
+        steps=[step('d','dump_sequence',sequenceId='seq-1'),dict(id='short',let=selected),
+               *composed_edit('adjust',request),step('after','dump_sequence',sequenceId='seq-1')]
+        result=checked_program(c,steps,dict(adjust=1),dict(
+            ids={'$map':[{'$ref':'short#'},{'$item':'/clipId'}]},after={'$ref':'after#/sequence'}))
+        assert len(result['ids'])==34
+        assert result['ids']==[v['clipId'] for v in videos if v['timeline']['end']-v['timeline']['begin']<3]
+        after=result['after']
     else:
-        short=[v for v in tracks(c.dump(),'V1') if v['timeline']['end']-v['timeline']['begin']<3]
-    assert len(short)==34
-    c.apply('short',1,*[dict(op='setTransform',clipId=v['clipId'],transform=dict(v['transform'],brightness=.1)) for v in short])
-    after=c.dump()
+        if c.new:
+            short=c.program([step('d','dump_sequence',sequenceId='seq-1')],selected)
+        else:
+            short=[v for v in tracks(c.dump(),'V1') if v['timeline']['end']-v['timeline']['begin']<3]
+        assert len(short)==34
+        c.apply('short',1,*[dict(op='setTransform',clipId=v['clipId'],transform=dict(v['transform'],brightness=.1)) for v in short])
+        after=c.dump()
     assert tracks(after,'A1')==audio
     assert len(tracks(after,'V1'))==100
     for v,a in zip(videos,tracks(after,'V1')):
@@ -146,27 +181,61 @@ def case15(c):
     c.end()
 
 
-def case18(c):
+def case18(c,compose=False):
     c.begin(18)
-    c.create()
-    rid=c.call('run_start',sequenceId='seq-1',skillId='story-trailer-roughcut',
-               skillVersion='0.0.1',skillDigest='sha256:test')['run']['runId']
-    c.apply('insert',0,clip('start',0,100,0),clip('end',100,200,100),runId=rid)
-    c.call('run_observe',runId=rid,observation=dict(note='check before interruption'))
+    staged=c.new and compose
+    imported=c.create(defer_import=staged)
+    start=dict(sequenceId='seq-1',skillId='story-trailer-roughcut',
+               skillVersion='0.0.1',skillDigest='sha256:test')
+    if staged:
+        rid=c.program([imported,step('start','run_start',**start)],{'$ref':'start#/run/runId'})
+    else:
+        rid=c.call('run_start',**start)['run']['runId']
+    clips=[clip('start',0,100,0),clip('end',100,200,100)]
+    observe=dict(runId=rid,observation=dict(note='check before interruption'))
+    if staged:
+        steps=composed_edit('insert',batch('insert',0,*clips,runId=rid))+[step('o','run_observe',**observe)]
+        checked_program(c,steps,dict(insert=0),{})
+    else:
+        c.apply('insert',0,*clips,runId=rid)
+        c.call('run_observe',**observe)
     assert c.reopen()==1
-    assert c.call('run_status',runId=rid,bind=True)['run']['runId']==rid
-    first=c.dump()
+    split=dict(op='splitClip',clipId='start',atTimelineFrame=40,rightClipId='right')
+    def linked(clip_id):
+        return dict(op='splitClip',clipId=clip_id,atTimelineFrame=40,rightClipId='right-audio')
+    if staged:
+        audio=linked({'$ref':'interim#/sequence/audioTracks/0/clips/0/clipId'})
+        steps=[step('resume','run_status',runId=rid,bind=True),
+               step('before','dump_sequence',sequenceId='seq-1'),
+               *composed_edit('video',batch('split',1,split,runId=rid)),
+               step('interim','dump_sequence',sequenceId='seq-1'),
+               *composed_edit('audio',batch('split-linked-audio',2,audio,runId=rid)),
+               step('after','dump_sequence',sequenceId='seq-1'),step('finish','run_finish',runId=rid)]
+        out=checked_program(c,steps,dict(video=1,audio=2),dict(
+            run={'$ref':'resume#/run/runId'},first={'$ref':'before#/sequence'},
+            interim={'$ref':'interim#/sequence'},after={'$ref':'after#/sequence'}))
+        assert out['run']==rid
+        first,interim,final=out['first'],out['interim'],out['after']
+    else:
+        assert c.call('run_status',runId=rid,bind=True)['run']['runId']==rid
+        first=c.dump()
+        c.apply('split',1,split,runId=rid)
+        interim=c.dump()
+        c.apply('split-linked-audio',2,linked(tracks(interim,'A1')[0]['clipId']),runId=rid)
+        final=c.dump()
     assert len(tracks(first,'V1'))==2
-    c.apply('split',1,dict(op='splitClip',clipId='start',atTimelineFrame=40,rightClipId='right'),runId=rid)
-    interim=c.dump()
     assert len(tracks(interim,'V1'))==3 and len(tracks(interim,'A1'))==2
-    c.apply('split-linked-audio',2,dict(op='splitClip',clipId=tracks(interim,'A1')[0]['clipId'],
-                                    atTimelineFrame=40,rightClipId='right-audio'),runId=rid)
-    final=c.dump()
     for key in ['V1','A1']:
         assert [v['timeline'] for v in tracks(final,key)]==[dict(begin=0,end=40),dict(begin=40,end=100),dict(begin=100,end=200)]
-    c.call('run_finish',runId=rid)
-    assert c.reopen()==3 and c.dump()==final and c.call('run_status',runId=rid)['run']['status']=='completed'
+    if not staged:
+        c.call('run_finish',runId=rid)
+    assert c.reopen()==3
+    if staged:
+        saved=c.program([step('d','dump_sequence',sequenceId='seq-1'),step('r','run_status',runId=rid)],
+                        dict(sequence={'$ref':'d#/sequence'},status={'$ref':'r#/run/status'}))
+        assert saved['sequence']==final and saved['status']=='completed'
+    else:
+        assert c.dump()==final and c.call('run_status',runId=rid)['run']['status']=='completed'
     c.end()
 
 
@@ -278,7 +347,10 @@ def main():
                     root = out/f'{name}-{mode}-{number}-{"new" if new else "old"}'
                     case=Pair(candidate if new else original,new,source,root,mode=='warm')
                     try:
-                        globals()['case'+name](case)
+                        if name in ('12','18') and '--compose' in sys.argv[9:]:
+                            globals()['case'+name](case,compose=True)
+                        else:
+                            globals()['case'+name](case)
                     finally:
                         case.close()
                         case.log.close()

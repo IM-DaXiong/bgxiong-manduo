@@ -61,6 +61,34 @@ class Client:
         self.p.stdin.close()
         assert self.p.wait(timeout=10)==0
 
+def host_index():
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    create=step("s","create_project",path=str(ROOT/"host-index"),projectId="host-index",name="Host index")
+    with Client() as first, Client() as second, ThreadPoolExecutor(max_workers=2) as pool:
+        first.refresh()
+        second.refresh()
+        assert first.rev==second.rev
+        results=list(pool.map(lambda c:c.program("host-cas",[create]),[first,second]))
+        assert sum(r["state"]=="succeeded" for r in results)==1,results
+        rejected=next(r for r in results if r["state"]!="succeeded")
+        assert rejected["error"]["code"] in ("PROGRAM_UNKNOWN","RESULT_EXPIRED"),results
+        # Existing host connection may be used again, with a different key.
+        for n,client in enumerate((first,second)):
+            client.refresh()
+            loaded=client.program("another-"+str(n),[step("s","open_project",path=str(ROOT/"host-index"))])
+            assert expect_success(loaded)["revision"]==0
+    with Client() as c:
+        c.refresh()
+        assert c.program("host-cas",[create])["error"]["code"]=="RESULT_EXPIRED"
+        changed=dict(create,args=dict(create["args"],name="changed"))
+        assert c.program("host-cas",[changed])["error"]["code"]=="PROGRAM_CONFLICT"
+    with sqlite3.connect((ROOT/"manduo-program.sqlite").as_uri()+"?mode=ro",uri=True) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        assert db.execute("SELECT count(*) FROM program_effect WHERE id='host-cas'").fetchone()==(1,)
+    print("PASS host CAS, connection reuse, process reopen and payload conflict")
+
+
 def vectors():
     with Client() as c:
         c.refresh()
@@ -255,6 +283,15 @@ def limits():
         x={'$map':[source,{'$item':''}]}
         denied=c.program('budget',[dict(id='x',let=x),dict(id='y',let=x)],entry='read')
         assert denied['error']['code']=='EXPR_BUDGET' and denied['error']['stepId']=='y',denied
+        # A direct whole-value return is charged at storage, reference and
+        # projection. Include JSON quotes at the exact 8 MiB boundary.
+        for n in [2796200,2796201]:
+            payload="a"*n
+            reply=c.program("direct-budget",[dict(id="x",let=payload)],entry="read")
+            if n==2796200:
+                assert expect_success(reply)==payload
+            else:
+                assert reply["error"]["code"]=="EXPR_BUDGET"
         denied=c.program('bytes',[dict(id='x',let={'$sortBy':[[1]*512,'a'*16384]})],entry='read')
         assert denied['error']['code']=='EXPR_BUDGET',denied
         print('PASS static types, scope, nested op, split schema, exact integers, collection and sort key budgets')

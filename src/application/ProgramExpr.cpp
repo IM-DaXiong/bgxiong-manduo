@@ -160,10 +160,34 @@ void Expressions::tick(size_t items) {
     require(items<=remainingItems && Clock::now()<=deadline,"EXPR_BUDGET");
     remainingItems-=items;
 }
-void Expressions::account(const Json& value) {
-    const auto size=value.dump().size();
+void Expressions::charge(size_t size) {
     require(size<=remainingBytes,"EXPR_BUDGET");
     remainingBytes-=size;
+}
+void Expressions::store(const std::string& id, Json value) {
+    const auto bytes=value.dump().size();
+    charge(bytes);
+    values.emplace(id,StoredValue{std::move(value),bytes});
+}
+Json Expressions::finish(const Json& node) {
+    // Native data is immutable. Returning one entire step is the last use of
+    // its value, so reuse its measured size without copying the whole timeline.
+    if(node.is_object() && node.size()==1 && node.contains("$ref")) {
+        const auto& ref=node.at("$ref").get_ref<const std::string&>();
+        if(!ref.empty() && ref.find('#')==ref.size()-1) {
+            const auto started=Clock::now();
+            deadline=started+remainingTime;
+            auto found=values.find(ref.substr(0,ref.size()-1));
+            require(found!=values.end(),"EXPR_REFERENCE");
+            charge(found->second.bytes); // reference
+            tick();
+            charge(found->second.bytes); // final output
+            return std::move(found->second.data);
+        }
+    }
+    auto result=eval(node);
+    account(result);
+    return result;
 }
 // Count expression time only. Native calls have their own timeouts.
 Json Expressions::eval(const Json& node) {
@@ -193,7 +217,11 @@ Json Expressions::evaluate(const Json& n, const Json* item) {
         const auto sep=ref.find('#');
         const auto found=values.find(ref.substr(0,sep));
         require(found!=values.end(),"EXPR_REFERENCE");
-        const auto& result=lookup(found->second,ref.substr(sep+1));
+        if(sep+1==ref.size()) {
+            charge(found->second.bytes);
+            return found->second.data;
+        }
+        const auto& result=lookup(found->second.data,ref.substr(sep+1));
         account(result);
         return result;
     }

@@ -60,6 +60,17 @@ for profile,allowed in [('full',False),('standard',False),('lite',False),('full'
         path.write_bytes(contents)
         restored,after=call('describe',view='version')
         assert after==initial
+        profile=style/"profile.json"
+        raw=profile.read_bytes()
+        changed=raw.replace(b'"defaultFps": 30',b'"defaultFps": 29',1)
+        assert changed!=raw and len(changed)==len(raw)
+        stat=profile.stat()
+        profile.write_bytes(changed)
+        os.utime(profile,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+        updated,_=call("describe",view="version")
+        assert updated["rulesRev"]!=initial["rulesRev"]
+        profile.write_bytes(raw)
+        assert call("describe",view="version")[1]==initial
         request=dict(programId='read',programVersion=1,catalogRev=restored['catalogRev'],
                      steps=[dict(id='s',op='manduo_get_skill',args=dict(skillId=skill))],**{'return':{'$ref':'s#'}})
         result,_=call('read',**request)

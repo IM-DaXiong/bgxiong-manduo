@@ -215,22 +215,40 @@ static bool declaresProgram(const EditingSkillInfo& skill) {
     return false;
 }
 
-std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir) {
+std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir,
+                                                EditingProfileCache* cache) {
     std::vector<EditingSkillInfo> out;
     std::set<std::string> seenIds;
     std::error_code ec;
     auto append = [&](const std::filesystem::path& dir) {
         const auto profPath = dir / "profile.json";
         if (!std::filesystem::is_regular_file(profPath, ec)) return;
-        const std::string raw = readTextFile(profPath);
-        auto prof = nlohmann::json::parse(raw, nullptr, false);
+        std::string raw = readTextFile(profPath);
+        nlohmann::json local;
+        const nlohmann::json* parsed=nullptr;
+        if(cache) {
+            auto hit=cache->parsed.find(raw);
+            if(hit!=cache->parsed.end())parsed=&hit->second;
+        }
+        if(!parsed) {
+            local=nlohmann::json::parse(raw,nullptr,false);
+            if(local.is_discarded())return;
+            parsed=&local;
+            // Bound retained parsing work without restricting accepted packs.
+            if(cache && raw.size()<=256*1024) {
+                if(cache->bytes+raw.size()>256*1024 || cache->parsed.size()>=32)*cache={};
+                cache->bytes+=raw.size();
+                parsed=&cache->parsed.emplace(std::move(raw),std::move(local)).first->second;
+            }
+        }
         std::string err;
-        if (prof.is_discarded() || !validateEditingSkillProfile(prof, dir, err)) return;
+        if (!validateEditingSkillProfile(*parsed, dir, err)) return;
         // A higher priority pack (or an explicit suppression) already owns
         // this id. Its shadowed presets cannot participate in the resolution.
-        const auto id = prof.at("id").get<std::string>();
+        const auto id = parsed->at("id").get<std::string>();
         if (seenIds.count(id)) return;
-        for (const auto seconds : {"15","30","60","120"}) {
+        auto prof=parsed==&local?std::move(local):*parsed;
+        if(std::filesystem::is_directory(dir/"presets",ec)) for (const auto seconds : {"15","30","60","120"}) {
             const auto rel = std::string("presets/pacing-") + seconds + "s.json";
             if (!std::filesystem::exists(dir / rel, ec)) continue;
             if (!isSafeRelativeAsset(rel,dir)) return;

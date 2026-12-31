@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 namespace manduo::application {
 
@@ -37,7 +38,13 @@ nlohmann::json neutralEditingProfile();
 
 // Lists valid editing-skill/v1 packs discovered across configured roots
 // (MANDUO_SKILLS_DIR, %LOCALAPPDATA%\BGXiong\skills, package skills/, sibling bgxiong-content-skills/skills).
-std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir = {});
+struct EditingProfileCache {
+    // Eligibility, directory order and asset authorization are never cached.
+    std::unordered_map<std::string,nlohmann::json> parsed;
+    size_t bytes=0;
+};
+std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir = {},
+                                                EditingProfileCache* cache = nullptr);
 
 // Resolves a single editing skill by ID, returning nullopt if missing or invalid.
 // When targetDurationSec > 0, includes a resolved durationPreset in the JSON helper.

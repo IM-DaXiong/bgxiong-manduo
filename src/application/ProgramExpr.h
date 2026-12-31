@@ -24,10 +24,14 @@ public:
     };
     Shape validate(const Json& node, bool inCollection=false, unsigned depth=0);
     Json eval(const Json& node);
-    void account(const Json& value);
+    void store(const std::string& id, Json value);
+    Json finish(const Json& node);
     std::set<std::string> defined, dependencies;
-    std::map<std::string,Json> values;
 private:
+    struct StoredValue { Json data; size_t bytes; };
+    std::map<std::string,StoredValue> values;
+    void charge(size_t bytes);
+    void account(const Json& value) {charge(value.dump().size());}
     Json evaluate(const Json& node, const Json* item);
     void tick(size_t items=0);
     size_t remainingItems=100000, remainingBytes=8388608;

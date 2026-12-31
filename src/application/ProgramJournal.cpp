@@ -7,16 +7,28 @@
 namespace manduo::program {
 using namespace manduo::project;
 
-Journal::Journal(sqlite3* db,const std::string& instance,const Json& program)
+Journal::Journal(HostIndex& host,sqlite3* db,const std::string& instance,const Json& program)
     : db_(db), id_(program.at("programId").get<std::string>()), digest_(sha256Bytes(program.dump())) {
     const auto dir=application::defaultRuntimeRegistryPath().parent_path();
     require(dir.is_absolute(),"MISSING_HOST_SCOPE");
     scope_=sha256Bytes(Json::array({pathToUtf8(dir),instance}).dump());
     if(!db_) {
-        std::filesystem::create_directories(dir);
-        host_=openDb(pathToUtf8(dir/"manduo-program.sqlite"));
-        db_=host_.get();
-        check(sqlite3_exec(db_,kProgramSchemaSql,nullptr,nullptr,nullptr),db_,"program index");
+        const auto path=pathToUtf8(dir/"manduo-program.sqlite");
+        if(!host.connection || host.path!=path) {
+            std::filesystem::create_directories(dir);
+            auto connection=openDb(path);
+            // Keep the default checkpoints, locking and durability. On VFSes
+            // supporting persistent WAL, reuse its files across CLI processes.
+            int persist=1;
+            const int rc=sqlite3_file_control(connection.get(),"main",SQLITE_FCNTL_PERSIST_WAL,&persist);
+            if(rc!=SQLITE_NOTFOUND)check(rc,connection.get(),"host WAL");
+            Transaction init(connection.get());
+            check(sqlite3_exec(connection.get(),kProgramSchemaSql,nullptr,nullptr,nullptr),connection.get(),"program index");
+            init.commit();
+            host.path=path;
+            host.connection=std::move(connection);
+        }
+        db_=host.connection.get();
     }
     Transaction tx(db_);
     auto insert=prepare(db_,"INSERT INTO program_control(scope,id,digest,state) VALUES (?,?,?,'admitted') "

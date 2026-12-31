@@ -120,13 +120,10 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 uncertain=false;
             } else value=expr.eval(step.at("let"));
             info["state"]=pending?"pending":"succeeded";
-            expr.account(value);
-            expr.values.emplace(id,std::move(value));
+            expr.store(id,std::move(value));
         }
         id.clear();
-        auto output=expr.eval(program.at("return"));
-        expr.account(output);
-        result["output"]=std::move(output);
+        result["output"]=expr.finish(program.at("return"));
         result["state"]=hadFailure?"failed":pending?"pending":"succeeded";
     } catch(const std::exception& e) {
         const auto code=dynamic_cast<const Error*>(&e) ? std::string(e.what()) : "OPERATION_EXCEPTION";

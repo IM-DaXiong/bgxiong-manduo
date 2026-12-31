@@ -1,4 +1,5 @@
 """Exercise real MCP and CLI preparation before a media directory exists."""
+import program_client as pc
 import json
 import os
 import subprocess
@@ -22,7 +23,7 @@ def main(app, mcp, out):
         editor = subprocess.Popen([str(app), "--record-live-test"], cwd=app.parent,
                                   stdout=stream, stderr=subprocess.STDOUT)
         client = McpClient(str(mcp))
-        call = client.call
+        call = client.operation
         begin = "manduo_begin_editing"
 
         def current():
@@ -40,7 +41,7 @@ def main(app, mcp, out):
         try:
             original = wait_for(current)
             target = dict(workspaceId=original["workspaceId"])
-            assert begin in {t["name"] for t in client._rpc("tools/list", {})["tools"]}
+            assert begin in {t["operationId"] for t in pc.operations(client._rpc)}
             call("manduo_connection_status", {})
             wait_for(lambda: any(s.startswith("[live-frame]") for s in lines()))
             assert not current()["preparing"] and last_phase() is None
@@ -63,14 +64,13 @@ def main(app, mcp, out):
             wait_for(lambda: last_phase() == "")
             other = McpClient(str(mcp))
             try:
-                assert other.call(begin, target)["ok"]
+                assert other.operation(begin, target)["ok"]
                 wait_for(lambda: last_phase() == "handoff")
             finally:
                 other.close()
             wait_for(lambda: not current()["preparing"] and last_phase() == "")
             cli = app.with_name("manduo-cli.exe")
-            response = json.loads(subprocess.check_output([str(cli), "call", begin, "-", "-"],
-                                                          input=json.dumps(target).encode()))
+            response = pc.cli(cli,begin,"-",target)
             assert response["ok"] and current()["preparing"]
             wait_for(lambda: last_phase() == "handoff")
             bad = call("manduo_import_directory", dict(target, importId=response["importId"],

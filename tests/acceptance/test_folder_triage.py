@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 """Verify zero-hash manduo_triage_folder classification, budget, duplicates, and clock drift."""
 from __future__ import annotations
+import program_client as pc
 import json, subprocess, sys, time, tempfile
 from pathlib import Path
 
 def call_cli(cli: Path, tool: str, args: dict) -> tuple[float, dict]:
     t0 = time.perf_counter()
-    p = subprocess.run(
-        [str(cli), "call", tool, "-", "-"],
-        input=json.dumps(args, ensure_ascii=False),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        cwd=str(cli.parent), timeout=60,
-    )
-    return time.perf_counter() - t0, json.loads(p.stdout.strip())
+    result=pc.cli(cli,tool,"-",args,ok=None,timeout=60)
+    return time.perf_counter()-t0,result
 
 def main() -> int:
     cli = Path(sys.argv[1]).resolve()

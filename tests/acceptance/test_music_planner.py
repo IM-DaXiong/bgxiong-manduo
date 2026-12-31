@@ -1,4 +1,5 @@
 """Offline planner selection through the real managed CLI and Creator transport fixture."""
+import program_client as pc
 import json
 import os
 import subprocess
@@ -78,8 +79,8 @@ def check(build, root):
         return out
 
     invoke("create", project, "film", "Planner")
-    run = invoke("call", "manduo_run_start", project, "-", data=dict(
-        sequenceId="seq-1", skillId="check", skillVersion="1", skillDigest="fixture"))["run"]["runId"]
+    run = pc.cli(cli, 'manduo_run_start', project, data=dict(
+        sequenceId="seq-1", skillId="check", skillVersion="1", skillDigest="fixture"), env=env)["run"]["runId"]
     bind = dict(name="manduo_run_status", arguments=dict(runId=run, bind=True))
 
     def request(answers, attempt, action, quality=None, *, ok=True, selection=SELECTION):
@@ -91,7 +92,8 @@ def check(build, root):
         args = dict(action=action, runId=run, sequenceId="seq-1", cueId="score", attemptId=attempt,
                     requestKey=attempt, params=dict(selection=selection, input=inputs, sources=[]))
         step = dict(name="manduo_music", arguments=args)
-        result = invoke("batch", project, "-", data=[bind, step], ok=ok)["results"][-1]
+        out = pc.cli_many(cli,project,*pc.sequence([bind,step]),env=env,ok=ok)
+        result = out[-1] if ok else out
         trace = [json.loads(line) for line in calls.read_text("utf8").splitlines()]
         # Every outbound operation is accounted for, including any unexpected installation.
         assert all(name in (MODELS, DESCRIBE, PROBE, PREPARE, APPLY) for name, _ in trace), trace

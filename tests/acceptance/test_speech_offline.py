@@ -2,6 +2,7 @@
 Run only with an existing local faster-whisper-small snapshot. No model downloads.
 Arguments: CLI MODEL_DIR TEST_PROJECT ASSET_ID START_SECONDS DURATION_SECONDS.
 """
+import program_client as pc
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -62,9 +63,7 @@ def verify(cli, model, scratch, asset, start, duration):
     args = dict(assetVersionId=asset, startSec=start, durationSec=duration, language="zh", saveToAnalysis=True,
                 asrCommand=sys.executable, asrArgs=[str(Path(__file__).resolve()), "--serve", str(Path(model).resolve())],
                 modelId="fixture-faster-whisper-small")
-    cmd = [cli, "call", "manduo_transcribe_source", scratch, "-"]
-    proc = subprocess.run(cmd, input=json.dumps(args), capture_output=True, encoding="utf8", timeout=340)
-    result = json.loads(proc.stdout)
+    result=pc.cli(cli,"manduo_transcribe_source",scratch,args,timeout=340)
     assert result["ok"] and result["savedToAnalysis"] and result["tempCleaned"], result.get("code")
     assert result["modelId"] == args["modelId"]
     persisted = json.loads(subprocess.check_output([cli, "list-analysis", scratch, asset, "speech_transcript"],

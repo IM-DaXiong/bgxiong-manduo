@@ -283,8 +283,8 @@ def audio_checks():
         if how == "mcp":
             client = McpClient(cli.with_name("manduo-mcp.exe"))
             try:
-                assert client.call("manduo_open_project", dict(path=str(project)))["ok"]
-                ret = client.call(
+                assert client.operation("manduo_open_project", dict(path=str(project)))["ok"]
+                ret = client.operation(
                     "manduo_commit_edit",
                     dict(
                         batch=dict(
@@ -400,10 +400,10 @@ def hold_and_relink():
     source.write_bytes(Path(paths["new"]).read_bytes())
     client = McpClient(cli.with_name("manduo-mcp.exe"))
     try:
-        assert client.call("manduo_open_project", dict(path=str(project)))["ok"]
-        assert client.call("manduo_relink", dict(path=str(backups)))["relinked"] == 1
+        assert client.operation("manduo_open_project", dict(path=str(project)))["ok"]
+        assert client.operation("manduo_relink", dict(path=str(backups)))["relinked"] == 1
         out = root / "relinked.mp4"
-        report = client.call(
+        report = client.operation(
             "manduo_export_job", dict(outputPath=str(out), requestId="export-relinked")
         )
         assert report["ok"], report

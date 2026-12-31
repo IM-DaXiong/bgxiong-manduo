@@ -32,21 +32,21 @@ def measure(runtime: Path, dest: Path, files):
     report = {"sha256": hashlib.sha256(app.read_bytes()).hexdigest(), "count": len(files), "seconds": 90 * len(files)}
     client = McpClient(runtime / "manduo-mcp.exe", env=env)
     try:
-        assert client.call("manduo_create_project", {"path": str(project), "name": "Library", "projectId": "library"})["ok"]
+        assert client.operation("manduo_create_project", {"path": str(project), "name": "Library", "projectId": "library"})["ok"]
         for i, file in enumerate(files):
             token = ("雨夜", "对白", "closeup", "女主", "转场留白", "warm")[i % 6]
-            row = client.call("manduo_import_asset", {"assetVersionId": f"audio-{i}", "alias": token + str(i),
+            row = client.operation("manduo_import_asset", {"assetVersionId": f"audio-{i}", "alias": token + str(i),
                               "mediaPath": str(file), "keywords": token, "probeLocal": True, "isCurrent": True})
             assert row["ok"] and row["online"], row
             if i == 90:
-                old = client.call("manduo_list_assets", {"limit": 12})["nextCursor"]
-        stale = client.call("manduo_list_assets", {"limit": 12, "cursor": old})
+                old = client.operation("manduo_list_assets", {"limit": 12})["nextCursor"]
+        stale = client.operation("manduo_list_assets", {"limit": 12, "cursor": old})
         assert not stale["ok"] and stale["code"] == "stale_cursor", stale
         ids, timings = set(), []
         cursor = None
         for _ in range(10):
             start = time.perf_counter()
-            page = client.call("manduo_list_assets", {"limit": 12, **({"cursor": cursor} if cursor else {})})
+            page = client.operation("manduo_list_assets", {"limit": 12, **({"cursor": cursor} if cursor else {})})
             timings.append(round((time.perf_counter() - start) * 1000, 3))
             assert page["ok"] and len(page["items"]) == 12, page
             ids.update(x["assetVersionId"] for x in page["items"])

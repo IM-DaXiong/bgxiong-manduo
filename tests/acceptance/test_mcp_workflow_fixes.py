@@ -12,6 +12,7 @@ Covers:
 """
 from __future__ import annotations
 
+import program_client as pc
 import json
 import math
 import shutil
@@ -52,10 +53,9 @@ class McpClient:
         assert line, f"MCP EOF on {method}: {self.proc.stderr.read() if self.proc.stderr else ''}"
         return json.loads(line)
 
-    def call(self, name: str, args: dict) -> dict:
-        rep = self.rpc("tools/call", {"name": name, "arguments": args})
-        assert "result" in rep, rep
-        return json.loads(rep["result"]["content"][0]["text"])
+    def operation(self, name: str, args: dict) -> dict:
+        reply = pc.dispatch(self.rpc, name, args)
+        return pc.native(reply)
 
     def close(self) -> None:
         if self.proc.stdin:
@@ -150,22 +150,22 @@ def main() -> None:
     try:
         # 1. default create_project (no fps passed) -> must default to 25fps!
         proj = out / "proj_25fps"
-        r_create = c.call("manduo_create_project", {
+        r_create = c.operation("manduo_create_project", {
             "path": str(proj), "projectId": "wf-fix-25", "name": "WF25",
         })
         assert r_create["ok"] and r_create["frameRate"] == {"num": 25, "den": 1}, r_create
-        seq = c.call("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"]
+        seq = c.operation("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"]
         assert seq["frameRate"] == {"num": 25, "den": 1}, seq
 
         # 2. preview_edit missing projectId -> clean invalid_arguments
-        r_bad_prev = c.call("manduo_preview_edit", {
+        r_bad_prev = c.operation("manduo_preview_edit", {
             "batch": {"sequenceId": "seq-1", "requestId": "bad-1", "expectedRevision": 0, "operations": []},
         })
         assert r_bad_prev["ok"] is False and r_bad_prev.get("code") == "invalid_arguments", r_bad_prev
         assert "projectId" in r_bad_prev.get("message", ""), r_bad_prev
 
-        tools = {t["name"]: t["inputSchema"]["properties"]
-                 for t in c.rpc("tools/list", {})["result"]["tools"]}
+        tools = {t["operationId"]: t["inputSchema"]["properties"]
+                 for t in pc.operations(c.rpc)}
         assert tools["manduo_review_program_frames"]["frames"]["minItems"] == 1
         assert tools["manduo_preview_edit"]["batch"]["properties"]["operations"]["minItems"] == 1
         empty = {"projectId": "wf-fix-25", "sequenceId": "seq-1", "requestId": "empty-preview",
@@ -174,22 +174,22 @@ def main() -> None:
             ("manduo_preview_edit", {"batch": empty}, "operations"),
             ("manduo_review_program_frames", {"frames": []}, "frames"),
         ]:
-            refused = c.call(tool, args)
+            refused = c.operation(tool, args)
             assert refused["ok"] is False and refused["code"] == "invalid_arguments", refused
             assert field in refused["message"] and not ({"previewRef", "jobId"} & refused.keys()), refused
-        assert c.call("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"] == seq
+        assert c.operation("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"] == seq
 
         # Import video & insert two clips with a 10-frame gap [25, 35)
-        assert c.call("manduo_import_asset", {
+        assert c.operation("manduo_import_asset", {
             "assetVersionId": "v-moving", "alias": "moving", "mediaPath": str(moving_mp4),
         })["ok"]
-        r_run = c.call("manduo_run_start", {
+        r_run = c.operation("manduo_run_start", {
             "sequenceId": "seq-1", "skillId": "wf-test", "skillVersion": "1", "skillDigest": "d1",
         })
         assert r_run["ok"], r_run
         run_id = r_run["run"]["runId"]
 
-        r_ins = c.call("manduo_commit_edit", {
+        r_ins = c.operation("manduo_commit_edit", {
             "runId": run_id,
             "batch": {
                 "projectId": "wf-fix-25", "sequenceId": "seq-1", "requestId": "ins-1", "expectedRevision": 0,
@@ -208,20 +208,20 @@ def main() -> None:
         assert r_ins["ok"] and r_ins["revision"] == 1, r_ins
 
         # 3. attach_music WITHOUT durationSec -> auto-probes duration, sets kind=audio & hasAudio=true
-        r_mus = c.call("manduo_attach_music", {
+        r_mus = c.operation("manduo_attach_music", {
             "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-auto-1", "expectedRevision": 1,
             "mediaPath": str(bgm_wav), "assetVersionId": "bgm-auto", "paid": False,
         })
         assert r_mus["ok"] and r_mus["attached"] is True and r_mus["coveredFrames"] == 60, r_mus
-        ad = c.call("manduo_asset_detail", {"assetVersionId": "bgm-auto"})
+        ad = c.operation("manduo_asset_detail", {"assetVersionId": "bgm-auto"})
         assert ad["ok"] and ad["mediaKind"] == "audio" and ad["hasAudio"] is True, ad
         assert ad["probe"]["audio"] is True, ad
-        assets = c.call("manduo_list_assets", {})
+        assets = c.operation("manduo_list_assets", {})
         bgm = next(a for a in assets["items"] if a["assetVersionId"] == "bgm-auto")
         assert bgm["kind"] == "audio" and bgm["hasAudio"] is True, bgm
 
         # 6. closeGap without tracks fails with occupied_gap + nextAction; with tracks=["V1"] succeeds
-        r_gap_fail = c.call("manduo_preview_edit", {
+        r_gap_fail = c.operation("manduo_preview_edit", {
             "batch": {
                 "projectId": "wf-fix-25", "sequenceId": "seq-1", "requestId": "gap-all", "expectedRevision": 2,
                 "operations": [{"op": "closeGap", "timeline": {"begin": 25, "end": 35}, "tracks": [], "splitPrefix": "g1"}],
@@ -230,7 +230,7 @@ def main() -> None:
         assert r_gap_fail["ok"] is False and r_gap_fail["error"]["code"] == "occupied_gap", r_gap_fail
         assert "tracks" in r_gap_fail["error"].get("nextAction", ""), r_gap_fail
 
-        r_gap_ok = c.call("manduo_commit_edit", {
+        r_gap_ok = c.operation("manduo_commit_edit", {
             "runId": run_id,
             "batch": {
                 "projectId": "wf-fix-25", "sequenceId": "seq-1", "requestId": "gap-v1", "expectedRevision": 2,
@@ -240,15 +240,15 @@ def main() -> None:
         assert r_gap_ok["ok"] and r_gap_ok["revision"] == 3, r_gap_ok
 
         # 4. run_finish clears session binding -> import_asset immediately succeeds without managed_write_refused
-        r_fin = c.call("manduo_run_finish", {"runId": run_id})
+        r_fin = c.operation("manduo_run_finish", {"runId": run_id})
         assert r_fin["ok"], r_fin
-        r_imp_after = c.call("manduo_import_asset", {
+        r_imp_after = c.operation("manduo_import_asset", {
             "assetVersionId": "v-after-finish", "alias": "after", "mediaPath": str(slow_drift_mp4),
         })
         assert r_imp_after["ok"] is True, r_imp_after
 
         # 5. review_program_frames at maxDimension=480 -> full-bleed 480x270, NO left black bar
-        r_rev = c.call("manduo_review_program_frames", {
+        r_rev = c.operation("manduo_review_program_frames", {
             "sequenceId": "seq-1", "frames": [5, 20, 40], "maxDimension": 480, "contactSheet": True,
         })
         assert r_rev["ok"] and len(r_rev["artifacts"]) == 3, r_rev
@@ -259,24 +259,24 @@ def main() -> None:
 
         # Export & verify 25fps + non-silent audio from manduo_attach_music!
         out_mp4 = out / "wf_25fps_with_music.mp4"
-        r_exp = c.call("manduo_export_job", {"outputPath": str(out_mp4), "overwrite": True})
+        r_exp = c.operation("manduo_export_job", {"outputPath": str(out_mp4), "overwrite": True})
         assert r_exp["ok"] and out_mp4.is_file(), r_exp
         fc = r_exp["finalCheck"]
         assert fc["fps"] == {"num": 25, "den": 1}, fc
         assert fc["audioDecoded"] is True and fc["audioRmsDb"] > -40.0, fc
 
         # 7. QualityCheck: slow_drift -> ZERO freeze_frame; frozen -> detects freeze_frame
-        qc_slow = c.call("manduo_quality_check", {"renderedMediaPath": str(slow_drift_mp4)})
+        qc_slow = c.operation("manduo_quality_check", {"renderedMediaPath": str(slow_drift_mp4)})
         slow_freezes = [i for i in qc_slow["mediaIssues"] if i["category"] == "freeze_frame"]
         assert len(slow_freezes) == 0, f"false-positive freeze on slow drift: {slow_freezes}"
 
-        qc_frz = c.call("manduo_quality_check", {"renderedMediaPath": str(frozen_mp4)})
+        qc_frz = c.operation("manduo_quality_check", {"renderedMediaPath": str(frozen_mp4)})
         frz_issues = [i for i in qc_frz["mediaIssues"] if i["category"] == "freeze_frame"]
         assert len(frz_issues) >= 1, f"missed true freeze: {qc_frz}"
 
         # 8. Explicit 30fps project + importing 24fps asset -> sequence stays 30fps and exports 30fps!
         proj30 = out / "proj_30fps"
-        r_c30 = c.call("manduo_create_project", {
+        r_c30 = c.operation("manduo_create_project", {
             "path": str(proj30), "projectId": "wf-fix-30", "name": "WF30", "fps": 30,
         })
         assert r_c30["ok"] and r_c30["frameRate"] == {"num": 30, "den": 1}, r_c30
@@ -286,8 +286,8 @@ def main() -> None:
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", str(src24),
         ], check=True, capture_output=True)
-        assert c.call("manduo_import_asset", {"assetVersionId": "v24", "alias": "v24", "mediaPath": str(src24)})["ok"]
-        r_c30_ins = c.call("manduo_commit_edit", {"batch": {
+        assert c.operation("manduo_import_asset", {"assetVersionId": "v24", "alias": "v24", "mediaPath": str(src24)})["ok"]
+        r_c30_ins = c.operation("manduo_commit_edit", {"batch": {
             "projectId": "wf-fix-30", "sequenceId": "seq-1", "requestId": "ins-30", "expectedRevision": 0,
             "operations": [
                 {"op": "insertClip", "trackId": "V1", "clipId": "c30v", "assetVersionId": "v24",
@@ -301,10 +301,10 @@ def main() -> None:
             ],
         }})
         assert r_c30_ins["ok"], r_c30_ins
-        seq30 = c.call("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"]
+        seq30 = c.operation("manduo_dump_sequence", {"sequenceId": "seq-1"})["sequence"]
         assert seq30["frameRate"] == {"num": 30, "den": 1}, f"sequence fps mutated by 24fps media: {seq30['frameRate']}"
         out30 = out / "wf_30fps.mp4"
-        r_exp30 = c.call("manduo_export_job", {"outputPath": str(out30), "overwrite": True})
+        r_exp30 = c.operation("manduo_export_job", {"outputPath": str(out30), "overwrite": True})
         assert r_exp30["ok"] and r_exp30["finalCheck"]["fps"] == {"num": 30, "den": 1}, r_exp30
 
         print(json.dumps({

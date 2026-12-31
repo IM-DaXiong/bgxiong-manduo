@@ -1,4 +1,5 @@
 """Real Manduo stdio discovery, optional Creator bundle, edit/replace/export/undo."""
+import program_client as pc
 import hashlib
 import json
 from pathlib import Path
@@ -61,8 +62,8 @@ def exercise(proc, work, real_bundle=None):
             return response["result"]
 
     def call(name, **args):
-        res = rpc("tools/call", dict(name="manduo_" + name, arguments=args))
-        return json.loads(res["content"][0]["text"])
+        res = pc.dispatch(rpc,"manduo_"+name,args)
+        return pc.native(res)
 
     def success(name, **args):
         res = call(name, **args)
@@ -71,13 +72,14 @@ def exercise(proc, work, real_bundle=None):
 
     init = rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
                                   clientInfo=dict(name="edit-agent", version="1")))
-    assert "比格熊动态模板库" in init["instructions"] and "也可以不加" in init["instructions"]
+    assert "manduo_run" in init["instructions"]
     rpc("notifications/initialized", {})
-    tools = {t["name"] for t in rpc("tools/list", {})["tools"]}
+    tools = {t["operationId"] for t in pc.operations(rpc)}
     for tool in ("connection_status", "capabilities"):
         info = success(tool)["motionTemplates"]
         assert info["optional"] and info["importTool"] in tools and set(info["editTools"]) <= tools
         assert "motion.library.list" in info["instructions"]
+        assert "也可以不加" in info["instructions"] and "混搭" in info["instructions"]
     guide = rpc("resources/read", {"uri": "manduo://docs/connect"})["contents"][0]["text"]
     assert "manduo_import_motion_card" in guide and "motion.bundle.export" in guide
     print("discovery OK", len(tools), flush=True)

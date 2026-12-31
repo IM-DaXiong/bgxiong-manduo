@@ -1,4 +1,5 @@
 """Exercise visible MCP and CLI reads, direct writes and bound edits in a real editor."""
+import program_client as pc
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ def main(app, mcp, out):
         client = None
 
         def call(tool, **args):
-            result = client.call("manduo_" + tool, args)
+            result = client.operation("manduo_" + tool, args)
             assert result["ok"], (tool, result)
             return result
 
@@ -157,7 +158,7 @@ def main(app, mcp, out):
                 sourceEnd=dict(pts=20, timeBase=dict(num=1, den=25))) for i in range(5)]
             write("insert", 0, operations=inserts)
             offset = log.stat().st_size
-            rejected = client.call("manduo_commit_edit", {"batch": dict(
+            rejected = client.operation("manduo_commit_edit", {"batch": dict(
                 projectId=project["projectId"], sequenceId=sid, requestId="conflict",
                 expectedRevision=rev-1, operations=inserts)})
             assert not rejected["ok"] and current()["revision"] == rev and position() == 0
@@ -182,18 +183,13 @@ def main(app, mcp, out):
 
             cli = app.with_name("manduo-cli.exe")
             offset = log.stat().st_size
-            frame = json.loads(subprocess.check_output(
-                [str(cli), "call", "manduo_read_source_frames", project["path"], "-"],
-                input=json.dumps(dict(assetVersionId=asset["assetVersionId"], frames=[5])).encode(),
-                cwd=app.parent, timeout=30))
+            frame = pc.cli(cli,"manduo_read_source_frames",project["path"],dict(assetVersionId=asset["assetVersionId"],frames=[5]),timeout=30)
             assert frame["ok"], frame
             events = check_read("cli-single-frame", offset, "CLI", "读取素材画面", "take", "5", "帧")
             assert not any("打开工程" in line for line in events), events
 
             offset = log.stat().st_size
-            attached = json.loads(subprocess.check_output(
-                [str(cli), "call", "manduo_open_project", "-", "-"],
-                input=json.dumps(dict(path=project["path"])).encode(), cwd=app.parent, timeout=30))
+            attached = pc.cli(cli,"manduo_open_project","-",dict(path=project["path"]),timeout=30)
             assert attached["projectId"] == project["projectId"]
             check_read("cli-explicit-open", offset, "CLI", "打开工程")
 
@@ -222,17 +218,18 @@ def main(app, mcp, out):
             check_read("mcp-review", offset, "MCP", "读取成片区间", "23", "90", "帧")
 
             offset = log.stat().st_size
-            missing = client.call("manduo_asset_detail", {"assetVersionId": "C:/private-id/not-a-file"})
+            missing = client.operation("manduo_asset_detail", {"assetVersionId": "C:/private-id/not-a-file"})
             assert not missing["ok"] and missing["code"] == "asset_not_found", missing
             check_read("mcp-failed", offset, "MCP", "读取素材详情", outcome="未完成")
 
             # Interrupt only our own isolated CLI mid-review. A lost connection
             # must neither count as completion nor leave the animation running.
             offset = log.stat().st_size
-            with subprocess.Popen([str(cli), "call", "manduo_review_program_range", project["path"], "-"],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=app.parent) as worker:
+            step=pc.instruction("s","manduo_review_program_range",dict(sequenceId=sid,beginFrame=0,endFrame=260))
+            argv,payload=pc.cli_program(cli,project["path"],[step],{"$ref":"s#"})
+            with subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,cwd=app.parent) as worker:
                 try:
-                    worker.stdin.write(json.dumps(dict(sequenceId=sid, beginFrame=0, endFrame=260)).encode())
+                    worker.stdin.write(payload)
                     worker.stdin.close()
                     wait_for(lambda: any(s.startswith("[flow] read ") and "CLI" in s and "正在读取成片区间" in s
                                          for s in lines(offset)))

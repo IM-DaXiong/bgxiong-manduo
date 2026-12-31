@@ -68,7 +68,7 @@ def run(app, mcp, out, count=68):
         client = None
         try:
             client = McpClient(str(mcp))
-            call = client.call
+            call = client.operation
 
             def current():
                 assert editor.poll() is None, editor.returncode

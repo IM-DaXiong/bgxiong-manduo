@@ -1,6 +1,7 @@
 """EditingSkills unified loader: packaged skills discovery + read-only SQL contract."""
 from __future__ import annotations
 
+import program_client as pc
 import json
 import os
 import sqlite3
@@ -27,17 +28,7 @@ def main():
     assert CLI.is_file(), f"missing CLI: {CLI}"
     env = os.environ.copy()
     env.pop("MANDUO_SKILLS_DIR", None)
-    p = subprocess.run(
-        [str(CLI), "call", "manduo_list_skills", "-", "-"],
-        input="{}",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        cwd=str(CLI.parent),
-        env=env,
-    )
-    assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
-    data = json.loads(p.stdout)
+    data=pc.cli(CLI,"manduo_list_skills","-",{},env=env)
     assert data.get("ok") is True, data
     ids = {s["id"] for s in data.get("skills", [])}
     missing = EXPECTED_PACKAGED - ids
@@ -61,17 +52,8 @@ def main():
     ranked = list(con.execute(q))
     assert ranked and ranked[0][0] == "c2", ranked
 
-    # Verify neutral fallback via manduo_get_skill
-    p_get = subprocess.run(
-        [str(CLI), "call", "manduo_get_skill", "-", "-"],
-        input=json.dumps({"skillId": "highlight-cinematic", "targetDurationSec": 30}),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        cwd=str(CLI.parent),
-        env=env,
-    )
-    g = json.loads(p_get.stdout)
+    # Resolve the bundled current profile through the program entry.
+    g=pc.cli(CLI,"manduo_get_skill","-",dict(skillId="highlight-cinematic",targetDurationSec=30),env=env)
     assert g.get("ok") is True and g.get("skillId") == "highlight-cinematic", g
     print(json.dumps({"ok": True, "skills": sorted(ids), "top": ranked[0][0], "legacySkillId": defaults["skillId"]}, ensure_ascii=False))
 

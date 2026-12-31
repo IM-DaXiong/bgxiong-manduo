@@ -25,7 +25,7 @@ def main(app, mcp, out):
         client = None
         try:
             client = McpClient(str(mcp))
-            call = client.call
+            call = client.operation
 
             def reached(stage):
                 assert editor.poll() is None, (stage, editor.returncode)

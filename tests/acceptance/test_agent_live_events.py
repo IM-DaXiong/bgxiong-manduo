@@ -40,7 +40,7 @@ def check_gap(project, run, client, call, asset):
     def refused():
         probe = dict(projectId=project["projectId"], sequenceId=sequence, requestId="gap-probe",
                      runId=rid, expectedRevision=run["revision"], operations=[insert(asset, 0)])
-        result = client.call("manduo_commit_edit", {"batch": probe})
+        result = client.operation("manduo_commit_edit", {"batch": probe})
         assert result.get("code") == "workspace_binding_refused", result
         assert call("project_status")["revision"] == run["revision"]
 
@@ -84,12 +84,12 @@ def main(app, mcp, out, gap_only=False):
             client = McpClient(str(mcp))
 
             def call(tool, **args):
-                result = client.call("manduo_" + tool, args)
+                result = client.operation("manduo_" + tool, args)
                 assert result.get("ok"), (tool, result)
                 return result
 
             def window():
-                rows = client.call("manduo_list_workspaces", {})["workspaces"]
+                rows = client.operation("manduo_list_workspaces", {})["workspaces"]
                 return next((row for row in rows if row["pid"] == editor.pid), None)
 
             wid = wait_for(window)["workspaceId"]
@@ -116,7 +116,7 @@ def main(app, mcp, out, gap_only=False):
                         dict(target={**target, "sourceEnd": target["sourceStart"]}),
                         dict(target={**target, "sourceEnd": stamp(51)}),
                         dict(target={**target, "sourceEnd": dict(pts=a["durationTicks"]+1, timeBase=a["timeBase"])})]:
-                result = client.call("manduo_run_observe", dict(runId=rid, observation=bad))
+                result = client.operation("manduo_run_observe", dict(runId=rid, observation=bad))
                 assert result.get("error", {}).get("code") == "invalid_observation", result
             assert call("run_status", runId=rid)["run"]["eventCursor"] == status["run"]["eventCursor"]
             print("PASS rejected forged receipts, invalid selection and note overflow", flush=True)
@@ -127,7 +127,7 @@ def main(app, mcp, out, gap_only=False):
 
             rev = run["revision"]
             blocked = batch("locked", rev, [dict(op="setTrackLock", trackId="V1", locked=True), insert(first, 0)])
-            denied = client.call("manduo_preview_edit", dict(batch=blocked))
+            denied = client.operation("manduo_preview_edit", dict(batch=blocked))
             assert not denied["ok"] and denied["revision"] == rev, denied
             event = call("run_status", runId=rid)["events"][-1]
             assert event["phase"] == "preview" and not event["target"]["ok"] and not event["target"]["changes"]
@@ -140,7 +140,7 @@ def main(app, mcp, out, gap_only=False):
             elapsed = (time.perf_counter()-start)*1000
             assert committed["revision"] == rev+1
             assert committed["receiptId"] == call("commit_edit", batch=clips)["receiptId"]
-            conflict = client.call("manduo_commit_edit", dict(batch={**clips, "operations": [insert(second, 0)]}))
+            conflict = client.operation("manduo_commit_edit", dict(batch={**clips, "operations": [insert(second, 0)]}))
             assert conflict.get("error", {}).get("code") == "request_payload_conflict", conflict
             status = call("run_status", runId=rid)
             assert [row["phase"] for row in status["events"]] == ["ready", "preview", "observe", "preview", "committed"]

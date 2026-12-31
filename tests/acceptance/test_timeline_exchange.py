@@ -1,4 +1,5 @@
 """CLI + MCP contract test. Run with CLI, fresh directory and optional 25 fps real MOV."""
+import program_client as pc
 import argparse
 from fractions import Fraction
 import hashlib
@@ -34,14 +35,11 @@ def mcp_preview(project, data):
         dict(id=1, method="initialize", params=dict(protocolVersion="2025-11-25",
              capabilities={}, clientInfo=dict(name="exchange", version="1"))),
         dict(method="notifications/initialized"),
-        dict(id=2, method="tools/call", params=dict(name="manduo_open_project", arguments={"path": str(project)})),
-        dict(id=3, method="tools/call", params=dict(name="manduo_timeline_exchange", arguments=data))]
-    p = subprocess.run([cli.with_name("manduo-mcp" + cli.suffix)],
-                       input="".join(json.dumps(dict(jsonrpc="2.0", **r)) + "\n" for r in requests),
-                       capture_output=True, encoding="utf8", timeout=180)
-    response = json.loads(p.stdout.splitlines()[-1])
-    assert response.get("id") == 3 and "result" in response, response
-    return json.loads(response["result"]["content"][0]["text"])
+        pc.instruction(2,"manduo_open_project",dict(path=str(project))),
+        pc.instruction(3,"manduo_timeline_exchange",data)]
+    response=pc.dialog(cli.with_name("manduo-mcp" + cli.suffix),requests,timeout=180)[-1]
+    assert response.get("id")==3
+    return pc.native(response)
 
 
 def sha(path):

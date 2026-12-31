@@ -1,4 +1,5 @@
 """Exercise the actual native editor and its local stdio MCP, with isolated test settings."""
+import program_client as pc
 import hashlib
 import os
 import subprocess
@@ -43,9 +44,9 @@ def main(app, mcp, out):
         client = None
         try:
             client = McpClient(str(mcp))
-            names = {e["name"] for e in client._rpc("tools/list", {})["tools"]}
+            names = {e["operationId"] for e in pc.operations(client._rpc)}
             assert {"manduo_list_workspaces", "manduo_import_directory"} <= names
-            call = client.call
+            call = client.operation
 
             def current():
                 assert editor.poll() is None, editor.returncode

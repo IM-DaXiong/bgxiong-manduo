@@ -80,10 +80,10 @@ def test_audio():
         assert not t.commit(1, dict(op="setMasterGain", gainDb=db), mode="preview")["ok"]
     client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
     try:
-        assert client.call("manduo_open_project", dict(path=str(t.project)))["ok"]
+        assert client.operation("manduo_open_project", dict(path=str(t.project)))["ok"]
 
         def duck(rev, depth=-9, ramp=5, **kwargs):
-            return client.call("manduo_duck_audio", dict(
+            return client.operation("manduo_duck_audio", dict(
                 dialogueTrackId="A1", musicTrackId="A2", duckGainDb=depth, fadeFrames=ramp,
                 expectedRevision=rev, requestId=f"duck-{rev}-{depth}-{len(kwargs)}", **kwargs))
 
@@ -173,18 +173,18 @@ def test_speech():
     original = t.read()
     client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
     try:
-        assert client.call("manduo_open_project", dict(path=str(t.project)))["ok"]
+        assert client.operation("manduo_open_project", dict(path=str(t.project)))["ok"]
         args = dict(dialogueTrackId="A1", musicTrackId="A2", expectedRevision=1,
                     duckGainDb=-12, fadeFrames=3)
-        pre = client.call("manduo_duck_audio", dict(args, previewOnly=True, requestId="speech-preview"))
+        pre = client.operation("manduo_duck_audio", dict(args, previewOnly=True, requestId="speech-preview"))
         assert pre["ok"] and t.read() == original, pre
         spans = pre["activeRanges"]
         print("spoken activity", spans)
         assert any(r["begin"] < 50 for r in spans) and any(125 <= r["begin"] < 175 for r in spans)
         assert not any(r["begin"] < 100 and r["end"] > 75 for r in spans)
-        result = client.call("manduo_duck_audio", dict(args, requestId="speech-apply"))
+        result = client.operation("manduo_duck_audio", dict(args, requestId="speech-apply"))
         assert result["ok"] and result["envelopes"] == pre["envelopes"]
-        assert not client.call("manduo_duck_audio", dict(args, requestId="speech-stale"))["ok"]
+        assert not client.operation("manduo_duck_audio", dict(args, requestId="speech-stale"))["ok"]
         applied = t.read()
         assert applied["revision"] == 2
         assert t.invoke("undo", t.project, result["undoToken"], "speech-undo")["ok"]

@@ -1,4 +1,5 @@
 """Verify a live catalog invalidates stale permissions, operations and rule material."""
+import program_client as pc
 import json
 import os
 from pathlib import Path
@@ -63,6 +64,19 @@ for profile,allowed in [('full',False),('standard',False),('lite',False),('full'
                      steps=[dict(id='s',op='manduo_get_skill',args=dict(skillId=skill))],**{'return':{'$ref':'s#'}})
         result,_=call('read',**request)
         assert result['output']['skillMarkdown'].encode()==contents
+        # Wrapping all args in $literal must not disable any admission check.
+        request["steps"][0]["args"]={"$literal":dict(skillId=skill)}
+        again,_=call("read",**request)
+        assert again["output"]==result["output"]
+        def literal_check(op,args):
+            row=pc.instruction("s","manduo_"+op,{"$literal":args})
+            return call("check",**dict(request,steps=[row]))[0]
+        assert literal_check("project_status",{})["state"]=="checked"
+        assert literal_check("project_status",{"extra":1})["error"]["code"]=="INVALID_ARGUMENTS"
+        assert literal_check("triage_folder",{"folderPath":str(ROOT.parent)})["error"]["code"]=="DIRECTORY_NOT_AUTHORIZED"
+        args={"view":"board","paths":[str(ROOT/"fake.mp4")],"skillId":skill}
+        assert literal_check("read_source_frames",args)["error"]["code"]=="RULES_REV_REQUIRED"
+        print('PASS literal args validate schema, permissions and required rules')
         print('PASS installed rule bytes changed with unchanged version, time and length, cursor invalidated')
     finally:
         proc.stdin.close()

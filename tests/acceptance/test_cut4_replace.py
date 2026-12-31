@@ -63,10 +63,10 @@ def speed():
         (t.project / "request.json").write_text(json.dumps(batch))
         client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
         try:
-            assert client.call("manduo_open_project", dict(path=str(t.project)))["ok"]
-            preview = client.call("manduo_preview_edit", dict(batch=batch))
+            assert client.operation("manduo_open_project", dict(path=str(t.project)))["ok"]
+            preview = client.operation("manduo_preview_edit", dict(batch=batch))
             assert preview["ok"] and t.read() == before, preview
-            result = client.call("manduo_commit_edit", dict(batch=batch))
+            result = client.operation("manduo_commit_edit", dict(batch=batch))
             assert result["ok"], result
         finally:
             client.close()

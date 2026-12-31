@@ -1,6 +1,7 @@
 """Drive MCP stdio write tools against the same ProjectStore used by the CLI."""
 from __future__ import annotations
 
+import program_client as pc
 import json
 import subprocess
 import sys
@@ -13,21 +14,11 @@ TB = {"num": 1, "den": 24}
 
 
 def rpc(messages):
-    proc = subprocess.run(
-        [str(MCP)],
-        input="\n".join(json.dumps(dict(jsonrpc="2.0", **m)) for m in messages) + "\n",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"mcp exit={proc.returncode} stderr={proc.stderr} stdout={proc.stdout}")
-    return [json.loads(s) for s in proc.stdout.splitlines() if s.strip()]
+    return pc.dialog(MCP,messages,timeout=30)
 
 
 def payload(reply):
-    return json.loads(reply["result"]["content"][0]["text"])
+    return pc.native(reply)
 
 
 def main():
@@ -62,21 +53,19 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                          "clientInfo": {"name": "mcp-edits", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_connection_status", "arguments": {}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_create_project",
-                                                         "arguments": {"path": str(proj), "projectId": "mcp-p1", "name": "MCP"}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "manduo_import_asset",
-                                                         "arguments": {"assetVersionId": "av-1", "alias": "clip",
-                                                                       "mediaPath": str(media), "keywords": "test"}}},
-            {"id": 6, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": insert}}},
-            {"id": 7, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": split}}},
-            {"id": 8, "method": "tools/call", "params": {"name": "manduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
+            {"id":2,"method":"tools/call","params":{"name":"manduo_describe","arguments":{"view":"schema"}}},
+            pc.instruction(3, "manduo_connection_status", {}),
+            pc.instruction(4, "manduo_create_project", {"path": str(proj), "projectId": "mcp-p1", "name": "MCP"}),
+            pc.instruction(5, "manduo_import_asset", {"assetVersionId": "av-1", "alias": "clip",
+                                                                       "mediaPath": str(media), "keywords": "test"}),
+            pc.instruction(6, "manduo_commit_edit", {"batch": insert}),
+            pc.instruction(7, "manduo_commit_edit", {"batch": split}),
+            pc.instruction(8, "manduo_dump_sequence", {"sequenceId": "seq-1"}),
         ]
         replies = rpc(messages)
         by_id = {r["id"]: r for r in replies}
-        names = [t["name"] for t in by_id[2]["result"]["tools"]]
-        assert names[0] == "manduo_connection_status" and "manduo_commit_edit" in names, names
+        names = [t["operationId"] for t in pc.body(by_id[2])["operations"]]
+        assert "manduo_connection_status" in names and "manduo_commit_edit" in names, names
         created = payload(by_id[4])
         assert created["ok"] and created["projectId"] == "mcp-p1", created
         committed = payload(by_id[6])
@@ -90,12 +79,15 @@ def main():
         assert cli.returncode == 0, cli.stderr
         status = json.loads(cli.stdout.strip().splitlines()[-1])
         assert status["revision"] == 2 and status["projectId"] == "mcp-p1", status
-        preview_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "manduo_preview_edit")
+        preview_tool = next(t for t in pc.body(by_id[2])["operations"] if t["operationId"] == "manduo_preview_edit")
         batch_schema = preview_tool["inputSchema"]["properties"]["batch"]
         uri = "manduo://contracts/roughcut/v1/edit-batch.schema.json"
-        assert uri in batch_schema["description"]
-        assert batch_schema["properties"]["operations"]["minItems"] == 1
-        assert batch_schema["properties"]["operations"]["items"]["type"] == "object"
+        assert batch_schema["type"]=="object"
+        assert batch_schema["$id"]==uri
+        # The full edit contract replaced the old compact schema. Verify its
+        # non-empty constraint at the native boundary as well.
+        assert "manduo_preview_edit" in preview_tool["operationId"]
+        assert batch_schema["properties"]["operations"]["items"]["oneOf"]
         assert "projectId" in batch_schema["properties"] and "operations" in batch_schema["required"]
         conflict = {
             "requestId": "mcp-ins",
@@ -111,11 +103,12 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                          "clientInfo": {"name": "mcp-edits", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            pc.instruction(2, "manduo_open_project", {"path": str(proj)}),
             {"id": 3, "method": "resources/read", "params": {"uri": uri}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": conflict}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": stale}}},
-            {"id": 6, "method": "tools/call", "params": {"name": "manduo_project_status", "arguments": {}}},
+            pc.instruction(4, "manduo_commit_edit", {"batch": conflict}),
+            pc.instruction(5, "manduo_commit_edit", {"batch": stale}),
+            pc.instruction(6, "manduo_project_status", {}),
+            pc.instruction(7, "manduo_preview_edit", {"batch":dict(insert,expectedRevision=2,operations=[])}),
         ])
         extra_by = {r["id"]: r for r in extra}
         assert "insertClip" in extra_by[3]["result"]["contents"][0]["text"]
@@ -133,6 +126,7 @@ def main():
         revision_conflict = payload(extra_by[5])
         assert revision_conflict["ok"] is False and revision_conflict["error"]["code"] == "revision_conflict", revision_conflict
         assert revision_conflict["error"]["expected"] == 0 and revision_conflict["error"]["actual"] == 2, revision_conflict
+        assert payload(extra_by[7])["code"]=="invalid_arguments"
         assert payload(extra_by[6])["revision"] == 2
         print("PASS: MCP write tools share ProjectStore with CLI; split visible after reopen")
 

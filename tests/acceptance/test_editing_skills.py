@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify editing-skill/v1 discovery, MCP prompts/list + prompts/get, neutral fallback, and validation."""
 from __future__ import annotations
-import json, os, subprocess, sys, tempfile
+import program_client as pc
+import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 def main() -> int:
@@ -13,6 +14,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="manduo-skills-bad-") as raw:
         # Scope all mutable profiles to the test. Never edit a signed install.
         env["MANDUO_SKILLS_DIR"] = raw
+        for src in skills_dir.iterdir():
+            if (src/"profile.json").is_file():
+                shutil.copytree(src, Path(raw)/src.name)
         demo = Path(raw) / "demo-style"
         demo.mkdir()
         profile = json.loads((skills_dir/"highlight-cinematic"/"profile.json").read_text(encoding="utf-8"))
@@ -44,17 +48,17 @@ def main() -> int:
             pg = rpc(3, "prompts/get", {"name": "highlight-cinematic", "arguments": {"targetDurationSec": 30}})
             assert "messages" in pg["result"] and "highlight-cinematic" in pg["result"]["messages"][0]["content"]["text"], pg
 
-            ls = json.loads(rpc(4, "tools/call", {"name": "manduo_list_skills", "arguments": {}})["result"]["content"][0]["text"])
+            ls = pc.native(pc.dispatch(lambda m,p: rpc(4,m,p),"manduo_list_skills",{}))
             assert ls.get("ok") and ls.get("neutralDefaultAvailable") and len(ls["skills"]) >= 5, ls
 
-            gs_none = json.loads(rpc(5, "tools/call", {"name": "manduo_get_skill", "arguments": {}})["result"]["content"][0]["text"])
+            gs_none = pc.native(pc.dispatch(lambda m,p: rpc(5,m,p),"manduo_get_skill",{}))
             assert gs_none.get("ok") and gs_none.get("isNeutralDefault") is True, gs_none
 
-            gs_hi = json.loads(rpc(6, "tools/call", {"name": "manduo_get_skill", "arguments": {"skillId": "highlight-cinematic", "targetDurationSec": 30}})["result"]["content"][0]["text"])
+            gs_hi = pc.native(pc.dispatch(lambda m,p: rpc(6,m,p),"manduo_get_skill",{"skillId": "highlight-cinematic", "targetDurationSec": 30}))
             assert gs_hi.get("ok") and gs_hi["durationPreset"]["shotCount"] == [8, 14], gs_hi
             def inspect(i):
-                result = rpc(i,"tools/call",{"name":"manduo_get_skill","arguments":{"skillId":"demo-style","targetDurationSec":30}})
-                return json.loads(result["result"]["content"][0]["text"])
+                result=pc.dispatch(lambda m,p:rpc(i,m,p),"manduo_get_skill",{"skillId":"demo-style","targetDurationSec":30})
+                return pc.native(result)
             assert inspect(7)["durationPreset"]["shotSec"] == [1.5,4.0]
             profile["durationPresets"]["30"]["shotSec"] = [1.7,3.8]
             write_profile(profile)

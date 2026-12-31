@@ -1,4 +1,5 @@
 """T07b: guarded commit, receipt lookup, durable motion change log, asset_detail sequenceId."""
+import program_client as pc
 import json
 import os
 import subprocess
@@ -25,11 +26,12 @@ class Mcp:
         self.p.stdin.flush()
         return json.loads(self.p.stdout.readline())["result"]
 
-    def call(self, name, **args):
-        return json.loads(self.rpc("tools/call", {"name": "manduo_" + name, "arguments": args})["content"][0]["text"])
+    def operation(self, name, **args):
+        reply = pc.dispatch(self.rpc, "manduo_"+name, args)
+        return pc.native(reply)
 
     def ok(self, name, **args):
-        body = self.call(name, **args)
+        body = self.operation(name, **args)
         assert body.get("ok") is True, (name, body)
         return body
 
@@ -75,7 +77,7 @@ def main():
     client = Mcp(mcp_exe)
     try:
         window = wait(lambda: next((w for w in client.ok("list_workspaces")["workspaces"] if w["pid"] == editor.pid), None))
-        tools = {t["name"]:t for t in client.rpc("tools/list", {})["tools"]}
+        tools = {t["operationId"]:t for t in pc.operations(client.rpc)}
         assert "workspace" in tools["manduo_commit_edit"]["inputSchema"]["properties"]
         client.ok("open_project", path=str(project))
         guard = {"workspaceId": window["workspaceId"], "projectId": "t07b", "sequenceId": "seq-1"}
@@ -83,7 +85,7 @@ def main():
         card = client.ok("import_motion_card", projectId="t07b", sequenceId="seq-1", expectedRevision=status["revision"],
                          bundleDir=str(bundle), sceneId="card", startFrame=10)
         preview = client.ok("preview_edit", batch=card["batch"])
-        bad = client.call("commit_edit", previewRef=preview["previewRef"],
+        bad = client.operation("commit_edit", previewRef=preview["previewRef"],
                           workspace={**guard, "sequenceId": "seq-missing"})
         assert bad["ok"] is False and bad["code"] == "workspace_sequence_changed", bad
         assert client.ok("project_status")["revision"] == status["revision"]
@@ -119,7 +121,7 @@ def main():
         again = client.ok("import_motion_card", projectId="t07b", sequenceId="seq-1", expectedRevision=moved["revision"],
                           bundleDir=str(bundle), sceneId="card", startFrame=10, replaceClipId=card["clipId"])
         assert again["batch"]["operations"][-1]["op"] == "replaceClip", again
-        wrong = client.call("import_motion_card", projectId="t07b", sequenceId="seq-1", expectedRevision=moved["revision"],
+        wrong = client.operation("import_motion_card", projectId="t07b", sequenceId="seq-1", expectedRevision=moved["revision"],
                             bundleDir=str(bundle), sceneId="card", startFrame=11, replaceClipId=card["clipId"])
         assert wrong.get("code") == "motion_replace_mismatch", wrong
 
@@ -144,7 +146,7 @@ def main():
         assert client.ok("edit_receipt", requestId="delete-card")["status"] == "undone"
         editor.terminate()
         editor.wait(10)
-        closed = client.call("commit_edit", batch={"projectId": "t07b", "sequenceId": "seq-1", "requestId": "after-close",
+        closed = client.operation("commit_edit", batch={"projectId": "t07b", "sequenceId": "seq-1", "requestId": "after-close",
             "expectedRevision": client.ok("project_status")["revision"],
             "operations": [{"op": "deleteClip", "clipId": card["clipId"]}]}, workspace=guard)
         assert closed["ok"] is False and closed["code"] == "workspace_closed", closed

@@ -847,6 +847,11 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
     auto bind=[&](const std::string& name, const char* description, Json schema, Effect effect,
                  auto native) {
         if(!toolVisibleInProfile(name,state.profile)) return;
+        if(supportsView(name)) {
+            auto& view=schema["properties"]["view"];
+            view=Json::parse(receiptViewSchemaText);
+            view["default"]=compactDefault(name)?"summary":"full";
+        }
         auto callback=[&state,name,native=std::move(native)](const Json& args) {
             require(toolVisibleInProfile(name,state.profile),"OPERATION_UNAVAILABLE");
             const auto& selection=name=="manduo_plan_decisions" && args.contains("decisionsDoc") ?
@@ -931,7 +936,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         });
     bind("manduo_preview_edit", "Validate a non-empty edit batch (or planRef) without changing the timeline. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or planRef.",
             {{"type", "object"},
-             {"properties", {{"batch", edits}, {"view", Json::parse(receiptViewSchemaText)}, {"planRef", {{"type", "string"}}}}},
+             {"properties", {{"batch", edits}, {"planRef", {{"type", "string"}}}}},
              {"oneOf",Json::parse(R"([{"required":["batch"]},{"required":["planRef"]}])")}, {"additionalProperties", false}}, Effect::Preview,
         [&state](const Json& arguments
 #ifdef MANDUO_CAPTIONS
@@ -1023,7 +1028,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         });
     bind("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or previewRef.",
             {{"type", "object"},
-             {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", edits}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
+             {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", edits}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}}},
              {"oneOf",Json::parse(R"([{"required":["batch"]},{"required":["previewRef"]}])")}, {"additionalProperties", false}}, Effect::Commit,
         [&state](const Json& arguments
 #ifdef MANDUO_CAPTIONS
@@ -1229,11 +1234,6 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
 
     auto add=[&](Json (NativeActions::*method)(),const char* n,const char* description, Json input,bool readOnly) {
         std::string name(n);
-        if(supportsView(name)) {
-            auto& view=input["properties"]["view"];
-            view=Json::parse(receiptViewSchemaText);
-            view["default"]=compactDefault(name)?"summary":"full";
-        }
         auto effect=classify(name,readOnly);
         bind(name,description,std::move(input),effect,[&state,name,method,readOnly,media=catalog.media](Json arguments
 #ifdef MANDUO_CAPTIONS
@@ -2357,7 +2357,8 @@ bool ToolCatalog::isExportStatusRead(const Json& request) const {
         const auto& program=params.at("arguments");
         const auto& steps=program.at("steps");
         if(steps.size()!=1 || steps.at(0).at("op")!="manduo_job_status" || steps.at(0).contains("when")) return false;
-        const auto& args=steps.at(0).at("args");
+        const auto& raw=steps.at(0).at("args");
+        const auto& args=raw.contains("$literal")?raw.at("$literal"):raw;
         const auto id=args.at("jobId").get<std::string>();
         if(id.empty() || id.starts_with("job-sa-")) return false;
         CatalogLease lease(*state_);

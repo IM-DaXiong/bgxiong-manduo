@@ -25,20 +25,20 @@ def exercise(mcp_exe, sample, out_dir):
     c = McpClient(str(mcp_exe))
     try:
         project = out_dir / "project"
-        assert c.call("manduo_create_project", {"path": str(project), "projectId": "review-cuts"})["ok"]
+        assert c.operation("manduo_create_project", {"path": str(project), "projectId": "review-cuts"})["ok"]
         for asset, src in [("v", dual), ("other", sample)]:
-            assert c.call("manduo_import_asset", {"mediaPath": str(src), "assetVersionId": asset, "alias":asset})["ok"]
+            assert c.operation("manduo_import_asset", {"mediaPath": str(src), "assetVersionId": asset, "alias":asset})["ok"]
 
         def start(request, *items):
-            return c.call("manduo_shot_analysis_start", {"requestId": request, "items":list(items)})
+            return c.operation("manduo_shot_analysis_start", {"requestId": request, "items":list(items)})
 
         def read(ref, view="shots", revision=0):
-            result = c.call("manduo_shot_analysis_read", {"analysisRef":ref,"revision":revision,"view":view})
+            result = c.operation("manduo_shot_analysis_read", {"analysisRef":ref,"revision":revision,"view":view})
             assert result["ok"], result
             return result["items"]
 
         def change(ref, rev, *actions):
-            return c.call("manduo_shot_analysis_revise", {"analysisRef": ref,"baseRevision":rev,
+            return c.operation("manduo_shot_analysis_revise", {"analysisRef": ref,"baseRevision":rev,
                                                         "requestId":f"revision-{rev}","actions":list(actions)})
 
         base = {"assetVersionId":"v", "itemId":"v","audioTrack":0}
@@ -52,7 +52,7 @@ def exercise(mcp_exe, sample, out_dir):
         lock = hi - 1
         assert split > lo and hi - split > 1
         assert change(ref,1,{"op":"lock_frame","shotId":"v-001","role":"representative","frame":lock})["ok"]
-        exp = c.call("manduo_shot_frames_export",{"analysisRef":ref,"revision":2,"shotIds":["v-001"],
+        exp = c.operation("manduo_shot_frames_export",{"analysisRef":ref,"revision":2,"shotIds":["v-001"],
             "roles":["representative"],"format":"png"})
         assert exp["ok"] and exp["frames"], exp
         actual = exp["frames"][0]["frame"]
@@ -81,7 +81,7 @@ def exercise(mcp_exe, sample, out_dir):
         ]:
             case = start(key,base,other)["analysisRef"]
             res=change(case,1,action)
-            summary=c.call("manduo_shot_analysis_read",{"analysisRef":case,"view":"summary"})
+            summary=c.operation("manduo_shot_analysis_read",{"analysisRef":case,"view":"summary"})
             checks[key]=not res["ok"] and summary["revision"]==1
 
         scope=dict(alt,sourceInFrame=split,sourceOutFrame=hi,includeEvents=True)
@@ -98,7 +98,7 @@ def exercise(mcp_exe, sample, out_dir):
         empty=start("empty",dict(base,sourceInFrame=1,sourceOutFrame=1))
         checks["empty"]=not empty["ok"] or empty["items"][0]["status"]=="failed"
         checks["missingTrack"] = start("missing", dict(base, audioTrack=12))["items"][0]["status"] == "failed"
-        invalid = c.call("manduo_shot_frames_export", {"analysisRef":section,"itemId":"v","explicitFrames":[hi]})
+        invalid = c.operation("manduo_shot_frames_export", {"analysisRef":section,"itemId":"v","explicitFrames":[hi]})
         checks["invalidExplicit"] = not invalid["ok"]
         conflict = change(ref, 3, {"op":"set_label","shotId":"v-001a+v-001b","review":"approved"})
         checks["requestConflict"] = not conflict["ok"] and conflict["code"] == "request_conflict"

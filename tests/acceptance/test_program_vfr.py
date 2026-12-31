@@ -12,7 +12,7 @@ def run(exe, fixture, out):
     c=McpClient(str(exe))
     evidence={}
     def invoke(tool,**args):
-        result=c.call("manduo_"+tool,args)
+        result=c.operation("manduo_"+tool,args)
         assert result.get("ok"),(tool,result)
         return result
     def color(rgb):

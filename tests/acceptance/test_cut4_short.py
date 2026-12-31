@@ -54,7 +54,7 @@ assert t.commit(
 )["ok"]
 client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
 try:
-    assert client.call("manduo_open_project", dict(path=str(t.project)))["ok"]
+    assert client.operation("manduo_open_project", dict(path=str(t.project)))["ok"]
     args = dict(
         dialogueTrackId="A1",
         musicTrackId="A2",
@@ -63,10 +63,10 @@ try:
         expectedRevision=2,
         requestId="duck",
     )
-    pre = client.call("manduo_duck_audio", dict(**args, previewOnly=True))
+    pre = client.operation("manduo_duck_audio", dict(**args, previewOnly=True))
     print(pre.get("activeRanges"), pre.get("message"))
     assert pre["ok"] and pre["activeRanges"]
-    result = client.call("manduo_duck_audio", args)
+    result = client.operation("manduo_duck_audio", args)
     assert result["ok"] and result["revision"] == 3
 finally:
     client.close()

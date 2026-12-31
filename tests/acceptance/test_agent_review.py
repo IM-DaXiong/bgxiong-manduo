@@ -1,4 +1,5 @@
 """S01/S02 acceptance test: external MCP client end-to-end source evidence, safe edit, review & delivery."""
+import program_client as pc
 import argparse
 import json
 import os
@@ -63,9 +64,9 @@ class McpClient:
             raise RuntimeError(f"MCP RPC error on {method}: {resp['error']}")
         return resp["result"]
 
-    def call(self, name, arguments=None):
-        res = self.rpc("tools/call", {"name": name, "arguments": arguments or {}})
-        return json.loads(res["content"][0]["text"])
+    def operation(self, name, arguments=None):
+        reply = pc.dispatch(self.rpc, name, arguments or {})
+        return pc.native(reply)
 
     def close(self):
         try:
@@ -146,8 +147,8 @@ def main():
     client = McpClient(mcp_exe, env=env)
     try:
         # T01: discovery + capabilities + schema validation (H01)
-        tools = client.rpc("tools/list")["tools"]
-        tool_names = {t["name"] for t in tools}
+        tools = pc.operations(client.rpc)
+        tool_names = {t["operationId"] for t in tools}
         for req_t in (
             "manduo_capabilities", "manduo_list_assets", "manduo_asset_detail",
             "manduo_list_folder", "manduo_inspect_cut", "manduo_read_source_frames",
@@ -179,52 +180,52 @@ def main():
         except jsonschema.ValidationError:
             pass
 
-        caps = client.call("manduo_capabilities")
+        caps = client.operation("manduo_capabilities")
         assert caps["ok"] and caps["compile"]["media"] is True
         assert caps["runtime"]["media"] == "ready", f"Expected runtime.media=ready, got {caps}"
 
         # Create isolated project
         proj_dir = out / f"agent_review_proj_{int(time.time())}"
-        created = client.call("manduo_create_project", {
+        created = client.operation("manduo_create_project", {
             "path": str(proj_dir), "projectId": "agent-review-1", "name": "AgentReview",
             "fpsNum": 24, "fpsDen": 1,
         })
         assert created["ok"]
 
         # T02: list folder + import + paginated inventory + stale cursor + detail (dual audio)
-        fl = client.call("manduo_list_folder", {"folderPath": str(latte.parent)})
+        fl = client.operation("manduo_list_folder", {"folderPath": str(latte.parent)})
         assert fl["ok"] and len(fl["files"]) >= 3
 
-        imp1 = client.call("manduo_import_asset", {
+        imp1 = client.operation("manduo_import_asset", {
             "assetVersionId": "av-latte", "alias": "01_latte_attempts", "mediaPath": str(latte),
             "keywords": "latte laugh success",
         })
         assert imp1["ok"] and imp1["online"] is True
-        imp2 = client.call("manduo_import_asset", {
+        imp2 = client.operation("manduo_import_asset", {
             "assetVersionId": "av-dual", "alias": "02_dual_audio", "mediaPath": str(dual),
         })
         assert imp2["ok"]
 
-        page1 = client.call("manduo_list_assets", {"limit": 1})
+        page1 = client.operation("manduo_list_assets", {"limit": 1})
         assert page1["ok"] and page1["total"] == 2 and page1["nextCursor"]
         stale_cursor = page1["nextCursor"]
         # Add another asset (offline) without changing sequence revision -> cursor MUST become stale!
-        imp3 = client.call("manduo_import_asset", {
+        imp3 = client.operation("manduo_import_asset", {
             "assetVersionId": "av-offline", "alias": "03_missing", "mediaPath": str(out / "does_not_exist.mp4"),
         })
         assert imp3["ok"] and imp3["online"] is False
-        stale_res = client.call("manduo_list_assets", {"limit": 1, "cursor": stale_cursor})
+        stale_res = client.operation("manduo_list_assets", {"limit": 1, "cursor": stale_cursor})
         assert stale_res["ok"] is False and stale_res["code"] == "stale_cursor", f"Expected stale_cursor, got {stale_res}"
 
-        full_list = client.call("manduo_list_assets", {"limit": 50})
+        full_list = client.operation("manduo_list_assets", {"limit": 50})
         assert full_list["ok"] and full_list["total"] == 3 and full_list["offlineCount"] == 1
 
-        det = client.call("manduo_asset_detail", {"assetVersionId": "av-dual"})
+        det = client.operation("manduo_asset_detail", {"assetVersionId": "av-dual"})
         assert det["ok"] and det["online"] is True
         assert len(det["audioStreams"]) == 2, f"Expected 2 audio streams, got {det}"
 
         # T03: source frames + contact sheet + dual stream WAV + audio analysis
-        sf = client.call("manduo_read_source_frames", {
+        sf = client.operation("manduo_read_source_frames", {
             "assetVersionId": "av-latte", "frames": [12, 54, 108], "maxDimension": 320, "contactSheet": True,
         })
         assert sf["ok"] and len(sf["artifacts"]) == 3 and sf.get("contactSheetPath")
@@ -233,11 +234,11 @@ def main():
             assert pathlib.Path(a["path"]).exists()
             assert "rawPts" in a and "streamStart" in a and "offsetPts" in a and "timeBase" in a
 
-        sa0 = client.call("manduo_read_source_audio", {
+        sa0 = client.operation("manduo_read_source_audio", {
             "assetVersionId": "av-dual", "startSec": 0.0, "durationSec": 1.0,
             "audioStreamIndex": det["audioStreams"][0]["streamIndex"],
         })
-        sa1 = client.call("manduo_read_source_audio", {
+        sa1 = client.operation("manduo_read_source_audio", {
             "assetVersionId": "av-dual", "startSec": 0.0, "durationSec": 1.0,
             "audioStreamIndex": det["audioStreams"][1]["streamIndex"],
         })
@@ -246,7 +247,7 @@ def main():
         with wave.open(sa0["artifacts"][0]["path"], "rb") as wf:
             assert wf.getnframes() > 40000
 
-        aa = client.call("manduo_analyze_source_audio", {"assetVersionId": "av-latte", "buckets": 24})
+        aa = client.operation("manduo_analyze_source_audio", {"assetVersionId": "av-latte", "buckets": 24})
         assert aa["ok"] and len(aa["waveform"]) == 24 and aa["capabilities"]["mlVad"] is False
 
         # T04: preview (must return changes!) -> commit -> inspect cut -> idempotency -> conflict -> undo/redo token check
@@ -270,41 +271,41 @@ def main():
                 },
             ],
         }
-        prev = client.call("manduo_preview_edit", {"batch": batch})
+        prev = client.operation("manduo_preview_edit", {"batch": batch})
         assert prev["ok"] and sorted(c["trackId"] for c in prev["changes"]) == ["A1", "A1", "V1", "V1"], prev
 
-        com = client.call("manduo_commit_edit", {"batch": batch})
+        com = client.operation("manduo_commit_edit", {"batch": batch})
         assert com["ok"] and com["revision"] == 1
         # Idempotent replay
-        com_replay = client.call("manduo_commit_edit", {"batch": batch})
+        com_replay = client.operation("manduo_commit_edit", {"batch": batch})
         assert com_replay["ok"] and com_replay["revision"] == 1
         # Same requestId with different payload -> conflict
         bad_replay = dict(batch)
         bad_replay["operations"] = batch["operations"][:1]
-        com_conflict = client.call("manduo_commit_edit", {"batch": bad_replay})
+        com_conflict = client.operation("manduo_commit_edit", {"batch": bad_replay})
         assert com_conflict["ok"] is False and com_conflict["error"]["code"] == "request_payload_conflict"
 
-        cut_info = client.call("manduo_inspect_cut", {"clipId": "c-laugh"})
+        cut_info = client.operation("manduo_inspect_cut", {"clipId": "c-laugh"})
         assert cut_info["ok"] and len(cut_info["matches"]) == 1
         assert cut_info["matches"][0]["nextClipId"] == "c-success"
 
         # Undo + redo token mismatch check (H03)
-        und = client.call("manduo_undo", {"undoToken": com["undoToken"], "requestId": "req-undo-1"})
+        und = client.operation("manduo_undo", {"undoToken": com["undoToken"], "requestId": "req-undo-1"})
         assert und["ok"] and und["revision"] == 2
-        bad_redo = client.call("manduo_redo", {"undoToken": "redo-999", "requestId": "req-redo-bad"})
+        bad_redo = client.operation("manduo_redo", {"undoToken": "redo-999", "requestId": "req-redo-bad"})
         assert bad_redo["ok"] is False and bad_redo["error"]["code"] == "redo_conflict"
-        good_redo = client.call("manduo_redo", {"undoToken": und["undoToken"], "requestId": "req-redo-ok"})
+        good_redo = client.operation("manduo_redo", {"undoToken": und["undoToken"], "requestId": "req-redo-ok"})
         assert good_redo["ok"] and good_redo["revision"] == 3
 
         # T05: Program composite review frames & mixed audio/video range clip
-        pf = client.call("manduo_review_program_frames", {
+        pf = client.operation("manduo_review_program_frames", {
             "sequenceId": "seq-1", "frames": [23, 24, 25], "maxDimension": 320, "contactSheet": True,
         })
         assert pf["ok"] and pf["revision"] == 3 and len(pf["artifacts"]) == 3
         for a in pf["artifacts"]:
             assert pathlib.Path(a["path"]).exists()
 
-        pr = client.call("manduo_review_program_range", {
+        pr = client.operation("manduo_review_program_range", {
             "sequenceId": "seq-1", "beginFrame": 0, "endFrame": 72,
         })
         assert pr["ok"] and pr["revision"] == 3
@@ -315,9 +316,9 @@ def main():
         assert "video" in st_types and "audio" in st_types, f"Expected video+audio in {mp4_path}: {st_types}"
 
         # Job lookup check
-        js = client.call("manduo_job_status", {"jobId": pr["jobId"]})
+        js = client.operation("manduo_job_status", {"jobId": pr["jobId"]})
         assert js["ok"] and js["status"] == "succeeded" and js["frozenRevision"] == 3
-        jl = client.call("manduo_job_list", {"limit": 10})
+        jl = client.operation("manduo_job_list", {"limit": 10})
         assert jl["ok"] and len(jl["jobs"]) >= 4
 
         print(json.dumps({

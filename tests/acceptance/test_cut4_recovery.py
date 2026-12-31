@@ -1,4 +1,5 @@
 """D05/D06. Supply staged manduo-cli.exe, new scratch directory and recovery/package/desktop."""
+import program_client as pc
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -144,8 +145,8 @@ def package():
                     t.clip("dupe",25,50,"V2","clone",pictureOnly=True),
                     dict(op="setCaptions",cues=[dict(text="保留",begin=1,end=11,visible=False,
                          font="Manduo-Test-Unavailable")]))["ok"]
-    processed=t.invoke("call","manduo_process_clip",original,"-",data=dict(
-        sequenceId="seq-1",clipId="reverse",action="reverse",expectedRevision=1,requestId="derive"))
+    processed=pc.cli(t.cli, 'manduo_process_clip', original, data=dict(
+        sequenceId="seq-1",clipId="reverse",action="reverse",expectedRevision=1,requestId="derive"), ok=None)
     assert processed["ok"],processed
     derived=processed["derivedAssetVersionId"]
     lut="LUT_3D_SIZE 2\n"+"".join(f"{x} {y} {z}\n" for z in (0,1) for y in (0,1) for x in (0,1))
@@ -191,10 +192,10 @@ def package():
     proxy.rename(old)
     client=t.McpClient(t.cli.with_name("manduo-mcp.exe"))
     try:
-        assert client.call("manduo_open_project",dict(path=str(original)))["ok"]
+        assert client.operation("manduo_open_project",dict(path=str(original)))["ok"]
         args=dict(mode="used",sequenceId="seq-1",path=str(target))
-        assert not client.call("manduo_package",dict(args,expectedRevision=5))["ok"]
-        packed=client.call("manduo_package",dict(args,expectedRevision=6))
+        assert not client.operation("manduo_package",dict(args,expectedRevision=5))["ok"]
+        packed=client.operation("manduo_package",dict(args,expectedRevision=6))
         assert packed["ok"] and not packed["historyIncluded"] and packed["uniqueFiles"]==3,packed
     finally:
         client.close()

@@ -1,23 +1,18 @@
 """Exercise one database across independent CLI processes, including stale IDs."""
 
+import program_client as pc
 import test_cut4_reliability as t
 import sys
 
 
 def seq(action, revision=0, root="seq-1", **params):
-    return t.invoke(
-        "call",
-        "manduo_sequence",
-        t.project,
-        "-",
-        data=dict(
+    return pc.cli(t.cli, 'manduo_sequence', t.project, data=dict(
             action=action,
             sequenceId=root,
             expectedRevision=revision,
             requestId=f"manage-{revision}",
             **params,
-        ),
-    )
+        ), ok=None)
 
 
 def read(key):

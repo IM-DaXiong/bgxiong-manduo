@@ -40,7 +40,7 @@ def mcp():
     client = McpClient(cli.with_name("manduo-mcp.exe"))
 
     def call(name, **kw):
-        out = client.call("manduo_" + name, kw)
+        out = client.operation("manduo_" + name, kw)
         assert out.get("ok"), out
         return out
 
@@ -147,10 +147,10 @@ def effects():
     assert commit(0, clip("a", 0, 50, asset="red"), right)["ok"]
     client = McpClient(cli.with_name("manduo-mcp.exe"))
     try:
-        assert client.call("manduo_open_project", dict(path=str(root / "fx")))["ok"]
+        assert client.operation("manduo_open_project", dict(path=str(root / "fx")))["ok"]
         original = read()
         key = None
-        result = client.call(
+        result = client.operation(
             "manduo_add_transition",
             dict(outgoingClipId="a", durationFrames=26, expectedRevision=1),
         )
@@ -166,7 +166,7 @@ def effects():
                 ("remove", 0),
             ]
         ):
-            ret = client.call(
+            ret = client.operation(
                 "manduo_add_transition",
                 dict(
                     outgoingClipId="a",

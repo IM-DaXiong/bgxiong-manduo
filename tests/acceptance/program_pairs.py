@@ -29,6 +29,7 @@ class Pair:
         self.count = self.ops = self.req = 0
         self.warm = warm
         self.results = []
+        self.timing = []
 
     def close(self):
         if self.p:
@@ -37,6 +38,7 @@ class Pair:
             self.p = None
 
     def start(self):
+        start = time.perf_counter()
         self.p = subprocess.Popen([self.binary/'manduo-mcp.exe','--profile','full'], cwd=self.binary,
                                   env=self.env, stdin=-1, stdout=-1, stderr=self.service,
                                   text=True,encoding='utf8')
@@ -46,12 +48,14 @@ class Pair:
         self.p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         directory = self.rpc('tools/list')
         assert len(directory['tools']) == (5 if self.new else 88)
+        self.timing.append(('handshake', (time.perf_counter()-start)*1000))
 
     def begin(self, case):
         if self.p is None and self.warm:
             self.start()
             assert self.call('connection_status',None)['serverId']=='bgxiong-manduo'
         self.count = self.ops = 0
+        self.timing.clear()
         self.case = case
         self.started = time.perf_counter()
         if self.p is None:
@@ -60,7 +64,11 @@ class Pair:
     def end(self):
         row = dict(case=self.case, version='candidate' if self.new else 'original',
                    warm=self.warm, ms=round((time.perf_counter()-self.started)*1000,2),
-                   calls=self.count, native=self.ops)
+                   calls=self.count, native=self.ops,
+                   handshakeMs=round(sum(ms for op,ms in self.timing if op=='handshake'),2),
+                   operationMs=round(sum(ms for op,ms in self.timing if op!='handshake'),2))
+        with (self.root/'timing.jsonl').open('a', encoding='utf8') as f:
+            f.write(json.dumps(dict(case=self.case, events=self.timing))+'\n')
         self.results.append(row)
         print('PASS', self.root.name, row, flush=True)
         with (self.root.parent/'results.jsonl').open('a', encoding='utf8') as f:
@@ -86,7 +94,10 @@ class Pair:
 
     def invoke(self, name, /, **args):
         self.count += 1
+        start=time.perf_counter()
         result = self.rpc('tools/call',name='manduo_'+name,arguments=args)
+        label = ','.join(s.get('op','let').removeprefix('manduo_') for s in args['steps']) if self.new and 'steps' in args else name
+        self.timing.append((label,(time.perf_counter()-start)*1000))
         return json.loads(result['content'][0]['text'])
 
     def run(self, steps, output, entry='run', program_id=None):

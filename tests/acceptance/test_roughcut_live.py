@@ -1,6 +1,7 @@
 """Two-process live event visibility for rough-cut (stdio MCP + poller)."""
 from __future__ import annotations
 
+import program_client as pc
 import json
 import os
 import subprocess
@@ -15,24 +16,12 @@ SKILL = {"skillId": "story-trailer-roughcut", "skillVersion": "0.0.1", "skillDig
 
 
 def rpc(messages, env=None, cwd=None, timeout=90):
-    proc = subprocess.run(
-        [str(MCP)],
-        input="\n".join(json.dumps(dict(jsonrpc="2.0", **m), ensure_ascii=False) for m in messages) + "\n",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=timeout,
-        cwd=str(cwd or MCP.parent),
-        env=env or os.environ.copy(),
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"mcp exit={proc.returncode} stderr={proc.stderr[-1000:]} stdout={proc.stdout[-1000:]}")
-    return [json.loads(s) for s in proc.stdout.splitlines() if s.strip()]
+    return pc.dialog(MCP,messages,cwd=cwd or MCP.parent,env=env,timeout=timeout)
 
 
 def payload(replies, id_):
     by = {r["id"]: r for r in replies if "id" in r}
-    return json.loads(by[id_]["result"]["content"][0]["text"])
+    return pc.native(by[id_])
 
 
 def open_flow(path, extra):
@@ -40,7 +29,7 @@ def open_flow(path, extra):
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                      "clientInfo": {"name": "live", "version": "1"}}},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(path)}}},
+        pc.instruction(2, "manduo_open_project", {"path": str(path)}),
         *extra,
     ]
 
@@ -53,10 +42,8 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "live", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
-                                                         "arguments": {"path": str(proj), "projectId": "live-p1", "name": "Live"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
-                                                         "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            pc.instruction(2, "manduo_create_project", {"path": str(proj), "projectId": "live-p1", "name": "Live"}),
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
         ])
         assert payload(created, 2)["ok"]
         run = payload(created, 3)
@@ -73,9 +60,7 @@ def main():
             while not stop_poll.is_set():
                 t0 = time.perf_counter()
                 replies = rpc(open_flow(proj, [
-                    {"id": 3, "method": "tools/call",
-                     "params": {"name": "manduo_run_status",
-                                "arguments": {"runId": run_id, "afterEventSeq": cursor}}},
+                    pc.instruction(3, "manduo_run_status", {"runId": run_id, "afterEventSeq": cursor}),
                 ]))
                 body = payload(replies, 3)
                 assert body["ok"], body
@@ -93,9 +78,8 @@ def main():
         # Observe (waiting music-like) then stop
         t_obs = time.perf_counter()
         obs = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_observe",
-                                                         "arguments": {"runId": run_id,
-                                                                       "observation": {"waiting": "music"}}}},
+            pc.instruction(3, "manduo_run_observe", {"runId": run_id,
+                                                                       "observation": {"waiting": "music"}}),
         ]))
         assert payload(obs, 3)["ok"], payload(obs, 3)
         obs_latency_budget_ms = 500.0
@@ -108,7 +92,7 @@ def main():
         assert seen["observe"] <= obs_latency_budget_ms + 250.0, f"observe latency too high: {seen}"
 
         stop = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+            pc.instruction(3, "manduo_run_stop", {"runId": run_id}),
         ]))
         assert payload(stop, 3)["run"]["status"] == "stopped"
         deadline = time.time() + 5
@@ -120,43 +104,41 @@ def main():
 
         copy = root / "copy"
         saved = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_save_as", "arguments": {"path": str(copy)}}},
+            pc.instruction(3, "manduo_save_as", {"path": str(copy)}),
         ]))
         assert payload(saved, 3)["ok"], payload(saved, 3)
         other = rpc([
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "live", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(copy)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_finish", "arguments": {"runId": "pending"}}},
+            pc.instruction(2, "manduo_open_project", {"path": str(copy)}),
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
+            pc.instruction(4, "manduo_run_finish", {"runId": "pending"}),
         ])
         other_start = payload(other, 3)
         assert other_start["ok"], other_start
         finished = rpc(open_flow(copy, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_finish",
-                                                         "arguments": {"runId": other_start["run"]["runId"]}}},
+            pc.instruction(3, "manduo_run_finish", {"runId": other_start["run"]["runId"]}),
         ]))
         assert payload(finished, 3)["run"]["status"] == "completed"
 
         rebound = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_status",
-                                                         "arguments": {"runId": run_id, "bind": True}}},
+            pc.instruction(3, "manduo_run_status", {"runId": run_id, "bind": True}),
         ]))
         assert payload(rebound, 3)["ok"] and payload(rebound, 3)["run"]["status"] == "stopped"
         assert payload(rebound, 3)["resume"] == "start_new_run"
         assert payload(rebound, 3)["headlessOk"] is True
 
         resumed = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
         ]))
         assert payload(resumed, 3)["ok"], payload(resumed, 3)
         new_run = payload(resumed, 3)["run"]["runId"]
         media = root / "dummy.bin"
         media.write_bytes(b"dummy")
         imported = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_asset", "arguments": {
-                "assetVersionId": "live-av", "alias": "镜头", "mediaPath": str(media)}}},
+            pc.instruction(3, "manduo_import_asset", {
+                "assetVersionId": "live-av", "alias": "镜头", "mediaPath": str(media)}),
         ]))
         assert payload(imported, 3)["ok"]
         first_batch = {
@@ -169,13 +151,13 @@ def main():
             }],
         }
         first = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": first_batch}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": new_run}}},
+            pc.instruction(3, "manduo_commit_edit", {"batch": first_batch}),
+            pc.instruction(4, "manduo_run_stop", {"runId": new_run}),
         ]))
         assert payload(first, 3)["ok"] and payload(first, 3)["revision"] == 1, payload(first, 3)
         assert payload(first, 4)["run"]["status"] == "stopped"
         third = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
         ]))
         assert payload(third, 3)["ok"], payload(third, 3)
         third_run = payload(third, 3)["run"]["runId"]
@@ -183,8 +165,8 @@ def main():
         replay_batch["runId"] = third_run
         replay_batch["operations"] = [{"op": "deleteClip", "clipId": "cross-clip"}]
         replay = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": replay_batch}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_project_status", "arguments": {}}},
+            pc.instruction(3, "manduo_commit_edit", {"batch": replay_batch}),
+            pc.instruction(4, "manduo_project_status", {}),
         ]))
         assert payload(replay, 3)["conflictCode"] == "request_payload_conflict", payload(replay, 3)
         assert payload(replay, 4)["revision"] == 1
@@ -204,7 +186,7 @@ def main():
             committed = subprocess.run([str(cli), "commit", str(proj), str(batch)], capture_output=True, text=True, encoding="utf-8", timeout=20)
             assert committed.returncode == 0, committed.stdout + committed.stderr
             stale = rpc(open_flow(proj, [
-                {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_status", "arguments": {"runId": third_run}}},
+                pc.instruction(3, "manduo_run_status", {"runId": third_run}),
             ]))
             human = payload(stale, 3)
             assert human["humanEditSuperseded"] is True and human["canContinue"] is False, human

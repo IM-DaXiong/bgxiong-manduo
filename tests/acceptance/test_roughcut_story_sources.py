@@ -1,6 +1,7 @@
 """Import canvas/story snapshot: stable id merge + missing media report."""
 from __future__ import annotations
 
+import program_client as pc
 import json
 import os
 import subprocess
@@ -12,24 +13,12 @@ MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-mcp")
 
 
 def rpc(messages):
-    proc = subprocess.run(
-        [str(MCP)],
-        input="\n".join(json.dumps(dict(jsonrpc="2.0", **m), ensure_ascii=False) for m in messages) + "\n",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=90,
-        cwd=str(MCP.parent),
-        env=os.environ.copy(),
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"mcp exit={proc.returncode} stderr={proc.stderr[-1000:]}")
-    return [json.loads(s) for s in proc.stdout.splitlines() if s.strip()]
+    return pc.dialog(MCP,messages,cwd=MCP.parent,timeout=90)
 
 
 def payload(replies, id_):
     by = {r["id"]: r for r in replies if "id" in r}
-    return json.loads(by[id_]["result"]["content"][0]["text"])
+    return pc.native(by[id_])
 
 
 def main():
@@ -72,12 +61,9 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "story-src", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
-                                                         "arguments": {"path": str(proj), "projectId": "story-p1", "name": "Story"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_canvas",
-                                                         "arguments": {"snapshot": snap, "refreshCurrent": True}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_import_canvas",
-                                                         "arguments": {"snapshot": snap, "refreshCurrent": True}}},
+            pc.instruction(2, "manduo_create_project", {"path": str(proj), "projectId": "story-p1", "name": "Story"}),
+            pc.instruction(3, "manduo_import_canvas", {"snapshot": snap, "refreshCurrent": True}),
+            pc.instruction(4, "manduo_import_canvas", {"snapshot": snap, "refreshCurrent": True}),
         ])
         assert payload(created, 2)["ok"]
         r1 = payload(created, 3)
@@ -92,9 +78,8 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "story-src", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_canvas",
-                                                         "arguments": {"snapshot": partial, "refreshCurrent": True}}},
+            pc.instruction(2, "manduo_open_project", {"path": str(proj)}),
+            pc.instruction(3, "manduo_import_canvas", {"snapshot": partial, "refreshCurrent": True}),
         ])
         denied = payload(refused, 3)
         assert denied["ok"] is False and denied["code"] == "partial_snapshot_cannot_refresh", denied

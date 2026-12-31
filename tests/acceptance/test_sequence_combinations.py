@@ -1,5 +1,6 @@
 """Cross-sequence operations that worked separately but lost their target or layer."""
 
+import program_client as pc
 from test_nested_sequences import t, read, seq, render
 import sys
 
@@ -56,13 +57,7 @@ def target():
     assert seq("new", 0, name="第二条")["ok"]
 
     def media(**kw):
-        return t.invoke(
-            "call",
-            "manduo_motion_project",
-            t.project,
-            "-",
-            data=dict(action="local.media", **kw),
-        )
+        return pc.cli(t.cli, 'manduo_motion_project', t.project, data=dict(action="local.media", **kw), ok=None)
 
     assert media(sequenceId="seq-1")["ok"]
     r = media()

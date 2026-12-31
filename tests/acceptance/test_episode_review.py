@@ -6,6 +6,7 @@ Usage:
 """
 from __future__ import annotations
 
+import program_client as pc
 import json
 import os
 import shutil
@@ -82,10 +83,9 @@ class McpClient:
         assert line, "MCP EOF"
         return json.loads(line)
 
-    def call(self, name: str, args: dict) -> dict:
-        msg = self.rpc("tools/call", {"name": name, "arguments": args})
-        assert "error" not in msg, f"{name} RPC error: {msg}"
-        return json.loads(msg["result"]["content"][0]["text"])
+    def operation(self, name: str, args: dict) -> dict:
+        reply = pc.dispatch(self.rpc, name, args)
+        return pc.native(reply)
 
     def close(self) -> None:
         try:
@@ -116,11 +116,11 @@ def main() -> int:
 
     client = McpClient(mcp_exe)
     try:
-        cr = client.call("manduo_create_project", {
+        cr = client.operation("manduo_create_project", {
             "path": str(out_dir / "proj"), "projectId": "review-t06", "fps": 24,
         })
         assert cr.get("ok"), cr
-        imp = client.call("manduo_import_asset", {
+        imp = client.operation("manduo_import_asset", {
             "assetVersionId": "av-01",
             "alias": "01",
             "mediaPath": str(src_mp4),
@@ -129,7 +129,7 @@ def main() -> int:
         av_id = imp.get("assetVersionId", "av-01")
 
         # 1) First request: [0, 84, 170] with maxDimension=240
-        r1 = client.call("manduo_read_source_frames", {
+        r1 = client.operation("manduo_read_source_frames", {
             "assetVersionId": av_id,
             "frames": [0, 84, 170],
             "maxDimension": 240,
@@ -147,7 +147,7 @@ def main() -> int:
             assert max(fw, fh) <= 240, f"single frame exceeded 240: {fw}x{fh}"
 
         # 2) Second request with different frame list must NOT overwrite sheet1
-        r2 = client.call("manduo_read_source_frames", {
+        r2 = client.operation("manduo_read_source_frames", {
             "assetVersionId": av_id,
             "frames": [10, 50, 120],
             "maxDimension": 240,

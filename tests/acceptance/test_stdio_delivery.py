@@ -1,3 +1,4 @@
+import program_client as pc
 import json, sys, time, os, subprocess
 from pathlib import Path
 
@@ -10,7 +11,7 @@ class Stdio:
         self.i=0
         self.rpc("initialize",dict(protocolVersion="2025-06-18",capabilities={},clientInfo=dict(name="stdio-test",version="1")))
         self.proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        self.tools={t["name"] for t in self.rpc("tools/list",{})["tools"]}
+        self.tools={t["operationId"] for t in pc.operations(self.rpc)}
         assert len(self.tools)==24
     def rpc(self,m,a):
         self.i+=1
@@ -22,7 +23,7 @@ class Stdio:
     def __call__(self,name,/,**args):
         start=time.monotonic()
         assert "manduo_"+name in self.tools
-        r=json.loads(self.rpc("tools/call",dict(name="manduo_"+name,arguments=args))["content"][0]["text"])
+        r=pc.native(pc.dispatch(self.rpc,"manduo_"+name,args))
         print(name,round(time.monotonic()-start,3),flush=True)
         with (self.root/"calls.jsonl").open("a",encoding="utf-8") as f: print(json.dumps(dict(call=name,args=args,result=r,seconds=round(time.monotonic()-start,3))),file=f)
         assert r.get("ok",True),str(r)[:400]

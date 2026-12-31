@@ -4,6 +4,7 @@ projects. Exercises the real system clipboard and restores previous plain text.
 Run from the Manduo root with <runtime> <evidence-dir> --clipboard.
 """
 
+import program_client as pc
 import ctypes
 import json
 import os
@@ -136,31 +137,13 @@ def dialog(runtime, root, theme, out):
         "BGXIONG_RUNTIME_REGISTRY",
     ):
         env.pop(k, None)
-    doc = dict(
-        jsonrpc="2.0",
-        id=1,
-        method="tools/call",
-        params=dict(
-            name="manduo_create_project",
-            arguments=dict(path=str(proj), name="Agent QA", projectId="agent-ui"),
-        ),
-    )
     mcp = runtime / "manduo-mcp.exe"
-    mk = sp.run(
-        [mcp],
-        input=(
-            json.dumps(dict(id=0, jsonrpc="2.0", method="initialize", params={}))
-            + "\n"
-            + json.dumps(dict(jsonrpc="2.0", method="notifications/initialized"))
-            + "\n"
-            + json.dumps(doc)
-            + "\n"
-        ).encode(),
-        capture_output=True,
-        env={**env, "QT_QPA_PLATFORM": "offscreen"},
-        timeout=30,
-    )
-    assert proj.exists(), mk.stdout[:300]
+    mk = pc.dialog(mcp, [
+        dict(id=0,method="initialize",params={}),
+        dict(method="notifications/initialized"),
+        pc.instruction(1,"manduo_create_project",dict(path=str(proj),name="Agent QA",projectId="agent-ui")),
+    ],env={**env,"QT_QPA_PLATFORM":"offscreen"},timeout=30)
+    assert pc.native(mk[-1])["ok"] and proj.exists(),mk[-1]
 
     desktop, startup = sandbox()
     app = runtime / "manduo-app.exe"
@@ -257,10 +240,10 @@ def interact(hwnd, desktop, pid, root, theme, env, mcp, proj, out, click):
         return dict(id=i, jsonrpc="2.0", method=method, params=params)
 
     def tool(i, name, **args):
-        return request(i, "tools/call", dict(name="manduo_" + name, arguments=args))
+        return pc.instruction(i,"manduo_"+name,args)
 
     def unpack(r):
-        return json.loads(r["result"]["content"][0]["text"])
+        return pc.native(r)
 
     mat = root / "资料 样片"
     mat.mkdir()
@@ -320,16 +303,11 @@ def interact(hwnd, desktop, pid, root, theme, env, mcp, proj, out, click):
                 "--allow-dir",
                 str(mat),
             ], c["args"]
-            p = sp.run(
-                [c["command"], *c["args"]],
-                input=("\n".join(map(json.dumps, reqs)) + "\n").encode(),
-                capture_output=True,
-                timeout=20,
-                env={**env, "QT_QPA_PLATFORM": "offscreen"},
-            )
-            replies = [json.loads(line) for line in p.stdout.splitlines()]
+            replies=pc.dialog(c["command"],reqs,options=c["args"],timeout=20,
+                              env={**env,"QT_QPA_PLATFORM":"offscreen"})
+            assert [t["name"] for t in replies[1]["result"]["tools"]]==pc.ENTRIES
             assert unpack(replies[2]).get("ok"), unpack(replies[2]).get("code")
-            assert unpack(replies[3]).get("code") == "directory_not_authorized"
+            assert unpack(replies[3]).get("code") == "DIRECTORY_NOT_AUTHORIZED"
             print(
                 theme,
                 profile,
@@ -365,9 +343,13 @@ def interact(hwnd, desktop, pid, root, theme, env, mcp, proj, out, click):
             assert e.code == 401
         else:
             raise AssertionError("unauthorized HTTP allowed")
-        replies = [rpc(req, c["headers"]) for req in reqs]
+        def send(method,params):
+            return rpc(request(pc.uuid.uuid4().hex,method,params),c["headers"])
+        replies = [pc.dispatch(send,req["op"],req["args"]) if "op" in req else rpc(req,c["headers"])
+                   for req in reqs]
+        assert [t["name"] for t in replies[1]["result"]["tools"]]==pc.ENTRIES
         assert unpack(replies[2]).get("ok")
-        assert unpack(replies[3]).get("code") == "directory_not_authorized"
+        assert unpack(replies[3]).get("code") == "DIRECTORY_NOT_AUTHORIZED"
         print(
             theme, "HTTP", len(replies[1]["result"]["tools"]), "401/allowed/denied ok"
         )
@@ -429,11 +411,7 @@ def handoff(runtime, root):
         return reply["result"]
 
     def tool(tool, **args):
-        reply = json.loads(
-            rpc("tools/call", dict(name="manduo_" + tool, arguments=args))["content"][
-                0
-            ]["text"]
-        )
+        reply=pc.native(pc.dispatch(rpc,"manduo_"+tool,args))
         print(
             tool,
             reply.get("sequenceId"),

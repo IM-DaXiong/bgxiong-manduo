@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify real BPM / beat detection on synthetic 120 BPM pulse WAV and silence."""
 from __future__ import annotations
+import program_client as pc
 import json, math, struct, subprocess, sys, tempfile, wave
 from pathlib import Path
 
@@ -31,20 +32,14 @@ def main() -> int:
         sil = Path(raw) / "silence.wav"
         write_pulse_wav(pulse, bpm=120.0, seconds=10.0)
         write_silence_wav(sil, seconds=4.0)
-        p1 = subprocess.run([str(cli), "call", "manduo_analyze_source_audio", "-", "-"],
-                            input=json.dumps({"filePath": str(pulse), "includeBeats": True, "buckets": 256}),
-                            capture_output=True, text=True, encoding="utf-8", cwd=str(cli.parent), check=True)
-        r1 = json.loads(p1.stdout)
+        r1=pc.cli(cli,"manduo_analyze_source_audio","-",dict(filePath=str(pulse),includeBeats=True,buckets=256))
         assert r1.get("ok") and r1.get("beatsStatus") in ("detected", "weak_rhythm"), r1
         bpm = float(r1.get("bpm", 0.0))
         # Allow octave factor (60 / 120 / 240) check? Check direct ±5% around 120
         assert abs(bpm - 120.0) <= 3.6, f"expected ~120 BPM, got {bpm}: {r1}"
         assert len(r1.get("beats", [])) >= 10, r1
 
-        p2 = subprocess.run([str(cli), "call", "manduo_analyze_source_audio", "-", "-"],
-                            input=json.dumps({"filePath": str(sil), "includeBeats": True, "buckets": 128}),
-                            capture_output=True, text=True, encoding="utf-8", cwd=str(cli.parent), check=True)
-        r2 = json.loads(p2.stdout)
+        r2=pc.cli(cli,"manduo_analyze_source_audio","-",dict(filePath=str(sil),includeBeats=True,buckets=128))
         assert r2.get("ok") and r2.get("beatsStatus") == "no_beats_detected" and r2.get("beats") == [], r2
         print(f"PASS test_beat_detection: bpm={bpm}, status={r1['beatsStatus']}, beats={len(r1['beats'])}, conf={r1['beatConfidence']}")
     for raw in sys.argv[2:]:
@@ -52,8 +47,7 @@ def main() -> int:
         # Both source edits have strong half/double tempo peaks, measured
         # independently by spectral flux autocorrelation at 5 ms.
         assert path.name in ("0622-30s.mp4", "0622-婚礼精彩片段.mp4")
-        result=json.loads(subprocess.check_output([str(cli),"call","manduo_analyze_source_audio","-","-"],
-            input=json.dumps(dict(filePath=str(path),includeBeats=True,buckets=256)),encoding="utf-8"))
+        result=pc.cli(cli,"manduo_analyze_source_audio","-",dict(filePath=str(path),includeBeats=True,buckets=256))
         tempo=result["bpm"]
         assert result["beatsStatus"]=="detected" and len(result["beats"])>=10
         assert min(abs(tempo/t-1) for t in (79.47,158.94))<=0.03, tempo

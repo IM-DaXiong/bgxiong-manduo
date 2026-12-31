@@ -64,7 +64,7 @@ def test_route():
     t.tone(t.export(seq, "only-right"), 1.5, 880)
     client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
     try:
-        assert client.call("manduo_open_project", dict(path=str(t.project)))["ok"]
+        assert client.operation("manduo_open_project", dict(path=str(t.project)))["ok"]
         for side, hz in [("right", 880), ("left", 440)]:
             args = dict(
                 assetVersionId="two",
@@ -73,10 +73,10 @@ def test_route():
                 startSec=0,
                 durationSec=4,
             )
-            wav = client.call("manduo_read_source_audio", args)
+            wav = client.operation("manduo_read_source_audio", args)
             assert wav["ok"] and wav["channels"] == 1 and wav["streamIndex"] == 2, wav
             t.tone(Path(wav["artifacts"][0]["path"]), 1.5, hz)
-            stats = client.call("manduo_analyze_source_audio", dict(**args, buckets=16))
+            stats = client.operation("manduo_analyze_source_audio", dict(**args, buckets=16))
             assert stats["ok"] and stats["channels"] == 1, stats
             print("wave", side, stats["silenceIntervals"])
             peaks = [x["peakDb"] for x in stats["waveform"]]

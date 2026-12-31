@@ -1,5 +1,6 @@
 """Offline transport fixture plus real Manduo CLI/MCP, SQLite, media probing and edit commands."""
 from __future__ import annotations
+import program_client as pc
 import base64, hashlib, io, json, math, os, sqlite3, struct, subprocess, sys, tempfile, time, wave
 from contextlib import closing
 from pathlib import Path
@@ -37,8 +38,7 @@ def fixtures(root):
     b=audio("score",550,"B")
     c=audio("voice",220)
     answers.update({
-        "capabilities.search":dict(ok=True,data=dict(catalogRevision="fixture")),
-        "capabilities.rules.get":dict(ok=True,data=dict(rules=[dict(ruleId="audioCandidates")],rulesRevision="1",materialDigest="test")),
+        "rules":dict(rules=[dict(ruleId="audioCandidates")],rulesRevision="1",materialDigest="test"),
         "music.preflight":dict(ok=True,data=dict(ready=True)),
         "speech.preflight":dict(ok=True,data=dict(ready=True)),
         "generation.quote":dict(ok=True,data=dict(billingClass="localFree",estimatedTotal=0)),
@@ -74,12 +74,17 @@ def test_pair(build,root):
         con.execute("insert into sequence select 'seq-2','second',frame_rate_num,frame_rate_den,width,height,audio_sample_rate,audio_channels,color_space from sequence where sequence_id='seq-1'")
         con.commit()
     seq="seq-2"
-    rid=execute("call","manduo_run_start",project,"-",data=dict(sequenceId=seq,skillId="a",skillDigest="d",skillVersion="1"))["run"]["runId"]
+    rid=pc.cli(cli, 'manduo_run_start', project, data=dict(sequenceId=seq,skillId="a",skillDigest="d",skillVersion="1"), env=env)["run"]["runId"]
     bind=dict(name="manduo_run_status",arguments=dict(runId=rid,bind=True))
     def step(kind,action,**kw):
         return dict(name="manduo_"+kind,arguments=dict(action=action,runId=rid,sequenceId=seq,cueId="cue",attemptId="1",**kw))
     def batch(*items,ok=True):
-        return execute("batch",project,"-",data=[bind,*items],ok=ok)["results"][1:]
+        media=[]
+        out=pc.cli_many(cli,project,*pc.sequence([bind,*items]),env=env,ok=ok,media=media)
+        if media:
+            assert ok and len(items)==len(media)==1 and media[0]["type"]=="resource"
+            out[1]["resource"]=media[0]["resource"]
+        return out[1:] if ok else [out]
     music=step("music","generate",requestKey="mk",params=dict(input=dict(prompt="fixture"),selection={},sources=[]))
     speech=step("speech","generate",requestKey="sk",params=dict(kind="tts",input=dict(target=dict(kind="artifact")),billingClass="localFree"))
     created=batch(music,speech,music)
@@ -155,8 +160,9 @@ def test_pair(build,root):
     assert batch(step("music","preview",**rejected),ok=False)[-1]["code"]=="audio_choice_stale"
     first=batch(step("music","preview",**music_placement))[0]
     assert batch(step("music","commit",**music_placement,previewRef=first["previewRef"]),ok=False)[-1]["code"]=="stale_preview"
-    pair=[step("music","preview",**music_placement),dict(step("music","commit",**music_placement),usePreviousRef=True)]
-    interrupted=subprocess.run([cli,"batch",project,"-"],input=json.dumps([bind,*pair]).encode(),
+    pair=[step("music","preview",**music_placement),step("music","commit",**music_placement,previewRef={"$ref":"s1#/previewRef"})]
+    argv,data=pc.cli_program(cli,project,*pc.sequence([bind,*pair]),env=env)
+    interrupted=subprocess.run(argv,input=data,
                                env=dict(env,MANDUO_TEST_CRASH="before_commit"),capture_output=True,timeout=30)
     assert interrupted.returncode==99,(interrupted.returncode,interrupted.stdout[:400])
     assert list((project/".audio-stage").iterdir())
@@ -175,10 +181,13 @@ def test_pair(build,root):
         proc.stdin.write(json.dumps(req).encode()+b"\n")
         proc.stdin.flush()
         r=json.loads(proc.stdout.readline())["result"]
-        return r["structuredContent"] if "structuredContent" in r else r
+        return r
     def tool(item):
-        r=rpc("tools/call",item)
-        return json.loads(r["content"][0]["text"]) if "content" in r else r
+        r=pc.dispatch(rpc,item["name"],item["arguments"])
+        out=pc.native(r)
+        for part in pc.content(r):
+            if part["type"]=="resource":out["resource"]=part["resource"]
+        return out
     try:
         rpc("initialize",dict(protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="test",version="1")))
         assert tool(dict(name="manduo_open_project",arguments=dict(path=str(project))))["ok"]
@@ -255,28 +264,29 @@ def test_stop_race(build,root):
         p=subprocess.run([cli,*cmd],input=json.dumps(data).encode(),env=env,capture_output=True,timeout=20)
         return json.loads(p.stdout)
     assert invoke("create",project,"stop")["ok"]
-    rid=invoke("call","manduo_run_start",project,"-",data=dict(sequenceId="seq-1",skillId="fixture",
-                    skillVersion="1",skillDigest="test"))["run"]["runId"]
+    rid=pc.cli(cli, 'manduo_run_start', project, data=dict(sequenceId="seq-1",skillId="fixture",
+                    skillVersion="1",skillDigest="test"), env=env)["run"]["runId"]
     bind=dict(name="manduo_run_status",arguments=dict(runId=rid,bind=True))
     music=dict(name="manduo_music",arguments=dict(runId=rid,sequenceId="seq-1",cueId="bed",attemptId="1",
                action="generate",requestKey="score",params=dict(selection={},input={},sources=[])))
     pause=root/"pause-change.apply"
     pause.touch()
-    pending=subprocess.Popen([cli,"batch",project,"-"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    pending.stdin.write(json.dumps([bind,music]).encode())
+    argv,payload=pc.cli_program(cli,project,*pc.sequence([bind,music]),env=env)
+    pending=subprocess.Popen(argv,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    pending.stdin.write(payload)
     pending.stdin.close()
     try:
         deadline=time.monotonic()+8
         while not (root/"entered-change.apply").exists() and time.monotonic()<deadline:time.sleep(.02)
         assert (root/"entered-change.apply").exists()
-        duplicate=invoke("batch",project,"-",data=[bind,music])
-        assert duplicate["results"][-1]["code"]=="audio_submission_unknown",duplicate
-        stopped=invoke("call","manduo_run_stop",project,"-",data=dict(runId=rid))
+        duplicate=pc.cli_many(cli,project,*pc.sequence([bind,music]),env=env,ok=False)
+        assert duplicate["code"]=="audio_submission_unknown",duplicate
+        stopped=pc.cli(cli, 'manduo_run_stop', project, data=dict(runId=rid), env=env)
         assert stopped["ok"] and stopped["run"]["status"]=="stopped",stopped
     finally:
         pause.unlink()
         pending.wait(timeout=15)
-    late=invoke("call","manduo_run_status",project,"-",data=dict(runId=rid))
+    late=pc.cli(cli, 'manduo_run_status', project, data=dict(runId=rid), env=env)
     link=late["audioLinks"]["items"][0]
     assert link["taskId"]=="score" and link["state"]=="late" and "placement" not in link,link
     assert invoke("status",project)["revision"]==0

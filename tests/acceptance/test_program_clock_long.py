@@ -56,7 +56,7 @@ def run(exe, folder):
     record = {}
 
     def call(tool, **args):
-        response = client.call("manduo_" + tool, args)
+        response = client.operation("manduo_" + tool, args)
         assert response.get("ok"), response
         return response
 

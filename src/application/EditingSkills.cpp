@@ -226,6 +226,10 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
         auto prof = nlohmann::json::parse(raw, nullptr, false);
         std::string err;
         if (prof.is_discarded() || !validateEditingSkillProfile(prof, dir, err)) return;
+        // A higher priority pack (or an explicit suppression) already owns
+        // this id. Its shadowed presets cannot participate in the resolution.
+        const auto id = prof.at("id").get<std::string>();
+        if (seenIds.count(id)) return;
         for (const auto seconds : {"15","30","60","120"}) {
             const auto rel = std::string("presets/pacing-") + seconds + "s.json";
             if (!std::filesystem::exists(dir / rel, ec)) continue;
@@ -234,8 +238,6 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
             if (!preset.is_object()) return;
             prof["durationPresets"][seconds] = std::move(preset);
         }
-        const std::string id = prof.value("id", "");
-        if (seenIds.count(id)) return;
         seenIds.insert(id);
 
         EditingSkillInfo info;

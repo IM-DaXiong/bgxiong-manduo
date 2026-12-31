@@ -96,11 +96,20 @@ const Operation& Catalog::resolve(const std::string& name) const {
 }
 void Catalog::seal(const std::string& scope) {
     if(!revision.empty() && scope==sealedScope)return;
-    rulesRevision=project::sha256Bytes(rules.dump());
-    Json signature=Json::array({scope,schema(),rulesRevision});
-    for(auto& [name,entry]:operations)
-        signature.push_back(Json::array({name,effectName(entry.effect),entry.description,entry.schema}));
-    revision=project::sha256Bytes(signature.dump());
+    // Bind the same canonical JSON bytes as [scope,schema,rulesRev,...rows].
+    // Permissions and project changes only replace the first element. A profile
+    // change rebuilds this catalog, and a rule change clears revision first.
+    if(revision.empty()) {
+        rulesRevision=project::sha256Bytes(rules.dump());
+        signatureTail=","+schema().dump()+","+Json(rulesRevision).dump();
+        for(const auto& [name,entry]:operations) {
+            auto row=Json::array({name,effectName(entry.effect),entry.description}).dump();
+            row.back()=',';
+            signatureTail+=","+row+entry.schema.dump()+"]";
+        }
+        signatureTail+="]";
+    }
+    revision=project::sha256Bytes("["+Json(scope).dump()+signatureTail);
     sealedScope=scope;
 }
 static const Json& findInput() {

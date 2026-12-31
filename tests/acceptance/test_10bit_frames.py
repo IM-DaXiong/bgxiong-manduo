@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
 """Verify 10-bit 4:2:0 and 4:2:2 shot analysis (no 0xC0000005 crash) and JPEG frame export."""
 from __future__ import annotations
+import program_client as pc
 import argparse, json, subprocess, tempfile, time
 from pathlib import Path
 
 def call_cli(cli: Path, proj: Path, tool: str, args: dict) -> dict:
-    p = subprocess.run(
-        [str(cli), "call", tool, str(proj), "-"],
-        input=json.dumps(args, ensure_ascii=False),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        cwd=str(cli.parent), timeout=120,
-    )
-    assert p.returncode == 0 or p.stdout.strip(), f"{tool} crashed rc={p.returncode}: {p.stderr[:500]}"
-    return json.loads(p.stdout.strip())
+    return pc.cli(cli,tool,proj,args,ok=None)
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)

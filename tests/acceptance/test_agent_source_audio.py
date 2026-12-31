@@ -38,7 +38,7 @@ def main(exe, output):
     client = McpClient(exe)
 
     def call(tool, **kwargs):
-        value = client.call("manduo_" + tool, kwargs)
+        value = client.operation("manduo_" + tool, kwargs)
         assert value["ok"], (tool, value)
         return value
 
@@ -67,7 +67,7 @@ def main(exe, output):
         bad = batch("busy", 1, dict(op="editTrack", trackId="A1", action="target", value="1"),
                     insert("over", 0, "V2"))
         for tool in ("manduo_preview_edit", "manduo_commit_edit"):
-            rejected = client.call(tool, {"batch": bad})
+            rejected = client.operation(tool, {"batch": bad})
             assert not rejected["ok"] and rejected["error"]["code"] == "source_audio_track_unavailable", rejected
         free = call("preview_edit", batch=batch("next-free", 1, insert("over", 0, "V2")))
         assert [c["trackId"] for c in free["changes"]] == ["V2", "A2"], free

@@ -1,4 +1,5 @@
 """Pass manduo-cli. The test ASR server exercises terminal Any2Text receipts, without a host."""
+import program_client as pc
 import json
 import os
 from pathlib import Path
@@ -66,10 +67,7 @@ def test(cli):
                         asrCommand=sys.executable, asrArgs=[str(Path(__file__).resolve()), "--serve", case])
             if case.startswith("default"):
                 del args["modelId"]
-            result = subprocess.run([cli, "call", "manduo_transcribe_source", project, "-"],
-                                    input=json.dumps(args), capture_output=True, encoding="utf8", timeout=30,
-                                    env=dict(os.environ, ANY2TEXT_INPUT_ROOT="bad", ANY2TEXT_OUTPUT_ROOT="bad"))
-            data = json.loads(result.stdout)
+            data=pc.cli(cli,"manduo_transcribe_source",project,args,env=dict(os.environ, ANY2TEXT_INPUT_ROOT="bad", ANY2TEXT_OUTPUT_ROOT="bad"),ok=not bool(code),timeout=30)
             assert data["tempCleaned"], data
             assert not list((project/"cache").glob("speech-stage-*"))
             if code:

@@ -32,7 +32,7 @@ def main(app, mcp, out):
             client = McpClient(str(mcp))
 
             def call(name, **args):
-                reply = client.call("manduo_" + name, args)
+                reply = client.operation("manduo_" + name, args)
                 assert reply["ok"], (name, reply)
                 return reply
 

@@ -33,9 +33,13 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
             Json status={{"id",id},{"state","checked"}};
             if(step.contains("op")) {
                 op=&catalog.resolve(step.at("op").get<std::string>());
-                const auto& args=step.at("args");
-                expr.validate(args).expect(Json::value_t::object);
-                op->check(args,true);
+                const auto& raw=step.at("args");
+                expr.validate(raw).expect(Json::value_t::object);
+                // A literal argument object is fully known before execution.
+                // Validate it without reinterpreting any nested data as expressions.
+                const bool literal=raw.contains("$literal");
+                const auto& args=literal?raw.at("$literal"):raw;
+                op->check(args,!literal);
                 if(args.contains("skillId") && (op->name=="manduo_attach_music" ||
                    op->name=="manduo_patch_captions" || op->name=="manduo_read_source_frames"))
                     require(program.contains("rulesRev"),"RULES_REV_REQUIRED");
@@ -52,7 +56,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 status["op"]=step.at("op");
                 status["effect"]=effectName(effect);
             } else expr.validate(step.at("let"));
-            if(independent) require(expr.dependencies.empty() && (!op || op->effective(step.at("args"))==Effect::Read),
+            if(independent) require(expr.dependencies.empty() && (!op || status.at("effect")==effectName(Effect::Read)),
                                     "INDEPENDENCE_NOT_PROVEN");
             status["dependencies"]=expr.dependencies;
             summary.push_back(std::move(status));

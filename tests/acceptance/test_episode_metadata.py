@@ -1,4 +1,5 @@
 """Acceptance tests for P2 episode context, layered asset metadata, editor notes, pagination, digest, v5->v9 migration, and CLI/MCP parity."""
+import program_client as pc
 import argparse
 import hashlib
 import json
@@ -98,11 +99,9 @@ class McpClient:
             if msg.get("id") == self._id:
                 return msg
 
-    def call(self, name: str, arguments: dict):
-        resp = self.request("tools/call", {"name": name, "arguments": arguments})
-        assert "result" in resp, f"MCP error for {name}: {resp}"
-        content = resp["result"]["content"][0]["text"]
-        return json.loads(content)
+    def operation(self, name: str, arguments: dict):
+        reply = pc.dispatch(self.request, name, arguments)
+        return pc.native(reply)
 
     def close(self):
         try:
@@ -165,8 +164,8 @@ def main():
         # 1. MCP tools/list & default 25 fps check (V7a, V9)
         mcp = McpClient(mcp_exe)
         try:
-            tools_resp = mcp.request("tools/list")
-            tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+            tools_resp = pc.operations(mcp.request)
+            tools = {t["operationId"]: t for t in tools_resp}
             for required in (
                 "manduo_get_episode_context",
                 "manduo_set_asset_intent",
@@ -183,9 +182,9 @@ def main():
             assert "includeAnalysis" in tools["manduo_asset_detail"]["inputSchema"]["properties"]
             print(f"PASS tools/list ({len(tools)} tools verified)")
 
-            created = mcp.call("manduo_create_project", {"path": str(proj), "projectId": "p-ep1", "name": "寻迹渔阳第一集"})
+            created = mcp.operation("manduo_create_project", {"path": str(proj), "projectId": "p-ep1", "name": "寻迹渔阳第一集"})
             assert created["ok"] is True
-            seq = mcp.call("manduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True})
+            seq = mcp.operation("manduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True})
             assert seq["sequence"]["frameRate"] == {"num": 25, "den": 1}, f"Expected 25/1 default fps, got {seq['sequence']['frameRate']}"
             print("PASS default 25/1 fps on MCP create")
 
@@ -310,35 +309,35 @@ def main():
             isolated = base / "bound"
             agent = McpClient(mcp_exe)
             try:
-                assert agent.call("manduo_create_project", {"path": str(isolated), "projectId": bound["projectId"], "name": "整集"})["ok"]
+                assert agent.operation("manduo_create_project", {"path": str(isolated), "projectId": bound["projectId"], "name": "整集"})["ok"]
                 (isolated / "media").mkdir(exist_ok=True)
                 for i, row in enumerate(bound["versions"]):
                     rel = f"media/{i}.mp4"
                     (isolated / rel).write_bytes(pathlib.Path(row["mediaPath"]).read_bytes())
                     row.update(relativeMediaPath=rel, mediaPath=str(base / "offline.mp4"))
                 upload = dict(snapshot=bound, bindProjectMedia=True, contextSchemaVersion=1)
-                assert not agent.call("manduo_import_canvas", dict(upload, refreshCurrent=True))["ok"]
+                assert not agent.operation("manduo_import_canvas", dict(upload, refreshCurrent=True))["ok"]
                 version = bound.pop("schemaVersion")
-                assert not agent.call("manduo_import_canvas", upload)["ok"]
+                assert not agent.operation("manduo_import_canvas", upload)["ok"]
                 bound["schemaVersion"] = version
                 first = bound["versions"][0]
                 for bad in ("../outside.mp4", str(isolated / "media/0.mp4"), "media/missing.mp4"):
                     first["relativeMediaPath"] = bad
-                    assert not agent.call("manduo_import_canvas", upload)["ok"]
+                    assert not agent.operation("manduo_import_canvas", upload)["ok"]
                 first["relativeMediaPath"] = "media/0.mp4"
-                ok = agent.call("manduo_import_canvas", upload)
+                ok = agent.operation("manduo_import_canvas", upload)
                 assert ok["ok"] and ok["boundProjectMedia"] and ok["imported"] == len(bound["versions"]), ok
                 print("PASS partial project binding and scoped media")
             finally:
                 agent.close()
 
             # Reject unsupported contextSchemaVersion
-            bad_ver = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 99})
+            bad_ver = mcp.operation("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 99})
             assert bad_ver["ok"] is False and bad_ver["code"] == "unsupported_context_schema_version"
             print("PASS reject unsupported contextSchemaVersion=99")
 
             # Import valid snapshot
-            imp = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
+            imp = mcp.operation("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
             assert imp["ok"] is True, imp
             assert imp.get("contextSchemaVersion") == 1, imp
             assert imp.get("metadataDigest") == snapshot["metadataDigest"], imp
@@ -348,9 +347,9 @@ def main():
             print(f"PASS import_canvas with contextSchemaVersion=1 (contextId={ctx_id})")
 
             # 3. Episode context list & summary & paginated >256KiB script (V5)
-            ctx_list = mcp.call("manduo_get_episode_context", {"contextId": "-", "section": "list"})
+            ctx_list = mcp.operation("manduo_get_episode_context", {"contextId": "-", "section": "list"})
             assert ctx_list["ok"] is True and len(ctx_list["items"]) == 1
-            summary = mcp.call("manduo_get_episode_context", {"contextId": ctx_id, "section": "summary"})
+            summary = mcp.operation("manduo_get_episode_context", {"contextId": ctx_id, "section": "summary"})
             assert summary["ok"] is True and summary["summary"]["scriptSourceDigest"] == script_sha
             assert summary["summary"]["episodeSummary"] is None
 
@@ -361,7 +360,7 @@ def main():
                 req = {"contextId": ctx_id, "section": "script", "limit": 16384}
                 if cursor:
                     req["cursor"] = cursor
-                page = mcp.call("manduo_get_episode_context", req)
+                page = mcp.operation("manduo_get_episode_context", req)
                 assert page["ok"] is True, page
                 chunks.append(page["text"])
                 pages += 1
@@ -374,31 +373,31 @@ def main():
             print(f"PASS paginated >256KiB UTF-8 script ({pages} pages, exact byte-for-byte match)")
 
             # Invalid cursor rejected
-            bad_cur = mcp.call("manduo_get_episode_context", {"contextId": ctx_id, "section": "script", "cursor": "bad-cursor"})
+            bad_cur = mcp.operation("manduo_get_episode_context", {"contextId": ctx_id, "section": "script", "cursor": "bad-cursor"})
             assert bad_cur["ok"] is False and bad_cur["error"]["code"] == "invalid_cursor"
 
             # Slots include missing shot with dialogue
-            slots = mcp.call("manduo_get_episode_context", {"contextId": ctx_id, "section": "slots"})
+            slots = mcp.operation("manduo_get_episode_context", {"contextId": ctx_id, "section": "slots"})
             assert slots["ok"] is True and len(slots["items"]) == 2
             assert slots["items"][1]["assetVersionId"] is None and slots["items"][1]["missingReason"] == "missing_media"
             assert slots["items"][1]["dialogueText"] == "信封上沾着雨渍。"
             print("PASS slots & missing shot readable")
 
             # 4. Asset detail isolation between historical v1 and current v2 (V2)
-            d1 = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v1"})
-            d2 = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v2"})
+            d1 = mcp.operation("manduo_asset_detail", {"assetVersionId": "av-s1-v1"})
+            d2 = mcp.operation("manduo_asset_detail", {"assetVersionId": "av-s1-v2"})
             assert d1["ok"] and d2["ok"]
             assert d1["generationRecord"]["prompt"].startswith("历史版本V1提示词")
             assert d1["draft"] is None
             assert d2["generationRecord"]["prompt"].startswith("当前版本V2提示词")
             assert d2["draft"]["prompt"].startswith("未提交的草稿新词")
             assert "analysis" not in d1
-            d1_with_a = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v1", "includeAnalysis": True})
+            d1_with_a = mcp.operation("manduo_asset_detail", {"assetVersionId": "av-s1-v1", "includeAnalysis": True})
             assert "analysis" in d1_with_a
             print("PASS asset_detail layered isolation (v1 vs v2, includeAnalysis opt-in)")
 
             # 5. list_assets compact summary & <=80 codepoint preview (V5)
-            listed = mcp.call("manduo_list_assets", {"limit": 10})
+            listed = mcp.operation("manduo_list_assets", {"limit": 10})
             assert listed["ok"] is True and len(listed["items"]) == 2
             listed_bytes = len(json.dumps(listed, ensure_ascii=False).encode("utf-8"))
             assert listed_bytes < 16384, f"list_assets bloated: {listed_bytes} bytes"
@@ -409,21 +408,21 @@ def main():
             print(f"PASS list_assets compact ({listed_bytes} bytes, promptPreview={len(by_id['av-s1-v1']['promptPreview'])} chars)")
 
             # 6. Editor notes optimistic revision, idempotency, conflict, reimport preservation, clear (V3)
-            w1 = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "保留前半段船桨声"})
+            w1 = mcp.operation("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "保留前半段船桨声"})
             assert w1["ok"] is True and w1["changed"] is True and w1["revision"] == 1, w1
-            w1_noop = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": "保留前半段船桨声"})
+            w1_noop = mcp.operation("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": "保留前半段船桨声"})
             assert w1_noop["ok"] is True and w1_noop["changed"] is False and w1_noop["revision"] == 1, w1_noop
-            w1_conflict = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "冲突覆盖"})
+            w1_conflict = mcp.operation("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "冲突覆盖"})
             assert w1_conflict["ok"] is False and w1_conflict["conflict"] is True and w1_conflict["revision"] == 1, w1_conflict
 
             # Reimport same snapshot must NOT overwrite editor notes!
-            imp2 = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
+            imp2 = mcp.operation("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
             assert imp2["ok"] is True
-            d1_after = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v1"})
+            d1_after = mcp.operation("manduo_asset_detail", {"assetVersionId": "av-s1-v1"})
             assert d1_after["editor"]["editorNotes"] == "保留前半段船桨声" and d1_after["editor"]["revision"] == 1
 
             # Clear editor notes
-            w2 = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": ""})
+            w2 = mcp.operation("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": ""})
             assert w2["ok"] is True and w2["changed"] is True and w2["revision"] == 2
             print("PASS set_asset_intent (write, noop, conflict, reimport-safe, clear)")
 
@@ -440,7 +439,7 @@ def main():
 
             # 8. save-as preserves context & detail (V6)
             saved_dir = base / "proj-saved-as"
-            sa = mcp.call("manduo_save_as", {"path": str(saved_dir)})
+            sa = mcp.operation("manduo_save_as", {"path": str(saved_dir)})
             assert sa["ok"] is True
             sa_sum = run_cli(cli, "episode-context", saved_dir, ctx_id, "summary")
             assert sa_sum["summary"]["scriptSourceDigest"] == script_sha

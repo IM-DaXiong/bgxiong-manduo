@@ -1,4 +1,5 @@
 """Exercise the real older CLI against disposable files only."""
+import program_client as pc
 import argparse, json, os, pathlib, shutil, sqlite3, subprocess, tempfile
 from contextlib import closing
 parser=argparse.ArgumentParser(description=__doc__)
@@ -21,8 +22,7 @@ def call(cli,*command,fail=False):
 def start_run(cli,work):
     start=work/"start.json"
     start.write_text(json.dumps(dict(sequenceId="seq-1",skillId="old",skillVersion="0",skillDigest="d")))
-    p=invoke(cli,"call","manduo_run_start",work,start)
-    return json.loads(p.stdout)["run"]["runId"]
+    return pc.cli(cli,"manduo_run_start",work,json.loads(start.read_text()))["run"]["runId"]
 
 def versions(db):
     return (db.execute("select schema_version from project").fetchone()[0],

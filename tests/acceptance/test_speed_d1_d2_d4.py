@@ -1,6 +1,7 @@
 """Acceptance Test for D1 (Pitch Preservation), D2 (0% Freeze/Hold Segment), and D4 #4 (Ripple Markers & Captions)."""
 from __future__ import annotations
 
+import program_client as pc
 import array
 import cmath
 import json
@@ -87,13 +88,9 @@ class McpClient:
             raise RuntimeError(f"MCP EOF; stderr={err}")
         return json.loads(line)
 
-    def call(self, name: str, args: dict) -> dict:
-        res = self.rpc("tools/call", {"name": name, "arguments": args})
-        if "error" in res:
-            raise RuntimeError(f"MCP error {name}: {res['error']}")
-        content = res["result"]["content"]
-        text = content[0]["text"]
-        return json.loads(text)
+    def operation(self, name: str, args: dict) -> dict:
+        reply = pc.dispatch(self.rpc, name, args)
+        return pc.native(reply)
 
     def close(self) -> None:
         try:
@@ -215,7 +212,7 @@ def main() -> int:
         try:
             # --- Project 1: D1 & D2 single-clip export tests ---
             proj1 = tmp / "proj1"
-            c = cli.call("manduo_create_project", {
+            c = cli.operation("manduo_create_project", {
                 "path": str(proj1),
                 "projectId": "d1d2-test",
                 "name": "D1 D2 Test",
@@ -227,14 +224,14 @@ def main() -> int:
             seq_id = c.get("sequenceId", "seq-1")
             rev = c.get("revision", 0)
 
-            imp = cli.call("manduo_import_asset", {
+            imp = cli.operation("manduo_import_asset", {
                 "assetVersionId": "av-sine",
                 "alias": "sine440",
                 "mediaPath": str(src_clip),
             })
             assert imp.get("ok"), f"import failed: {imp}"
 
-            ins = cli.call("manduo_commit_edit", {
+            ins = cli.operation("manduo_commit_edit", {
                 "batch": {
                     "projectId": "d1d2-test",
                     "sequenceId": seq_id,
@@ -254,7 +251,7 @@ def main() -> int:
             assert ins.get("ok"), f"insert failed: {ins}"
 
             # D1.1: 2x speed, omit preservePitch -> must default to True -> dominant freq ~440Hz
-            r_2x_def = cli.call("manduo_set_speed_curve", {
+            r_2x_def = cli.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "keys": [
@@ -267,7 +264,7 @@ def main() -> int:
             assert r_2x_def.get("preservePitch") is True, f"default preservePitch should be True: {r_2x_def}"
 
             out_2x_keep = tmp / "out_2x_keep.mp4"
-            ex1 = cli.call("manduo_export_job", {"outputPath": str(out_2x_keep), "overwrite": True})
+            ex1 = cli.operation("manduo_export_job", {"outputPath": str(out_2x_keep), "overwrite": True})
             assert ex1.get("ok"), f"export 2x keep failed: {ex1}"
             pcm_2x_keep = extract_mono_pcm(ffmpeg, out_2x_keep, env)
             f_2x_keep = dominant_freq_hz(pcm_2x_keep, 0.5)
@@ -275,7 +272,7 @@ def main() -> int:
             assert abs(f_2x_keep - 440.0) < 18.0, f"2x preservePitch=True freq mismatch: {f_2x_keep}"
 
             # D1.2: 2x speed, preservePitch=False -> dominant freq ~880Hz
-            r_2x_false = cli.call("manduo_set_speed_curve", {
+            r_2x_false = cli.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "keys": [
@@ -287,7 +284,7 @@ def main() -> int:
             })
             assert r_2x_false.get("ok") and r_2x_false.get("preservePitch") is False, f"2x false failed: {r_2x_false}"
             out_2x_shift = tmp / "out_2x_shift.mp4"
-            ex2 = cli.call("manduo_export_job", {"outputPath": str(out_2x_shift), "overwrite": True})
+            ex2 = cli.operation("manduo_export_job", {"outputPath": str(out_2x_shift), "overwrite": True})
             assert ex2.get("ok"), f"export 2x shift failed: {ex2}"
             pcm_2x_shift = extract_mono_pcm(ffmpeg, out_2x_shift, env)
             f_2x_shift = dominant_freq_hz(pcm_2x_shift, 0.5)
@@ -295,7 +292,7 @@ def main() -> int:
             assert abs(f_2x_shift - 880.0) < 20.0, f"2x preservePitch=False freq mismatch: {f_2x_shift}"
 
             # D1.3: 0.5x speed, preservePitch=True -> dominant freq ~440Hz
-            r_half = cli.call("manduo_set_speed_curve", {
+            r_half = cli.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "keys": [
@@ -307,7 +304,7 @@ def main() -> int:
             })
             assert r_half.get("ok"), f"0.5x failed: {r_half}"
             out_half_keep = tmp / "out_half_keep.mp4"
-            ex3 = cli.call("manduo_export_job", {"outputPath": str(out_half_keep), "overwrite": True})
+            ex3 = cli.operation("manduo_export_job", {"outputPath": str(out_half_keep), "overwrite": True})
             assert ex3.get("ok"), f"export 0.5x keep failed: {ex3}"
             pcm_half_keep = extract_mono_pcm(ffmpeg, out_half_keep, env)
             f_half_keep = dominant_freq_hz(pcm_half_keep, 2.0)
@@ -315,7 +312,7 @@ def main() -> int:
             assert abs(f_half_keep - 440.0) < 18.0, f"0.5x preservePitch=True freq mismatch: {f_half_keep}"
 
             # D2.1: speed=0 without holdFrames MUST be rejected
-            bad_zero = cli.call("manduo_set_speed_curve", {
+            bad_zero = cli.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "keys": [
@@ -329,7 +326,7 @@ def main() -> int:
             print(f"[D2] speed=0 without holdFrames rejected: {bad_zero.get('code') or bad_zero.get('message')}")
 
             # D2.2: valid 25-frame (1s) 0% hold at source frame 50 -> 125f export, frames 50..74 frozen, audio muted
-            good_hold = cli.call("manduo_set_speed_curve", {
+            good_hold = cli.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "keys": [
@@ -343,7 +340,7 @@ def main() -> int:
             assert good_hold.get("ok"), f"valid 0% hold failed: {good_hold}"
 
             out_hold = tmp / "out_hold.mp4"
-            ex_hold = cli.call("manduo_export_job", {"outputPath": str(out_hold), "overwrite": True})
+            ex_hold = cli.operation("manduo_export_job", {"outputPath": str(out_hold), "overwrite": True})
             assert ex_hold.get("ok"), f"export hold failed: {ex_hold}"
 
             src_reds = decode_frame_red_means(ffmpeg, src_clip, env)
@@ -369,7 +366,7 @@ def main() -> int:
 
             # --- D4 #4 via MCP: ripple speed hold shifts markers & captions ---
             proj2 = tmp / "proj2"
-            c2 = cli.call("manduo_create_project", {
+            c2 = cli.operation("manduo_create_project", {
                 "path": str(proj2),
                 "projectId": "d4-mcp",
                 "name": "D4 Ripple MCP",
@@ -380,8 +377,8 @@ def main() -> int:
             assert c2.get("ok"), f"create proj2 failed: {c2}"
             seq2 = c2.get("sequenceId", "seq-1")
             rev2 = c2.get("revision", 0)
-            cli.call("manduo_import_asset", {"assetVersionId": "av-s2", "alias": "s2", "mediaPath": str(src_clip)})
-            ins2 = cli.call("manduo_commit_edit", {
+            cli.operation("manduo_import_asset", {"assetVersionId": "av-s2", "alias": "s2", "mediaPath": str(src_clip)})
+            ins2 = cli.operation("manduo_commit_edit", {
                 "batch": {
                     "projectId": "d4-mcp",
                     "sequenceId": seq2,
@@ -417,7 +414,7 @@ def main() -> int:
             })
             assert ins2.get("ok"), f"d4-init failed: {ins2}"
 
-            r_rip = cli.call("manduo_set_speed_curve", {
+            r_rip = cli.operation("manduo_set_speed_curve", {
                 "sequenceId": seq2,
                 "clipId": "c1",
                 "keys": [
@@ -429,7 +426,7 @@ def main() -> int:
             })
             assert r_rip.get("ok"), f"ripple hold failed: {r_rip}"
 
-            dump = cli.call("manduo_dump_sequence", {"sequenceId": seq2})
+            dump = cli.operation("manduo_dump_sequence", {"sequenceId": seq2})
             seq_obj = dump.get("sequence", dump)
             markers = seq_obj.get("markers", [])
             captions = seq_obj.get("captions", [])

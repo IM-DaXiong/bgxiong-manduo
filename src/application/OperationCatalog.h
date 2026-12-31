@@ -18,7 +18,7 @@ class Journal;
 struct Catalog {
     std::function<std::unique_ptr<Journal>(const Json&,bool)> admit;
     std::map<std::string, Operation> operations;
-    std::string revision,rulesRevision,sealedScope;
+    std::string revision,rulesRevision,sealedScope,signatureTail;
     Json ruleSources=Json::array();
     Json rules=Json::array();
     bool shortLived=false;

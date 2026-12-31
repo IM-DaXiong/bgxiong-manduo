@@ -7,7 +7,7 @@ import test_cut4_reliability as t
 
 def open_client():
     client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
-    assert client.call("manduo_open_project", dict(path=str(t.project)))["ok"]
+    assert client.operation("manduo_open_project", dict(path=str(t.project)))["ok"]
     return client
 
 
@@ -29,16 +29,16 @@ def prepare():
     assert t.commit(0, voice, t.clip("music", 0, 100, "A2", "new"), dict(op="setCaptions", cues=cues))["ok"]
     client = open_client()
     try:
-        result = client.call("manduo_sequence", dict(sequenceId="seq-1", action="copy", name="50fps",
+        result = client.operation("manduo_sequence", dict(sequenceId="seq-1", action="copy", name="50fps",
                                                    expectedRevision=1, requestId="duplicate", fpsNum=50))
         assert result["ok"] and result["sequenceId"] == "seq-3", result
         for sequence, scale in [("seq-1", 1), ("seq-3", 2)]:
             args = dict(sequenceId=sequence, previewOnly=True, expectedRevision=2, fadeFrames=3*scale)
-            preview = client.call("manduo_duck_audio", args)
+            preview = client.operation("manduo_duck_audio", args)
             print("hold", sequence, preview, flush=True)
             assert preview["ok"] and preview["activeRanges"] == [
                 dict(begin=0, end=50*scale), dict(begin=75*scale, end=125*scale)]
-            assert not client.call("manduo_duck_audio", {**args, "dialogueTrackId":"missing"})["ok"]
+            assert not client.operation("manduo_duck_audio", {**args, "dialogueTrackId":"missing"})["ok"]
             (t.root / (sequence + ".json")).write_text(json.dumps(preview))
     finally:
         client.close()
@@ -48,7 +48,7 @@ def verify():
     client = open_client()
     try:
         def read(key):
-            return client.call("manduo_dump_sequence", dict(sequenceId=key))["sequence"]
+            return client.operation("manduo_dump_sequence", dict(sequenceId=key))["sequence"]
         old, new = read("seq-1"), read("seq-3")
         assert old["revision"] == new["revision"] == 4
         assert old.get("masterGainDb", 0) == 0 and abs(new["masterGainDb"]+6) < .5

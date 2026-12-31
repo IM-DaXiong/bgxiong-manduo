@@ -69,16 +69,16 @@ def main(build, runtime):
      assert attach(cueFrame=0)['begin']==0
      c=McpClient(build/'manduo-mcp.exe',env)
      try:
-      assert c.call('manduo_open_project',{'path':str(folder)})['ok']
-      check=c.call('manduo_attach_sfx',args)
+      assert c.operation('manduo_open_project',{'path':str(folder)})['ok']
+      check=c.operation('manduo_attach_sfx',args)
       assert check['previewRef']==result['previewRef'],check
       commit=dict(args,mode='commit',previewRef=result['previewRef'])
-      r=c.call('manduo_attach_sfx',commit)
+      r=c.operation('manduo_attach_sfx',commit)
       print('commit',r,flush=True)
       assert r['ok'] and r['revision']==1
       assert attach(**commit)['reused']
       assert not attach(**dict(commit,cueFrame=119))['ok']
-      rev=c.call('manduo_review_program_range',dict(sequenceId='seq-1',beginFrame=0,endFrame=r['end']))
+      rev=c.operation('manduo_review_program_range',dict(sequenceId='seq-1',beginFrame=0,endFrame=r['end']))
       print('review',str(rev)[:310],flush=True)
       assert rev['ok']
       clip=Path(rev['artifacts'][0]['path'])
@@ -90,26 +90,26 @@ def main(build, runtime):
       print('peak',peak,'sample',hit,'error_frames',err,flush=True)
       assert abs(err)<=1
       nxt=dict(args,requestId='second',expectedRevision=1)
-      p=c.call('manduo_attach_sfx',nxt)
+      p=c.operation('manduo_attach_sfx',nxt)
       assert p['trackId']=='A_sfx_2',p
-      rr=c.call('manduo_attach_sfx',dict(nxt,mode='commit',previewRef=p['previewRef']))
+      rr=c.operation('manduo_attach_sfx',dict(nxt,mode='commit',previewRef=p['previewRef']))
       assert rr['revision']==2,rr
       stopped=dict(args,expectedRevision=2,requestId='third')
-      pp=c.call('manduo_attach_sfx',stopped)
+      pp=c.operation('manduo_attach_sfx',stopped)
       grant['stopped']=True;dump(folder.parent/(folder.name+'.grant'),grant)
-      assert not c.call('manduo_attach_sfx',dict(stopped,mode='commit',previewRef=pp['previewRef']))['ok']
+      assert not c.operation('manduo_attach_sfx',dict(stopped,mode='commit',previewRef=pp['previewRef']))['ok']
       if n==24:
        grant['stopped']=False;dump(folder.parent/(folder.name+'.grant'),grant)
        assert not attach(expectedRevision=1,requestId='stale')['ok']
        swap=dict(stopped,requestId='replace',trackId=r['trackId'],replaceClipId=r['clipId'],cueFrame=100)
-       sp=c.call('manduo_attach_sfx',swap)
+       sp=c.operation('manduo_attach_sfx',swap)
        assert sp['ok'],sp
-       x=c.call('manduo_attach_sfx',dict(swap,mode='commit',previewRef=sp['previewRef']))
+       x=c.operation('manduo_attach_sfx',dict(swap,mode='commit',previewRef=sp['previewRef']))
        assert x['ok'] and x['revision']==3,x
-       undo=c.call('manduo_undo',dict(undoToken=x['undoToken'],requestId='undo-replace'))
+       undo=c.operation('manduo_undo',dict(undoToken=x['undoToken'],requestId='undo-replace'))
        assert undo['ok'],undo
        print('replace undo passed')
-       state=c.call('manduo_dump_sequence',dict(sequenceId='seq-1'))
+       state=c.operation('manduo_dump_sequence',dict(sequenceId='seq-1'))
        assert state['sfxReviewRequired']==[],state
        revision=state['sequence']['revision']
        db=sqlite3.connect(folder/'project.manduo')
@@ -122,14 +122,14 @@ def main(build, runtime):
        db.close()
        video=root/'shot.mp4'
        subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=6','-c:v','libx264',str(video)],check=True,timeout=30)
-       assert c.call('manduo_import_asset',dict(assetVersionId='newshot',alias='shot',mediaPath=str(video)))['ok']
+       assert c.operation('manduo_import_asset',dict(assetVersionId='newshot',alias='shot',mediaPath=str(video)))['ok']
        tb={'num':1,'den':24}
        op=dict(op='insertClip',trackId='V1',clipId='testshot',assetVersionId='newshot',timeline=dict(begin=0,end=130),sourceStart=dict(pts=0,timeBase=tb),sourceEnd=dict(pts=130,timeBase=tb))
        batch=dict(projectId='pid',sequenceId='seq-1',requestId='picture',expectedRevision=revision,operations=[op])
-       add=c.call('manduo_commit_edit',dict(batch=batch))
+       add=c.operation('manduo_commit_edit',dict(batch=batch))
        assert add['ok'],add
        for compact in (True,False):
-        changed=c.call('manduo_dump_sequence',dict(sequenceId='seq-1',summaryOnly=compact))
+        changed=c.operation('manduo_dump_sequence',dict(sequenceId='seq-1',summaryOnly=compact))
         assert {x['clipId'] for x in changed['sfxReviewRequired']}=={r['clipId'],rr['clipId']},changed
        tail=attach(requestId='tail',expectedRevision=add['revision'])
        assert tail['end']==130,tail
@@ -151,23 +151,23 @@ def main(build, runtime):
     c=McpClient(build/'manduo-mcp.exe',env)
     def attach(**kw):return cli('attach-sfx',folder,'-',data={**args,**kw})
     try:
-     assert c.call('manduo_open_project',{'path':str(folder)})['ok']
-     begin=c.call('manduo_run_start',dict(sequenceId='seq-1',skillId='test-sfx',skillVersion='1',skillDigest='7'*64))
+     assert c.operation('manduo_open_project',{'path':str(folder)})['ok']
+     begin=c.operation('manduo_run_start',dict(sequenceId='seq-1',skillId='test-sfx',skillVersion='1',skillDigest='7'*64))
      run=begin['run']['runId']
      assert not attach()['ok']
      scoped=ticket(folder,grant,run)
      managed=dict(args,assetRef=scoped,runId=run)
      assert not attach(**managed)['ok']
-     p=c.call('manduo_attach_sfx',managed)
+     p=c.operation('manduo_attach_sfx',managed)
      print('managed preview',str(p)[:125],flush=True)
      assert p['ok']
-     r=c.call('manduo_attach_sfx',dict(managed,mode='commit',previewRef=p['previewRef']))
+     r=c.operation('manduo_attach_sfx',dict(managed,mode='commit',previewRef=p['previewRef']))
      assert r['ok'],r
      nxt=dict(managed,requestId='nxt',expectedRevision=1)
-     pre=c.call('manduo_attach_sfx',nxt)
+     pre=c.operation('manduo_attach_sfx',nxt)
      assert pre['ok'],pre
-     assert c.call('manduo_run_stop',dict(runId=run))['ok']
-     stopped=c.call('manduo_attach_sfx',dict(nxt,mode='commit',previewRef=pre['previewRef']))
+     assert c.operation('manduo_run_stop',dict(runId=run))['ok']
+     stopped=c.operation('manduo_attach_sfx',dict(nxt,mode='commit',previewRef=pre['previewRef']))
      assert not stopped['ok'],stopped
      print('bound accepted, unbound refused, stop refused',flush=True)
     finally:c.close()
@@ -178,8 +178,8 @@ def main(build, runtime):
     assert sha((copy/'media'/('sfx-a-'+h+'.wav')).read_bytes())==h
     c=McpClient(build/'manduo-mcp.exe',env)
     try:
-     assert c.call('manduo_open_project',{'path':str(copy)})['ok']
-     export=c.call('manduo_export_job',dict(sequenceId='seq-1',outputPath=str(root/'copy.mp4'),hwAccel='off'))
+     assert c.operation('manduo_open_project',{'path':str(copy)})['ok']
+     export=c.operation('manduo_export_job',dict(sequenceId='seq-1',outputPath=str(root/'copy.mp4'),hwAccel='off'))
      print('save-as offline export',str(export)[:228],flush=True)
      assert export['ok'],export
      buf=subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root/'copy.mp4'),'-vn','-ac','1','-ar','48000','-f','s16le','-'],timeout=22)
@@ -222,15 +222,15 @@ def main(build, runtime):
      assert attach(mode='commit',previewRef=a['previewRef'])['reused']
      c=McpClient(build/'manduo-mcp.exe',env)
      try:
-      assert c.call('manduo_open_project',{'path':str(folder)})['ok']
+      assert c.operation('manduo_open_project',{'path':str(folder)})['ok']
       query=dict(clipId=r['clipId'],cueFrame=12,sourceAnchorSample=13056)
-      align=lambda **kw:c.call('manduo_dump_sequence',dict(sequenceId='seq-1',sfxAlignment=dict(query,**kw)))
+      align=lambda **kw:c.operation('manduo_dump_sequence',dict(sequenceId='seq-1',sfxAlignment=dict(query,**kw)))
       suggestion=align()
       assert suggestion['expectedRevision']==1 and suggestion['impact']['centerSample']==11328,suggestion
       assert not align(clipId='unknown')['ok']
       assert not align(cueFrame=0)['ok']
       assert not align(sourceAnchorSample=-1)['ok']
-      assert c.call('manduo_dump_sequence',{})['sequence']['revision']==1
+      assert c.operation('manduo_dump_sequence',{})['sequence']['revision']==1
       media=folder/'media'/('sfx-a-'+h+'.wav')
       media.write_bytes(audio[:-1])
       assert not align()['ok']

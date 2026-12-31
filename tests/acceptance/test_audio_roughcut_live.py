@@ -2,6 +2,7 @@
 No automatic generation. A caller supplies authorized Creator tasks and later
 the actual listening decisions. Artifacts never travel through an ad hoc URL.
 """
+import program_client as pc
 from pathlib import Path
 from fractions import Fraction
 import argparse, base64, hashlib, json, os, subprocess, sys
@@ -32,10 +33,10 @@ class Client:
             if "error" in result:raise RuntimeError(result["error"])
             return result["result"]
     def __call__(self,tool,**kw):
-        r=self.rpc("tools/call",dict(name="manduo_"+tool,arguments=kw))
-        data=json.loads(r["content"][0]["text"])
+        r=pc.dispatch(self.rpc,"manduo_"+tool,kw)
+        data=pc.native(r)
         if not data.get("ok",False):raise RuntimeError(tool+" "+str(data)[:800])
-        if "structuredContent" in r:assert data==r["structuredContent"]
+        if "structuredContent" in r:assert data==pc.output(r["structuredContent"])
         for part in r["content"]:
             if part["type"]=="resource":data["resource"]=part["resource"]
         return data
@@ -51,15 +52,17 @@ class Cli:
         self.project="-"
         self.run=None
     def batch(self,*steps):
-        req=[dict(name="manduo_"+name,arguments=args,usePreviousRef=(i==1)) for i,(name,args) in enumerate(steps)]
+        req=[pc.instruction('s'+str(i),"manduo_"+name,pc.literal(args)) for i,(name,args) in enumerate(steps)]
+        if len(req)==2:
+            req[1]['args']['previewRef']={'$ref':'s0#/previewRef'}
         if self.run and steps[0][0] not in ("run_status","open_project"):
-            req.insert(0,dict(name="manduo_run_status",arguments=dict(runId=self.run,bind=True)))
-        p=subprocess.run([str(self.exe),"batch",str(self.project),"-"],cwd=self.exe.parent,stdout=subprocess.PIPE,
-                         stderr=self.log,input=json.dumps(req).encode(),timeout=180)
-        out=json.loads(p.stdout)
-        if not out["ok"]:
-            raise RuntimeError(str(out.get("results",[out])[-1])[:600])
-        return out["results"][-1]
+            req.insert(0,pc.instruction("b","manduo_run_status",dict(runId=self.run,bind=True)))
+        media=[]
+        result=pc.cli_many(self.exe,self.project,req,{"$ref":req[-1]['id']+"#"},timeout=180,media=media)
+        if media:
+            assert len(steps)==len(media)==1 and media[0]["type"]=="resource"
+            result["resource"]=media[0]["resource"]
+        return result
     def __call__(self,tool,**kw):
         result=self.batch((tool,kw))
         if tool in ("open_project","create_project"):self.project=kw["path"]

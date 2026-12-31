@@ -37,11 +37,11 @@ def main(app, mcp, out):
         return p
 
     def workspace(p):
-        return next((w for w in client.call("manduo_list_workspaces", {})["workspaces"]
+        return next((w for w in client.operation("manduo_list_workspaces", {})["workspaces"]
                      if w["pid"] == p.pid), None)
 
     try:
-        assert client.call("manduo_create_project", {"path": str(project), "projectId": "trailer-test",
+        assert client.operation("manduo_create_project", {"path": str(project), "projectId": "trailer-test",
                                                      "name": "QA"})["ok"]
         other = launch("other", "--open", str(project))
         existing = wait_for(lambda: workspace(other))

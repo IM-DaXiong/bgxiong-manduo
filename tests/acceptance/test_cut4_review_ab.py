@@ -1,4 +1,5 @@
 """Recheck CUT4 A01–04 and B01–06 in combination. <runtime/manduo-cli.exe> <fresh dir> cli|render|desktop."""
+import program_client as pc
 import sys
 import test_cut4_reliability as t
 
@@ -74,8 +75,7 @@ def cuts():
         req = dict(clipId="a", mode="ripple", edge=edge, deltaFrames=delta,
                    expectedRevision=before["revision"], requestId="trim-"+edge)
         for preview in [True, False]:
-            result = t.invoke("call", "manduo_precision_edit", t.project, "-",
-                              data=dict(req, previewOnly=preview))
+            result = pc.cli(t.cli, 'manduo_precision_edit', t.project, data=dict(req, previewOnly=preview), ok=None)
             assert result["ok"], result
             if preview:
                 assert t.read() == before
@@ -148,9 +148,8 @@ def desktop():
     assert t.commit(0, t.clip("a", 0, 50, asset="red"), clip, cue(30), mark(12),
                     dict(op="setAudioParams", clipId="a-source-audio",
                          audio=dict(gainDb=-2, muted=False, fadeInFrames=0, fadeOutFrames=0)))["ok"]
-    assert t.invoke("call", "manduo_add_transition", t.project, "-",
-                    data=dict(outgoingClipId="a", durationFrames=12, type="dissolve",
-                              expectedRevision=1, requestId="fx"))["ok"]
+    assert pc.cli(t.cli, 'manduo_add_transition', t.project, data=dict(outgoingClipId="a", durationFrames=12, type="dissolve",
+                              expectedRevision=1, requestId="fx"), ok=None)["ok"]
     t.desktop("--self-test-cut4-ab-review")
     seq = t.read()
     out = t.export(seq, "route")

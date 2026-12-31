@@ -5,6 +5,7 @@ Case A: F:\\marry\\20231003-枫林香 -> 30s 16:9 multi-cam (Sony S-Log3 + Panas
 Case B: F:\\marry\\20230618-老电车 -> 15s 9:16 portrait reel (minimal-product-reel, zero black bars)
 """
 from __future__ import annotations
+import program_client as pc
 import json, math, os, struct, subprocess, sys, tempfile, time, urllib.request, wave
 from pathlib import Path
 
@@ -15,9 +16,9 @@ def post_rpc(url: str, tok: str, method: str, params: dict, req_id: int, timeout
         return json.loads(r.read().decode("utf-8"))
 
 def call_tool(url: str, tok: str, name: str, args: dict, req_id: int, timeout: int = 240) -> dict:
-    resp = post_rpc(url, tok, "tools/call", {"name": name, "arguments": args}, req_id, timeout=timeout)
-    assert "result" in resp, f"{name} RPC error: {resp}"
-    return json.loads(resp["result"]["content"][0]["text"])
+    def send(method, params):
+        return post_rpc(url, tok, method, params, f"{req_id}.{params['name']}", timeout=timeout)
+    return pc.native(pc.dispatch(send, name, args))
 
 def make_warm_bgm_wav(path: Path, dur_sec: float = 36.0, sr: int = 48000, pulse_hz: float = 1.5) -> None:
     n = int(dur_sec * sr)

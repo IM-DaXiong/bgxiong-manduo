@@ -1,4 +1,5 @@
 """Measure feedback with an empty queue. The reader timestamps real captured frames."""
+import program_client as pc
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ def measure(package, out, mode, index):
                       QT_QUICK_BACKEND="software",QT_LOGGING_TO_CONSOLE="1")
     client=McpClient(str(package/"manduo-mcp.exe"))
     project=root/"project"
-    create=client.call("manduo_create_project",dict(projectId="latency",path=str(project)))
+    create=client.operation("manduo_create_project",dict(projectId="latency",path=str(project)))
     assert create["ok"],create
     with (root/"editor.log").open("wb") as output, (root/"editor.log").open("rb") as log:
         editor=subprocess.Popen([str(package/"manduo-app.exe"),"--record-live-test","--open",str(project)],
@@ -26,16 +27,14 @@ def measure(package, out, mode, index):
         try:
             def current():
                 assert editor.poll() is None
-                return next((w for w in client.call("manduo_list_workspaces",{})["workspaces"]
+                return next((w for w in client.operation("manduo_list_workspaces",{})["workspaces"]
                              if w["pid"]==editor.pid and w["projectId"]=="latency"),None)
 
             def invoke(name,**params):
                 if mode=="mcp":
-                    result=client.call("manduo_"+name,params)
+                    result=client.operation("manduo_"+name,params)
                 else:
-                    proc=subprocess.run([str(package/"manduo-cli.exe"),"call","manduo_"+name,str(project),"-"],
-                                        input=json.dumps(params).encode(),capture_output=True,timeout=15,cwd=package)
-                    result=json.loads(proc.stdout)
+                    result=pc.cli(package/"manduo-cli.exe","manduo_"+name,project,params,timeout=15)
                 assert result["ok"],result
                 return result
 

@@ -140,7 +140,19 @@ Json creatorProcess(const std::string& operation,Json args,bool media,bool readO
         return failure("motion_host_invalid_reply");
     if(sc.at("state")=="unknown")return failure("motion_outcome_unknown");
     if(sc.at("state")=="failed" && response.at("isError")==true && sc.contains("error") &&
-       sc.at("error").is_object())return {{"ok",false},{"error",sc.at("error")}};
+       sc.at("error").is_object()) {
+        Json out={{"ok",false},{"error",sc.at("error")},{"toolId",operation}};
+        if(operation=="generation.submit" || operation=="audio.change.prepare") {
+            out["code"]="motion_host_call_failed";
+            // Never turn contradictory dispatch evidence into a retryable refusal.
+            for(const auto* key:{"taskId","aiTaskId","jobId","planRef","changeSetId","receipt","data"}) {
+                if(sc.contains(key))out[key]=sc.at(key);
+                if(result.contains(key))out[key]=result.at(key);
+            }
+            if(sc.contains("output") && !sc.at("output").is_null())out["data"]=sc.at("output");
+        }
+        return out;
+    }
     if(response.at("isError")!=false || (sc.at("state")!="succeeded" && sc.at("state")!="pending") ||
        !result.contains("state") || result.at("state")!=sc.at("state") || !sc.contains("output"))
         return failure("motion_host_invalid_reply");

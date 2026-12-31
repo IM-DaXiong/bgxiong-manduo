@@ -1,4 +1,5 @@
 """A declined request may be corrected, an unknown submission must not be replayed."""
+import program_client as pc
 import json
 import os
 import sqlite3
@@ -28,12 +29,13 @@ def check(build, root):
         return out
 
     def start():
-        return invoke("call", "manduo_run_start", project, "-", data=dict(
-            sequenceId="seq-1", skillId="check", skillVersion="1", skillDigest="fixture"))["run"]["runId"]
+        return pc.cli(build / "manduo-cli.exe", 'manduo_run_start', project, data=dict(
+            sequenceId="seq-1", skillId="check", skillVersion="1", skillDigest="fixture"), env=env)["run"]["runId"]
 
     def batch(*steps, ok=True):
         bind = dict(name="manduo_run_status", arguments=dict(runId=run, bind=True))
-        return invoke("batch", project, "-", data=[bind, *steps], ok=ok)["results"][-1]
+        out=pc.cli_many(build/"manduo-cli.exe",project,*pc.sequence([bind,*steps]),env=env,ok=ok)
+        return out[-1] if ok else out
 
     def step(kind, action, attempt, **kwargs):
         return dict(name="manduo_" + kind, arguments=dict(
@@ -110,7 +112,7 @@ def check(build, root):
         placement = dict(refs[0], choiceRevision=choice["choiceRevision"], expectedRevision=rev,
                          requestId=attempt, trackId=attempt, begin=0, createTrack=True)
         done = batch(step(kind, "preview", attempt, **placement),
-                     dict(step(kind, "commit", attempt, **placement), usePreviousRef=True))
+                     step(kind, "commit", attempt, **placement, previewRef={"$ref":"s1#/previewRef"}))
         assert done["revision"] == rev + 1
     assert batch(dict(name="manduo_run_finish", arguments=dict(runId=run)))["run"]["status"] == "completed"
     print("PASS refused attempts retained, corrected keys selected, placed and completed on the original run")

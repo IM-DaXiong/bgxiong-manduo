@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """T23: Verify HTTP MCP exports Chinese burned-in captions identically to CLI (offscreen QGuiApplication)."""
 from __future__ import annotations
+import program_client as pc
 import json, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 
@@ -11,9 +12,9 @@ def post_rpc(url: str, tok: str, method: str, params: dict, req_id: int) -> dict
         return json.loads(r.read().decode("utf-8"))
 
 def call_tool(url: str, tok: str, name: str, args: dict, req_id: int) -> dict:
-    resp = post_rpc(url, tok, "tools/call", {"name": name, "arguments": args}, req_id)
-    assert "result" in resp, resp
-    return json.loads(resp["result"]["content"][0]["text"])
+    def send(method, params):
+        return post_rpc(url, tok, method, params, f"{req_id}.{params['name']}")
+    return pc.native(pc.dispatch(send, name, args))
 
 def main() -> int:
     mcp_exe = Path(sys.argv[1]).resolve()

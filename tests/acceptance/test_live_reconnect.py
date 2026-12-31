@@ -1,4 +1,5 @@
 """Drop the sender while the editor owns the import and verify recovery from a second client."""
+import program_client as pc
 import json
 import os
 import sqlite3
@@ -26,15 +27,17 @@ def main(app,mcp,out):
         client=McpClient(str(mcp))
         sender=McpClient(str(mcp))
         try:
-            call=client.call
+            call=client.operation
 
             def current():
                 return next((w for w in call("manduo_list_workspaces",{})["workspaces"] if w["pid"]==editor.pid),None)
 
             key=dict(workspaceId=wait_for(current)["workspaceId"],importId="recover")
             args=dict(key,directory=str(folder))
-            sender.proc.stdin.write(json.dumps(dict(id=2,jsonrpc="2.0",method="tools/call",
-                                         params=dict(name="manduo_import_directory",arguments=args)))+"\n")
+            version=pc.body(sender._rpc("tools/call",dict(name="manduo_describe",arguments={"view":"version"})))
+            request=pc.program(version,"manduo_import_directory",args)
+            sender.proc.stdin.write(json.dumps(dict(id=3,jsonrpc="2.0",method="tools/call",
+                                         params=dict(name="manduo_run",arguments=request)))+"\n")
             sender.proc.stdin.flush()
             wait_for(lambda: current()["busy"])
             sender.proc.kill()

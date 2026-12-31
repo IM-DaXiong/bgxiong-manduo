@@ -1,4 +1,5 @@
 """End-to-end proof using only the public lite MCP tool surface and installed resources."""
+import program_client as pc
 from pathlib import Path
 import json, sys, time, os, subprocess
 from test_external_agent_creative_e2e import post_rpc, call_tool, make_warm_bgm_wav, check_no_black_bars_mp4
@@ -14,9 +15,11 @@ class Agent:
         banner=json.loads(self.proc.stdout.readline())
         self.url,self.token=banner["endpoint"],banner["bearerToken"]
         post_rpc(self.url,self.token,"initialize",dict(protocolVersion="2025-06-18",capabilities={},clientInfo=dict(name="style-check",version="1")),1)
-        tools=post_rpc(self.url,self.token,"tools/list",{},2)["result"]["tools"]
-        self.names={t["name"] for t in tools}
-        self.id=2
+        def send(method,params):
+            self.id+=1
+            return post_rpc(self.url,self.token,method,params,self.id)
+        tools=pc.operations(send)
+        self.names={t["operationId"] for t in tools}
         assert len(tools)<=24
 
     def __call__(self, name, /, **args):

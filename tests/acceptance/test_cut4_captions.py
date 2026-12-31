@@ -54,7 +54,7 @@ def serve(case):
 
 def mcp(project):
     client = t.McpClient(t.cli.with_name("manduo-mcp.exe"))
-    assert client.call("manduo_open_project", dict(path=str(project)))["ok"]
+    assert client.operation("manduo_open_project", dict(path=str(project)))["ok"]
     return client
 
 
@@ -86,7 +86,7 @@ def speech():
     def call(case, **kwargs):
         args = dict(asrCommand=sys.executable, asrArgs=["-B", str(Path(__file__).resolve()), "--serve", case])
         args.update(kwargs)
-        response = client.call("manduo_transcribe_source", args)
+        response = client.operation("manduo_transcribe_source", args)
         print(case, response, flush=True)
         return response
 
@@ -142,7 +142,7 @@ def captions():
     client = mcp(t.project)
     try:
         def patch(req, patches):
-            return client.call("manduo_patch_captions", dict(expectedRevision=1, requestId=req, patches=patches))
+            return client.operation("manduo_patch_captions", dict(expectedRevision=1, requestId=req, patches=patches))
 
         for key, invalid in [("negative", dict(begin=-1)), ("flat", dict(begin=30)),
                              ("style", dict(color="red")), ("missing", dict(id="unknown"))]:
@@ -156,7 +156,7 @@ def captions():
         assert seq["captions"] == expected
         for fmt, separator in [("srt", ","), ("vtt", ".")]:
             output = t.root / ("captions." + fmt)
-            result = client.call("manduo_export_captions", dict(format=fmt, outputPath=str(output)))
+            result = client.operation("manduo_export_captions", dict(format=fmt, outputPath=str(output)))
             assert result["ok"], result
             text = output.read_text(encoding="utf8")
             assert "改后\n两行" in text and "Second\nline" in text and "同文" in text, text

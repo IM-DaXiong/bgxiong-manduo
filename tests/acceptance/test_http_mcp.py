@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify loopback Streamable HTTP MCP auth (401), OPTIONS, Mcp-Session-Id, non-blocking /health, allowlist, and inline JPEG board."""
 from __future__ import annotations
+import program_client as pc
 import base64, json, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
@@ -54,13 +55,19 @@ def main() -> int:
         assert sess_id, f"missing Mcp-Session-Id header: {hdrs}"
 
         code, tl, hdrs2 = post_json(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, tok, sess_id)
-        assert code == 200 and len(tl["result"]["tools"]) <= 24, tl
+        assert code == 200 and [t["name"] for t in tl["result"]["tools"]] == pc.ENTRIES, tl
         assert (hdrs2.get("Mcp-Session-Id") or hdrs2.get("mcp-session-id")) == sess_id
 
+        def send(method, params):
+            frame = dict(jsonrpc="2.0", id=pc.uuid.uuid4().hex, method=method, params=params)
+            code, response, _ = post_json(url, frame, tok, sess_id)
+            assert code == 200, response
+            return response
+
         # 4) Directory outside allowlist is refused
-        code, denied, _ = post_json(url, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "manduo_triage_folder", "arguments": {"folderPath": "C:\\Windows"}}}, tok, sess_id)
-        djson = json.loads(denied["result"]["content"][0]["text"])
-        assert djson.get("ok") is False and djson.get("code") == "directory_not_authorized", djson
+        denied = pc.dispatch(send, "manduo_triage_folder", {"folderPath": "C:\\Windows"})
+        djson = pc.native(denied)
+        assert djson.get("ok") is False and djson.get("code") == "DIRECTORY_NOT_AUTHORIZED", djson
 
         # 5) Zero-import board with inline JPEG ImageContent while /health responds <200ms concurrently
         health_latencies = []
@@ -79,12 +86,12 @@ def main() -> int:
         th = threading.Thread(target=poll_health, daemon=True)
         th.start()
         try:
-            code, br, _ = post_json(url, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "manduo_read_source_frames", "arguments": {"view": "board", "paths": [str(sample_clip)], "samplesPerClip": 2, "maxDimension": 320, "returnInline": True}}}, tok, sess_id)
+            br = pc.dispatch(send, "manduo_read_source_frames", {"view": "board", "paths": [str(sample_clip)], "samplesPerClip": 2, "maxDimension": 320, "returnInline": True})
         finally:
             stop_ev.set()
             th.join(timeout=2)
 
-        assert code == 200, br
+        assert pc.native(br)["ok"]
         parts = br["result"]["content"]
         assert len(parts) == 2 and parts[1]["type"] == "image" and parts[1]["mimeType"] == "image/jpeg", [p.get("type") for p in parts]
         raw_jpg = base64.b64decode(parts[1]["data"])

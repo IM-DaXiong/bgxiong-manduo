@@ -1,6 +1,7 @@
 """Cross-process stop vs commit races for rough-cut runs."""
 from __future__ import annotations
 
+import program_client as pc
 import json
 import os
 import subprocess
@@ -15,24 +16,12 @@ SKILL = {"skillId": "story-trailer-roughcut", "skillVersion": "0.0.1", "skillDig
 
 
 def rpc(messages, env=None, cwd=None):
-    proc = subprocess.run(
-        [str(MCP)],
-        input="\n".join(json.dumps(dict(jsonrpc="2.0", **m), ensure_ascii=False) for m in messages) + "\n",
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=90,
-        cwd=str(cwd or MCP.parent),
-        env=env or os.environ.copy(),
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"mcp exit={proc.returncode} stderr={proc.stderr[-1000:]} stdout={proc.stdout[-1000:]}")
-    return [json.loads(s) for s in proc.stdout.splitlines() if s.strip()]
+    return pc.dialog(MCP,messages,cwd=cwd or MCP.parent,env=env,timeout=90)
 
 
 def payload(replies, id_):
     by = {r["id"]: r for r in replies if "id" in r}
-    return json.loads(by[id_]["result"]["content"][0]["text"])
+    return pc.native(by[id_])
 
 
 def open_flow(path, extra):
@@ -40,7 +29,7 @@ def open_flow(path, extra):
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                      "clientInfo": {"name": "stop-race", "version": "1"}}},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(path)}}},
+        pc.instruction(2, "manduo_open_project", {"path": str(path)}),
         *extra,
     ]
 
@@ -54,10 +43,8 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "stop-race", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
-                                                         "arguments": {"path": str(proj), "projectId": "stop-p1", "name": "Stop"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
-                                                         "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            pc.instruction(2, "manduo_create_project", {"path": str(proj), "projectId": "stop-p1", "name": "Stop"}),
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
         ])
         assert payload(created, 2)["ok"]
         run = payload(created, 3)
@@ -67,16 +54,15 @@ def main():
 
         # Double stop idempotent
         stop = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+            pc.instruction(3, "manduo_run_stop", {"runId": run_id}),
+            pc.instruction(4, "manduo_run_stop", {"runId": run_id}),
         ]))
         assert payload(stop, 3)["run"]["status"] == "stopped"
         assert payload(stop, 4).get("idempotent")
 
         # New run for races
         started = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
-                                                         "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
         ]))
         run_id = payload(started, 3)["run"]["runId"]
         rev = payload(started, 3)["run"]["revision"]
@@ -97,8 +83,7 @@ def main():
                 "operations": [],
             }
             replies = rpc(open_flow(proj, [
-                {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit",
-                                                             "arguments": {"runId": run_id, "batch": batch}}},
+                pc.instruction(3, "manduo_commit_edit", {"runId": run_id, "batch": batch}),
             ]), env=env)
             results["commit"] = payload(replies, 3)
 
@@ -106,7 +91,7 @@ def main():
             env = os.environ.copy()
             env["MANDUO_ROUGHCUT_STOP_BARRIER"] = str(barrier_stop)
             replies = rpc(open_flow(proj, [
-                {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+                pc.instruction(3, "manduo_run_stop", {"runId": run_id}),
             ]), env=env)
             results["stop"] = payload(replies, 3)
 
@@ -129,8 +114,7 @@ def main():
         barrier_commit.unlink(missing_ok=True)
         barrier_stop.unlink(missing_ok=True)
         started = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
-                                                         "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            pc.instruction(3, "manduo_run_start", {"sequenceId": "seq-1", **SKILL}),
         ]))
         run_id = payload(started, 3)["run"]["runId"]
         rev = payload(started, 3)["run"]["revision"]
@@ -148,12 +132,12 @@ def main():
 
         # Late commit after stop still refused; status idempotent
         late = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {
+            pc.instruction(3, "manduo_commit_edit", {
                 "runId": run_id,
                 "batch": {"requestId": "late", "projectId": "stop-p1", "sequenceId": "seq-1",
                           "expectedRevision": results["commit"]["revision"], "operations": []},
-            }}},
-            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+            }),
+            pc.instruction(4, "manduo_run_stop", {"runId": run_id}),
         ]))
         assert not payload(late, 3).get("ok")
         assert payload(late, 4).get("idempotent")

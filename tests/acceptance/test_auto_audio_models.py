@@ -1,4 +1,5 @@
 """Exercise unpinned music and narration through the bound CLI, with an offline Creator."""
+import program_client as pc
 import json
 import os
 import subprocess
@@ -86,8 +87,8 @@ def check(build, root):
         return out
 
     invoke("create", project, "film", "Automatic audio")
-    run = invoke("call", "manduo_run_start", project, "-", data=dict(
-        sequenceId="seq-1", skillId="check", skillVersion="1", skillDigest="fixture"))["run"]["runId"]
+    run = pc.cli(cli, 'manduo_run_start', project, data=dict(
+        sequenceId="seq-1", skillId="check", skillVersion="1", skillDigest="fixture"), env=env)["run"]["runId"]
     bind = dict(name="manduo_run_status", arguments=dict(runId=run, bind=True))
 
     def request(answers, key, action="generate", params=None, *, kind="speech", ok=True, bound=True):
@@ -97,11 +98,12 @@ def check(build, root):
         if bound:
             args.update(runId=run, sequenceId="seq-1", cueId=kind, attemptId=key, requestKey=key)
             step = dict(name="manduo_" + kind, arguments=args)
-            result = invoke("batch", project, "-", data=[bind, step], ok=ok)["results"][-1]
+            out = pc.cli_many(cli,project,*pc.sequence([bind,step]),env=env,ok=ok)
+            result = out[-1] if ok else out
         else:
             separate = root / "unmanaged"
             invoke("create", separate, "film", "Unmanaged")
-            result = invoke("call", "manduo_" + kind, separate, "-", data=args, ok=ok)
+            result = pc.cli(cli, 'manduo_' + kind, separate, data=args, ok=ok, env=env)
         trace = [json.loads(line) for line in calls.read_text("utf8").splitlines()]
         if not ok and action == "generate" and result.get("code") != "request_payload_conflict":
             assert result["submitted"] is False, result
@@ -129,7 +131,9 @@ def check(build, root):
             if method == SUBMIT:
                 expected_input["expectedInputDigest"] = answers[PREFLIGHT + ":" + SDK]["data"]["projection"]["inputDigest"]
                 assert payload["billingClass"] == "localFree"
-                assert payload["callContext"]["hostIdempotencyKey"] == "narrate"
+                sent_program=json.loads((root/"programs.jsonl").read_text("utf8").splitlines()[-1])
+                assert sent_program["programId"] == "narrate" and sent_program["steps"][0]["op"] == SUBMIT
+                assert "callContext" not in payload and "hostIdempotencyKey" not in sent_program["callContext"]
             else:
                 assert "callContext" not in payload
             assert payload["input"] == expected_input, payload

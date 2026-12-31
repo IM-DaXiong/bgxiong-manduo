@@ -1,4 +1,5 @@
 """Compensating edits must preserve unrelated human edits and ordinary undo."""
+import program_client as pc
 import json
 import subprocess
 import sys
@@ -64,9 +65,7 @@ def main(cli):
         assert call("status")["revision"] == 7 and clips() == ["occupied", "manual"]
         call("revert-edit", data=dict(restore, expectedRevision=7, targetRequestId="legacy"), ok=False)
         def tool(name, **args):
-            proc = subprocess.run([cli, "call", "manduo_"+name, root, "-"], text=True, encoding="utf8",
-                                  input=json.dumps(args), capture_output=True, timeout=90)
-            body = json.loads(proc.stdout)
+            body=pc.cli(cli,"manduo_"+name,root,args,timeout=90)
             assert body["ok"], body
             return body
 

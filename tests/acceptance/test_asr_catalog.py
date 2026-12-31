@@ -1,4 +1,5 @@
 """Pass manduo-cli, bgxiong-any2text and text-models.schema.json. Isolated loopback fixture, no inference."""
+import program_client as pc
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -53,9 +54,7 @@ def main(cli, exe, schema):
             env = dict(os.environ, BGXIONG_BRIDGE_REGISTRY_DIR=folder, MANDUO_ANY2TEXT=str(exe),
                        ANY2TEXT_INPUT_ROOT=folder, ANY2TEXT_OUTPUT_ROOT=folder)
             def catalog():
-                data = subprocess.run([cli, "call", "manduo_asr_models", "-", "-"], input=b"{}",
-                                      env=env, capture_output=True, timeout=12)
-                return json.loads(data.stdout)
+                return pc.cli(cli,"manduo_asr_models","-",{},env=env,ok=None,timeout=12)
 
             assert catalog() == dict(ok=True, models=models)
             models.reverse()

@@ -102,18 +102,18 @@ def main():
         proj = out_dir / "proj_manifest"
         if proj.exists():
             shutil.rmtree(proj)
-        assert cli.call("manduo_create_project", {
+        assert cli.operation("manduo_create_project", {
             "path": str(proj), "projectId": "p-man", "name": "ManifestTest", "frameRate": {"num": 24, "den": 1}
         })["ok"]
 
-        imp_src = cli.call("manduo_import_asset", {"assetVersionId": "av-src", "mediaPath": str(av_mp4), "alias": "src"})
-        imp_dup = cli.call("manduo_import_asset", {"assetVersionId": "av-dup", "mediaPath": str(av_mp4), "alias": "dup"})
-        imp_va = cli.call("manduo_import_asset", {"assetVersionId": "av-vfr-a", "mediaPath": str(vfr_a_mkv), "alias": "vfr-a"})
-        imp_vb = cli.call("manduo_import_asset", {"assetVersionId": "av-vfr-b", "mediaPath": str(vfr_b_mkv), "alias": "vfr-b"})
+        imp_src = cli.operation("manduo_import_asset", {"assetVersionId": "av-src", "mediaPath": str(av_mp4), "alias": "src"})
+        imp_dup = cli.operation("manduo_import_asset", {"assetVersionId": "av-dup", "mediaPath": str(av_mp4), "alias": "dup"})
+        imp_va = cli.operation("manduo_import_asset", {"assetVersionId": "av-vfr-a", "mediaPath": str(vfr_a_mkv), "alias": "vfr-a"})
+        imp_vb = cli.operation("manduo_import_asset", {"assetVersionId": "av-vfr-b", "mediaPath": str(vfr_b_mkv), "alias": "vfr-b"})
         assert all(x["ok"] for x in [imp_src, imp_dup, imp_va, imp_vb])
 
         # 1. Start multi-source analysis: valid + duplicate + missing asset
-        sa = cli.call("manduo_shot_analysis_start", {
+        sa = cli.operation("manduo_shot_analysis_start", {
             "requestId": "req-sa-1",
             "items": [
                 {"itemId": "A", "assetVersionId": "av-src", "includeAudio": True, "includeEvents": True},
@@ -128,7 +128,7 @@ def main():
         print("PASS M07 startShotAnalysis (multi-source + dedup + partial failure):", statuses)
 
         # Idempotent replay
-        sa_replay = cli.call("manduo_shot_analysis_start", {
+        sa_replay = cli.operation("manduo_shot_analysis_start", {
             "requestId": "req-sa-1",
             "items": [
                 {"itemId": "A", "assetVersionId": "av-src", "includeAudio": True, "includeEvents": True},
@@ -139,20 +139,20 @@ def main():
         assert sa_replay["ok"] and sa_replay.get("idempotentReplay") is True, sa_replay
 
         # 2. Paged read + cursor scope binding
-        p1 = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "view": "shots", "limit": 1})
+        p1 = cli.operation("manduo_shot_analysis_read", {"analysisRef": ref, "view": "shots", "limit": 1})
         assert p1["ok"] and len(p1["items"]) == 1 and p1["nextCursor"], p1
-        p2 = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "view": "shots", "limit": 2, "cursor": p1["nextCursor"]})
+        p2 = cli.operation("manduo_shot_analysis_read", {"analysisRef": ref, "view": "shots", "limit": 2, "cursor": p1["nextCursor"]})
         assert p2["ok"] and len(p2["items"]) == 2 and p2["nextCursor"] == "", p2
         # Cross-view cursor rejection
-        bad_cur = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "view": "audio", "cursor": p1["nextCursor"]})
+        bad_cur = cli.operation("manduo_shot_analysis_read", {"analysisRef": ref, "view": "audio", "cursor": p1["nextCursor"]})
         assert not bad_cur["ok"] and bad_cur.get("code") == "cursor_scope_mismatch", bad_cur
         # Audio/rhythm read
-        aud = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "view": "audio"})
+        aud = cli.operation("manduo_shot_analysis_read", {"analysisRef": ref, "view": "audio"})
         assert aud["ok"] and len(aud["items"]) == 1 and aud["items"][0]["audio"]["hasAudio"] is True, aud
         print("PASS M06+M07 readShotAnalysis (paging + cursor scope + audio/rhythm)")
 
         # 3. Revise: lock_frame, split_shot, conflict on stale baseRevision
-        rev2 = cli.call("manduo_shot_analysis_revise", {
+        rev2 = cli.operation("manduo_shot_analysis_revise", {
             "analysisRef": ref, "baseRevision": 1, "requestId": "rev-1",
             "actions": [
                 {"op": "lock_frame", "shotId": "A-001", "frame": 12, "role": "representative"},
@@ -162,26 +162,26 @@ def main():
         })
         assert rev2["ok"] and rev2["revision"] == 2 and "A-002a" in rev2["affectedShotIds"], rev2
         # Stale baseRevision must fail
-        locked = cli.call("manduo_shot_frames_export", {
+        locked = cli.operation("manduo_shot_frames_export", {
             "analysisRef": ref, "revision": 2, "shotIds": ["A-001"], "roles": ["representative"]
         })
         assert locked["ok"] and [x["frame"] for x in locked["frames"]] == [12], locked
-        edited = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "revision": 2, "view": "shots"})
+        edited = cli.operation("manduo_shot_analysis_read", {"analysisRef": ref, "revision": 2, "view": "shots"})
         assert [s["shotId"] for s in edited["items"]] == ["A-001", "A-002a", "A-002b", "A-003"], edited
         assert edited["items"][0]["review"] == "approved" and edited["items"][0]["label"] == "opening"
         assert edited["items"][1]["outPts"] == edited["items"][2]["inPts"]
 
-        stale_rev = cli.call("manduo_shot_analysis_revise", {
+        stale_rev = cli.operation("manduo_shot_analysis_revise", {
             "analysisRef": ref, "baseRevision": 1, "actions": [{"op": "set_label", "shotId": "A-001", "review": "rejected"}]
         })
         assert not stale_rev["ok"] and stale_rev.get("code") == "revision_conflict", stale_rev
         # Old cursor from rev 1 rejected when reading rev 2
-        stale_cur = cli.call("manduo_shot_analysis_read", {"analysisRef": ref, "revision": 2, "view": "shots", "cursor": p1["nextCursor"]})
+        stale_cur = cli.operation("manduo_shot_analysis_read", {"analysisRef": ref, "revision": 2, "view": "shots", "cursor": p1["nextCursor"]})
         assert not stale_cur["ok"] and stale_cur.get("code") == "cursor_scope_mismatch", stale_cur
         print("PASS M07 reviseShotAnalysis (lock_frame + split lineage + revision_conflict)")
 
         # 4. Export lossless PNG + preview JPEG with sha256 verification
-        exp_png = cli.call("manduo_shot_frames_export", {
+        exp_png = cli.operation("manduo_shot_frames_export", {
             "analysisRef": ref, "revision": 1, "shotIds": ["A-001"], "roles": ["representative"], "format": "png"
         })
         assert exp_png["ok"] and exp_png["exportedCount"] == 1, exp_png
@@ -190,7 +190,7 @@ def main():
         assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "Not valid PNG"
         assert hashlib.sha256(png_bytes).hexdigest() == f_png["sha256"], "PNG sha256 mismatch"
 
-        exp_jpg = cli.call("manduo_shot_frames_export", {
+        exp_jpg = cli.operation("manduo_shot_frames_export", {
             "analysisRef": ref, "revision": 1, "shotIds": ["A-001"], "roles": ["representative"], "format": "jpeg"
         })
         assert exp_jpg["ok"] and exp_jpg["exportedCount"] == 1, exp_jpg
@@ -199,7 +199,7 @@ def main():
         print("PASS M05 shot_frames_export (PNG + JPEG + sha256 + artifactRef):", f_png["artifactRef"])
 
         # 5. RV25-03 / V23 Equal-average VFR display-interval query (A: A/B/C/D, B: A/C/C/D, B@25ms -> frame 1 [20,35)ms)
-        sa_vfr = cli.call("manduo_shot_analysis_start", {
+        sa_vfr = cli.operation("manduo_shot_analysis_start", {
             "requestId": "req-vfr-1",
             "items": [
                 {"itemId": "VA", "assetVersionId": "av-vfr-a", "includeAudio": False},
@@ -208,13 +208,13 @@ def main():
         })
         assert sa_vfr["ok"], sa_vfr
         vfr_ref = sa_vfr["analysisRef"]
-        qa = cli.call("manduo_shot_frames_export", {
+        qa = cli.operation("manduo_shot_frames_export", {
             "analysisRef": vfr_ref, "itemId": "VA", "explicitTimesMs": [0, 40, 80, 120], "format": "png"
         })
-        qb = cli.call("manduo_shot_frames_export", {
+        qb = cli.operation("manduo_shot_frames_export", {
             "analysisRef": vfr_ref, "itemId": "VB", "explicitTimesMs": [0, 40, 80, 120], "format": "png"
         })
-        qb_b = cli.call("manduo_shot_frames_export", {
+        qb_b = cli.operation("manduo_shot_frames_export", {
             "analysisRef": vfr_ref, "itemId": "VB", "explicitTimesMs": [25], "format": "png"
         })
         for result in (qa, qb, qb_b):
@@ -222,7 +222,7 @@ def main():
             for target in result["frames"]:
                 start, end = target["displayIntervalMs"]
                 assert start <= target["requestedMs"] < end, target
-        outside = cli.call("manduo_shot_frames_export", {
+        outside = cli.operation("manduo_shot_frames_export", {
             "analysisRef": vfr_ref, "itemId": "VA", "explicitTimesMs": [160], "format": "png"
         })
         assert not outside["ok"] and outside["code"] == "time_out_of_range", outside
@@ -236,10 +236,10 @@ def main():
         print("PASS RV25-03 / V23 VFR equal-average sampling: VA=", frames_a, "VB=", frames_b, "VB@25ms=", iv)
 
         # 6. M10 / V12: Two-card replacement + preserve middle video & full original audio + export + independent ffprobe
-        imp_c1 = cli.call("manduo_import_asset", {"assetVersionId": "av-card1", "mediaPath": str(card1_png), "alias": "card1"})
-        imp_c2 = cli.call("manduo_import_asset", {"assetVersionId": "av-card2", "mediaPath": str(card2_png), "alias": "card2"})
+        imp_c1 = cli.operation("manduo_import_asset", {"assetVersionId": "av-card1", "mediaPath": str(card1_png), "alias": "card1"})
+        imp_c2 = cli.operation("manduo_import_asset", {"assetVersionId": "av-card2", "mediaPath": str(card2_png), "alias": "card2"})
         assert imp_c1["ok"] and imp_c2["ok"]
-        edit = cli.call("manduo_commit_edit", {"batch": {
+        edit = cli.operation("manduo_commit_edit", {"batch": {
             "projectId": "p-man", "sequenceId": "seq-1", "requestId": "v12-assemble", "expectedRevision": 0,
             "operations": [
                 {"op": "insertClip", "trackId": "V1", "clipId": "seg-1-card", "assetVersionId": "av-card1",
@@ -265,7 +265,7 @@ def main():
         export_mp4 = out_dir / "v12_delivered.mp4"
         if export_mp4.exists():
             export_mp4.unlink()
-        exp_job = cli.call("manduo_export_job", {
+        exp_job = cli.operation("manduo_export_job", {
             "sequenceId": "seq-1", "outputPath": str(export_mp4), "requestId": "exp-v12"
         })
         assert exp_job["ok"], exp_job
@@ -285,7 +285,7 @@ def main():
         # All three spans are solid colours. The decoder must also return the
         # delayed tail; a partial card declaration cannot hide another freeze.
         def check_stills(*spans):
-            return cli.call("manduo_quality_check", {
+            return cli.operation("manduo_quality_check", {
                 "view": "full", "renderedMediaPath": str(export_mp4),
                 "intentionalStills": [{"begin": a, "end": b, "reason": "card"} for a, b in spans],
             })
@@ -306,7 +306,7 @@ def main():
         # The first card ends at frame 50, between samples 48 and 52.
         unaligned = out_dir / "two-cards-25.mp4"
         make_color_concat_mp4(unaligned, [("red", 2), ("blue", 2)], fps=25)
-        edge = cli.call("manduo_quality_check", {
+        edge = cli.operation("manduo_quality_check", {
             "view": "full", "renderedMediaPath": str(unaligned),
             "intentionalStills": [{"begin": 0, "end": 50, "reason": "opening"}],
         })

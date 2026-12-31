@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """M24 P5/V5 Manduo motion project, media catalog, and reference inventory contract acceptance (A10/A16/A28/A45)."""
+import program_client as pc
 import pathlib
 import hashlib
 import json
@@ -135,7 +136,7 @@ def replacement(runtime, work, bundle):
     project, copy = work/"project",work/"project-copy"
     events = work/"replace.jsonl"
     def invoke(name,**args):
-        data = c.call("manduo_"+name,args)
+        data = c.operation("manduo_"+name,args)
         with events.open("a",encoding="utf-8") as f:
             print(json.dumps([name,args,data],ensure_ascii=False),file=f)
         assert data.get("ok",True),data
@@ -204,7 +205,7 @@ def exercise(runtime, source, bundle, work):
     project_id = "manduo-"+hashlib.sha256(str(work).encode()).hexdigest()[:16]
     log = work/"offline.jsonl"
     def invoke(name, check=True, **args):
-        result = c.call("manduo_"+name,args)
+        result = c.operation("manduo_"+name,args)
         with log.open("a",encoding="utf-8") as f:
             print(json.dumps([name,args,result],ensure_ascii=False),file=f)
         if check: assert result.get("ok",True),result
@@ -214,8 +215,10 @@ def exercise(runtime, source, bundle, work):
     c = McpClient(runtime/"manduo-mcp.exe",env)
     try:
         init = c.init
-        assert all(term in init["instructions"] for term in ("也可以不加","混搭","manduo_motion_project"))
-        assert "manduo_motion_project" in [x["name"] for x in c.rpc("tools/list")["tools"]]
+        assert "manduo_run" in init["instructions"]
+        info=invoke("connection_status")["motionTemplates"]
+        assert info["optional"] and "也可以不加" in info["instructions"] and "混搭" in info["instructions"]
+        assert "manduo_motion_project" in [x["operationId"] for x in pc.operations(c.rpc)]
         invoke("create_project",path=str(project),projectId=project_id,fps=25,width=width,height=height)
         caps = invoke("motion_project",action="capabilities")
         assert not caps["hostConnected"]
@@ -300,15 +303,26 @@ def on_host(runtime, work, mode, isolated_root):
     def record(name,args,out):
         with log.open("a",encoding="utf-8") as f:
             print(json.dumps([name,args,out],ensure_ascii=False),file=f)
-    def creator(name,params):
-        r = subprocess.run([env["BGXIONG_CREATOR_CLI"],"--data-root",isolated_root,"--json","call",name,"--file","-"],
-                           input=json.dumps(params),capture_output=True,encoding="utf-8",timeout=60,env=env)
-        result=json.loads(r.stdout)["structuredContent"]
+    def creator_api(entry,params):
+        cmd=[env["BGXIONG_CREATOR_CLI"],"--data-root",isolated_root,"--json","api",entry,"--file","-"]
+        r=subprocess.run(cmd,input=json.dumps(params),capture_output=True,encoding="utf-8",timeout=60,env=env)
+        reply=json.loads(r.stdout)
+        assert (r.returncode==0)==(not reply["isError"])
+        return reply["structuredContent"]
+    def creator_program(name,params):
+        version=creator_api("describe",dict(view="version"))
+        request=dict(programVersion=1,catalogRev=version["catalogRev"],programId=pc.uuid.uuid4().hex,
+                     steps=[pc.instruction("s",name,{"$literal":params})],**{"return":{"$ref":"s#"}})
+        result=creator_api("run",request)
+        assert result["programId"]==request["programId"] and result["catalogRev"]==version["catalogRev"]
         record(name,params,result)
-        assert result["ok"],result
-        return result["data"]
+        return result
+    def creator(name,params):
+        result=creator_program(name,params)
+        assert result["state"]=="succeeded",result
+        return result["output"]
     def invoke(name,**args):
-        data=c.call("manduo_"+name,args)
+        data=c.operation("manduo_"+name,args)
         record(name,args,data)
         assert data.get("ok",True),data
         return data
@@ -440,12 +454,8 @@ def on_host(runtime, work, mode, isolated_root):
             if real:
                 def stale(token,obj,suffix):
                     args=dict(previewToken=token,objectIds=[obj],requestId="rejected-"+suffix+"-"+token)
-                    r=subprocess.run([env["BGXIONG_CREATOR_CLI"],"--data-root",isolated_root,
-                        "--json","call","motion.storage.apply","--file","-"],input=json.dumps(args),
-                        capture_output=True,encoding="utf-8",timeout=60,env=env)
-                    rejected=json.loads(r.stdout)["structuredContent"]
-                    record("rejected-"+suffix,args,rejected)
-                    assert not rejected["ok"] and "MOTION_CLEANUP_PREVIEW_STALE" in str(rejected),rejected
+                    rejected=creator_program("motion.storage.apply",args)
+                    assert rejected["state"]=="failed" and "MOTION_CLEANUP_PREVIEW_STALE" in str(rejected),rejected
                     assert digest(sample)==sha
                 stale(orig["previewToken"],item(orig)["objectId"],"policy")
                 other=creator("motion.storage.preview",dict(categories=["failedTemp"]))

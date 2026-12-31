@@ -20,7 +20,7 @@ def main(app, mcp, out):
     editors=[]
     project=root/"primary"
     copy=root/"duplicate"
-    call=client.call
+    call=client.operation
 
     def launch(path):
         conf=root/str(len(editors))
@@ -60,8 +60,8 @@ def main(app, mcp, out):
         assert not call("manduo_import_directory",dict(workspaceId=one["workspaceId"],directory=str(root)))["ok"]
         batch=dict(projectId="same",sequenceId="seq-2",requestId="only-once",expectedRevision=0,
                    operations=[dict(op="setCaptions",cues=[dict(begin=0,end=20,text="test")])])
-        other.call("manduo_open_project",dict(path=str(project)))
-        assert not other.call("manduo_commit_edit",dict(batch=batch))["ok"]
+        other.operation("manduo_open_project",dict(path=str(project)))
+        assert not other.operation("manduo_commit_edit",dict(batch=batch))["ok"]
         batch["runId"]=rid
         pre=call("manduo_preview_edit",dict(batch=batch))
         assert pre["ok"],pre
@@ -70,7 +70,7 @@ def main(app, mcp, out):
         failed=call("manduo_commit_edit",dict(previewRef=pre["previewRef"]))
         assert not failed["ok"] and failed["code"].startswith("workspace_"),failed
         assert call("manduo_project_status",{})["revision"]==0
-        assert not other.call("manduo_run_status",dict(runId=rid,bind=True))["ok"]
+        assert not other.operation("manduo_run_status",dict(runId=rid,bind=True))["ok"]
         assert call("manduo_run_stop",dict(runId=rid))["ok"]
         assert call("manduo_open_project",dict(path=str(copy)))["revision"]==0
         print("PASS same-ID different path, dual editor, non-first sequence, close, rebind refusal, no writes")

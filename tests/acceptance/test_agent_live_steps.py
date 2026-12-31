@@ -1,4 +1,5 @@
 """Two real, independently committed shots in the same editor, via MCP or CLI."""
+import program_client as pc
 import argparse
 import json
 import os
@@ -30,17 +31,13 @@ def exercise(package, output, mode, desktop):
     project = "-"
     trace = (root / "calls.jsonl").open("w", encoding="utf-8")
 
-    def cli(command, data):
-        p = subprocess.run([str(package/"manduo-cli.exe"), *command, project, "-"], input=json.dumps(data),
-                           capture_output=True, text=True, encoding="utf-8", timeout=90, cwd=package)
-        assert p.stdout, p.stderr[-400:]
-        return json.loads(p.stdout)
+    exe = package/"manduo-cli.exe"
 
     def call(name, args, ok=True):
         if mode=="mcp":
-            reply = client.call("manduo_"+name, args)
+            reply = client.operation("manduo_"+name, args)
         else:
-            reply = cli(["call", "manduo_"+name], args)
+            reply = pc.cli(exe,"manduo_"+name,project,args,ok=ok)
         print(json.dumps(dict(ms=time.time_ns()//1000000, action=name,
                               **{k:reply[k] for k in ("ok","revision","eventSeq","receiptId","code") if k in reply})),
               file=trace, flush=True)
@@ -89,12 +86,10 @@ def exercise(package, output, mode, desktop):
                 assert current()["revision"]==rev
                 result=call("commit_edit",dict(previewRef=preview["previewRef"]))
             else:
-                steps=[dict(name="manduo_run_status",arguments=dict(bind,bind=True)),
-                       dict(name="manduo_preview_edit",arguments=dict(batch=batch)),
-                       dict(name="manduo_commit_edit",arguments={},usePreviousRef=True)]
-                answer=cli(["batch"],steps)
-                assert answer["ok"],str(answer["results"][-1])[:380]
-                result=answer["results"][-1]
+                steps=[pc.instruction("b","manduo_run_status",dict(bind,bind=True)),
+                       pc.instruction("pv","manduo_preview_edit",dict(batch=batch)),
+                       pc.instruction("cm","manduo_commit_edit",dict(previewRef={"$ref":"pv#/previewRef"}))]
+                result=pc.cli_many(exe,project,steps,{"$ref":"cm#"})
                 print(json.dumps(dict(ms=time.time_ns()//1000000,action="batch",receiptId=result["receiptId"])),file=trace)
             rev+=1
             assert result["revision"]==rev

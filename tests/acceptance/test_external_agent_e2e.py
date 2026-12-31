@@ -2,6 +2,7 @@
 """T22 end-to-end external agent test over loopback Streamable HTTP MCP (lite profile)."""
 from __future__ import annotations
 
+import program_client as pc
 import base64
 import json
 import os
@@ -29,17 +30,13 @@ def post_json(url: str, body: dict, token: str | None = None, timeout: int = 180
 
 
 def call_tool(url: str, tok: str, rid: int, name: str, args: dict, timeout: int = 240) -> tuple[dict, list[dict]]:
-    code, resp = post_json(
-        url,
-        {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}},
-        tok,
-        timeout=timeout,
-    )
-    assert code == 200, (name, code, resp)
-    assert "error" not in resp, (name, resp)
-    parts = resp["result"]["content"]
-    data = json.loads(parts[0]["text"])
-    return data, parts
+    def send(method, params):
+        frame = dict(jsonrpc="2.0", id=f"{rid}.{params['name']}", method=method, params=params)
+        code, resp = post_json(url, frame, tok, timeout=timeout)
+        assert code == 200, (name, code, resp)
+        return resp
+    resp = pc.dispatch(send, name, args)
+    return pc.native(resp), pc.content(resp)
 
 
 def snapshot_dir(folder: Path) -> set[tuple[str, int]]:

@@ -16,20 +16,20 @@ def collect(exe, sample, fixtures, out):
     c = McpClient(str(exe))
     try:
         project = out / "project"
-        assert c.call("manduo_create_project", {"path": str(project), "projectId": "zoom"})["ok"]
+        assert c.operation("manduo_create_project", {"path": str(project), "projectId": "zoom"})["ok"]
         results = {}
         sources = {"ep42": sample, **{k: fixtures / f"{k}_24.mp4"
                                       for k in ("rgb_same_luma", "flash", "dissolve")}}
         for key, path in sources.items():
-            assert c.call("manduo_import_asset", {"assetVersionId": key, "mediaPath": str(path), "alias": key})["ok"]
-            result = c.call("manduo_detect_cuts", {"assetVersionId": key, "threshold": 0.35})
+            assert c.operation("manduo_import_asset", {"assetVersionId": key, "mediaPath": str(path), "alias": key})["ok"]
+            result = c.operation("manduo_detect_cuts", {"assetVersionId": key, "threshold": 0.35})
             assert result["ok"] and result["revisionUnchanged"], result
             results[key] = result
-        started = c.call("manduo_shot_analysis_start", {"requestId": "zoom", "items": [
+        started = c.operation("manduo_shot_analysis_start", {"requestId": "zoom", "items": [
             {"assetVersionId": "ep42", "itemId": "ep42", "includeAudio": False, "includeEvents": False}]})
         assert started["ok"], started
         for view in ("shots", "candidates"):
-            page = c.call("manduo_shot_analysis_read", {"analysisRef": started["analysisRef"],
+            page = c.operation("manduo_shot_analysis_read", {"analysisRef": started["analysisRef"],
                                                         "revision": 1, "view": view, "limit": 100})
             assert page["ok"] and len(page["items"]) == page["total"], page
             results[view] = page["items"]

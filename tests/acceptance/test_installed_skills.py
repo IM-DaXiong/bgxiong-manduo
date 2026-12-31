@@ -1,4 +1,5 @@
 """Installed official editing profiles must win over offline copies only when enabled and intact."""
+import program_client as pc
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -31,8 +32,8 @@ def test_registry(cli, directory):
 
     def listed():
         (store / "index.json").write_text(json.dumps(index))
-        raw = subprocess.check_output([str(cli),"call","manduo_list_skills","-","-"], input=b"{}", env=env)
-        return {r["id"]:r["version"] for r in json.loads(raw)["skills"]}
+        raw=pc.cli(cli,"manduo_list_skills","-",{},env=env)
+        return {r["id"]:r["version"] for r in raw["skills"]}
 
     assert listed()[name] == "8.0.0"
     row["enabled"] = False

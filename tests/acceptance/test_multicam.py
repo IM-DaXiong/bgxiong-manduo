@@ -1,5 +1,6 @@
 """Run with manduo-cli.exe manduo-mcp.exe fresh-output-dir [real-main real-side offset-ms]."""
 from __future__ import annotations
+import program_client as pc
 import json
 import random
 import struct
@@ -23,13 +24,11 @@ def mcp(tool, args):
         dict(id=1, method="initialize", params=dict(protocolVersion="2025-11-25",
              capabilities={}, clientInfo=dict(name="multicam", version="1"))),
         dict(method="notifications/initialized"),
-        dict(id=2, method="tools/call", params=dict(name="manduo_open_project", arguments={"path": str(project)})),
-        dict(id=3, method="tools/call", params=dict(name=tool, arguments=args))]
-    p = subprocess.run([server], input="".join(json.dumps(dict(jsonrpc="2.0", **r)) + "\n" for r in requests),
-                       capture_output=True, encoding="utf-8", timeout=600)
-    response = json.loads(p.stdout.splitlines()[-1])
-    assert response.get("id") == 3 and "result" in response, response
-    return json.loads(response["result"]["content"][0]["text"])
+        pc.instruction(2,"manduo_open_project",dict(path=str(project))),
+        pc.instruction(3,tool,args)]
+    response=pc.dialog(server,requests,timeout=600)[-1]
+    assert response.get("id")==3
+    return pc.native(response)
 
 
 def mc(args, ok=True):
@@ -41,8 +40,7 @@ def camera(name, asset, **values):
 
 
 def add(name, file):
-    run(cli, "call", "manduo_import_asset", project, "-",
-        data=dict(assetVersionId=name, mediaPath=str(file), alias=name))
+    pc.cli(cli, 'manduo_import_asset', project, data=dict(assetVersionId=name, mediaPath=str(file), alias=name))
 
 
 def make_media():

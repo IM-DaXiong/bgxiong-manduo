@@ -1,5 +1,6 @@
 """Program update parsing, plus MCP read-only channel queries when an exe is passed."""
 from __future__ import annotations
+import program_client as pc
 import hashlib, json, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -22,18 +23,10 @@ def rpc(mcp: Path, arguments: dict):
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                      "clientInfo": {"name": "update-status", "version": "1"}}},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "manduo_update_status", "arguments": arguments}},
+        pc.instruction(2,"manduo_update_status",arguments),
     ]
-    proc = subprocess.run(
-        [str(mcp)],
-        input="\n".join(json.dumps({"jsonrpc": "2.0", **m}) for m in messages) + "\n",
-        capture_output=True, text=True, encoding="utf-8", timeout=30,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"mcp exit={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}")
-    replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    body = json.loads(next(r for r in replies if r.get("id") == 2)["result"]["content"][0]["text"])
-    return body
+    return pc.native(pc.dialog(mcp,messages,timeout=30)[-1])
+
 
 def mcp_cases(mcp: Path):
     with tempfile.TemporaryDirectory(prefix="manduo-update-") as raw:

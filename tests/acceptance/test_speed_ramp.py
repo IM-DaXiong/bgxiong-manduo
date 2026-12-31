@@ -1,6 +1,7 @@
 """K2 Acceptance Test: Frame-accurate speed-ramp preview, export, and variable-speed audio."""
 from __future__ import annotations
 
+import program_client as pc
 import array
 import json
 import os
@@ -71,10 +72,9 @@ class McpClient:
             raise AssertionError(f"MCP EOF on {method} (rc={hex(rc & 0xffffffff)}): {self.proc.stderr.read() if self.proc.stderr else ''}")
         return json.loads(line)
 
-    def call(self, name: str, args: dict) -> dict:
-        rep = self.rpc("tools/call", {"name": name, "arguments": args})
-        assert "result" in rep, rep
-        return json.loads(rep["result"]["content"][0]["text"])
+    def operation(self, name: str, args: dict) -> dict:
+        reply = pc.dispatch(self.rpc, name, args)
+        return pc.native(reply)
 
     def close(self) -> None:
         if self.proc.stdin:
@@ -115,7 +115,7 @@ def main() -> int:
         client = McpClient(mcp_exe)
         try:
             proj_dir = root / "proj"
-            c = client.call("manduo_create_project", {
+            c = client.operation("manduo_create_project", {
                 "path": str(proj_dir),
                 "projectId": "k2-speed",
                 "name": "K2 Speed Test",
@@ -125,7 +125,7 @@ def main() -> int:
             })
             assert c.get("ok"), c
 
-            imp = client.call("manduo_import_asset", {
+            imp = client.operation("manduo_import_asset", {
                 "assetVersionId": "av-num",
                 "alias": "numbered_25fps",
                 "mediaPath": str(source),
@@ -133,7 +133,7 @@ def main() -> int:
             assert imp.get("ok"), imp
 
             seq_id = c.get("sequenceId", "seq-1")
-            ins = client.call("manduo_commit_edit", {
+            ins = client.operation("manduo_commit_edit", {
                 "batch": {
                     "projectId": "k2-speed",
                     "sequenceId": seq_id,
@@ -153,7 +153,7 @@ def main() -> int:
             assert ins.get("ok"), ins
 
             # 1. Constant 50% speed -> 200 frames (8s), 440Hz audio -> ~220Hz
-            half = client.call("manduo_commit_edit", {
+            half = client.operation("manduo_commit_edit", {
                 "batch": {
                     "projectId": "k2-speed",
                     "sequenceId": seq_id,
@@ -174,7 +174,7 @@ def main() -> int:
             assert half.get("ok"), half
 
             out_half = root / "export_half.mp4"
-            exp1 = client.call("manduo_export_job", {
+            exp1 = client.operation("manduo_export_job", {
                 "outputPath": str(out_half),
                 "overwrite": True,
             })
@@ -201,7 +201,7 @@ def main() -> int:
             print(f"50% constant speed OK: frames={len(ids_half)}, audio={dur_sec:.2f}s, pitch={crossings}Hz")
 
             # 2. Curved easeInOut ramp (100% -> 25% -> 100%)
-            ramp = client.call("manduo_commit_edit", {
+            ramp = client.operation("manduo_commit_edit", {
                 "batch": {
                     "projectId": "k2-speed",
                     "sequenceId": seq_id,
@@ -227,7 +227,7 @@ def main() -> int:
             assert ramp.get("ok"), ramp
 
             out_ramp = root / "export_ramp.mp4"
-            exp2 = client.call("manduo_export_job", {
+            exp2 = client.operation("manduo_export_job", {
                 "outputPath": str(out_ramp),
                 "overwrite": True,
             })
@@ -237,7 +237,7 @@ def main() -> int:
             non_mono = [(i, ids_ramp[i - 1], ids_ramp[i]) for i in range(1, len(ids_ramp)) if ids_ramp[i] < ids_ramp[i - 1]]
             assert not non_mono, f"non-monotonic source frames: {non_mono[:10]}"
 
-            rev = client.call("manduo_review_program_frames", {
+            rev = client.operation("manduo_review_program_frames", {
                 "frames": [10, len(ids_ramp) // 2, len(ids_ramp) - 10],
                 "maxDimension": 320,
             })
@@ -253,9 +253,9 @@ def main() -> int:
                 )
             print(f"Middle slow-mo ramp OK: frames={len(ids_ramp)}, preview==export verified at 3 checkpoints")
             # K6 MCP checks: capabilities, manduo_set_speed_curve, manduo_inspect_visual
-            caps = client.call("manduo_capabilities", {})
+            caps = client.operation("manduo_capabilities", {})
             assert caps.get("compile", {}).get("speedRamp") is True, f"speedRamp cap missing: {caps}"
-            set_res = client.call("manduo_set_speed_curve", {
+            set_res = client.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "template": "middle",
@@ -263,28 +263,28 @@ def main() -> int:
                 "durationMode": "ripple",
             })
             assert set_res.get("ok") is True and set_res.get("afterDurationFrames", 0) > 100, f"set_speed_curve failed: {set_res}"
-            dump = client.call("manduo_dump_sequence", {"sequenceId": seq_id})
+            dump = client.operation("manduo_dump_sequence", {"sequenceId": seq_id})
             v1_clips = [cl for tr in dump.get("sequence", dump).get("videoTracks", []) for cl in tr.get("clips", []) if cl.get("clipId") == "c1"]
             assert v1_clips and len(v1_clips[0].get("speed", {}).get("keys", [])) == 4, f"dump_sequence missing speed: {v1_clips}"
-            insp = client.call("manduo_inspect_visual", {"sequenceId": seq_id})
+            insp = client.operation("manduo_inspect_visual", {"sequenceId": seq_id})
             c1_insp = [cl for cl in insp.get("clips", []) if cl.get("clipId") == "c1"]
             assert c1_insp and c1_insp[0].get("hasSpeedCurve") is True and c1_insp[0].get("speedKeyframeCount") == 4, f"inspect_visual failed: {insp}"
             # Legacy process_clip speed/reverse/freeze must reject clip with active speed ramp curve
             for act in ("speed", "reverse", "freeze"):
-                conf = client.call("manduo_process_clip", {
+                conf = client.operation("manduo_process_clip", {
                     "sequenceId": seq_id,
                     "clipId": "c1",
                     "action": act,
                     "parameter": 1.5 if act == "speed" else 1.0,
                 })
                 assert conf.get("ok") is False and conf.get("code") == "speed_curve_conflict", f"expected speed_curve_conflict for {act}: {conf}"
-            clr_res = client.call("manduo_set_speed_curve", {
+            clr_res = client.operation("manduo_set_speed_curve", {
                 "sequenceId": seq_id,
                 "clipId": "c1",
                 "clear": True,
             })
             assert clr_res.get("ok") is True and clr_res.get("afterDurationFrames") == 100, f"clear failed: {clr_res}"
-            insp2 = client.call("manduo_inspect_visual", {"sequenceId": seq_id})
+            insp2 = client.operation("manduo_inspect_visual", {"sequenceId": seq_id})
             c1_insp2 = [cl for cl in insp2.get("clips", []) if cl.get("clipId") == "c1"]
             assert c1_insp2 and c1_insp2[0].get("hasSpeedCurve") is False, f"expected cleared: {insp2}"
             print("K6 MCP checks OK: speedRamp=True, template=4 keys, inspect_visual ok, clear ok")

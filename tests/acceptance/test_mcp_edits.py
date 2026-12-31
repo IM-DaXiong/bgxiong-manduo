@@ -92,12 +92,11 @@ def main():
         assert status["revision"] == 2 and status["projectId"] == "mcp-p1", status
         preview_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "manduo_preview_edit")
         batch_schema = preview_tool["inputSchema"]["properties"]["batch"]
-        choices=batch_schema["properties"]["operations"]["items"]["oneOf"]
-        ops={item["properties"]["op"]["const"] for item in choices}
-        assert {"setCaptions","setClipMembership","openSpace","closeGap","extractRange","editTrack"} <= ops
-        assert "projectId" in batch_schema["properties"] and "operations" in batch_schema["required"], batch_schema
-        insert_schema = next(item for item in batch_schema["properties"]["operations"]["items"]["oneOf"] if item["properties"]["op"]["const"] == "insertClip")
-        assert {"trackId", "clipId", "assetVersionId", "timeline", "sourceStart", "sourceEnd"} <= set(insert_schema["required"])
+        uri = "manduo://contracts/roughcut/v1/edit-batch.schema.json"
+        assert uri in batch_schema["description"]
+        assert batch_schema["properties"]["operations"]["minItems"] == 1
+        assert batch_schema["properties"]["operations"]["items"]["type"] == "object"
+        assert "projectId" in batch_schema["properties"] and "operations" in batch_schema["required"]
         conflict = {
             "requestId": "mcp-ins",
             "projectId": "mcp-p1",
@@ -113,13 +112,22 @@ def main():
                                                          "clientInfo": {"name": "mcp-edits", "version": "1"}}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "resources/read", "params": {"uri": "manduo://contracts/roughcut/v1/edit-batch.schema.json"}},
+            {"id": 3, "method": "resources/read", "params": {"uri": uri}},
             {"id": 4, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": conflict}}},
             {"id": 5, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": stale}}},
             {"id": 6, "method": "tools/call", "params": {"name": "manduo_project_status", "arguments": {}}},
         ])
         extra_by = {r["id"]: r for r in extra}
         assert "insertClip" in extra_by[3]["result"]["contents"][0]["text"]
+        resource = extra_by[3]["result"]["contents"][0]
+        assert resource["uri"] == uri
+        batch_schema = json.loads(resource["text"])
+        choices=batch_schema["properties"]["operations"]["items"]["oneOf"]
+        ops={item["properties"]["op"]["const"] for item in choices}
+        assert {"setCaptions","setClipMembership","openSpace","closeGap","extractRange","editTrack"} <= ops
+        assert "projectId" in batch_schema["properties"] and "operations" in batch_schema["required"], batch_schema
+        insert_schema = next(item for item in batch_schema["properties"]["operations"]["items"]["oneOf"] if item["properties"]["op"]["const"] == "insertClip")
+        assert {"trackId", "clipId", "assetVersionId", "timeline", "sourceStart", "sourceEnd"} <= set(insert_schema["required"])
         payload_conflict = payload(extra_by[4])
         assert payload_conflict["ok"] is False and payload_conflict["conflictCode"] == "request_payload_conflict", payload_conflict
         revision_conflict = payload(extra_by[5])

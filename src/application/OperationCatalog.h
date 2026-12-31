@@ -3,20 +3,26 @@
 #include <functional>
 
 namespace manduo::program {
-enum class Effect { Read, Open, Preview, Commit };
+enum class Effect { Read, Open, Preview, Commit, Mixed, Host, Job };
+Effect classify(const std::string&,bool);
+const char* effectName(Effect);
 struct Operation {
-    std::string description;
+    std::string name,description;
     Json schema;
     Effect effect;
     std::function<Json(const Json&)> execute;
-    const char* effectName() const;
+    Effect effective(const Json& args) const;
     void check(const Json& args, bool isStatic) const;
 };
 class Journal;
 struct Catalog {
     std::function<std::unique_ptr<Journal>(const Json&,bool)> admit;
     std::map<std::string, Operation> operations;
-    std::string revision;
+    std::string revision,rulesRevision;
+    Json rules=Json::array();
+    bool shortLived=false;
+    std::function<Json(const Operation&,const Json&)> identity;
+    std::shared_ptr<Json> media=std::make_shared<Json>(Json::array());
     std::function<bool(const Json&)> authorized;
     std::function<bool()> cancelled;
     Json describe(const Json& args, bool find=false) const;

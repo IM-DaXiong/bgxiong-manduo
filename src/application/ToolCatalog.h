@@ -15,6 +15,7 @@ public:
     ~ToolCatalog();
     void setProfile(ToolProfile profile);
     ToolProfile profile() const noexcept;
+    bool isExportStatusRead(const nlohmann::json& request) const;
     void setExportStatusPump(std::function<void()> pump);
     void setAllowedDirectories(const std::vector<std::string>& dirs);
     nlohmann::json rpc(const nlohmann::json& request);

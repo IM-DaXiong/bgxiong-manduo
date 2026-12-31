@@ -8,17 +8,18 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
     require(entry=="manduo_read" || entry=="manduo_run" || entry=="manduo_check","UNKNOWN_TOOL");
     require(matches(schema(),program),"INVALID_PROGRAM");
     require(program.at("catalogRev")==catalog.revision,"STALE_CATALOG");
-    require(program.value("rulesRev","none")=="none","STALE_RULES");
+    require(program.value("rulesRev",catalog.rulesRevision)==catalog.rulesRevision,"STALE_RULES");
     require(!program.contains("callContext") && !program.contains("continuation"),"UNSUPPORTED_CONTEXT");
     const auto& steps=program.at("steps");
     Json result={{"programId",program.at("programId")},{"catalogRev",catalog.revision},{"state","checked"},
                  {"steps",Json::array()},{"output",nullptr}};
     auto& summary=result.at("steps");
     Expressions expr;
-    bool writes=false,opens=false;
+    bool writes=false,opens=false,host=false;
     std::vector<const Operation*> plan;
     std::string id;
-    bool uncertain=false;
+    bool uncertain=false,pending=false,hadFailure=false;
+    const bool independent=program.value("onError","stop")=="continueIndependent";
     std::unique_ptr<Journal> journal;
     try {
         for(const auto& step:steps) {
@@ -35,13 +36,24 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 const auto& args=step.at("args");
                 expr.validate(args).expect(Json::value_t::object);
                 op->check(args,true);
+                if(args.contains("skillId") && (op->name=="manduo_attach_music" ||
+                   op->name=="manduo_patch_captions" || op->name=="manduo_read_source_frames"))
+                    require(program.contains("rulesRev"),"RULES_REV_REQUIRED");
+                if(op->effect==Effect::Job && args.contains("async") && args.at("async")!=false) {
+                    require(!catalog.shortLived,"ASYNC_OWNER_REQUIRED");
+                    require(&step==&steps.back(),"ASYNC_MUST_BE_LAST");
+                }
                 require(catalog.authorized(args),"DIRECTORY_NOT_AUTHORIZED");
-                writes|=op->effect!=Effect::Read;
-                opens|=op->effect==Effect::Open;
+                const auto effect=op->effective(args);
+                writes|=effect!=Effect::Read;
+                opens|=effect==Effect::Open;
+                host|=effect==Effect::Host;
                 require(entry!="manduo_read" || !writes,"READ_ONLY");
                 status["op"]=step.at("op");
-                status["effect"]=op->effectName();
+                status["effect"]=effectName(effect);
             } else expr.validate(step.at("let"));
+            if(independent) require(expr.dependencies.empty() && (!op || op->effective(step.at("args"))==Effect::Read),
+                                    "INDEPENDENCE_NOT_PROVEN");
             status["dependencies"]=expr.dependencies;
             summary.push_back(std::move(status));
             plan.push_back(op);
@@ -49,8 +61,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
         }
         id.clear();
         expr.validate(program.at("return"));
-        require(!opens || steps.size()==1,"OPEN_MUST_BE_INDEPENDENT");
-        require(program.value("onError","stop")=="stop","INDEPENDENCE_NOT_PROVEN");
+        require((!opens && !host) || steps.size()==1,"OPEN_MUST_BE_INDEPENDENT");
         if(entry=="manduo_check") return result;
         for(size_t i=0;i<steps.size();++i) {
             auto& info=summary.at(i);
@@ -66,26 +77,40 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 auto args=expr.eval(step.at("args"));
                 op->check(args,false);
                 require(catalog.authorized(args),"DIRECTORY_NOT_AUTHORIZED");
-                if(op->effect!=Effect::Read) {
-                    if(!journal) journal=catalog.admit(program,opens);
-                    journal->executing(id,args);
+                const auto effect=op->effective(args);
+                require(entry!="manduo_read" || effect==Effect::Read,"READ_ONLY");
+                if(effect!=Effect::Read) {
+                    if(!journal) journal=catalog.admit(program,opens || host);
+                    journal->executing(id,args,catalog.identity(*op,args));
                     uncertain=true;
                 }
                 value=op->execute(args);
-                if(!value.value("ok",false)) {
-                    const auto native=value.value("error",Json::object());
+                require(value.is_object(),"INVALID_NATIVE_RESULT");
+                if(!value.value("ok",true)) {
+                    auto native=value.value("error",Json::object());
+                    if(!native.is_object()) native=Json::object();
                     result["error"]={{"nativeCode",value.value("conflictCode",native.value("code",value.value("code","UNKNOWN")))},
                                      {"message",native.value("message",value.value("message","Operation failed"))}};
+                    result["error"]["native"]=value;
+                    info["error"]=result["error"]["nativeCode"];
                     if(uncertain) journal->complete(id,"failed",value);
                     uncertain=false;
+                    if(independent && effect==Effect::Read) {
+                        info["state"]="failed";
+                        result["error"]["code"]="NATIVE_ERROR";
+                        result["error"]["stepId"]=id;
+                        hadFailure=true;
+                        continue;
+                    }
                     throw Error("NATIVE_ERROR");
                 }
-                for(const auto* key:{"receiptId","receiptRef","revision","taskId"})
+                for(const auto* key:{"receiptId","receiptRef","revision","taskId","jobId","runId"})
                     if(value.contains(key)) info[key]=value.at(key);
-                if(uncertain) journal->complete(id,"succeeded",value);
+                pending=effect==Effect::Job && value.value("async",false) && !value.value("done",false);
+                if(uncertain) journal->complete(id,pending?"pending":"succeeded",value);
                 uncertain=false;
             } else value=expr.eval(step.at("let"));
-            info["state"]="succeeded";
+            info["state"]=pending?"pending":"succeeded";
             expr.account(value);
             expr.values.emplace(id,std::move(value));
         }
@@ -93,7 +118,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
         auto output=expr.eval(program.at("return"));
         expr.account(output);
         result["output"]=std::move(output);
-        result["state"]="succeeded";
+        result["state"]=hadFailure?"failed":pending?"pending":"succeeded";
     } catch(const std::exception& e) {
         const auto code=dynamic_cast<const Error*>(&e) ? std::string(e.what()) : "OPERATION_EXCEPTION";
         result["state"]=uncertain || code=="PROGRAM_UNKNOWN" ? "unknown" : code=="CANCELLED" ? "cancelled" : "failed";

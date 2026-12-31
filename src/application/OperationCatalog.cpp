@@ -31,6 +31,9 @@ bool matches(const Json& s,const Json& v,bool allowExpr) {
     if(s.contains("const") && (v!=s.at("const") || v.is_number_float()!=s.at("const").is_number_float())) return false;
     if(s.contains("enum") && std::find(s.at("enum").begin(),s.at("enum").end(),v)==s.at("enum").end()) return false;
     if(s.contains("not") && matches(s.at("not"),v,allowExpr)) return false;
+    if(s.contains("allOf")) for(auto& part:s.at("allOf"))
+        if(!matches(part,v,allowExpr)) return false;
+    if(s.contains("if") && matches(s.at("if"),v,false) && s.contains("then") && !matches(s.at("then"),v,allowExpr)) return false;
     for(auto key:{"oneOf","anyOf"}) if(s.contains(key)) {
         size_t count=0;
         for(const auto& part:s.at(key)) if(matches(part,v,allowExpr)) ++count;
@@ -54,7 +57,10 @@ bool matches(const Json& s,const Json& v,bool allowExpr) {
         if(s.contains("maximum") && v>s.at("maximum")) return false;
     } else if(v.is_string()) {
         const auto& text=v.get_ref<const std::string&>();
-        if(text.size()<s.value("minLength",size_t(0))) return false;
+        if(s.contains("minLength") || s.contains("maxLength")) {
+            const auto length=static_cast<size_t>(std::count_if(text.begin(),text.end(),[](unsigned char b){ return (b&0xc0)!=0x80; }));
+            if(length<s.value("minLength",size_t(0)) || length>s.value("maxLength",SIZE_MAX)) return false;
+        }
         if(s.contains("pattern")) {
             if(s.at("pattern")=="^[A-Za-z_][A-Za-z0-9_-]*$") {
                 if(text.empty() || text.front()=='-' || std::isdigit(static_cast<unsigned char>(text.front())) ||
@@ -64,25 +70,17 @@ bool matches(const Json& s,const Json& v,bool allowExpr) {
     }
     return true;
 }
-const char* Operation::effectName() const {
-    switch(effect) {
-        case Effect::Read: return "read";
-        case Effect::Open: return "open";
-        case Effect::Preview: return "preview";
-        case Effect::Commit: return "commit";
-    }
-    throw Error("UNKNOWN_EFFECT");
-}
 void Operation::check(const Json& args,bool isStatic) const {
     require(args.is_object() && !expression(args) && matches(schema,args,isStatic),"INVALID_ARGUMENTS");
-    if(effect==Effect::Open) require(args.at("path").is_string() && !args.at("path").get_ref<const std::string&>().empty(),"INVALID_PATH");
-    if(args.contains("runId")) require(args.at("runId").is_string(),"INVALID_ARGUMENTS");
+    if(effect==Effect::Open && name!="manduo_import_directory") require(args.at("path").is_string() && !args.at("path").get_ref<const std::string&>().empty(),"INVALID_PATH");
+    for(auto field:{"runId","skillId","workspaceId","projectId","sequenceId","action","mode","accountId","selectionRef"})
+        if(args.contains(field)) require(!expression(args.at(field)),"DYNAMIC_SCOPE");
     if(args.contains("workspace")) {
         auto& workspace=args.at("workspace");
         require(workspace.is_object() && !expression(workspace),"INVALID_ARGUMENTS");
         for(auto& field:workspace) require(field.is_string(),"INVALID_ARGUMENTS");
     }
-    if(args.contains("batch")) {
+    if((name=="manduo_preview_edit" || name=="manduo_commit_edit") && args.contains("batch")) {
         const auto& batch=args.at("batch");
         require(batch.is_object() && !expression(batch),"INVALID_BATCH");
         for(auto key:{"projectId","sequenceId","requestId"})
@@ -97,35 +95,57 @@ const Operation& Catalog::resolve(const std::string& name) const {
     return it->second;
 }
 void Catalog::seal(const std::string& scope) {
-    Json signature=Json::array({scope,schema()});
+    rulesRevision=project::sha256Bytes(rules.dump());
+    Json signature=Json::array({scope,schema(),rulesRevision});
     for(auto& [name,entry]:operations)
-        signature.push_back(Json::array({name,entry.effectName(),entry.description,entry.schema}));
+        signature.push_back(Json::array({name,effectName(entry.effect),entry.description,entry.schema}));
     revision=project::sha256Bytes(signature.dump());
 }
 static const Json& findInput() {
-    static const auto input=Json::parse(R"({"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false})");
+    static const auto input=Json::parse(R"({"type":"object","properties":{"query":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false})");
     return input;
 }
 static const Json& describeInput() {
-    static const auto input=Json::parse(R"({"type":"object","properties":{"view":{"enum":["version","schema","rules"]},"ids":{"type":"array","items":{"type":"string","minLength":1}}},"required":["view"],"additionalProperties":false})");
+    static const auto input=Json::parse(R"({"type":"object","properties":{"view":{"enum":["version","schema","rules"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1},"ids":{"type":"array","items":{"type":"string","minLength":1}}},"required":["view"],"additionalProperties":false})");
     return input;
 }
 Json Catalog::describe(const Json& args,bool find) const {
     require(matches(find?findInput():describeInput(),args),"INVALID_ARGUMENTS");
     auto ids=args.value("ids",std::vector<std::string>{});
     for(auto& id:ids) resolve(id);
-    Json out={{"catalogRev",revision},{"programVersion",1},{"rulesRev","none"},{"limits",schema().at("x-limits")}};
-    if(!find && args.at("view")=="version") return out;
-    if(!find && args.at("view")=="rules") { out["rules"]=Json::array(); return out; }
+    Json out={{"catalogRev",revision},{"programVersion",1},{"rulesRev",rulesRevision},{"limits",schema().at("x-limits")}};
+    if(!find && args.at("view")=="version") { require(!args.contains("cursor"),"INVALID_CURSOR"); return out; }
+    if(!find && args.at("view")=="rules") { require(!args.contains("cursor"),"INVALID_CURSOR"); out["rules"]=rules; return out; }
     const std::string q=args.value("query","");
+    Json query=args;
+    query.erase("cursor");
+    auto token=[&](const std::string& op) {
+        return project::sha256Bytes(Json::array({revision,query,op}).dump());
+    };
+    bool skipping=args.contains("cursor");
+    const auto limit=args.value("limit",SIZE_MAX);
+    size_t bytes=0;
     auto& records=out["operations"]=Json::array();
     for(const auto& [name,entry]:operations) {
         if(!ids.empty() && std::find(ids.begin(),ids.end(),name)==ids.end()) continue;
         if(name.find(q)==std::string::npos && entry.description.find(q)==std::string::npos) continue;
-        Json row={{"operationId",name},{"description",entry.description},{"effect",entry.effectName()}};
-        if(!find) row["inputSchema"]=entry.schema;
+        if(skipping) {
+            if(token(name)!=args.at("cursor").get<std::string>()) continue;
+            skipping=false;
+        }
+        Json row={{"operationId",name},{"description",entry.description},{"effect",effectName(entry.effect)}};
+        if(!find) {
+            row["inputSchema"]=entry.schema;
+            row["result"]={{"data","output"},{"status","state"},{"failure","error.nativeCode"}};
+        }
+        bytes+=row.dump().size();
+        if(!records.empty() && (bytes>256*1024 || records.size()>=limit)) {
+            out["nextCursor"]=token(name);
+            break;
+        }
         records.push_back(std::move(row));
     }
+    require(!skipping,"INVALID_CURSOR");
     return out;
 }
 Json tools() {

@@ -185,10 +185,8 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
         RpcWorkItem status;
         {
             std::lock_guard<std::mutex> lock(queueMutex);
-            auto it=std::find_if(queue.begin(),queue.end(),[](const RpcWorkItem& work) {
-                const auto& rpc=work.payload;
-                return rpc.contains("method") && rpc["method"]=="tools/call" && rpc.contains("params")
-                    && rpc["params"].contains("name") && rpc["params"]["name"]=="manduo_job_status";
+            auto it=std::find_if(queue.begin(),queue.end(),[&catalog](const RpcWorkItem& work) {
+                return catalog.isExportStatusRead(work.payload);
             });
             if (it==queue.end()) return;
             status=std::move(*it);

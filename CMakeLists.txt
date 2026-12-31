@@ -69,7 +69,8 @@ add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
   src/application/ProgramExpr.cpp
   src/application/ProgramRunner.cpp
   src/application/ProgramJournal.cpp
-  src/application/OperationCatalog.cpp)
+  src/application/OperationCatalog.cpp
+  src/application/OperationDispatch.cpp)
 target_link_libraries(manduo_tools PUBLIC manduo_project)
 target_compile_features(manduo_tools PUBLIC cxx_std_20)
 if(MSVC)

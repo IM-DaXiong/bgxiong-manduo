@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from uuid import uuid4
 
 EXE=Path(sys.argv[1]).resolve()
 ROOT=Path(sys.argv[2]).resolve()
@@ -45,12 +46,13 @@ class Client:
         return json.loads(reply['result']['content'][0]['text'])
 
     def refresh(self):
-        self.rev=self.invoke('describe',view='version')['catalogRev']
+        version=self.invoke('describe',view='version')
+        self.rev,self.rules=version['catalogRev'],version['rulesRev']
 
     def program(self,programId,steps,output=None,entry='run'):
         if output is None:
             output={'$ref':steps[-1]['id']+'#'}
-        return self.invoke(entry,programVersion=1,catalogRev=self.rev,programId=programId,steps=steps,**{'return':output})
+        return self.invoke(entry,programVersion=1,catalogRev=self.rev,rulesRev=self.rules,programId=programId,steps=steps,**{'return':output})
 
     def __enter__(self):
         return self
@@ -109,7 +111,28 @@ def profiles():
             assert [t['name'] for t in tools]==['manduo_'+s for s in ('find','describe','check','read','run')]
             ids={r['operationId'] for r in c.invoke('find')['operations']}
             desc=c.invoke('describe',view='schema',ids=sorted(ids))
-            assert {r['operationId'] for r in desc['operations']}==ids
+            by_id={r['operationId']:r['inputSchema'] for r in desc['operations']}
+            assert set(by_id)==ids
+            src=('' if c.program('caps',[step('v','capabilities')],entry='read')['output']['compile']['media'] else 'min-')
+            rows=(BASE/(src+profile+'.jsonl')).read_bytes().splitlines()
+            truth=json.loads(json.loads(rows[2])['result']['contents'][0]['text'])['tools']
+            assert {t['name'] for t in truth}==ids
+            for old_op in truth:
+                key=old_op['name']
+                if key not in ('manduo_preview_edit','manduo_commit_edit'):
+                    assert by_id[key]==old_op['inputSchema'],key
+            page=c.invoke('find',limit=9)
+            first=page['nextCursor']
+            seen=[]
+            while True:
+                seen.extend(x['operationId'] for x in page['operations'])
+                if 'nextCursor' not in page:break
+                page=c.invoke('find',limit=9,cursor=page['nextCursor'])
+            assert seen==sorted(ids)
+            assert 'protocolError' in c.invoke('find',limit=9,query='export',cursor=first)
+            for hidden in {op['name'] for op in old}-ids:
+                denied=c.program('forbidden',[step('s',hidden.removeprefix('manduo_'))])
+                assert denied['error']['code']=='OPERATION_UNAVAILABLE',denied
             resource=c.rpc('resources/read',uri='manduo://docs/tools.json')['result']
             assert json.loads(resource['contents'][0]['text'])==desc
             for tool in old:
@@ -254,6 +277,97 @@ def inspect_journal():
         assert db.execute("SELECT count(*) FROM program_control WHERE id IN ('bad','bad-ref','ro','read')").fetchone()==(0,)
         assert db.execute("SELECT count(*) FROM revision WHERE request_id='mcp-split'").fetchone()==(1,)
         print('PASS verified v9 backup, v10 indexes, asset history, check zero effects and one native split')
+
+def mixed():
+    with Client() as c:
+        c.refresh()
+        for op, args in [('sequence',dict(action='new')),('run_status',dict(runId='test',bind=True)),
+                         ('plan_decisions',dict(decisionsDoc={},requestId='p')),
+                         ('music_budget',dict(action='set_budget')),('package',dict(path='x'))]:
+            got=c.program('ro',[dict(step('bad',op,**args),when=False)],entry='read')
+            assert got['error']['code']=='READ_ONLY',got
+        for op,args in [('sequence',dict(action='list')),('run_status',dict(runId='test')),
+                        ('music_budget',dict(action='status')),('package',dict(checkOnly=True,path='x'))]:
+            got=c.program('mixed',[step('s',op,**args)],entry='check')
+            assert got['steps'][0]['effect']=='read',got
+        denied=c.program('action',[dict(id='prior',let='new'),step('s','sequence',action={'$ref':'prior#'})],entry='read')
+        assert denied['error']['code']=='DYNAMIC_SCOPE',denied
+        denied=c.program('bad-action',[step('s','speech',action='commit')],entry='check')
+        assert denied['error']['code']=='INVALID_ARGUMENTS',denied
+        print('PASS mixed actions and conditional schemas')
+
+def media():
+    import time
+    with Client(dirs=(ROOT,BASE/'httpM')) as c:
+        c.refresh()
+        def one(op,entry='run',**args):
+            reply=c.program(str(uuid4()),[step('s',op,**args)],entry=entry)
+            if reply.get('state')=='pending':
+                assert args.get('async') and reply['output']['jobId']
+                return reply['output']
+            return expect_success(reply)
+        before=c.invoke('find',limit=5)['nextCursor']
+        project=ROOT/'media'
+        assert one('create_project',path=str(project),projectId='mcp-p1',name='test',fpsNum=25,fpsDen=1,width=640,height=360)['revision']==0
+        c.refresh()
+        assert 'protocolError' in c.invoke('find',limit=5,cursor=before)
+        source=BASE/'httpM/video.mp4'
+        one('import_assets',items=[dict(assetVersionId='src',mediaPath=str(source),alias='camera')])
+        plan=one('plan_decisions',requestId='plan',decisionsDoc=dict(decisions=[dict(decisionId='t',order=0,assetVersionId='src',sourceInPts=0,sourceOutPts=8,timeBase=dict(num=1,den=1))]))
+        preview=one('preview_edit',planRef=plan['planRef'])
+        assert one('commit_edit',previewRef=preview['previewRef'])['revision']==1
+        raw=c.rpc('tools/call',name='manduo_read',arguments=dict(programVersion=1,catalogRev=c.rev,programId='inline',
+            steps=[step('picture','review_program_frames',frames=[5],returnInline=True)],**{'return':{'$ref':'picture#'}}))
+        assert raw['result']['content'][1]['type']=='image' and len(raw['result']['content'][1]['data'])>100
+        assert 'data' not in json.loads(raw['result']['content'][0]['text'])['output']
+        assert one('job_list',entry='read')['jobs']==[]
+        seq='seq-1'
+        a=one('export_job',sequenceId=seq,outputPath=str(ROOT/'cancel.mp4'),codec='h264',**{'async':True})
+        one('job_cancel',jobId=a['jobId'])
+        assert one('job_status',jobId=a['jobId'],entry='read',view='full')['status']=='cancelled'
+        assert not (ROOT/'cancel.mp4').exists()
+        b=one('export_job',sequenceId=seq,outputPath=str(ROOT/'out.mp4'),codec='h264',**{'async':True})
+        assert a['jobId']!=b['jobId']
+        for _ in range(600):
+            current=one('job_status',jobId=b['jobId'],entry='read',view='full')
+            if current['done']:break
+            time.sleep(.1)
+        assert current['status']=='completed',current
+        assert one('verify_delivery',entry='read',filePath=str(ROOT/'out.mp4'),expectedFrames=200)['frames']==200
+        print('PASS 200 real frames, media attachments, read leaves no job, async cancellation and delivery')
+
+def concurrent():
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    with Client(dirs=(ROOT,)) as a, Client(dirs=(ROOT,)) as b:
+        assert opening(a,'admit-a')==opening(b,'admit-b')==1
+        lock=Barrier(2)
+        def apply(c):
+            lock.wait(timeout=5)
+            return c.program('simultaneous',[step('c','commit_edit',batch=batch())])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(apply,[a,b]))
+        assert sum(r['state']=='succeeded' for r in results)==1,results
+        other=next(r for r in results if r['state']!='succeeded')
+        assert other['error']['code'] in {'RESULT_EXPIRED','PROGRAM_UNKNOWN'},other
+        readback(a,2)
+        after=dict(batch(),expectedRevision=2,requestId='second',
+            operations=[dict(op='splitClip',clipId='clip-m',atTimelineFrame=24,rightClipId='q')])
+        ticket=expect_success(a.program('preview-second',[step('p','preview_edit',batch=after)]))['previewRef']
+        copied=ROOT/'copy'
+        saved=expect_success(a.program('copy',[step('s','save_as',path=str(copied))]))
+        assert saved['originalUnchanged']
+        expect_success(a.program('open-copy',[step('s','open_project',path=str(copied))]))
+        a.refresh()
+        denied=a.program('ticket-from-source',[step('s','commit_edit',previewRef=ticket)])
+        assert denied['error']['nativeCode']=='preview_ref_invalid_or_expired',denied
+        assert expect_success(a.program('simultaneous',[step('c','commit_edit',batch=after)]))['revision']==3
+        readback(b,2)
+    with sqlite3.connect((ROOT/'project/project.manduo').as_uri()+'?mode=ro',uri=True) as db:
+        assert db.execute("SELECT count(*) FROM revision WHERE request_id='mcp-split'").fetchone()==(1,)
+        assert db.execute("SELECT count(*) FROM program_effect WHERE id='simultaneous'").fetchone()==(1,)
+    print('PASS two writers one effect, copy origin unchanged, identity and ticket isolated')
 
 if __name__=='__main__':
     BASE=Path(sys.argv[3]).resolve()

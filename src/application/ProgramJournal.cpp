@@ -42,7 +42,7 @@ void Journal::settle() {
     require(sqlite3_changes(db_)==1,"PROGRAM_UNKNOWN");
 }
 
-void Journal::executing(const std::string& step,const Json& args) {
+void Journal::executing(const std::string& step,const Json& args,const Json& identity) {
     Transaction tx(db_);
     auto cas=prepare(db_,"UPDATE program_control SET state='executing',step=? WHERE scope=? AND id=? AND digest=? "
                          "AND step=? AND state='admitted'");
@@ -53,7 +53,7 @@ void Journal::executing(const std::string& step,const Json& args) {
     auto insert=prepare(db_,"INSERT INTO program_effect(scope,id,step,args_hash,request_id) VALUES (?,?,?,?,?)");
     bindText(insert.get(),1,scope_); bindText(insert.get(),2,id_); bindText(insert.get(),3,step);
     bindText(insert.get(),4,sha256Bytes(args.dump()));
-    bindText(insert.get(),5,args.contains("batch")?args.at("batch").value("requestId",""):"");
+    bindText(insert.get(),5,identity.contains("batch")?identity.at("batch").value("requestId",""):identity.value("requestId",""));
     check(sqlite3_step(insert.get()),db_,"record step");
     tx.commit();
     last_=step;
@@ -65,7 +65,7 @@ void Journal::complete(const std::string& step,const char* state,const Json& bod
     check(sqlite3_step(cas.get()),db_,"complete program step");
     require(sqlite3_changes(db_)==1,"PROGRAM_UNKNOWN");
     auto update=prepare(db_,"UPDATE program_effect SET state=?,receipt_id=? WHERE scope=? AND id=? AND step=? AND state='executing'");
-    bindText(update.get(),1,state); bindText(update.get(),2,body.value("receiptId","")); bindText(update.get(),3,scope_);
+    bindText(update.get(),1,state); bindText(update.get(),2,body.value("receiptId",body.value("jobId",body.value("taskId","")))); bindText(update.get(),3,scope_);
     bindText(update.get(),4,id_); bindText(update.get(),5,step);
     check(sqlite3_step(update.get()),db_,"settle step");
     require(sqlite3_changes(db_)==1,"PROGRAM_UNKNOWN");

@@ -2160,7 +2160,8 @@ public:
         // file replacement with the same size, mtime and advertised version.
         Json sources=Json::array();
         if(catalog.operations.contains("manduo_get_skill")) {
-            for(auto& skill:manduo::application::listEditingSkills(executableDirectory(),&state.profileCache))
+            for(auto& skill:manduo::application::listEditingSkills(executableDirectory(),&state.profileCache,
+                    manduo::application::EditingSkillView::RuleSources))
                 sources.push_back(Json::array({std::move(skill.profile),std::move(skill.skillMarkdown),skill.programCompatible}));
         }
         if(sources!=catalog.ruleSources) {

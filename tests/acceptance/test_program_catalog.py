@@ -75,6 +75,36 @@ for profile,allowed in [('full',False),('standard',False),('lite',False),('full'
                      steps=[dict(id='s',op='manduo_get_skill',args=dict(skillId=skill))],**{'return':{'$ref':'s#'}})
         result,_=call('read',**request)
         assert result['output']['skillMarkdown'].encode()==contents
+        # Metadata lookup and full reads must both see the entire file,
+        # including changes beyond the first read buffer.
+        long_text=contents+b"\n"+b"x"*32768
+        path.write_bytes(long_text)
+        extended,changed_meta=call("describe",view="version")
+        assert changed_meta["rulesRev"]!=initial["rulesRev"]
+        full,_=call("read",**dict(request,catalogRev=extended["catalogRev"]))
+        assert full["output"]["skillMarkdown"].encode()==long_text
+        stat=path.stat()
+        path.write_bytes(long_text[:-1]+b"z")
+        os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+        assert call("describe",view="version")[1]["rulesRev"]!=changed_meta["rulesRev"]
+        path.write_bytes(contents)
+        assert call("describe",view="version")[1]==initial
+        # Presets are separate mutable inputs, even on a raw profile cache hit.
+        preset=style/"presets"/"pacing-15s.json"
+        preset.parent.mkdir(exist_ok=True)
+        saved=preset.read_bytes() if preset.exists() else None
+        preset.write_bytes(b'{"probe":1}')
+        _,preset_meta=call("describe",view="version")
+        assert preset_meta["rulesRev"]!=initial["rulesRev"]
+        stat=preset.stat()
+        preset.write_bytes(b'{"probe":2}')
+        os.utime(preset,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+        assert call("describe",view="version")[1]["rulesRev"]!=preset_meta["rulesRev"]
+        if saved is not None:
+            preset.write_bytes(saved)
+        else:
+            preset.unlink()
+        assert call("describe",view="version")[1]==initial
         # Wrapping all args in $literal must not disable any admission check.
         request["steps"][0]["args"]={"$literal":dict(skillId=skill)}
         again,_=call("read",**request)

@@ -6,8 +6,18 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace manduo::application {
 namespace {
@@ -29,11 +39,28 @@ std::string getEnvStr(const char* name) {
 }
 
 std::string readTextFile(const std::filesystem::path& p) {
+#ifdef _WIN32
+    // Read the current bytes even when a replacement preserved size, mtime
+    // and version. A normal small rule needs one read, without iostreams.
+    HANDLE raw = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) return {};
+    const std::unique_ptr<void, decltype(&CloseHandle)> file(raw, &CloseHandle);
+    char buffer[16384];
+    std::string bytes;
+    for (;;) {
+        DWORD n = 0;
+        if (!ReadFile(raw, buffer, sizeof(buffer), &n, nullptr)) return {};
+        bytes.append(buffer, n);
+        if (n < sizeof(buffer)) return bytes;
+    }
+#else
     std::ifstream in(p, std::ios::binary);
     if (!in) return {};
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
+#endif
 }
 
 bool isSafeRelativeAsset(const std::string& rel, const std::filesystem::path& baseDir) {
@@ -216,7 +243,7 @@ static bool declaresProgram(const EditingSkillInfo& skill) {
 }
 
 std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir,
-                                                EditingProfileCache* cache) {
+                                                EditingProfileCache* cache, EditingSkillView view) {
     std::vector<EditingSkillInfo> out;
     std::set<std::string> seenIds;
     std::error_code ec;
@@ -230,9 +257,10 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
             auto hit=cache->parsed.find(raw);
             if(hit!=cache->parsed.end())parsed=&hit->second;
         }
+        std::string err;
         if(!parsed) {
             local=nlohmann::json::parse(raw,nullptr,false);
-            if(local.is_discarded())return;
+            if(local.is_discarded() || !validateEditingSkillProfile(local, dir, err))return;
             parsed=&local;
             // Bound retained parsing work without restricting accepted packs.
             if(cache && raw.size()<=256*1024) {
@@ -240,9 +268,10 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
                 cache->bytes+=raw.size();
                 parsed=&cache->parsed.emplace(std::move(raw),std::move(local)).first->second;
             }
+        } else if (parsed->contains("assets") && !validateEditingSkillProfile(*parsed, dir, err)) {
+            // Even identical bytes can point at a different or replaced asset.
+            return;
         }
-        std::string err;
-        if (!validateEditingSkillProfile(*parsed, dir, err)) return;
         // A higher priority pack (or an explicit suppression) already owns
         // this id. Its shadowed presets cannot participate in the resolution.
         const auto id = parsed->at("id").get<std::string>();
@@ -261,16 +290,18 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
         EditingSkillInfo info;
         info.id = id;
         info.version = prof.value("version", "1.0.0");
-        info.displayName = prof.value("displayName", id);
-        info.dir = dir;
         info.profile = std::move(prof);
         const auto mdPath = dir / "SKILL.md";
         if (std::filesystem::is_regular_file(mdPath, ec)) {
             info.skillMarkdown = readTextFile(mdPath);
-            info.description = extractFrontmatterDesc(info.skillMarkdown);
         }
         info.programCompatible=declaresProgram(info);
-        info.hasSqlRules = std::filesystem::is_regular_file(dir / "resources" / "select-candidates.sql", ec);
+        if (view == EditingSkillView::Full) {
+            info.dir = dir;
+            info.displayName = info.profile.value("displayName", id);
+            info.description = extractFrontmatterDesc(info.skillMarkdown);
+            info.hasSqlRules = std::filesystem::is_regular_file(dir / "resources" / "select-candidates.sql", ec);
+        }
         out.push_back(std::move(info));
     };
     auto appendRoot = [&](const std::filesystem::path& root) {

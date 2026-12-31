@@ -8050,7 +8050,7 @@ QString Backend::agentHandoffText() const
         if (f.open(QIODevice::ReadOnly | QIODevice::Text))
             return QString::fromUtf8(f.readAll()).trimmed();
     }
-    return QStringLiteral("请连接独立剪辑台 bgxiong-manduo 的 MCP 服务。用户委托在剪辑台剪片时，第一步立即调用 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。若已加载该服务，直接用只读调用验证。否则在运行剪辑台的 Windows 用户环境中，展开 %LOCALAPPDATA%\\BGXiong\\Manduo\\mcp-connect 并读取其中的「接入说明.md」和「mcp.json」。目录名 Manduo 是安装标识。把配置中的服务项合并到你所用客户端，保留其他 MCP 服务。也可根据该配置启动同一 stdio 程序验证。先 initialize，再 tools/list，调用 manduo_connection_status，并读 manduo://docs/connect。按实际发现结果报告是否连通以及有哪些能力。接入目录不存在时，请先在本机 bgxiong-manduo 接入组件中运行「复制给智能体.cmd」。比格熊可关闭；当前无需令牌。远程环境不能运行本机 stdio 时请标明限制，不使用 Creator 凭证。");
+    return QStringLiteral("请连接独立剪辑台 bgxiong-manduo 的 MCP 服务。用户委托在剪辑台剪片时，握手和发现后用 manduo_run 执行 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。若已加载该服务，直接用只读调用验证。否则在运行剪辑台的 Windows 用户环境中，展开 %LOCALAPPDATA%\\BGXiong\\Manduo\\mcp-connect 并读取其中的「接入说明.md」和「mcp.json」。目录名 Manduo 是安装标识。把配置中的服务项合并到你所用客户端，保留其他 MCP 服务。也可根据该配置启动同一 stdio 程序验证。先 initialize 和 notifications/initialized，再用 tools/list 核对 manduo_find、manduo_describe、manduo_check、manduo_read、manduo_run 五个入口。读 manduo://docs/connect，按 manduo_describe 的当前 catalogRev 用 manduo_read 执行 manduo_connection_status，操作名写在 steps 的 op。按实际发现结果报告是否连通以及有哪些能力。接入目录不存在时，请先在本机 bgxiong-manduo 接入组件中运行「复制给智能体.cmd」。比格熊可关闭；当前无需令牌。远程环境不能运行本机 stdio 时请标明限制，不使用 Creator 凭证。");
 }
 
 #include "application/EditingSkills.h"
@@ -8065,9 +8065,9 @@ bool Backend::copyAgentHandoff(const QString& profile)
             : QStringLiteral("stdio（保持配置中的命令、工具档位及所有授权目录）");
         text = QStringLiteral("请使用漫朵接入弹窗复制的 mcpServers 配置连接 bgxiong-manduo，"
                               "方式为 %1，工具档位为 %2。保留其他服务，不修改环境变量。"
-                              "先 initialize 和 notifications/initialized，再 tools/list，调用 manduo_connection_status，"
-                              "读取 manduo://docs/connect。仅调用发现的工具。"
-                              "受托在当前窗口剪片时，若提供 manduo_begin_editing 则先通知目标窗口。"
+                              "先 initialize 和 notifications/initialized，再核对 tools/list 的五个程序入口。"
+                              "读 manduo://docs/connect，按 manduo_describe 的 catalogRev 用 manduo_read 执行 manduo_connection_status。"
+                              "受托在当前窗口剪片时，先用 manduo_run 执行 manduo_begin_editing，按原 importId 导入或取消准备。"
                               "连接验证不授权工程写入或付费。").arg(transport, profile);
     }
     if (text.isEmpty()) {

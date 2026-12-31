@@ -63,6 +63,7 @@ function Get-McpCapability([string]$exe, [int]$timeoutSec) {
         $info.FileName = $env:ComSpec
         $info.Arguments = '/d /c ""' + $exe + '""'
     }
+    $info.WorkingDirectory = Split-Path -Parent $exe
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -70,6 +71,9 @@ function Get-McpCapability([string]$exe, [int]$timeoutSec) {
     $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
     $names = @()
+    $operations = @()
+    $serverId = ''
+    $programVersion = $null
     try {
         [void]$proc.Start()
         $read = $proc.StandardOutput.ReadToEndAsync()
@@ -77,6 +81,7 @@ function Get-McpCapability([string]$exe, [int]$timeoutSec) {
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"register-mcp","version":"1"}}}')
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
         $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"manduo_find","arguments":{}}}')
         $proc.StandardInput.Close()
         $timedOut = !$proc.WaitForExit(1000 * $timeoutSec)
         if ($timedOut) { $proc.Kill(); $returnCode = 124; $output = '' }
@@ -86,16 +91,26 @@ function Get-McpCapability([string]$exe, [int]$timeoutSec) {
             foreach ($line in ($output -split "\r?\n")) {
                 if (!$line.Trim()) { continue }
                 $response = $line | ConvertFrom-Json
-                if ($response.id -eq 2) {
-                    $names = @($response.result.tools | ForEach-Object { $_.name } | Where-Object { $_ -cmatch '^manduo_[a-zA-Z0-9_]+$' })
+                if ($response.id -eq 1) {
+                    $serverId = $response.result.serverInfo.name
+                } elseif ($response.id -eq 2) {
+                    $names = @($response.result.tools | ForEach-Object { $_.name })
+                } elseif ($response.id -eq 3 -and !$response.error -and !$response.result.isError) {
+                    $found = $response.result.content[0].text | ConvertFrom-Json
+                    if (!$found.nextCursor -and $found.catalogRev) {
+                        $programVersion = $found.programVersion
+                        $operations = @($found.operations | ForEach-Object { $_.operationId })
+                    }
                 }
             }
         }
     } finally { $proc.Dispose() }
-    $unique = @($names | Select-Object -Unique)
     return [pscustomobject]@{
         Output = $output
-        Names = $unique
+        Names = $names
+        Operations = $operations
+        ServerId = $serverId
+        ProgramVersion = $programVersion
         ReturnCode = $returnCode
         TimedOut = $timedOut
         Exited = ((-not $timedOut) -and $returnCode -ne 0)
@@ -167,8 +182,12 @@ if (-not $Guide -or -not (Test-Path -LiteralPath $Guide)) {
 }
 
 $capability = Get-McpCapability $Server $ProbeTimeoutSec
-$missingBase = @($baseEdit | Where-Object { $capability.Names -notcontains $_ })
-$missingRough = @($roughCut | Where-Object { $capability.Names -notcontains $_ })
+$expectedTools = @('manduo_find','manduo_describe','manduo_check','manduo_read','manduo_run')
+$missingTools = @($expectedTools | Where-Object { $capability.Names -cnotcontains $_ })
+$programAccepted = ($capability.ServerId -ceq 'bgxiong-manduo' -and $capability.ProgramVersion -eq 1 -and
+    $capability.Names.Count -eq $expectedTools.Count -and $missingTools.Count -eq 0)
+$missingBase = @($baseEdit | Where-Object { $capability.Operations -cnotcontains $_ })
+$missingRough = @($roughCut | Where-Object { $capability.Operations -cnotcontains $_ })
 $profile = 'discovery'
 if ($missingBase.Count -eq 0 -and $missingRough.Count -eq 0) { $profile = 'full-roughcut' }
 elseif ($missingBase.Count -eq 0) { $profile = 'base-edit' }
@@ -183,10 +202,11 @@ if (Test-Path -LiteralPath $buildReceipt) {
         $sourceCommit = $null
     }
 }
-$fullAcceptance = ($profile -eq 'full-roughcut' -and -not $capability.TimedOut -and -not $capability.Exited)
+$fullAcceptance = ($programAccepted -and $profile -eq 'full-roughcut' -and -not $capability.TimedOut -and -not $capability.Exited)
 $probeKind = 'ok'
 if ($capability.TimedOut) { $probeKind = 'timeout' }
 elseif ($capability.Exited) { $probeKind = 'process_exit' }
+elseif (-not $programAccepted) { $probeKind = 'incompatible_program' }
 elseif ($missingRough.Count -gt 0 -or $missingBase.Count -gt 0) { $probeKind = 'missing_names' }
 
 $reregister = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'register-mcp.ps1') + '" -PackageRoot "' + $payload + '"'
@@ -206,7 +226,7 @@ if (-not $fullAcceptance) {
         ('ReRegister: ' + $reregister)
     )
     $message = $lines -join [Environment]::NewLine
-    if ($ProbeOnly -or -not $AllowDiscoveryOnly) { throw $message }
+    if (-not $programAccepted -or $ProbeOnly -or -not $AllowDiscoveryOnly) { throw $message }
     Write-Warning $message
 }
 
@@ -256,7 +276,7 @@ if ($CursorConfig) {
     $current = $doc.mcpServers.'bgxiong-manduo'
     if (Test-SameEntry $current $entry) {
         Write-Output 'CURSOR_UNCHANGED same entry'
-    } elseif (-not $ApplyCursor) {
+    } elseif ($ProbeOnly -or -not $ApplyCursor) {
         $currentJson = if ($current) { $current | ConvertTo-Json -Depth 6 } else { '{}' }
         Write-Output 'CURSOR_DIFF'
         Write-Output 'CURRENT'
@@ -301,6 +321,8 @@ if ($ProbeOnly) {
         Profile = $profile
         ToolCount = $capability.Names.Count
         Tools = $capability.Names
+        Operations = $capability.Operations
+        ProgramVersion = $capability.ProgramVersion
         FullAcceptance = [bool]$fullAcceptance
         Probe = $probeKind
         AllowDiscoveryOnly = [bool]$AllowDiscoveryOnly
@@ -337,6 +359,8 @@ $config = [ordered]@{
         profile = $profile
         toolCount = $capability.Names.Count
         tools = $capability.Names
+        operations = $capability.Operations
+        programVersion = $capability.ProgramVersion
         registeredAt = (Get-Date).ToString('o')
         hasEditTools = ($missingBase.Count -eq 0)
         fullAcceptance = [bool]$fullAcceptance
@@ -404,4 +428,6 @@ if ($CopyForAgent) {
     FullAcceptance = [bool]$fullAcceptance
     Probe = $probeKind
     Tools = $capability.Names
+    Operations = $capability.Operations
+    ProgramVersion = $capability.ProgramVersion
 } | ConvertTo-Json -Depth 4

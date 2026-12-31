@@ -99,7 +99,7 @@ constexpr auto serverId = "bgxiong-manduo";
 constexpr auto statusTool = "manduo_connection_status";
 constexpr auto motionInstructions =
 #ifdef MANDUO_CAPTIONS
-    "用户委托在剪辑台剪片时，第一步立即调用 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。"
+    "用户委托在剪辑台剪片时，握手和发现后用 manduo_run 执行 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。"
 #endif
     "剪片时可选用比格熊动态模板库展示重点、数据或步骤，也可以不加。"
     "模板由单独连接的比格熊 Creator 提供；先在其可用工具中查 motion.library.list，"
@@ -250,6 +250,7 @@ struct AsyncExportTask {
 
 struct ServerState {
     bool shortLived=false;
+    std::string commandProject;
 #ifdef MANDUO_CAPTIONS
     std::unordered_map<std::string, std::unique_ptr<AsyncShotTask>> asyncShots;
     bool attaching=false;
@@ -2095,7 +2096,15 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
     catalog.cancelled=[&state] {return state.cancelled.load();};
     catalog.authorized=[&state](const Json& args){return state.allowedDirs.empty() || pathsAuthorized(args,state.allowedDirs);};
     Json scope=Json::array({manduo::application::toolProfileName(state.profile),state.allowedDirs,state.workspaceId});
-    if(state.session) {
+    if(!state.commandProject.empty()) {
+        scope.push_back(state.commandProject);
+        catalog.prepareSession=[&state] {
+            if(state.session) return;
+            const auto path=manduo::pathFromUtf8(state.commandProject);
+            require(state.allowedDirs.empty() || isPathWithinAllowedDirs(path,state.allowedDirs),"DIRECTORY_NOT_AUTHORIZED");
+            state.session=SessionRegistry::instance().openExisting(path);
+        };
+    } else if(state.session) {
         scope.push_back(manduo::pathToUtf8(state.session->root()));
         scope.push_back(state.session->projectId());
         scope.push_back(state.session->boundRunId().value_or(""));
@@ -2131,7 +2140,7 @@ Json handle(const Json& request, ServerState& state) {
         const auto version = params.value("protocolVersion", "");
         result = {{"protocolVersion", version == "2025-06-18" ? version : "2025-11-25"},
                   {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
-                  {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run."},
+                  {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run. For a requested visual edit, run manduo_begin_editing first. Do not prepare an editor for a status query. See manduo://docs/connect."},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
         state.initialized = true;
     } else if (method == "ping") {
@@ -2294,30 +2303,52 @@ bool ToolCatalog::isExportStatusRead(const Json& request) const {
         return checked.at("state")=="checked" && checked.at("steps").at(0).at("effect")=="read";
     } catch(const std::exception&) {return false;}
 }
-Json ToolCatalog::list() {
-    state_->initialized=true;
-    return rpc({{"jsonrpc","2.0"},{"id",1},{"method","tools/list"}}).at("result");
+void ToolCatalog::setCommandProject(const std::string& path) {
+    if(path.empty() || path=="-") return;
+    if(state_->session || !state_->commandProject.empty()) throw program::Error("AMBIGUOUS_PROJECT");
+    state_->commandProject=pathToUtf8(std::filesystem::weakly_canonical(std::filesystem::absolute(pathFromUtf8(path))));
 }
-Json ToolCatalog::attachProject(const std::string& path) {
-#ifdef MANDUO_CAPTIONS
-    QScopedValueRollback<bool> attaching(state_->attaching,true);
-#endif
-    return call("manduo_open_project",{{"path",path}});
-}
-Json ToolCatalog::call(const std::string& name,const Json& args) {
-#ifdef MANDUO_CAPTIONS
+
+Json ToolCatalog::api(const std::string& entry,const Json& input) {
     state_->shortLived=true;
-#endif
-    state_->initialized=true;
-    if(name=="manduo_export_job" && args.value("async",false)) { auto sync=args; sync["async"]=false; return call(name,sync); }
-    auto r=rpc({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},{"params",{{"name",name},{"arguments",args}}}});
-    if(r.contains("error")) return {{"ok",false},{"code","invalid_arguments"},{"error",r.at("error")}};
-    const auto& result=r.at("result");
-    if(result.contains("structuredContent")) {
-        auto out=result.at("structuredContent");
-        for(auto& part:result.at("content"))if(part.value("type","")=="resource")out["resource"]=part.at("resource");
-        return out;
+    auto catalog=operationCatalog(*state_,entry=="manduo_read");
+    auto result=program::execute(catalog,entry,input);
+    if(!catalog.media->empty()) result["content"]=std::move(*catalog.media);
+    return result;
+}
+
+// Shortcut parameters originate in native code or are literal file data. They
+// must not be interpreted as a second program by the expression evaluator.
+static Json literalParameters(const Json& input) {
+    if(program::expression(input)) return {{"$literal",input}};
+    if(!input.is_structured()) return input;
+    Json out(input.type());
+    for(auto it=input.begin();it!=input.end();++it) {
+        if(input.is_array()) out.push_back(literalParameters(*it));
+        else out[it.key()]=literalParameters(*it);
     }
-    return Json::parse(result.at("content").at(0).at("text").get<std::string>());
+    return out;
+}
+Json ToolCatalog::single(const std::string& operationId,const Json& args) {
+    state_->shortLived=true;
+    auto catalog=operationCatalog(*state_);
+    catalog.resolve(operationId);
+    unsigned char random[16];
+    sqlite3_randomness(sizeof(random),random);
+    auto request="client-"+project::sha256Bytes(std::string(reinterpret_cast<const char*>(random),sizeof(random))).substr(0,32);
+    const Json step={{"id","s"},{"op",operationId},{"args",literalParameters(args)}};
+    const Json input={{"programVersion",1},{"catalogRev",catalog.revision},{"rulesRev",catalog.rulesRevision},
+        {"programId",request},{"steps",Json::array({step})},{"return",{{"$ref","s#"}}}};
+    auto result=program::execute(catalog,"manduo_run",input);
+    if(result.contains("error")) {
+        const auto& error=result.at("error");
+        if(error.contains("native")) return error.at("native");
+        return {{"ok",false},{"code",error.at("code")},{"error",error}};
+    }
+    auto data=std::move(result.at("output"));
+    for(auto& part:*catalog.media)
+        if(part.at("type")=="resource") data["resource"]=std::move(part.at("resource"));
+        else data["content"].push_back(std::move(part));
+    return data;
 }
 } // namespace manduo::application

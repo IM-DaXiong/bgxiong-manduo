@@ -18,7 +18,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
     bool writes=false,opens=false,host=false;
     std::vector<const Operation*> plan;
     std::string id;
-    bool uncertain=false,pending=false,hadFailure=false;
+    bool uncertain=false,pending=false,hadFailure=false,prepared=false;
     const bool independent=program.value("onError","stop")=="continueIndependent";
     std::unique_ptr<Journal> journal;
     try {
@@ -61,6 +61,7 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
         }
         id.clear();
         expr.validate(program.at("return"));
+        require(!catalog.prepareSession || !opens,"AMBIGUOUS_PROJECT");
         require((!opens && !host) || steps.size()==1,"OPEN_MUST_BE_INDEPENDENT");
         if(entry=="manduo_check") return result;
         for(size_t i=0;i<steps.size();++i) {
@@ -79,6 +80,10 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                 require(catalog.authorized(args),"DIRECTORY_NOT_AUTHORIZED");
                 const auto effect=op->effective(args);
                 require(entry!="manduo_read" || effect==Effect::Read,"READ_ONLY");
+                if(catalog.prepareSession && !prepared) {
+                    catalog.prepareSession();
+                    prepared=true;
+                }
                 if(effect!=Effect::Read) {
                     if(!journal) journal=catalog.admit(program,opens || host);
                     journal->executing(id,args,catalog.identity(*op,args));

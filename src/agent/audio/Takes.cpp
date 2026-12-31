@@ -59,7 +59,7 @@ J Takes::call(const std::string& kind,const J& args) {
     // Log intent before dispatch. Never replay a write after a lost response.
     save("calls.jsonl",{{"id",id},{"kind",kind},{"arguments",args}});
     check();
-    auto reply=catalog_.call("manduo_"+kind,args);
+    auto reply=catalog_.single(kind=="music"?"manduo_music":"manduo_speech",args);
     if(reply.contains("resource")) {
         auto receipt=reply;
         receipt.at("resource").erase("blob");

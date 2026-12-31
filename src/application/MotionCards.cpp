@@ -313,6 +313,6 @@ Json importMotionCard(project::ProjectStore& store, const Json& request, const J
     Json batch{{"projectId",projectId},{"sequenceId",seq.sequenceId},{"expectedRevision",revision},
                {"requestId", "motion-" + sha256Bytes(ops.dump() + std::to_string(revision))},{"operations",ops}};
     return {{"ok",true},{"assetVersionId",versionId},{"origin",origin},{"clipId",clipId},{"trackId",trackId},
-            {"batch",batch},{"timelineChanged",false},{"nextAction","manduo_preview_edit"}};
+            {"batch",batch},{"timelineChanged",false},{"nextAction","Use manduo_run with op manduo_preview_edit and the returned batch."}};
 }
 } // namespace manduo::application

@@ -1,4 +1,7 @@
 #include "application/ToolCatalog.h"
+#include "application/ProgramExpr.h"
+#include <map>
+#include <cstdlib>
 #if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
 #include "agent/audio/Agent.h"
 #include "agent/OffscreenGuiApp.h"
@@ -67,6 +70,56 @@ static int makeUtf8Argv(char** argvFallback, char*** outArgv) {
 }
 #endif
 
+static Json parseInput(const std::string& data) {
+    auto input=manduo::program::decode(data);
+    if(input.is_discarded()) throw manduo::program::Error("INVALID_JSON");
+    return input;
+}
+
+static int programCommand(manduo::application::ToolCatalog& catalog,int argc,char** argv) {
+    static const std::map<std::string,std::string> entries={
+        {"find","manduo_find"},{"describe","manduo_describe"},{"check","manduo_check"},
+        {"read","manduo_read"},{"run","manduo_run"}};
+    if(argc<3 || !entries.contains(argv[2])) return fail("unknown_entry","Expected find, describe, check, read or run");
+    const auto& entry=entries.at(argv[2]);
+    std::string project;
+    Json input;
+    bool supplied=false,selected=false,profile=false;
+    std::vector<std::string> dirs;
+    for(int i=3;i<argc;++i) {
+        const std::string flag=argv[i];
+        if(++i==argc) return fail("missing_argument",flag);
+        const std::string item=argv[i];
+        if(flag=="--file" || flag=="--args") {
+            if(supplied) return fail("conflicting_inputs","Choose one JSON input");
+            supplied=true;
+            input=parseInput(flag=="--file" ? slurp(item) : item);
+        } else if(flag=="--project" && !selected && !item.empty()) {
+            selected=true;
+            project=item;
+        } else if(flag=="--profile" && !profile) {
+            profile=true;
+            catalog.setProfile(manduo::application::parseToolProfile(item));
+        } else if(flag=="--allow-dir" && !item.empty()) dirs.push_back(item);
+        else return fail("invalid_argument",flag);
+    }
+    if(!supplied) {
+        if(entry=="manduo_find") input=Json::object();
+        else if(entry=="manduo_describe") input={{"view","version"}};
+        else return fail("input_required","Use --file or --args");
+    }
+    if(!input.is_object()) return fail("invalid_input","Expected an object");
+    catalog.setAllowedDirectories(dirs);
+    catalog.setCommandProject(project);
+    auto result=catalog.api(entry,input);
+    std::cout<<result.dump()<<'\n';
+    auto state=result.value("state","");
+    if(state=="unknown") return 5;
+    if(state=="paused" || state=="pending") return 4;
+    if(state=="failed" || state=="cancelled") return 3;
+    return 0;
+}
+
 static int emitResult(const Json& result,int error=3) {
     std::cout << result.dump() << "\n";
     return result.value("ok",true)?0:error;
@@ -86,7 +139,7 @@ int main(int argc, char** argv) {
 
     try {
         if (argc < 2) {
-            std::cerr << "manduo-cli tools | call <manduo_tool> <project|-> <json-file|-> | batch <project|-> <steps.json|->\n";
+            std::cerr << "manduo-cli api find|describe|check|read|run [--project PATH] [--file PATH|- | --args JSON]\n";
             return 1;
         }
         const std::string cmd = argv[1];
@@ -94,79 +147,43 @@ int main(int argc, char** argv) {
             if (argc < n) throw std::runtime_error(usage);
         };
         manduo::application::ToolCatalog catalog;
+        if(const auto* env=std::getenv("MANDUO_TOOL_PROFILE")) catalog.setProfile(manduo::application::parseToolProfile(env));
         ClearHandler cleanup;
         activeCatalog=&catalog;
         std::signal(SIGINT,interrupt);
 #if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
+        manduo::agent::OffscreenGuiAppGuard guiGuard(argc,argv);
         if(cmd=="auto-audio") {
             if(argc!=2)return emitResult({{"ok",false},{"error","请通过标准输入提供单个任务"}});
-            manduo::agent::OffscreenGuiAppGuard guiGuard(argc,argv);
-            return emitResult(manduo::agent::runAudio(catalog,Json::parse(slurp("-"),nullptr,false),cancelRecovery));
+            return emitResult(manduo::agent::runAudio(catalog,parseInput(slurp("-")),cancelRecovery));
         }
 #endif
-        if(cmd=="tools" || cmd=="--help" || cmd=="help") {
-            auto listing=catalog.list();
-            listing["usage"]="call <manduo_tool> <project|-> <json-file|->; batch <project|-> <steps.json|->; tools";
-            listing["batchExample"]=Json::array({{{"name","manduo_project_status"},{"arguments",Json::object()}}});
-            listing["shortcuts"] = {"plan-decisions", "review-assets", "export-job", "verify-delivery",
-                                    "quality-check", "edit-history", "revert-edit", "speech", "multicam", "timeline-exchange",
-                                    "recovery-list", "recovery-restore", "package"};
-            listing["visualDirectory"]={{"firstStep","Call manduo_begin_editing immediately before preparing a visual edit"},{"start","Use manduo_import_directory.runStart with manduo_run_start"},
-                {"resume","manduo_run_status with bind=true on the original project"},
-                {"shot","batch: run_status(bind), run_observe, preview_edit(batch.runId), commit_edit(usePreviousRef=true)"},
-                {"audio","manduo_music / manduo_speech when available. Read rules, models, describe and preflight. Quote speech. Generate once, query status, inspect and review every candidate, audition a mix, select. In one batch bind the run, preview and commit with usePreviousRef=true. CLI WAV bytes are at resource.blob."},
-                {"finish","dump_sequence, run_finish, run_status"}};
-            listing["maintenanceOnly"]={"seed-index"};
-            return emitResult(listing);
+        if(cmd=="api") return programCommand(catalog,argc,argv);
+        if(cmd=="--help" || cmd=="help") {
+            return emitResult({{"usage","manduo-cli api find|describe|check|read|run [--project PATH] [--file PATH|- | --args JSON]"},
+                {"shortcuts",{"plan-decisions","review-assets","export-job","verify-delivery","quality-check",
+                "edit-history","revert-edit","speech","multicam","timeline-exchange","recovery-list","recovery-restore","package"}},
+                {"maintenanceOnly",{"seed-index"}}});
         }
-        bool opened=false;
         auto invoke=[&](const std::string& name,Json args,int code=3) {
-            if (!opened) {
-                auto r=catalog.attachProject(argv[2]);
-                if(!r.value("ok",false)) return emitResult(r,code);
-                opened=true;
-            }
-            return emitResult(catalog.call(name,args),code);
+            catalog.setCommandProject(argv[2]);
+            return emitResult(catalog.single(name,args),code);
         };
-        if(cmd=="call" || cmd=="batch") {
-            const bool batch=cmd=="batch";
-            require(batch?4:5,"call <manduo_tool> <project|-> <json-file|-> or batch <project|-> <steps.json|->");
-            const std::string project=argv[batch?2:3];
-            const auto input=Json::parse(slurp(argv[batch?3:4]));
-            if(project!="-") {
-                auto r=catalog.attachProject(project);
-                if(!r.value("ok",false)) return emitResult(r);
-            }
-            if(!batch) return emitResult(catalog.call(argv[2],input));
-            if(!input.is_array() || input.empty()) return fail("invalid_steps","Expected a nonempty array of tool calls");
-            Json results=Json::array();
-            for(const auto& step:input) {
-                auto args=step.value("arguments",Json::object());
-                if(step.value("usePreviousRef",false)) {
-                    if(results.empty()) return fail("missing_reference","No previous result");
-                    const auto& prev=results.back();
-                    const auto key=step.at("name")=="manduo_receipt_detail" ? "receiptRef" :
-                        prev.contains("previewRef")?"previewRef":"planRef";
-                    if(!prev.contains(key) || args.contains(key)) return fail("invalid_reference","Missing or conflicting previous reference");
-                    args[key]=prev.at(key);
-                }
-                const auto out=catalog.call(step.at("name").get<std::string>(),args);
-                results.push_back(out);
-                if(!out.value("ok",true)) return emitResult({{"ok",false},{"failedIndex",results.size()-1},{"results",results}});
-            }
-            return emitResult({{"ok",true},{"results",results}});
-        }
         if(cmd=="plan-decisions" || cmd=="review-assets" || cmd=="export-job" || cmd=="verify-delivery" ||
            cmd=="quality-check" || cmd=="timeline-exchange" || cmd=="multicam" || cmd=="edit-history" ||
            cmd=="revert-edit" || cmd=="speech") {
             require(4,cmd+" <dir> <request.json|->");
-            std::string name=cmd=="review-assets"?"read_source_frames":cmd;
-            std::replace(name.begin(),name.end(),'-','_');
-            return invoke("manduo_"+name,Json::parse(slurp(argv[3])));
+            static const std::map<std::string,std::string> ids={
+                {"plan-decisions","manduo_plan_decisions"},{"review-assets","manduo_read_source_frames"},
+                {"export-job","manduo_export_job"},{"verify-delivery","manduo_verify_delivery"},
+                {"quality-check","manduo_quality_check"},{"timeline-exchange","manduo_timeline_exchange"},
+                {"multicam","manduo_multicam"},{"edit-history","manduo_edit_history"},
+                {"revert-edit","manduo_revert_edit"},{"speech","manduo_speech"}};
+            return invoke(ids.at(cmd),parseInput(slurp(argv[3])));
         }
         if (cmd == "export-snapshot") {
             require(4, "export-snapshot <snapshot.json|-> <output.mp4>");
-            return emitResult(catalog.call("manduo_export_snapshot",{{"snapshot",Json::parse(slurp(argv[2]))},{"outputPath",argv[3]}}),2);
+            return emitResult(catalog.single("manduo_export_snapshot",{{"snapshot",parseInput(slurp(argv[2]))},{"outputPath",argv[3]}}),2);
         }
         if (cmd == "create") {
             require(4, "create <dir> <projectId> [name] [rateNum] [rateDen] [width height]");
@@ -176,13 +193,13 @@ int main(int argc, char** argv) {
             if (argc==8) return fail("invalid_size","Provide width and height together");
             const int w=argc>8?std::stoi(argv[7]):1920,h=argc>8?std::stoi(argv[8]):1080;
             if (w<16 || h<16 || (w%2) || (h%2) || w>8192 || h>8192) return fail("invalid_size","Use even dimensions from 16 to 8192");
-            return emitResult(catalog.call("manduo_create_project",{{"path",argv[2]},{"projectId",argv[3]},
+            return emitResult(catalog.single("manduo_create_project",{{"path",argv[2]},{"projectId",argv[3]},
                 {"name",name},{"fpsNum",rate.num},{"fpsDen",rate.den},{"width",w},{"height",h}}),2);
         }
         require(3,cmd+" <dir> ...");
         if (cmd=="motion") {
             require(4,"motion <dir> <request.json|->");
-            return invoke("manduo_motion_project",Json::parse(slurp(argv[3])),2);
+            return invoke("manduo_motion_project",parseInput(slurp(argv[3])),2);
         }
         if (cmd=="open" || cmd=="status") return invoke("manduo_project_status",Json::object());
         if (cmd=="dump-sequence") {
@@ -195,22 +212,22 @@ int main(int argc, char** argv) {
         }
         if (cmd=="attach-sfx") {
             require(4,"attach-sfx <dir> <request.json|->");
-            return invoke("manduo_attach_sfx",Json::parse(slurp(argv[3])),1);
+            return invoke("manduo_attach_sfx",parseInput(slurp(argv[3])),1);
         }
         if (cmd=="preview" || cmd=="commit") {
             require(4,cmd+" <dir> <batch.json|->");
-            return invoke("manduo_"+cmd+"_edit",{{"batch",Json::parse(slurp(argv[3]))}});
+            return invoke(cmd=="preview"?"manduo_preview_edit":"manduo_commit_edit",{{"batch",parseInput(slurp(argv[3]))}});
         }
         if (cmd=="undo" || cmd=="redo") {
             require(5,cmd+" <dir> <token> <requestId>");
-            return invoke("manduo_"+cmd,{{"undoToken",argv[3]},{"requestId",argv[4]}});
+            return invoke(cmd=="undo"?"manduo_undo":"manduo_redo",{{"undoToken",argv[3]},{"requestId",argv[4]}});
         }
         if (cmd == "import-asset") {
             require(6, "import-asset <dir> <assetVersionId> <alias> <mediaPath> [jsonMeta]");
             Json args=Json::object();
             if(argc>6) {
                 const std::string meta=argv[6];
-                args=Json::parse(meta.starts_with("{")?meta:slurp(meta));
+                args=parseInput(meta.starts_with("{")?meta:slurp(meta));
                 if(!args.is_object()) return fail("invalid_metadata","Expected object metadata");
             }
             args["assetVersionId"]=argv[3]; args["alias"]=argv[4]; args["mediaPath"]=argv[5];
@@ -251,11 +268,11 @@ int main(int argc, char** argv) {
         }
         if(cmd=="relink") {
             require(4,cmd+" <dir> <path>");
-            return invoke("manduo_"+cmd,{{"path",argv[3]}},2);
+            return invoke("manduo_relink",{{"path",argv[3]}},2);
         }
         if (cmd == "import-canvas") {
             require(4, "import-canvas <dir> <snapshot.json>");
-            return invoke("manduo_import_canvas",{{"snapshot",Json::parse(slurp(argv[3]))}});
+            return invoke("manduo_import_canvas",{{"snapshot",parseInput(slurp(argv[3]))}});
         }
         if (cmd == "episode-context") {
             require(5, "episode-context <dir> <contextId> <section> [cursor] [limit]");
@@ -314,9 +331,10 @@ int main(int argc, char** argv) {
         }
         if(cmd=="shot-analysis-start" || cmd=="shot-analysis-revise" || cmd=="shot-frames-export") {
             require(4,cmd+" <dir> <request.json|inline|->");
-            std::string name=cmd, raw=argv[3];
-            std::replace(name.begin(),name.end(),'-','_');
-            return invoke("manduo_"+name,Json::parse(raw.find_first_not_of(" \t\r\n")==raw.find('{') && raw.find('{')!=std::string::npos ? raw : slurp(raw)));
+            const std::string raw=argv[3];
+            const auto name=cmd=="shot-analysis-start" ? "manduo_shot_analysis_start" :
+                (cmd=="shot-analysis-revise" ? "manduo_shot_analysis_revise" : "manduo_shot_frames_export");
+            return invoke(name,parseInput(raw.find_first_not_of(" \t\r\n")==raw.find('{') && raw.find('{')!=std::string::npos ? raw : slurp(raw)));
         }
         if (cmd=="shot-analysis-read") {
             require(4,"shot-analysis-read <dir> <analysisRef> [revision] [view] [cursor] [limit]");
@@ -328,6 +346,8 @@ int main(int argc, char** argv) {
         return fail("unknown_command", cmd, 1);
 
 
+    } catch (const manduo::program::Error& error) {
+        return fail(error.what(),"Invalid program or command context");
     } catch (const std::exception& ex) {
         return fail("exception", ex.what());
     }

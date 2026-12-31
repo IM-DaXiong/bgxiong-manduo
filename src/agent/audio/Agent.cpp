@@ -156,7 +156,7 @@ struct Run {
     }
     J call(const string& action,const J& args) {
         guard();
-        auto result=catalog.call("manduo_"+action,args);
+        auto result=catalog.single(action,args);
         if(!result.value("ok",false)) {
             log("error",result);
             throw std::runtime_error(action+" "+result.value("code","failed")+"，请查看工程任务记录");
@@ -172,22 +172,22 @@ struct Run {
     void edit(string key,const J& ops) {
         J batch={{"projectId",projectId},{"sequenceId","seq-1"},{"runId",id},{"expectedRevision",revision},
                  {"requestId",key},{"operations",ops}};
-        auto preview=call("preview_edit",{{"batch",batch}});
-        receipt(key,call("commit_edit",{{"runId",id},{"previewRef",preview.at("previewRef")}}));
+        auto preview=call("manduo_preview_edit",{{"batch",batch}});
+        receipt(key,call("manduo_commit_edit",{{"runId",id},{"previewRef",preview.at("previewRef")}}));
     }
     void start(const Film& film,const QString& source,const string& digest) {
         const auto& meta=film.metadata;
         projectId=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-        call("create_project",{{"path",project.toStdString()},{"projectId",projectId},{"name",QFileInfo(source).completeBaseName().toStdString()},
+        call("manduo_create_project",{{"path",project.toStdString()},{"projectId",projectId},{"name",QFileInfo(source).completeBaseName().toStdString()},
              {"width",meta.at("width")},{"height",meta.at("height")},{"frameRate",meta.at("frameRate")}});
-        call("import_asset",{{"assetVersionId","original"},{"alias","原片"},{"mediaPath",source.toStdString()},{"probeLocal",true}});
-        expect(call("collect",J::object()).at("collected")==1,"原始素材未收集到新工程");
-        id=call("run_start",{{"sequenceId","seq-1"},{"skillId","manduo.auto.audio"},{"skillVersion","1"},{"skillDigest",digest}})
+        call("manduo_import_asset",{{"assetVersionId","original"},{"alias","原片"},{"mediaPath",source.toStdString()},{"probeLocal",true}});
+        expect(call("manduo_collect",J::object()).at("collected")==1,"原始素材未收集到新工程");
+        id=call("manduo_run_start",{{"sequenceId","seq-1"},{"skillId","manduo.auto.audio"},{"skillVersion","1"},{"skillDigest",digest}})
             .at("run").at("runId").get<string>();
         J params=J::object(),rules=J::array();
         bool found=false;
         for(int i=0;i<50;++i) {
-            auto data=call("music",{{"action","rules"},{"params",params}}).at("data");
+            auto data=call("manduo_music",{{"action","rules"},{"params",params}}).at("data");
             for(const auto& r:data.at("rules")) {
                 if(r.at("ruleId")=="audioCandidates")found=true;
                 rules.push_back(r);
@@ -195,7 +195,7 @@ struct Run {
             if(!data.contains("nextCursor") || data.at("nextCursor").is_null() || data.at("nextCursor")=="") {
                 expect(found,"缺少本机音频候选规则");
                 log("rules",{{"rulesRevision",data.at("rulesRevision")},{"materialDigest",data.at("materialDigest")},{"rules",rules}});
-                call("run_observe",{{"runId",id},{"observation",{{"note","audioCandidates "+data.at("rulesRevision").get<string>()}}}});
+                call("manduo_run_observe",{{"runId",id},{"observation",{{"note","audioCandidates "+data.at("rulesRevision").get<string>()}}}});
                 return;
             }
             params["cursor"]=data.at("nextCursor");
@@ -224,10 +224,10 @@ struct Run {
         J args={{"sequenceId","seq-1"},{"runId",id},{"expectedRevision",revision},{"requestId","voice-duck"},
                 {"dialogueTrackId","A2"},{"musicTrackId","A3"},{"duckGainDb",plan.at("duckDb")},
                 {"fadeFrames",std::clamp(film.at(0.28),1,300)},{"previewOnly",true}};
-        auto preview=call("duck_audio",args);
+        auto preview=call("manduo_duck_audio",args);
         args.erase("previewOnly");
         args["previewRef"]=preview.at("previewRef");
-        receipt("duck",call("duck_audio",args));
+        receipt("duck",call("manduo_duck_audio",args));
     }
 };
 
@@ -264,7 +264,7 @@ J prepareAnchor(Run& run,const J& ref,const J& line,const ListeningClip& recordi
     J params={{"localOnly",true},{"mode","reference_clone"}};
     bool supported=false;
     for(int page=0;page<50;++page) {
-        const auto result=run.call("speech",{{"action","models"},{"params",params}}).at("data");
+        const auto result=run.call("manduo_speech",{{"action","models"},{"params",params}}).at("data");
         for(const auto& row:result.at("items")) {
             const auto& caps=row.at("capabilities");
             const auto state=row.value("readiness","");
@@ -411,7 +411,7 @@ struct Mix {
     // un-ducked bed as an upper bound so even short gaps cannot mask a line.
     J check(Run& run,const Film& film,const J& selections,const J& lines) {
         for(int pass=0;pass<2;++pass) {
-            const auto seq=run.call("dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");
+            const auto seq=run.call("manduo_dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");
             expect(seq.at("revision")==run.revision,"混音复查前工程已变化");
             J gains=J::object();
             auto read=[&](const string& id,Stem& stem,const J& receipt) {
@@ -514,10 +514,10 @@ J render(Run& run,Film& film,const QString& source,Judgement& director,const J& 
         const auto gains=mix.check(run,film,selections,plan.at("lines"));
         run.progress(pass?"正在渲染调整后的版本":"正在渲染并检查音画");
         const auto draft=run.output+QString("/试听-%1.mp4").arg(pass+1);
-        const auto verification=run.call("export_job",{{"outputPath",draft.toStdString()},{"kbps",meta.at("kbps")},
+        const auto verification=run.call("manduo_export_job",{{"outputPath",draft.toStdString()},{"kbps",meta.at("kbps")},
             {"sampleRate",48000},{"channels",2},{"hwAccel","off"},{"captions",true}});
         run.log("render",verification);
-        const auto verified=run.call("verify_delivery",{{"filePath",draft.toStdString()},{"expectedWidth",meta.at("width")},
+        const auto verified=run.call("manduo_verify_delivery",{{"filePath",draft.toStdString()},{"expectedWidth",meta.at("width")},
             {"expectedHeight",meta.at("height")},{"expectedFrames",film.frames},{"expectAudio",true},{"expectedSampleRate",48000}});
         run.log("verified",verified);
         expect(verified.at("frames")==film.frames && verified.at("fps")==meta.at("frameRate") &&
@@ -605,10 +605,10 @@ J process(Run& run,const QString& data,const QString& source) {
     auto rendered=render(run,film,source,director,plan,mix,selections);
     run.guard();
     expect(hash==project::sha256File(pathFromUtf8(source.toStdString())),"原始文件已变化");
-    auto sequence=run.call("dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");
+    auto sequence=run.call("manduo_dump_sequence",{{"sequenceId","seq-1"}}).at("sequence");
     expect(sequence.at("revision")==run.revision,"复听后工程已改变");
     run.log("sequence",sequence);
-    run.call("run_finish",{{"runId",run.id}});
+    run.call("manduo_run_finish",{{"runId",run.id}});
     run.done=true;
     const auto dest=run.output+"/成片.mp4";
     expect(QFile::rename(value(rendered.at("draft")),dest),"已通过复听，成片另存失败");
@@ -648,7 +648,7 @@ J runAudio(application::ToolCatalog& catalog,const J& args,const std::atomic_boo
         auto reason=cancelled()?"已停止，已生成的内容保留在任务目录":error.what();
         J result={{"ok",false},{"error",reason},{"runId",run.id}};
         if(!run.id.empty() && !run.done)
-            result["stop"]=catalog.call("manduo_run_stop",{{"runId",run.id}});
+            result["stop"]=catalog.single("manduo_run_stop",{{"runId",run.id}});
         run.log("stopped",result);
         return result;
     }

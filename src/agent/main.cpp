@@ -1,11 +1,12 @@
 #include "agent/HttpTransport.h"
 #include "agent/OffscreenGuiApp.h"
 #include "application/ToolCatalog.h"
+#include "application/ProgramExpr.h"
 #include <cstdlib>
 #include <iostream>
 #include <string>
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     manduo::agent::OffscreenGuiAppGuard guiGuard(argc, argv);
 
     manduo::application::ToolCatalog catalog;
@@ -13,7 +14,7 @@ int main(int argc, char** argv) {
     manduo::agent::HttpServerOptions httpOpts;
     httpOpts.profile = manduo::application::ToolProfile::Full;
 
-    if (const char* envProf = std::getenv("MANDUO_TOOL_PROFILE"); envProf && *envProf) {
+    if (const char* envProf = std::getenv("MANDUO_TOOL_PROFILE"); envProf) {
         httpOpts.profile = manduo::application::parseToolProfile(envProf);
     }
 
@@ -34,7 +35,8 @@ int main(int argc, char** argv) {
             httpOpts.stopOnStdinClose = true;
         } else if (arg == "--port" && i + 1 < count) {
             httpOpts.port = std::stoi(argument(++i));
-        } else if (arg == "--profile" && i + 1 < count) {
+        } else if (arg == "--profile") {
+            if (i+1 >= count) throw std::invalid_argument("Expected a profile");
             httpOpts.profile = manduo::application::parseToolProfile(argument(++i));
         } else if (arg == "--token" && i + 1 < count) {
             httpOpts.token = argument(++i);
@@ -53,8 +55,11 @@ int main(int argc, char** argv) {
     std::ios::sync_with_stdio(false);
     std::string line;
     while (std::getline(std::cin, line)) {
-        auto response = catalog.rpc(nlohmann::json::parse(line, nullptr, false));
+        auto response = catalog.rpc(manduo::program::decode(line));
         if (!response.is_null()) std::cout << response.dump() << '\n' << std::flush;
     }
     return 0;
+} catch(const std::invalid_argument& error) {
+    std::cerr<<error.what()<<'\n';
+    return 2;
 }

@@ -1,0 +1,38 @@
+#pragma once
+#include <chrono>
+#include <map>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <nlohmann/json.hpp>
+
+namespace manduo::program {
+using Json = nlohmann::json;
+struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+inline void require(bool ok, const char* code) { if (!ok) throw Error(code); }
+Json decode(std::string_view bytes);
+bool boolean(const Json& value);
+bool expression(const Json& node);
+
+class Expressions {
+public:
+    struct Shape {
+        Json::value_t kind=Json::value_t::discarded; // depends on a prior result
+        std::optional<int64_t> number;
+        void expect(Json::value_t expected) const;
+        void sortable() const;
+    };
+    Shape validate(const Json& node, bool inCollection=false, unsigned depth=0);
+    Json eval(const Json& node);
+    void account(const Json& value);
+    std::set<std::string> defined, dependencies;
+    std::map<std::string,Json> values;
+private:
+    Json evaluate(const Json& node, const Json* item);
+    void tick(size_t items=0);
+    size_t remainingItems=100000, remainingBytes=8388608;
+    using Clock=std::chrono::steady_clock;
+    Clock::duration remainingTime=std::chrono::seconds(2);
+    Clock::time_point deadline;
+};
+}

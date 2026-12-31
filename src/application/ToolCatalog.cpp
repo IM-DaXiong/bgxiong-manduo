@@ -1,3 +1,5 @@
+#include "application/ProgramRunner.h"
+#include "application/ProgramJournal.h"
 #include "domain/RateMap.h"
 #include "application/RoughCutPlanner.h"
 #include "application/EditRevert.h"
@@ -889,28 +891,409 @@ void compactStandardTool(Json& tool, const std::string& name) {
 
 constexpr auto toolReferenceUri = "manduo://docs/tools.json";
 
-Json handle(const Json& request, ServerState& state, bool reference = false) {
-    if (!request.is_object() || !request.contains("method") || !request["method"].is_string() ||
-        request.value("jsonrpc", "") != "2.0")
-        return failure(nullptr, -32600, "Invalid Request");
-    if (!request.contains("id")) return nullptr;
-    const auto& id = request["id"];
-    const auto method = request["method"].get<std::string>();
-    const auto params = request.value("params", Json::object());
-    if (!params.is_object()) return failure(id, -32602, "Expected object params");
-    Json result;
-    if (method == "initialize") {
-        const auto version = params.value("protocolVersion", "");
-        result = {{"protocolVersion", version == "2025-06-18" ? version : "2025-11-25"},
-                  {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
-                  {"instructions", motionInstructions},
-                  {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
-        state.initialized = true;
-    } else if (method == "ping") {
-        result = Json::object();
-    } else if (!state.initialized) {
-        return failure(id, -32002, "Initialize first");
-    } else if (method == "tools/list") {
+manduo::program::Catalog operationCatalog(ServerState& state) {
+    using namespace manduo::program;
+    Catalog catalog;
+    auto add=[&](const std::string& name, const char* description, Json schema, Effect effect,
+                 auto native) {
+        if(!toolVisibleInProfile(name,state.profile)) return;
+        auto callback=[&state,name,native=std::move(native)](const Json& args) {
+            require(toolVisibleInProfile(name,state.profile),"OPERATION_UNAVAILABLE");
+            try {
+#ifdef MANDUO_CAPTIONS
+                auto target=state.workspaceId;
+                if(name!="manduo_open_project" && target.empty() && state.session && state.session->boundRunId())
+                    target=Runs(state.session->store()).workspaceId(*state.session->boundRunId());
+                manduo::workspace::Activity activity(state.session.get(),name,args,ensureGui,target,
+                    state.attaching?nullptr:(state.shortLived?"CLI":"MCP"));
+                auto value=native(args,activity,target);
+                activity.readResult(value);
+#else
+                auto value=native(args);
+#endif
+                if(supportsView(name) && args.value("view","full")=="summary") return deliveryView(state,name,value);
+                return value;
+            } catch(const std::exception&) {
+                if(name=="manduo_preview_edit" || name=="manduo_commit_edit") state.closeAutomatic();
+                throw;
+            }
+        };
+        require(catalog.operations.emplace(name,Operation{description,std::move(schema),effect,std::move(callback)}).second,
+                "DUPLICATE_OPERATION");
+    };
+    static const auto edits=Json::parse(editBatchSchemaText);
+    add("manduo_open_project", "Open an existing project. Pass runId to bind an existing rough-cut run.",
+            {{"type", "object"},
+             {"properties", {{"path", {{"type", "string"}}}, {"runId", {{"type", "string"}}}}},
+             {"required", Json::array({"path"})},
+             {"additionalProperties", false}}, Effect::Open,
+        [&state](const Json& arguments
+#ifdef MANDUO_CAPTIONS
+                 ,manduo::workspace::Activity& activity,const std::string& target
+#endif
+        ) -> Json {
+            Json result;
+            state.previews.clear();
+            state.plans.clear();
+            state.receipts.clear();
+            state.clearProgramCache();
+            state.leaveWorkspace();
+            state.session = SessionRegistry::instance().openExisting(manduo::pathFromUtf8(arguments.at("path").get<std::string>()));
+            state.session->clearRunBinding();
+            bindIfRequested(*state.session, arguments);
+            if(arguments.contains("runId") && !state.session->boundRunId()) {
+                state.session.reset();
+                throw std::runtime_error("managed_write_refused");
+            }
+            result = {{"ok", true},
+                             {"projectId", state.session->projectId()},
+                             {"path", manduo::pathToUtf8(state.session->root())},
+                             {"revision", state.session->store().currentRevision()},
+                             {"runId", state.session->boundRunId() ? Json(*state.session->boundRunId()) : Json(nullptr)}};
+            return result;
+        });
+    add("manduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), Effect::Read,
+        [&state](const Json& arguments
+#ifdef MANDUO_CAPTIONS
+                 ,manduo::workspace::Activity& activity,const std::string& target
+#endif
+        ) -> Json {
+            Json result;
+            auto& session = requireSession(state);
+            result = {{"ok", true},
+                             {"projectId", session->projectId()},
+                             {"path", manduo::pathToUtf8(session->root())},
+                             {"revision", session->store().currentRevision()},
+                             {"sequences", session->store().sequenceIds()},
+                             {"runId", session->boundRunId() ? Json(*session->boundRunId()) : Json(nullptr)}};
+            return result;
+        });
+    add("manduo_preview_edit", "Validate a non-empty edit batch (or planRef) without changing the timeline. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or planRef.",
+            {{"type", "object"},
+             {"properties", {{"batch", edits}, {"view", Json::parse(receiptViewSchemaText)}, {"planRef", {{"type", "string"}}}}},
+             {"oneOf",Json::parse(R"([{"required":["batch"]},{"required":["planRef"]}])")}, {"additionalProperties", false}}, Effect::Preview,
+        [&state](const Json& arguments
+#ifdef MANDUO_CAPTIONS
+                 ,manduo::workspace::Activity& activity,const std::string& target
+#endif
+        ) -> Json {
+            Json result;
+            auto& session = requireSession(state);
+            auto& store = session->store();
+            const std::string instanceKey = manduo::pathToUtf8(store.root()) + "|" + session->projectId();
+            const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
+            const bool hasPlanRef = arguments.contains("planRef") && !arguments["planRef"].is_null();
+            if (hasBatch == hasPlanRef) {
+                result = {{"ok", false}, {"code", "invalid_arguments"},
+                                 {"message", "Pass exactly one of batch or planRef (not both and not neither)."}};
+            } else {
+                Json b;
+                bool resolvedOk = true;
+                if (hasPlanRef) {
+                    const auto ref = arguments.value("planRef", std::string{});
+                    auto pit = state.plans.find(ref);
+                    if (pit == state.plans.end() || pit->second.instanceKey != instanceKey) {
+                        result = {{"ok", false}, {"code", "plan_ref_invalid_or_expired"},
+                                         {"message", "planRef not found for current project instance"}};
+                        resolvedOk = false;
+                    } else {
+                        b = pit->second.batch;
+                    }
+                } else if (!arguments["batch"].is_object()) {
+                    result = {{"ok", false}, {"code", "invalid_arguments"},
+                                     {"message", "batch object is required"}};
+                    resolvedOk = false;
+                } else {
+                    b = arguments["batch"];
+                }
+                if (resolvedOk) {
+                    std::string missing;
+                    if (!b.contains("projectId") || !b["projectId"].is_string() || b["projectId"].get<std::string>().empty()) missing = "batch.projectId";
+                    else if (!b.contains("sequenceId") || !b["sequenceId"].is_string()) missing = "batch.sequenceId";
+                    else if (!b.contains("requestId") || !b["requestId"].is_string()) missing = "batch.requestId";
+                    else if (!b.contains("expectedRevision") || !b["expectedRevision"].is_number_integer()) missing = "batch.expectedRevision";
+                    else if (!b.contains("operations") || !b["operations"].is_array()) missing = "batch.operations";
+                    if (!missing.empty()) {
+                        result = {{"ok", false}, {"code", "invalid_arguments"},
+                                         {"message", "missing or invalid required field: " + missing},
+                                         {"activeProjectId", session->projectId()},
+                                         {"nextAction", "Include " + missing + " in batch (active projectId is '" + session->projectId() + "')."}};
+                    } else if (b["operations"].empty()) {
+                        result = {{"ok", false}, {"code", "invalid_arguments"},
+                                         {"message", "batch.operations must contain at least one edit."}};
+                    } else {
+                        prepareVisualEdit(state,b,false);
+#ifdef MANDUO_CAPTIONS
+                        // A window-bound run already publishes ordered preview and commit events.
+                        if (target.empty() && (!b.contains("runId") || Runs(store).workspaceId(b.at("runId")).empty()))
+                            activity.timeline(*session,b,ensureGui);
+#endif
+                        Json changes = Json::array();
+                        const auto preview = store.preview(agentEditBatch(store,b),nullptr,nullptr,&changes);
+                        Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", Json::array()}};
+                        for (const auto& change : preview.changes) out["changes"].push_back(manduo::changeToJson(change));
+                        if (b.contains("runId")) {
+                            const auto rid=b.at("runId").get<std::string>();
+                            Runs runs(store);
+                            if (!runs.workspaceId(rid).empty()) {
+                                auto event=runs.preview(rid,b.at("requestId").get<std::string>(),preview.unchangedRevision,changes,preview.ok);
+                                if (!event.value("ok",false)) throw std::runtime_error(event.value("code","preview_refused"));
+                                out["runId"]=rid;
+                                if (!preview.ok) state.closeAutomatic();
+                            }
+                        }
+                        if (preview.ok) {
+                            const std::string batchDigest = manduo::project::sha256Bytes(b.dump());
+                            const std::string previewRef = "prv_" + manduo::project::sha256Bytes(instanceKey + "|" + batchDigest + "|" + std::to_string(preview.unchangedRevision)).substr(0, 16);
+                            state.previews[previewRef] = {instanceKey, b.value("sequenceId", std::string{}), b.value("expectedRevision", int64_t{0}), batchDigest, b};
+                            out["previewRef"] = previewRef;
+                        }
+                        if (preview.error) {
+                            Json error = {{"code", preview.error->code}, {"message", preview.error->message}};
+                            if (preview.error->expected) error["expected"] = *preview.error->expected;
+                            if (preview.error->actual) error["actual"] = *preview.error->actual;
+                            out["error"] = withNext(std::move(error));
+                        }
+                        result = out;
+                    }
+                }
+            }
+            return result;
+        });
+    add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or previewRef.",
+            {{"type", "object"},
+             {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", edits}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
+             {"oneOf",Json::parse(R"([{"required":["batch"]},{"required":["previewRef"]}])")}, {"additionalProperties", false}}, Effect::Commit,
+        [&state](const Json& arguments
+#ifdef MANDUO_CAPTIONS
+                 ,manduo::workspace::Activity& activity,const std::string& target
+#endif
+        ) -> Json {
+            Json result;
+            auto& session = requireSession(state);
+            const std::string instanceKey = manduo::pathToUtf8(session->store().root()) + "|" + session->projectId();
+            const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
+            const bool hasPreviewRef = arguments.contains("previewRef") && !arguments["previewRef"].is_null();
+            if (hasBatch == hasPreviewRef) {
+                result = {{"ok", false}, {"code", "invalid_arguments"},
+                                 {"message", "Pass exactly one of batch or previewRef (not both and not neither)."}};
+            } else {
+                Json batchJson;
+                bool resolvedOk = true;
+                if (hasPreviewRef) {
+                    const auto ref = arguments.value("previewRef", std::string{});
+                    auto pit = state.previews.find(ref);
+                    if (pit == state.previews.end() || pit->second.instanceKey != instanceKey) {
+                        result = {{"ok", false}, {"code", "preview_ref_invalid_or_expired"},
+                                         {"message", "previewRef not found for current project instance"}};
+                        resolvedOk = false;
+                    } else {
+                        batchJson = pit->second.batch;
+                    }
+                } else {
+                    batchJson = arguments.at("batch");
+                }
+                if (resolvedOk) {
+                    if (arguments.contains("runId")) {
+                        if (batchJson.contains("runId") && batchJson.at("runId")!=arguments.at("runId"))
+                            throw std::runtime_error("managed_write_refused");
+                        batchJson["runId"] = arguments.at("runId");
+                    }
+                    if (!arguments.contains("workspace")) prepareVisualEdit(state,batchJson,true);
+                    const auto runId = batchJson.value("runId", "");
+                    const auto sequenceId = batchJson.value("sequenceId", "");
+                    Json guardFailure;
+#ifdef MANDUO_CAPTIONS
+                    // A guarded commit binds to one visible window and never starts a managed run.
+                    if (arguments.contains("workspace") && !replayRequest(*session, batchJson)) {
+                        const auto& guard = arguments.at("workspace");
+                        const auto wid = guard.is_object() ? guard.value("workspaceId", "") : std::string{};
+                        const auto pid = guard.is_object() ? guard.value("projectId", "") : std::string{};
+                        const auto sid = guard.is_object() ? guard.value("sequenceId", "") : std::string{};
+                        if (wid.empty() || pid.empty() || sid.empty()) guardFailure = {{"ok",false},{"code","workspace_guard_invalid"}};
+                        else if (session->boundRunId()) guardFailure = {{"ok",false},{"code","workspace_managed_run"}};
+                        else {
+                            ensureGui();
+                            const auto snap = manduo::workspace::call(QString::fromStdString(wid), {{"action","status"}}, 1500);
+                            if (!snap.value("ok", false)) guardFailure = {{"ok",false},{"code","workspace_closed"}};
+                            else if (snap.value("projectId","") != pid || pid != session->projectId() ||
+                                     QDir(QString::fromStdString(snap.value("path",""))) != QDir(QString::fromStdString(manduo::pathToUtf8(session->root()))))
+                                guardFailure = {{"ok",false},{"code","workspace_project_changed"}};
+                            else if (snap.value("sequenceId","") != sid || sid != sequenceId) guardFailure = {{"ok",false},{"code","workspace_sequence_changed"}};
+                            else if (!snap.value("runId","").empty()) guardFailure = {{"ok",false},{"code","workspace_managed_run"}};
+                            else if (snap.value("busy", false) || snap.value("analyzing", false)) guardFailure = {{"ok",false},{"code","workspace_busy"}};
+                        }
+                    }
+#else
+                    if (arguments.contains("workspace")) guardFailure = {{"ok",false},{"code","workspace_closed"}};
+#endif
+                    if (guardFailure.is_object()) {
+                        result = guardFailure;
+                    } else if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
+                        result = Json::parse(blocked.at("content").at(0).at("text").get<std::string>());
+                    } else {
+                        auto& store = session->store();
+#ifdef MANDUO_CAPTIONS
+                        if (target.empty() && (runId.empty() || Runs(store).workspaceId(runId).empty()))
+                            activity.timeline(*session,batchJson,ensureGui);
+#endif
+                        Json fullOut = commitOut(store.commit(agentEditBatch(store, batchJson)));
+#ifdef MANDUO_CAPTIONS
+                        // Only fresh commits have changes. The editor reads its own durable receipt.
+                        if (fullOut.value("ok",false) && !fullOut.at("changes").empty())
+                            activity.report({{"requestId",batchJson.at("requestId")}});
+                        if (fullOut.value("ok",false) && arguments.contains("workspace") && arguments.at("workspace").is_object()) {
+                            const auto wid = QString::fromStdString(arguments.at("workspace").value("workspaceId", ""));
+                            QDeadlineTimer shown(5000);
+                            Json view;
+                            do {
+                                view = manduo::workspace::call(wid, {{"action","status"}}, 750);
+                                if (view.value("displayedRevision", int64_t{-1}) >= fullOut.value("revision", int64_t{0})) break;
+                                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            } while (!shown.hasExpired());
+                            fullOut["workspace"] = {{"workspaceId", wid.toStdString()}, {"displayedRevision", view.value("displayedRevision", int64_t{-1})}};
+                        }
+#endif
+                        if (!runId.empty()) fullOut["runId"]=runId;
+                        if (!runId.empty() && state.automaticRun==runId) {
+                            if (fullOut.value("ok",false)) {
+                                try { confirmRun(state,runId,true); fullOut["presentation"]="synchronized"; }
+                                catch (const std::exception& ex) { fullOut["presentation"]=ex.what(); }
+                            }
+                            state.closeAutomatic(fullOut.value("ok",false));
+                        }
+                        result = fullOut;
+                    }
+                }
+            }
+            return result;
+        });
+    add("manduo_edit_receipt", "Look up a committed edit receipt by requestId without writing. Use after a lost commit reply before any retry.",
+            {{"type","object"},{"properties",{{"requestId",{{"type","string"},{"minLength",1}}}}},{"required",Json::array({"requestId"})},{"additionalProperties",false}}, Effect::Read,
+        [&state](const Json& arguments
+#ifdef MANDUO_CAPTIONS
+                 ,manduo::workspace::Activity& activity,const std::string& target
+#endif
+        ) -> Json {
+            Json result;
+            auto& store = requireSession(state)->store();
+            if (!arguments.contains("requestId") || !arguments.at("requestId").is_string())
+                throw manduo::program::Error("INVALID_ARGUMENTS");
+            result = manduo::application::lookupEditReceipt(store, arguments.at("requestId").get<std::string>());
+            return result;
+        });
+    add("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
+            {{"type", "object"},
+             {"properties",
+              {{"sequenceId", {{"type", "string"}}},
+               {"summaryOnly", {{"type", "boolean"}}},
+               {"sfxAlignment", Json::parse(R"({"type":"object","description":"Suggest non-ripple preview_edit operations for a heard impact on an existing SFX clip.","properties":{"clipId":{"type":"string"},"cueFrame":{"type":"integer"},"sourceAnchorSample":{"type":"integer"}},"required":["clipId","cueFrame","sourceAnchorSample"],"additionalProperties":false})")},
+               {"trackIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
+             {"additionalProperties", false}}, Effect::Read,
+        [&state](const Json& arguments
+#ifdef MANDUO_CAPTIONS
+                 ,manduo::workspace::Activity& activity,const std::string& target
+#endif
+        ) -> Json {
+            Json result;
+            auto targetId=[&] {
+                auto session=requireSession(state);
+                const auto requested=arguments.value("sequenceId",session->boundSequenceId().value_or(""));
+                if (session->boundSequenceId() && requested!=*session->boundSequenceId())
+                    throw std::runtime_error("managed_write_refused");
+                return session->store().resolveSequence(requested);
+            };
+            auto& store = requireSession(state)->store();
+            auto seq = store.loadSequence(targetId());
+            const auto review = manduo::application::pendingSfxReviews(store,seq);
+            const bool summaryOnly = arguments.value("summaryOnly", false);
+            std::unordered_set<std::string> filterTracks;
+            if (arguments.contains("trackIds") && arguments["trackIds"].is_array()) {
+                for (const auto& t : arguments["trackIds"]) {
+                    if (t.is_string()) filterTracks.insert(t.get<std::string>());
+                }
+            }
+            if (!filterTracks.empty()) {
+                auto keep = [&](std::vector<manduo::Track>& tracks) {
+                    tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                        [&](const manduo::Track& tr) { return filterTracks.count(tr.trackId) == 0; }), tracks.end());
+                };
+                keep(seq.videoTracks);
+                keep(seq.audioTracks);
+            }
+            if (arguments.contains("sfxAlignment")) {
+                result = manduo::application::sfxAlignment(store,seq,arguments.at("sfxAlignment"));
+            } else if (!summaryOnly) {
+                result = {{"ok", true}, {"sequence", manduo::toJson(seq)}, {"sfxReviewRequired",review}};
+            } else {
+                int64_t endFrame = 0;
+                auto summarizeTracks = [&](const std::vector<manduo::Track>& tracks) {
+                    Json arr = Json::array();
+                    for (const auto& tr : tracks) {
+                        Json clips = Json::array();
+                        for (const auto& c : tr.clips) {
+                            if (c.enabled) endFrame = std::max(endFrame, c.timeline.end);
+                            Json cj = {{"clipId", c.clipId},
+                                       {"assetVersionId", c.assetVersionId},
+                                       {"start", c.timeline.begin},
+                                       {"end", c.timeline.end}};
+                            if (!c.enabled) cj["enabled"] = false;
+                            if (c.speed.has_value()) cj["hasSpeedCurve"] = true;
+                            clips.push_back(std::move(cj));
+                        }
+                        arr.push_back({{"trackId", tr.trackId},
+                                       {"locked", tr.locked},
+                                       {"muted", tr.muted},
+                                       {"clipCount", tr.clips.size()},
+                                       {"clips", std::move(clips)}});
+                    }
+                    return arr;
+                };
+                Json vTracks = summarizeTracks(seq.videoTracks);
+                Json aTracks = summarizeTracks(seq.audioTracks);
+                Json summary = {{"sequenceId", seq.sequenceId},
+                                {"revision", seq.revision},
+                                {"width", seq.width},
+                                {"height", seq.height},
+                                {"frameRate", {{"num", seq.frameRate.num}, {"den", seq.frameRate.den}}},
+                                {"endFrame", endFrame},
+                                {"captionCount", seq.captions.size()},
+                                {"markerCount", seq.markers.size()},
+                                {"videoTracks", std::move(vTracks)},
+                                {"audioTracks", std::move(aTracks)}};
+                result = {{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}, {"sfxReviewRequired",review}};
+            }
+            return result;
+        });
+
+    catalog.cancelled=[&state] {return state.cancelled.load();};
+    catalog.authorized=[&state](const Json& args){return state.allowedDirs.empty() || pathsAuthorized(args,state.allowedDirs);};
+    Json scope=Json::array({manduo::application::toolProfileName(state.profile),state.allowedDirs,state.workspaceId});
+    if(state.session) {
+        scope.push_back(manduo::pathToUtf8(state.session->root()));
+        scope.push_back(state.session->projectId());
+        scope.push_back(state.session->boundRunId().value_or(""));
+    }
+    catalog.seal(scope.dump());
+    catalog.admit=[&state](const Json& input,bool open) {
+        auto* store=open?nullptr:&requireSession(state)->store();
+        auto key=store ? manduo::pathToUtf8(std::filesystem::weakly_canonical(store->root()))+"|"+store->projectId() : "host";
+        if(store) {
+            auto copyId=manduo::project::prepare(store->raw(),"SELECT 1 FROM sqlite_master WHERE type='table' AND name='motion_instance'");
+            if(sqlite3_step(copyId.get())==SQLITE_ROW) {
+                auto uid=manduo::project::prepare(store->raw(),"SELECT uid FROM motion_instance WHERE id=1");
+                if(sqlite3_step(uid.get())==SQLITE_ROW) key+="|"+manduo::project::columnText(uid.get(),0);
+            }
+        }
+        return std::make_unique<Journal>(store?store->raw():nullptr,key,input);
+    };
+    return catalog;
+}
+
+// Remaining operations await descriptor-by-descriptor migration in S02.
+// Neither function is registered, and neither is an RPC method.
+[[maybe_unused]] Json unregisteredDescriptors(ServerState& state,bool reference) {
+        Json result;
         const auto& editSchema = parsedSchema(editBatchSchemaText);
         const auto& observationSchema = parsedSchema(observationSchemaText);
         const auto& canvasSchema = parsedSchema(canvasSnapshotSchemaText);
@@ -943,36 +1326,8 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
              {"required", Json::array({"path", "projectId"})},
              {"additionalProperties", false}},
             false);
-        add("manduo_open_project", "Open an existing project. Pass runId to bind an existing rough-cut run.",
-            {{"type", "object"},
-             {"properties", {{"path", {{"type", "string"}}}, {"runId", {{"type", "string"}}}}},
-             {"required", Json::array({"path"})},
-             {"additionalProperties", false}},
-            false);
-        add("manduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), true);
-        auto slimBatchSchema = Json{
-            {"type", "object"},
-            {"description", "EditBatch object; see manduo://contracts/roughcut/v1/edit-batch.schema.json for full op definitions."},
-            {"required", Json::array({"projectId", "sequenceId", "requestId", "expectedRevision", "operations"})},
-            {"properties", {
-                {"projectId", {{"type", "string"}}},
-                {"sequenceId", {{"type", "string"}}},
-                {"requestId", {{"type", "string"}}},
-                {"expectedRevision", {{"type", "integer"}, {"minimum", 0}}},
-                {"runId", {{"type", "string"}}},
-                {"operations", {{"type", "array"}, {"minItems", 1}, {"items", {{"type", "object"}}}}}
-            }}
-        };
-        add("manduo_preview_edit", "Validate a non-empty edit batch (or planRef) without changing the timeline. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or planRef.",
-            {{"type", "object"},
-             {"properties", {{"batch", slimBatchSchema}, {"planRef", {{"type", "string"}}}}},
-             {"additionalProperties", true}},
-            false);
-        add("manduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. See manduo://contracts/roughcut/v1/edit-batch.schema.json. Pass exactly one of batch or previewRef.",
-            {{"type", "object"},
-             {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", slimBatchSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
-             {"additionalProperties", true}},
-            false);
+
+
         add("manduo_undo", "Undo the last committed edit in this process.",
             {{"type", "object"},
              {"properties", {{"undoToken", {{"type", "string"}}}, {"requestId", {{"type", "string"}}}}},
@@ -991,17 +1346,8 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
             {{"type","object"},{"properties",{{"afterCursor",{{"type","integer"},{"minimum",0}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",500}}},{"sequenceId",{{"type","string"}}}}},{"additionalProperties",false}},true);
         add("manduo_motion_changes_ack", "Acknowledge motion-card change entries up to cursor so acknowledged history can be bounded.",
             {{"type","object"},{"properties",{{"cursor",{{"type","integer"},{"minimum",0}}},{"consumer",{{"type","string"},{"minLength",1},{"maxLength",32}}}}},{"required",Json::array({"cursor"})},{"additionalProperties",false}},false);
-        add("manduo_edit_receipt", "Look up a committed edit receipt by requestId without writing. Use after a lost commit reply before any retry.",
-            {{"type","object"},{"properties",{{"requestId",{{"type","string"},{"minLength",1}}}}},{"required",Json::array({"requestId"})},{"additionalProperties",false}},true);
-        add("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
-            {{"type", "object"},
-             {"properties",
-              {{"sequenceId", {{"type", "string"}}},
-               {"summaryOnly", {{"type", "boolean"}}},
-               {"sfxAlignment", Json::parse(R"({"type":"object","description":"Suggest non-ripple preview_edit operations for a heard impact on an existing SFX clip.","properties":{"clipId":{"type":"string"},"cueFrame":{"type":"integer"},"sourceAnchorSample":{"type":"integer"}},"required":["clipId","cueFrame","sourceAnchorSample"],"additionalProperties":false})")},
-               {"trackIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
-             {"additionalProperties", false}},
-            true);
+
+
         add("manduo_search", "Search the project media index.",
             {{"type", "object"},
              {"properties", {{"text", {{"type", "string"}}}, {"scope", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}, {"includeSnippets", {{"type", "boolean"}}}}},
@@ -1809,7 +2155,11 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
             filteredTools.push_back(std::move(tool));
         }
         result = {{"tools", std::move(filteredTools)}};
-    } else if (method == "tools/call") {
+
+        return result;
+}
+[[maybe_unused]] Json unregisteredHandlers(const Json& params, ServerState& state) {
+        Json id=nullptr,result;
         const auto name = params.value("name", "");
         auto arguments = params.value("arguments", Json::object());
         if (!arguments.is_object()) return failure(id, -32602, "Unknown tool or unsupported arguments");
@@ -2051,203 +2401,6 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                                  {"width", width},
                                  {"height", height},
                                  {"sequences", state.session->store().sequenceIds()}});
-            } else if (name == "manduo_open_project") {
-                state.clearProgramCache();
-                state.leaveWorkspace();
-                state.session = SessionRegistry::instance().openExisting(manduo::pathFromUtf8(arguments.at("path").get<std::string>()));
-                state.session->clearRunBinding();
-                bindIfRequested(*state.session, arguments);
-                result = okCall({{"ok", true},
-                                 {"projectId", state.session->projectId()},
-                                 {"path", manduo::pathToUtf8(state.session->root())},
-                                 {"revision", state.session->store().currentRevision()},
-                                 {"runId", state.session->boundRunId() ? Json(*state.session->boundRunId()) : Json(nullptr)}});
-            } else if (name == "manduo_project_status") {
-                auto& session = requireSession(state);
-                result = okCall({{"ok", true},
-                                 {"projectId", session->projectId()},
-                                 {"path", manduo::pathToUtf8(session->root())},
-                                 {"revision", session->store().currentRevision()},
-                                 {"sequences", session->store().sequenceIds()},
-                                 {"runId", session->boundRunId() ? Json(*session->boundRunId()) : Json(nullptr)}});
-            } else if (name == "manduo_preview_edit") {
-                auto& session = requireSession(state);
-                auto& store = session->store();
-                const std::string instanceKey = manduo::pathToUtf8(store.root()) + "|" + session->projectId();
-                const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
-                const bool hasPlanRef = arguments.contains("planRef") && !arguments["planRef"].is_null();
-                if (hasBatch == hasPlanRef) {
-                    result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                     {"message", "Pass exactly one of batch or planRef (not both and not neither)."}});
-                } else {
-                    Json b;
-                    bool resolvedOk = true;
-                    if (hasPlanRef) {
-                        const auto ref = arguments.value("planRef", std::string{});
-                        auto pit = state.plans.find(ref);
-                        if (pit == state.plans.end() || pit->second.instanceKey != instanceKey) {
-                            result = okCall({{"ok", false}, {"code", "plan_ref_invalid_or_expired"},
-                                             {"message", "planRef not found for current project instance"}});
-                            resolvedOk = false;
-                        } else {
-                            b = pit->second.batch;
-                        }
-                    } else if (!arguments["batch"].is_object()) {
-                        result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                         {"message", "batch object is required"}});
-                        resolvedOk = false;
-                    } else {
-                        b = arguments["batch"];
-                    }
-                    if (resolvedOk) {
-                        std::string missing;
-                        if (!b.contains("projectId") || !b["projectId"].is_string() || b["projectId"].get<std::string>().empty()) missing = "batch.projectId";
-                        else if (!b.contains("sequenceId") || !b["sequenceId"].is_string()) missing = "batch.sequenceId";
-                        else if (!b.contains("requestId") || !b["requestId"].is_string()) missing = "batch.requestId";
-                        else if (!b.contains("expectedRevision") || !b["expectedRevision"].is_number_integer()) missing = "batch.expectedRevision";
-                        else if (!b.contains("operations") || !b["operations"].is_array()) missing = "batch.operations";
-                        if (!missing.empty()) {
-                            result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                             {"message", "missing or invalid required field: " + missing},
-                                             {"activeProjectId", session->projectId()},
-                                             {"nextAction", "Include " + missing + " in batch (active projectId is '" + session->projectId() + "')."}});
-                        } else if (b["operations"].empty()) {
-                            result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                             {"message", "batch.operations must contain at least one edit."}});
-                        } else {
-                            prepareVisualEdit(state,b,false);
-#ifdef MANDUO_CAPTIONS
-                            // A window-bound run already publishes ordered preview and commit events.
-                            if (target.empty() && (!b.contains("runId") || Runs(store).workspaceId(b.at("runId")).empty()))
-                                activity.timeline(*session,b,ensureGui);
-#endif
-                            Json changes = Json::array();
-                            const auto preview = store.preview(agentEditBatch(store,b),nullptr,nullptr,&changes);
-                            Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", Json::array()}};
-                            for (const auto& change : preview.changes) out["changes"].push_back(manduo::changeToJson(change));
-                            if (b.contains("runId")) {
-                                const auto rid=b.at("runId").get<std::string>();
-                                Runs runs(store);
-                                if (!runs.workspaceId(rid).empty()) {
-                                    auto event=runs.preview(rid,b.at("requestId").get<std::string>(),preview.unchangedRevision,changes,preview.ok);
-                                    if (!event.value("ok",false)) throw std::runtime_error(event.value("code","preview_refused"));
-                                    out["runId"]=rid;
-                                    if (!preview.ok) state.closeAutomatic();
-                                }
-                            }
-                            if (preview.ok) {
-                                const std::string batchDigest = manduo::project::sha256Bytes(b.dump());
-                                const std::string previewRef = "prv_" + manduo::project::sha256Bytes(instanceKey + "|" + batchDigest + "|" + std::to_string(preview.unchangedRevision)).substr(0, 16);
-                                state.previews[previewRef] = {instanceKey, b.value("sequenceId", std::string{}), b.value("expectedRevision", int64_t{0}), batchDigest, b};
-                                out["previewRef"] = previewRef;
-                            }
-                            if (preview.error) {
-                                Json error = {{"code", preview.error->code}, {"message", preview.error->message}};
-                                if (preview.error->expected) error["expected"] = *preview.error->expected;
-                                if (preview.error->actual) error["actual"] = *preview.error->actual;
-                                out["error"] = withNext(std::move(error));
-                            }
-                            result = okCall(out);
-                        }
-                    }
-                }
-            } else if (name == "manduo_commit_edit") {
-                auto& session = requireSession(state);
-                const std::string instanceKey = manduo::pathToUtf8(session->store().root()) + "|" + session->projectId();
-                const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
-                const bool hasPreviewRef = arguments.contains("previewRef") && !arguments["previewRef"].is_null();
-                if (hasBatch == hasPreviewRef) {
-                    result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                     {"message", "Pass exactly one of batch or previewRef (not both and not neither)."}});
-                } else {
-                    Json batchJson;
-                    bool resolvedOk = true;
-                    if (hasPreviewRef) {
-                        const auto ref = arguments.value("previewRef", std::string{});
-                        auto pit = state.previews.find(ref);
-                        if (pit == state.previews.end() || pit->second.instanceKey != instanceKey) {
-                            result = okCall({{"ok", false}, {"code", "preview_ref_invalid_or_expired"},
-                                             {"message", "previewRef not found for current project instance"}});
-                            resolvedOk = false;
-                        } else {
-                            batchJson = pit->second.batch;
-                        }
-                    } else {
-                        batchJson = arguments.at("batch");
-                    }
-                    if (resolvedOk) {
-                        if (arguments.contains("runId")) {
-                            if (batchJson.contains("runId") && batchJson.at("runId")!=arguments.at("runId"))
-                                throw std::runtime_error("managed_write_refused");
-                            batchJson["runId"] = arguments.at("runId");
-                        }
-                        if (!arguments.contains("workspace")) prepareVisualEdit(state,batchJson,true);
-                        const auto runId = batchJson.value("runId", "");
-                        const auto sequenceId = batchJson.value("sequenceId", "");
-                        Json guardFailure;
-#ifdef MANDUO_CAPTIONS
-                        // A guarded commit binds to one visible window and never starts a managed run.
-                        if (arguments.contains("workspace") && !replayRequest(*session, batchJson)) {
-                            const auto& guard = arguments.at("workspace");
-                            const auto wid = guard.is_object() ? guard.value("workspaceId", "") : std::string{};
-                            const auto pid = guard.is_object() ? guard.value("projectId", "") : std::string{};
-                            const auto sid = guard.is_object() ? guard.value("sequenceId", "") : std::string{};
-                            if (wid.empty() || pid.empty() || sid.empty()) guardFailure = {{"ok",false},{"code","workspace_guard_invalid"}};
-                            else if (session->boundRunId()) guardFailure = {{"ok",false},{"code","workspace_managed_run"}};
-                            else {
-                                ensureGui();
-                                const auto snap = manduo::workspace::call(QString::fromStdString(wid), {{"action","status"}}, 1500);
-                                if (!snap.value("ok", false)) guardFailure = {{"ok",false},{"code","workspace_closed"}};
-                                else if (snap.value("projectId","") != pid || pid != session->projectId() ||
-                                         QDir(QString::fromStdString(snap.value("path",""))) != QDir(QString::fromStdString(manduo::pathToUtf8(session->root()))))
-                                    guardFailure = {{"ok",false},{"code","workspace_project_changed"}};
-                                else if (snap.value("sequenceId","") != sid || sid != sequenceId) guardFailure = {{"ok",false},{"code","workspace_sequence_changed"}};
-                                else if (!snap.value("runId","").empty()) guardFailure = {{"ok",false},{"code","workspace_managed_run"}};
-                                else if (snap.value("busy", false) || snap.value("analyzing", false)) guardFailure = {{"ok",false},{"code","workspace_busy"}};
-                            }
-                        }
-#else
-                        if (arguments.contains("workspace")) guardFailure = {{"ok",false},{"code","workspace_closed"}};
-#endif
-                        if (guardFailure.is_object()) {
-                            result = okCall(guardFailure);
-                        } else if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
-                            result = blocked;
-                        } else {
-                            auto& store = session->store();
-#ifdef MANDUO_CAPTIONS
-                            if (target.empty() && (runId.empty() || Runs(store).workspaceId(runId).empty()))
-                                activity.timeline(*session,batchJson,ensureGui);
-#endif
-                            Json fullOut = commitOut(store.commit(agentEditBatch(store, batchJson)));
-#ifdef MANDUO_CAPTIONS
-                            // Only fresh commits have changes. The editor reads its own durable receipt.
-                            if (fullOut.value("ok",false) && !fullOut.at("changes").empty())
-                                activity.report({{"requestId",batchJson.at("requestId")}});
-                            if (fullOut.value("ok",false) && arguments.contains("workspace") && arguments.at("workspace").is_object()) {
-                                const auto wid = QString::fromStdString(arguments.at("workspace").value("workspaceId", ""));
-                                QDeadlineTimer shown(5000);
-                                Json view;
-                                do {
-                                    view = manduo::workspace::call(wid, {{"action","status"}}, 750);
-                                    if (view.value("displayedRevision", int64_t{-1}) >= fullOut.value("revision", int64_t{0})) break;
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                                } while (!shown.hasExpired());
-                                fullOut["workspace"] = {{"workspaceId", wid.toStdString()}, {"displayedRevision", view.value("displayedRevision", int64_t{-1})}};
-                            }
-#endif
-                            if (!runId.empty()) fullOut["runId"]=runId;
-                            if (!runId.empty() && state.automaticRun==runId) {
-                                if (fullOut.value("ok",false)) {
-                                    try { confirmRun(state,runId,true); fullOut["presentation"]="synchronized"; }
-                                    catch (const std::exception& ex) { fullOut["presentation"]=ex.what(); }
-                                }
-                                state.closeAutomatic(fullOut.value("ok",false));
-                            }
-                            result = okCall(fullOut);
-                        }
-                    }
-                }
             } else if (name == "manduo_run_start") {
                 auto& session = requireSession(state);
                 manduo::application::RoughCutSkillRef skill;
@@ -2337,72 +2490,6 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                     return failure(id, -32602, "cursor is required");
                 result = okCall(manduo::application::ackMotionChanges(store, arguments.at("cursor").get<int64_t>(),
                                                                       arguments.value("consumer", "host")));
-            } else if (name == "manduo_edit_receipt") {
-                auto& store = requireSession(state)->store();
-                if (!arguments.contains("requestId") || !arguments.at("requestId").is_string())
-                    return failure(id, -32602, "requestId is required");
-                result = okCall(manduo::application::lookupEditReceipt(store, arguments.at("requestId").get<std::string>()));
-            } else if (name == "manduo_dump_sequence") {
-                auto& store = requireSession(state)->store();
-                auto seq = store.loadSequence(targetId());
-                const auto review = manduo::application::pendingSfxReviews(store,seq);
-                const bool summaryOnly = arguments.value("summaryOnly", false);
-                std::unordered_set<std::string> filterTracks;
-                if (arguments.contains("trackIds") && arguments["trackIds"].is_array()) {
-                    for (const auto& t : arguments["trackIds"]) {
-                        if (t.is_string()) filterTracks.insert(t.get<std::string>());
-                    }
-                }
-                if (!filterTracks.empty()) {
-                    auto keep = [&](std::vector<manduo::Track>& tracks) {
-                        tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
-                            [&](const manduo::Track& tr) { return filterTracks.count(tr.trackId) == 0; }), tracks.end());
-                    };
-                    keep(seq.videoTracks);
-                    keep(seq.audioTracks);
-                }
-                if (arguments.contains("sfxAlignment")) {
-                    result = okCall(manduo::application::sfxAlignment(store,seq,arguments.at("sfxAlignment")));
-                } else if (!summaryOnly) {
-                    result = okCall({{"ok", true}, {"sequence", manduo::toJson(seq)}, {"sfxReviewRequired",review}});
-                } else {
-                    int64_t endFrame = 0;
-                    auto summarizeTracks = [&](const std::vector<manduo::Track>& tracks) {
-                        Json arr = Json::array();
-                        for (const auto& tr : tracks) {
-                            Json clips = Json::array();
-                            for (const auto& c : tr.clips) {
-                                if (c.enabled) endFrame = std::max(endFrame, c.timeline.end);
-                                Json cj = {{"clipId", c.clipId},
-                                           {"assetVersionId", c.assetVersionId},
-                                           {"start", c.timeline.begin},
-                                           {"end", c.timeline.end}};
-                                if (!c.enabled) cj["enabled"] = false;
-                                if (c.speed.has_value()) cj["hasSpeedCurve"] = true;
-                                clips.push_back(std::move(cj));
-                            }
-                            arr.push_back({{"trackId", tr.trackId},
-                                           {"locked", tr.locked},
-                                           {"muted", tr.muted},
-                                           {"clipCount", tr.clips.size()},
-                                           {"clips", std::move(clips)}});
-                        }
-                        return arr;
-                    };
-                    Json vTracks = summarizeTracks(seq.videoTracks);
-                    Json aTracks = summarizeTracks(seq.audioTracks);
-                    Json summary = {{"sequenceId", seq.sequenceId},
-                                    {"revision", seq.revision},
-                                    {"width", seq.width},
-                                    {"height", seq.height},
-                                    {"frameRate", {{"num", seq.frameRate.num}, {"den", seq.frameRate.den}}},
-                                    {"endFrame", endFrame},
-                                    {"captionCount", seq.captions.size()},
-                                    {"markerCount", seq.markers.size()},
-                                    {"videoTracks", std::move(vTracks)},
-                                    {"audioTracks", std::move(aTracks)}};
-                    result = okCall({{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}, {"sfxReviewRequired",review}});
-                }
             } else if (name == "manduo_search") {
                 auto& store = requireSession(state)->store();
                 manduo::project::SearchQuery q;
@@ -2712,9 +2799,9 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                 Json runtimeObj = {{"media", runtimeMedia}, {"decoder", compiledMedia ? "avformat" : "none"}};
                 if (!mltPrefixStr.empty()) runtimeObj["mltPrefix"] = mltPrefixStr;
                 if (!runtimeDetail.empty()) runtimeObj["detail"] = runtimeDetail;
-                const auto catalog=handle({{"jsonrpc","2.0"},{"id",id},{"method","tools/list"}},state);
+                const auto catalog=operationCatalog(state);
                 Json ids=Json::array();
-                for(const auto& t:catalog.at("result").at("tools")) ids.push_back(t.at("name"));
+                for(const auto& [op,entry]:catalog.operations) ids.push_back(op);
                 result = okCall({{"ok", true},
                                  {"toolIds",ids},
                                  {"serverId", serverId},
@@ -4652,6 +4739,46 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
                 message=="presentation_timeout" || message=="run_conflict" || message=="partial_snapshot_cannot_refresh") code=message;
             result = encodeToolResult(withNext({{"ok", false}, {"code", code}, {"message", message}}));
         }
+
+        return result;
+}
+
+Json handle(const Json& request, ServerState& state) {
+    if (!request.is_object() || !request.contains("method") || !request["method"].is_string() ||
+        request.value("jsonrpc", "") != "2.0")
+        return failure(nullptr, -32600, "Invalid Request");
+    if (!request.contains("id")) return nullptr;
+    const auto& id = request["id"];
+    const auto method = request["method"].get<std::string>();
+    const auto params = request.value("params", Json::object());
+    if (!params.is_object()) return failure(id, -32602, "Expected object params");
+    Json result;
+    if (method == "initialize") {
+        const auto version = params.value("protocolVersion", "");
+        result = {{"protocolVersion", version == "2025-06-18" ? version : "2025-11-25"},
+                  {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
+                  {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run."},
+                  {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
+        state.initialized = true;
+    } else if (method == "ping") {
+        result = Json::object();
+    } else if (!state.initialized) {
+        return failure(id, -32002, "Initialize first");
+    } else if (method == "tools/list") {
+        result=manduo::program::tools();
+    } else if (method == "tools/call") {
+        const auto name=params.value("name","");
+        if(name!="manduo_find" && name!="manduo_describe" && name!="manduo_check" &&
+           name!="manduo_read" && name!="manduo_run")
+            return failure(id,-32602,"Unknown tool or unsupported arguments");
+        try {
+            auto catalog=operationCatalog(state);
+            auto body=manduo::program::execute(catalog,name,params.value("arguments",Json::object()));
+            result=encodeToolResult(body);
+            if(body.value("state","")=="failed" || body.value("state","")=="unknown") result["isError"]=true;
+        } catch(const manduo::program::Error& error) {
+            return failure(id,-32602,error.what());
+        }
     } else if (method == "resources/list") {
         result = {{"resources",
                    Json::array({{{"uri", toolReferenceUri}, {"name", "Tool reference with parameter notes"}, {"mimeType", "application/json"}},
@@ -4670,9 +4797,9 @@ Json handle(const Json& request, ServerState& state, bool reference = false) {
     } else if (method == "resources/read") {
         const auto uri = params.value("uri", "");
         if (uri == toolReferenceUri) {
-            const auto detailed = handle({{"jsonrpc","2.0"},{"id",id},{"method","tools/list"}}, state, true);
+            const auto detailed=operationCatalog(state).describe({{"view","schema"}});
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/json"},
-                                                {"text", detailed.at("result").dump()}}})}};
+                                                {"text", detailed.dump()}}})}};
         } else if (uri == guideUri) {
             result = {{"contents", Json::array({{{"uri", guideUri}, {"mimeType", "text/markdown"}, {"text", connectionGuide}}})}};
         } else if (uri == editBatchUri) {
@@ -4738,7 +4865,8 @@ namespace manduo::application {
 ToolProfile parseToolProfile(const std::string& name) {
     if (name == "lite" || name == "LITE") return ToolProfile::Lite;
     if (name == "standard" || name == "STANDARD") return ToolProfile::Standard;
-    return ToolProfile::Full;
+    if (name == "full" || name == "FULL") return ToolProfile::Full;
+    throw std::invalid_argument("Unknown profile");
 }
 std::string toolProfileName(ToolProfile profile) {
     switch (profile) {
@@ -4746,7 +4874,7 @@ std::string toolProfileName(ToolProfile profile) {
         case ToolProfile::Standard: return "standard";
         case ToolProfile::Full: return "full";
     }
-    return "full";
+    throw std::invalid_argument("Unknown profile");
 }
 
 struct ToolCatalog::Impl : ServerState {};

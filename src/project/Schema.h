@@ -81,7 +81,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS roughcut_one_audio_selection
   ON roughcut_audio_link(run_id,cue_id,kind) WHERE selection IS NOT NULL;
 )SQL";
 
-inline constexpr int kSchemaVersion = 9;
+inline constexpr int kSchemaVersion = 10;
+inline constexpr char kProgramSchemaSql[] = R"SQL(
+CREATE TABLE IF NOT EXISTS program_control (
+  scope TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL,
+  step TEXT NOT NULL DEFAULT '', PRIMARY KEY(scope,id)
+);
+CREATE TABLE IF NOT EXISTS program_effect (
+  scope TEXT NOT NULL, id TEXT NOT NULL, step TEXT NOT NULL, args_hash TEXT NOT NULL,
+  request_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'executing', receipt_id TEXT,
+  PRIMARY KEY(scope,id,step), FOREIGN KEY(scope,id) REFERENCES program_control(scope,id)
+);
+)SQL";
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.

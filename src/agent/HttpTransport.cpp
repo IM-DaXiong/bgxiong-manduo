@@ -1,4 +1,5 @@
 #include "agent/HttpTransport.h"
+#include "application/ProgramExpr.h"
 
 #ifdef MANDUO_CAPTIONS
 #include "agent/OffscreenGuiApp.h"
@@ -266,7 +267,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
                                       "application/json", "Allow: POST, OPTIONS\r\n");
                     return;
                 }
-                auto parsed = nlohmann::json::parse(req.body.constData(), req.body.constData() + req.body.size(), nullptr, false);
+                auto parsed = manduo::program::decode(std::string_view(req.body.constData(),req.body.size()));
                 if (parsed.is_discarded()) {
                     writeHttpResponse(sock, 400, "Bad Request",
                                       R"({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})");

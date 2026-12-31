@@ -1,1 +1,2 @@
 contracts/manduo-distribution.json text eol=lf
+contracts/program/*.json text eol=lf

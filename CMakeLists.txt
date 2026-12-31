@@ -65,7 +65,11 @@ if(MSVC)
 endif()
 
 # Existing MCP stdio component. Additional write tools are compiled when the application layer is linked.
-add_library(manduo_tools STATIC src/application/ToolCatalog.cpp)
+add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
+  src/application/ProgramExpr.cpp
+  src/application/ProgramRunner.cpp
+  src/application/ProgramJournal.cpp
+  src/application/OperationCatalog.cpp)
 target_link_libraries(manduo_tools PUBLIC manduo_project)
 target_compile_features(manduo_tools PUBLIC cxx_std_20)
 if(MSVC)
@@ -105,6 +109,22 @@ manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/episo
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/editing-skill.schema.json" editing_skill_schema_bytes)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/contracts/analysis/v1/shot-manifest.schema.json")
 manduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/analysis/v1/shot-manifest.schema.json" shot_manifest_schema_bytes)
+set(program_dir "${CMAKE_CURRENT_SOURCE_DIR}/contracts/program")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${program_dir}/source-lock.json" "${program_dir}/schema.json" "${program_dir}/vectors.json")
+file(READ "${program_dir}/source-lock.json" program_lock)
+string(JSON program_version GET "${program_lock}" programVersion)
+if(NOT program_version STREQUAL "1")
+  message(FATAL_ERROR "Unsupported Manduo program version")
+endif()
+foreach(input schema.json vectors.json)
+  string(JSON expected GET "${program_lock}" sha256 "${input}")
+  file(SHA256 "${program_dir}/${input}" actual)
+  if(NOT actual STREQUAL expected)
+    message(FATAL_ERROR "Program contract digest mismatch in ${input}")
+  endif()
+endforeach()
+manduo_embed_text_bytes("${program_dir}/schema.json" program_schema_bytes)
 configure_file(src/agent/contracts.h.in generated/contracts.h @ONLY)
 target_include_directories(manduo_tools PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 

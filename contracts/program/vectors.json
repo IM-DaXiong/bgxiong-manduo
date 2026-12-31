@@ -1,0 +1,599 @@
+{
+  "programVersion": 1,
+  "cases": [
+    {
+      "id": "null",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "null",
+        "steps": [
+          {
+            "id": "a",
+            "let": null
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "output": null
+    },
+    {
+      "id": "integer",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "integer",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$sub": [
+                {
+                  "$add": [
+                    2,
+                    3
+                  ]
+                },
+                1
+              ]
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "output": 4
+    },
+    {
+      "id": "escaped",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "escaped",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "a/b": {
+                "~": true
+              }
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#/a~1b/~0"
+        }
+      },
+      "valid": true,
+      "output": true
+    },
+    {
+      "id": "literal",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "literal",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$literal": {
+                "$ref": "b#"
+              }
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "output": {
+        "$ref": "b#"
+      }
+    },
+    {
+      "id": "stable",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "stable",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$map": [
+                {
+                  "$sortBy": [
+                    {
+                      "$filter": [
+                        [
+                          {
+                            "n": 2,
+                            "x": "a"
+                          },
+                          {
+                            "n": 1,
+                            "x": "b"
+                          },
+                          {
+                            "n": 2,
+                            "x": "c"
+                          },
+                          {
+                            "n": 3,
+                            "x": "d"
+                          }
+                        ],
+                        {
+                          "$lt": [
+                            {
+                              "$item": "/n"
+                            },
+                            3
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "$item": "/n"
+                    }
+                  ]
+                },
+                {
+                  "$item": "/x"
+                }
+              ]
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "output": [
+        "b",
+        "a",
+        "c"
+      ]
+    },
+    {
+      "id": "all",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "all",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$assert": {
+                "$and": [
+                  {
+                    "$eq": [
+                      true,
+                      true
+                    ]
+                  },
+                  {
+                    "$lt": [
+                      2,
+                      3
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "output": true
+    },
+    {
+      "id": "empty",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "empty",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$map": [
+                [],
+                {
+                  "$item": ""
+                }
+              ]
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "output": []
+    },
+    {
+      "id": "skip",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "skip",
+        "steps": [
+          {
+            "id": "a",
+            "let": 2,
+            "when": false
+          },
+          {
+            "id": "b",
+            "let": true
+          }
+        ],
+        "return": {
+          "$ref": "b#"
+        }
+      },
+      "valid": true,
+      "output": true
+    },
+    {
+      "id": "forward",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "forward",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$ref": "b#"
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "self",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "self",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$ref": "a#"
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "pointer",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "pointer",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$ref": "a#/bad~2"
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "item",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "item",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$item": ""
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "mixed",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "mixed",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$eq": [
+                1,
+                1
+              ],
+              "q": 1
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "reserved",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "reserved",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$eval": "x"
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "arity",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "arity",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$add": [
+                1
+              ]
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "emptySteps",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "emptySteps",
+        "steps": [],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "extra",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "extra",
+        "steps": [
+          {
+            "id": "a",
+            "let": null
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        },
+        "principal": "untrusted"
+      },
+      "valid": false
+    },
+    {
+      "id": "duplicate",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "duplicate",
+        "steps": [
+          {
+            "id": "a",
+            "let": 1
+          },
+          {
+            "id": "a",
+            "let": 2
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "ambiguous",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "ambiguous",
+        "steps": [
+          {
+            "id": "a",
+            "let": 1,
+            "op": "invalid",
+            "args": {}
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "version",
+      "program": {
+        "programVersion": 2,
+        "catalogRev": "v",
+        "programId": "version",
+        "steps": [
+          {
+            "id": "a",
+            "let": null
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": false
+    },
+    {
+      "id": "missing",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "missing",
+        "steps": [
+          {
+            "id": "a",
+            "let": {}
+          }
+        ],
+        "return": {
+          "$ref": "a#/unknown"
+        }
+      },
+      "valid": true,
+      "error": "EXPR_POINTER"
+    },
+    {
+      "id": "expired",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "expired",
+        "steps": [
+          {
+            "id": "a",
+            "let": 2,
+            "when": false
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "error": "EXPR_REFERENCE"
+    },
+    {
+      "id": "assertion",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "assertion",
+        "steps": [
+          {
+            "id": "a",
+            "let": {
+              "$assert": false
+            }
+          }
+        ],
+        "return": {
+          "$ref": "a#"
+        }
+      },
+      "valid": true,
+      "error": "EXPR_ASSERT"
+    },
+    {
+      "id": "overflow",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "overflow",
+        "steps": [
+          {
+            "id": "a",
+            "let": 9007199254740991
+          }
+        ],
+        "return": {
+          "$add": [
+            {
+              "$ref": "a#"
+            },
+            1
+          ]
+        }
+      },
+      "valid": true,
+      "error": "EXPR_INTEGER"
+    },
+    {
+      "id": "numericString",
+      "program": {
+        "programVersion": 1,
+        "catalogRev": "v",
+        "programId": "numericString",
+        "steps": [
+          {
+            "id": "a",
+            "let": "2"
+          }
+        ],
+        "return": {
+          "$add": [
+            {
+              "$ref": "a#"
+            },
+            1
+          ]
+        }
+      },
+      "valid": true,
+      "error": "EXPR_TYPE"
+    }
+  ]
+}

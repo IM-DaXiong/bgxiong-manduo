@@ -330,6 +330,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     store.projectId_ = projectId;
     store.db_ = openDb(pathToUtf8(dbPath));
     Transaction tx(store.db_.get());
+    check(sqlite3_exec(store.db_.get(), kProgramSchemaSql, nullptr, nullptr, nullptr), store.db_.get(), "program control");
     check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
           "schema");
     auto stmt = prepare(store.db_.get(),
@@ -486,6 +487,8 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         }
         Transaction migrateTx(store.db_.get());
         // Re-apply additive IF NOT EXISTS statements for the current schema.
+        check(sqlite3_exec(store.db_.get(), kProgramSchemaSql, nullptr, nullptr, nullptr), store.db_.get(), "program control");
+        if (version < 9) {
         check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
               "schema migrate");
         auto fields = prepare(store.db_.get(), "SELECT 1 FROM pragma_table_info('clip') WHERE name='picture_only'");
@@ -611,6 +614,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
                 if (auto rec = store.getAssetUnlocked(avId)) store.indexAssetLocked(store.db_.get(), *rec, false);
             }
         }
+        } // Earlier migrations and FTS rebuild are unnecessary for the additive v10 program index.
         // Verify foreign keys before committing migration
         {
             auto fk = prepare(store.db_.get(), "PRAGMA foreign_key_check");

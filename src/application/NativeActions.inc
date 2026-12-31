@@ -1348,7 +1348,7 @@ struct NativeActions {
         Json arr = Json::array();
         for (const auto& s : skills) {
             arr.push_back({{"id", s.id}, {"version", s.version}, {"displayName", s.displayName},
-                           {"description", s.description}, {"hasSqlRules", s.hasSqlRules},
+                           {"description", s.description}, {"hasSqlRules", s.hasSqlRules}, {"updateRequired", !s.programCompatible},
                            {"categories", s.profile.value("categories", Json::array())}});
         }
         result = okCall({{"ok", true}, {"neutralDefaultAvailable", true}, {"neutralId", "freeform-edit"}, {"skills", std::move(arr)}});

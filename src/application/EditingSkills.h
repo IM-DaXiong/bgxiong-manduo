@@ -16,6 +16,7 @@ struct EditingSkillInfo {
     nlohmann::json profile;
     std::string skillMarkdown;
     bool hasSqlRules{false};
+    bool programCompatible{true};
 };
 
 struct SkillCandidate {
@@ -28,6 +29,8 @@ struct SkillCandidate {
     std::string description;
     std::string tagsJson{"[]"};
 };
+
+bool officialProgramSkill(const std::string& id);
 
 // Neutral guardrails-only profile used when no skillId is specified.
 nlohmann::json neutralEditingProfile();

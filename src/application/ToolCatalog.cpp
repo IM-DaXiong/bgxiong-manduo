@@ -823,6 +823,23 @@ constexpr auto toolReferenceUri = "manduo://docs/tools.json";
 manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly=false);
 #include "application/NativeActions.inc"
 
+std::string catalogScope(const ServerState& state) {
+    Json scope=Json::array({manduo::application::toolProfileName(state.profile),state.allowedDirs,state.workspaceId});
+    if(!state.commandProject.empty()) {
+        scope.push_back(state.commandProject);
+    } else if(state.session) {
+        scope.push_back(manduo::pathToUtf8(state.session->root()));
+        scope.push_back(state.session->projectId());
+        scope.push_back(state.session->boundRunId().value_or(""));
+    }
+    scope.push_back(manduo::pathToUtf8(manduo::application::defaultRuntimeRegistryPath().parent_path()));
+    return scope.dump();
+}
+
+Json nextVersion(const manduo::program::Catalog& catalog) {
+    return {{"programVersion",1},{"nextCatalogRev",catalog.revision},{"rulesRev",catalog.rulesRevision}};
+}
+
 manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
     using namespace manduo::program;
     Catalog catalog;
@@ -831,6 +848,15 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
         if(!toolVisibleInProfile(name,state.profile)) return;
         auto callback=[&state,name,native=std::move(native)](const Json& args) {
             require(toolVisibleInProfile(name,state.profile),"OPERATION_UNAVAILABLE");
+            const auto& selection=name=="manduo_plan_decisions" && args.contains("decisionsDoc") ?
+                args.at("decisionsDoc") : args;
+            if(selection.contains("skillId") && selection.at("skillId").is_string() &&
+                manduo::application::officialProgramSkill(selection.at("skillId").get_ref<const std::string&>())) {
+                auto skill=manduo::application::resolveEditingSkillJson(selection.at("skillId"),0,executableDirectory());
+                if(!skill.value("ok",false))return skill;
+                if(name=="manduo_run_start" && args.at("skillVersion")!=skill.at("version"))
+                    return Json{{"ok",false},{"code","skill_version_mismatch"},{"message","请重新选择当前安装的创作技能。"}};
+            }
             try {
 #ifdef MANDUO_CAPTIONS
                 auto target=state.workspaceId;
@@ -2082,7 +2108,7 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
     catalog.shortLived=state.shortLived;
     if(catalog.operations.contains("manduo_get_skill")) {
         for(const auto& skill:manduo::application::listEditingSkills(executableDirectory()))
-            catalog.rules.push_back({{"skillId",skill.id},{"version",skill.version},
+            catalog.rules.push_back({{"skillId",skill.id},{"version",skill.version},{"updateRequired",!skill.programCompatible},
                 {"revision",manduo::project::sha256Bytes(Json::array({skill.profile,skill.skillMarkdown}).dump())},
                 {"operationId","manduo_get_skill"}});
     }
@@ -2095,22 +2121,15 @@ manduo::program::Catalog operationCatalog(ServerState& state,bool readOnly) {
     };
     catalog.cancelled=[&state] {return state.cancelled.load();};
     catalog.authorized=[&state](const Json& args){return state.allowedDirs.empty() || pathsAuthorized(args,state.allowedDirs);};
-    Json scope=Json::array({manduo::application::toolProfileName(state.profile),state.allowedDirs,state.workspaceId});
     if(!state.commandProject.empty()) {
-        scope.push_back(state.commandProject);
         catalog.prepareSession=[&state] {
             if(state.session) return;
             const auto path=manduo::pathFromUtf8(state.commandProject);
             require(state.allowedDirs.empty() || isPathWithinAllowedDirs(path,state.allowedDirs),"DIRECTORY_NOT_AUTHORIZED");
             state.session=SessionRegistry::instance().openExisting(path);
         };
-    } else if(state.session) {
-        scope.push_back(manduo::pathToUtf8(state.session->root()));
-        scope.push_back(state.session->projectId());
-        scope.push_back(state.session->boundRunId().value_or(""));
     }
-    scope.push_back(manduo::pathToUtf8(manduo::application::defaultRuntimeRegistryPath().parent_path()));
-    catalog.seal(scope.dump());
+    catalog.seal(catalogScope(state));
     catalog.admit=[&state](const Json& input,bool open) {
         auto* store=open?nullptr:&requireSession(state)->store();
         auto key=store ? manduo::pathToUtf8(std::filesystem::weakly_canonical(store->root()))+"|"+store->projectId() : "host";
@@ -2142,6 +2161,7 @@ Json handle(const Json& request, ServerState& state) {
                   {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
                   {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run. For a requested visual edit, run manduo_begin_editing first. Do not prepare an editor for a status query. See manduo://docs/connect."},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
+        result["_meta"]=nextVersion(operationCatalog(state));
         state.initialized = true;
     } else if (method == "ping") {
         result = Json::object();
@@ -2155,9 +2175,15 @@ Json handle(const Json& request, ServerState& state) {
            name!="manduo_read" && name!="manduo_run")
             return failure(id,-32602,"Unknown tool or unsupported arguments");
         try {
+            const auto scope=catalogScope(state);
             auto catalog=operationCatalog(state,name=="manduo_read");
             auto body=manduo::program::execute(catalog,name,params.value("arguments",Json::object()));
             result=encodeToolResult(body);
+            // Keep the program response bound to its input. Supply the next
+            // session revision as MCP transport metadata, including after binds.
+            const auto after=catalogScope(state);
+            if(after!=scope) catalog.seal(after);
+            result["_meta"]=nextVersion(catalog);
             if(std::any_of(catalog.media->begin(),catalog.media->end(),[](const Json& part){return part.value("type","")=="resource";}))
                 result["structuredContent"]=body;
             for(auto& part:*catalog.media) result["content"].push_back(std::move(part));
@@ -2219,6 +2245,7 @@ Json handle(const Json& request, ServerState& state) {
                            {"description", "自由剪辑模式（无风格偏好限制，仅保留中立技术护栏）"},
                            {"arguments", Json::array({{{"name", "targetDurationSec"}, {"description", "目标时长（秒）"}, {"required", false}}})}});
         for (const auto& s : manduo::application::listEditingSkills(executableDirectory())) {
+            if(!s.programCompatible)continue;
             prompts.push_back({{"name", s.id},
                                {"description", s.description.empty() ? s.displayName : s.description},
                                {"arguments", Json::array({{{"name", "targetDurationSec"}, {"description", "目标时长（秒）"}, {"required", false}}})}});

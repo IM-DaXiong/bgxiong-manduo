@@ -184,6 +184,37 @@ bool validateEditingSkillProfile(const nlohmann::json& profile,
     return true;
 }
 
+bool officialProgramSkill(const std::string& id) {
+    static const std::set<std::string> styles={"event-recap-fast","highlight-cinematic",
+        "interview-soundbite","minimal-product-reel","vlog-storyteller"};
+    return styles.contains(id);
+}
+
+static bool declaresProgram(const EditingSkillInfo& skill) {
+    if(!officialProgramSkill(skill.id))return true;
+    if(!skill.profile.contains("minProgramVersion") || !skill.profile.at("minProgramVersion").is_number_integer() ||
+       skill.profile.at("minProgramVersion")!=1)return false;
+    std::istringstream lines(skill.skillMarkdown);
+    std::string line;
+    bool first=true,metadata=false,version=false,program=false;
+    while(std::getline(lines,line)) {
+        if(!line.empty() && line.back()=='\r')line.pop_back();
+        if(first) {
+            if(line!="---")return false;
+            first=false;
+        } else if(line=="---")return version && program;
+        else if(!line.empty() && line.front()!=' ')metadata=line=="metadata:";
+        else if(metadata && line.starts_with("  bgx-min-program-version:")) {
+            if(program || line!="  bgx-min-program-version: \"1\"")return false;
+            program=true;
+        } else if(metadata && line.starts_with("  version:")) {
+            if(version || line!="  version: \""+skill.version+"\"")return false;
+            version=true;
+        }
+    }
+    return false;
+}
+
 std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& packageDir) {
     std::vector<EditingSkillInfo> out;
     std::set<std::string> seenIds;
@@ -218,6 +249,7 @@ std::vector<EditingSkillInfo> listEditingSkills(const std::filesystem::path& pac
             info.skillMarkdown = readTextFile(mdPath);
             info.description = extractFrontmatterDesc(info.skillMarkdown);
         }
+        info.programCompatible=declaresProgram(info);
         info.hasSqlRules = std::filesystem::is_regular_file(dir / "resources" / "select-candidates.sql", ec);
         out.push_back(std::move(info));
     };
@@ -255,6 +287,9 @@ nlohmann::json resolveEditingSkillJson(const std::string& skillId,
     }
     for (const auto& s : listEditingSkills(packageDir)) {
         if (s.id == skillId) {
+            if(!s.programCompatible)return {{"ok",false},{"code","skill_update_required"},
+                {"skillId",s.id},{"version",s.version},{"displayName",s.displayName},
+                {"message","请在比格熊的创作技能管理中更新“"+s.displayName+"”后再使用。"}};
             nlohmann::json out = {
                 {"ok", true},
                 {"skillId", s.id},

@@ -1,0 +1,8 @@
+{
+  "sha256": "d340b7e66c007f7c66694eb4a471c66d65f77094ae49994ae2b24b14ff8491d6",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "installerTree": "f80192466f869a04280662519cad3ef02843e30b",
+  "downloadCoreTree": "7aaa6c6cf2f2f6392fa2739ac6bce74b61196b87",
+  "policyBlob": "1a52cf392412516fbd478aa934f7d54e41ec92fd"
+}

@@ -2,6 +2,7 @@
 #include "PythonSession.h"
 #if defined(MANDUO_CAPTIONS) && defined(_WIN32) && defined(MANDUO_RUNNER_SHA)
 #include <QThread>
+#include <chrono>
 #include <condition_variable>
 #include <thread>
 #include <mutex>
@@ -19,7 +20,10 @@ PythonWorker::~PythonWorker() {
 }
 namespace {
 using namespace std::chrono_literals;
+using Clock=std::chrono::steady_clock;
 struct Pending {
+    // Bound the whole spare lifetime, including slow process preparation.
+    const Clock::time_point deadline=Clock::now()+30s;
     QString runtime;
     std::mutex mutex;
     std::condition_variable changed;
@@ -31,11 +35,16 @@ struct Pending {
 
     Pending(QString runtime, PrepareWorker prepare)
         :runtime(std::move(runtime)),owner([this,make=std::move(prepare)](std::stop_token stop) {
+        bool preparationExpired=false;
         try {
-            auto ready=make([&]{return stop.stop_requested();});
+            auto ready=make([&]{
+                preparationExpired=Clock::now()>=deadline;
+                return stop.stop_requested() || preparationExpired;
+            });
             std::unique_lock guard(mutex);
-            if(!changed.wait_for(guard,30s,[&]{return consumer || stop.stop_requested();}))expired=true;
-            if(consumer && !stop.stop_requested()) {
+            changed.wait_until(guard,deadline,[&]{return consumer || stop.stop_requested();});
+            expired=Clock::now()>=deadline;
+            if(!expired && consumer && !stop.stop_requested()) {
                 // Qt objects may only be pushed by the current owner. No signal
                 // handlers, outstanding script reads or borrowed catalog live here.
                 require(ready->process.moveToThread(consumer),"ISOLATION_UNAVAILABLE");
@@ -43,8 +52,11 @@ struct Pending {
             }
         } catch(...) {
             std::lock_guard guard(mutex);
-            failure=std::current_exception();
-            if(!stop.stop_requested())std::clog<<"PY_SPARE_FAILED host=manduo\n";
+            expired=preparationExpired;
+            if(!expired) {
+                failure=std::current_exception();
+                if(!stop.stop_requested())std::clog<<"PY_SPARE_FAILED host=manduo\n";
+            }
         }
         std::lock_guard guard(mutex);
         complete=true;
@@ -68,7 +80,7 @@ WorkerPtr takeWorker(const QString& runtime,const std::function<bool()>& cancell
     {std::lock_guard lock(slotMutex);next=std::move(slot);}
     if(!next || next->runtime!=runtime)return {};
     std::unique_lock lock(next->mutex);
-    if(next->expired)return {};
+    if(next->expired || Clock::now()>=next->deadline)return {};
     next->consumer=QThread::currentThread();
     next->changed.notify_all();
     while(!next->complete) {
@@ -76,6 +88,8 @@ WorkerPtr takeWorker(const QString& runtime,const std::function<bool()>& cancell
             require(!cancelled(),"CANCELLED");
     }
     if(next->failure)std::rethrow_exception(next->failure);
+    // No business frame has been sent. Expiry can only discard a blank worker.
+    if(next->expired || Clock::now()>=next->deadline)return {};
     return std::move(next->result);
 }
 void prepareSpare(const QString& runtime,PrepareWorker prepare) {

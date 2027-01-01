@@ -235,10 +235,10 @@ Json tools(bool scripts) {
     add("manduo_read","Evaluate a read-only program.",schema());
     add("manduo_run","Run an ordered program against the authorized session.",schema(),false);
     if(scripts) {
-        result.at(1)["description"]="Read revisions, schemas or rules. Use view=version for python.ready and view=python for SDK signatures.";
-        result.at(2)["description"]="Check a Python script or JSON steps without executing operations. Dynamic calls are checked at run time.";
-        result.at(3)["description"]="Prefer Python for conditional reads and paging. Choose JSON for short or fixed reads. Read-only.";
-        result.at(4)["description"]="Prefer Python for adaptive workflows. Choose JSON for fixed steps. Both use the authorized session and require approval for protected actions.";
+        result.at(1)["description"]="Read schemas/rules. view=python for signatures. Refresh via view=version after scope changes or stale revisions.";
+        result.at(2)["description"]="Check Python or JSON. Dynamic calls validated at runtime.";
+        result.at(3)["description"]="Read only. Prefer Python for paging, JSON for fixed reads.";
+        result.at(4)["description"]="Run Python or JSON. Protected actions require approval.";
         result.at(0)["inputSchema"]["properties"]["view"]={{"enum",{"python","workflows"}}};
         auto& props=result.at(1)["inputSchema"]["properties"];
         props["query"]={{"type","string"}};

@@ -58,6 +58,22 @@ def main() -> int:
         assert code == 200 and [t["name"] for t in tl["result"]["tools"]] == pc.ENTRIES, tl
         assert (hdrs2.get("Mcp-Session-Id") or hdrs2.get("mcp-session-id")) == sess_id
 
+        # Interleaving a script-enabled handshake cannot change the first connection.
+        assert "Current scope:" not in json.dumps(tl)
+        code, pyinit, hdr = post_json(url, dict(jsonrpc="2.0", id=901, method="initialize",
+            params=dict(protocolVersion="2025-06-18", capabilities={"manduoPython": 1})), tok)
+        pyid = hdr.get("Mcp-Session-Id") or hdr.get("mcp-session-id")
+        assert code == 200 and pyid and pyid != sess_id
+        code, listing, _ = post_json(url, dict(jsonrpc="2.0", id=902, method="tools/list"), tok, pyid)
+        assert code == 200
+        description = listing["result"]["tools"][1]["description"]
+        scope, _ = json.JSONDecoder().raw_decode(description.split("Current scope: ", 1)[1])
+        assert scope["catalogRev"] == pyinit["result"]["_meta"]["nextCatalogRev"]
+        assert scope["rulesRev"] == pyinit["result"]["_meta"]["rulesRev"]
+        assert isinstance(scope["ready"], bool)
+        code, again, _ = post_json(url, dict(jsonrpc="2.0", id=903, method="tools/list"), tok, sess_id)
+        assert code == 200 and tl["result"] == again["result"]
+
         def send(method, params):
             frame = dict(jsonrpc="2.0", id=pc.uuid.uuid4().hex, method=method, params=params)
             code, response, _ = post_json(url, frame, tok, sess_id)

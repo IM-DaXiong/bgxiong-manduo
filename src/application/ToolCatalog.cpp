@@ -62,6 +62,7 @@
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <iostream>
 #include <memory>
@@ -283,6 +284,7 @@ struct ServerState {
     // HTTP clients share the operation catalog, not their negotiated tool schema.
     std::deque<std::string> pythonSessions;
     std::string principal="local";
+    std::string traceSession;
     std::function<bool()> disconnected;
     std::atomic<bool> cancelled{false};
     manduo::application::ToolProfile profile{manduo::application::ToolProfile::Full};
@@ -2267,6 +2269,11 @@ Json handle(const Json& request, ServerState& state, const std::string& sessionI
         result["_meta"]=nextVersion(CatalogLease(state).get());
         const bool scripts=params.value("capabilities",Json::object()).contains("manduoPython") &&
             params.at("capabilities").at("manduoPython")==1;
+        if(scripts) {
+            result["instructions"]="Prefer Python for paging and decisions. Choose JSON for fixed tasks. Honor explicit formats. "
+                "Discover unknown operations. Check before read/run. Never switch formats to retry a write. "
+                "Use manduo_begin_editing first for a requested visual edit, never for status. See manduo://docs/connect.";
+        }
         if(sessionId.empty()) {
             state.pythonTools=scripts;
         } else {
@@ -2288,6 +2295,19 @@ Json handle(const Json& request, ServerState& state, const std::string& sessionI
         const bool scripts=sessionId.empty()?state.pythonTools:
             std::find(sessions.begin(),sessions.end(),sessionId)!=sessions.end();
         result=manduo::program::tools(scripts);
+        if(scripts) {
+            // Only this response owns the scope. Neither the global schema nor
+            // the connection's next tool list may reuse a bound revision.
+            CatalogLease lease(state);
+            const auto& catalog=lease.get();
+            const auto python=manduo::program::python::capabilities();
+            const Json snapshot={{"catalogRev",catalog.revision},{"rulesRev",catalog.rulesRevision},
+                                 {"apiRev",python.at("apiRev")},{"ready",python.at("ready")}};
+            auto& description=result.at("tools").at(1).at("description").get_ref<std::string&>();
+            description+=" Current scope: "+snapshot.dump();
+            if(python.at("ready")==true && catalog.operations.contains("manduo_connection_status"))
+                description+=" Host read: ops.manduo_connection_status()";
+        }
     } else if (method == "tools/call") {
         const auto name=params.value("name","");
         if(name!="manduo_find" && name!="manduo_describe" && name!="manduo_check" &&
@@ -2445,7 +2465,30 @@ Json ToolCatalog::rpc(const Json& request) {
 }
 Json ToolCatalog::rpc(const Json& request,const std::string& sessionId) {
     try {
-        return request.is_discarded() ? failure(nullptr,-32700,"Parse error") : handle(request,*state_,sessionId);
+        if (request.is_discarded()) return failure(nullptr,-32700,"Parse error");
+        // HTTP and stdio share this dispatch point. These are tool spans,
+        // never evidence of model inference. No tokens, arguments or output.
+        static const bool measure=[] {
+            const auto flag=std::getenv("MANDUO_AGENT_METRICS");
+            return flag && std::string(flag)=="1";
+        }();
+        if (!measure || !request.is_object() || !request.contains("id"))
+            return handle(request,*state_,sessionId);
+        if (sessionId.empty() && (state_->traceSession.empty() ||
+                (request.contains("method") && request.at("method")=="initialize")))
+            state_->traceSession=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto started=std::chrono::steady_clock::now();
+        auto result=handle(request,*state_,sessionId);
+        const auto micros=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now()-started).count();
+        const auto digest=[](const std::string& text) {return project::sha256Bytes(text).substr(0,16);};
+        const bool failed=result.contains("error") || (result.contains("result") &&
+            result.at("result").is_object() && result.at("result").value("isError",false));
+        const Json span={{"transport",sessionId.empty()?"stdio":"http"},
+            {"session",sessionId.empty()?digest(state_->traceSession):digest(sessionId)},
+            {"id",digest(request.at("id").dump())},{"elapsedUs",micros},{"failed",failed}};
+        std::clog<<"MANDUO_RPC "<<span.dump()<<'\n';
+        return result;
     } catch (const Json::exception&) {
         return failure(request.is_object()?request.value("id",Json(nullptr)):Json(nullptr),-32602,"Invalid parameters");
     }

@@ -36,6 +36,13 @@ struct Audit {
     const std::function<bool()>& cancel;
     const std::function<void(string,const J&)>& log;
 
+    LocalDirector::Observer observer(string phase,int round) const {
+        return [this,phase=std::move(phase),round](J metric) {
+            metric["phase"]=phase;
+            metric["round"]=round;
+            log("modelCall",metric);
+        };
+    }
     J strip(LocalDirector& model,const string& phase,int id,const EvidenceWindow& w,const J& schema) const {
         // Put all five views on one image plane. This keeps the same scale
         // and coordinate system and avoids ambiguous multi-image references.
@@ -66,7 +73,7 @@ struct Audit {
             {"window",w.evidence},{"prompt",prompt.toStdString()},{"sources",sources},
             {"images",J::array({J{{"sha256",sha(bytes.data())},{"view","strip"},{"label",label.toStdString()}}})}});
         if(cancel())throw std::runtime_error("已停止");
-        const auto decision=model.complete(prompt,schema,{bytes.data()},{},310,{label});
+        const auto decision=model.complete(prompt,schema,{bytes.data()},{},310,{label},observer(phase,id));
         log("plotDecision",{{"phase",phase},{"round",id},{"result",decision}});
         if(cancel())throw std::runtime_error("已停止");
         return decision;
@@ -127,7 +134,7 @@ struct Audit {
         input["prompt"]=prompt.toStdString();
         if(!evidence.is_null())input.update(evidence);
         log("plotInput",input);
-        const auto decision=model.complete(prompt,schema,images,{},tokens,labels);
+        const auto decision=model.complete(prompt,schema,images,{},tokens,labels,observer(phase,round));
         log("plotDecision",{{"phase",phase},{"round",round},{"result",decision}});
         if(cancel())throw std::runtime_error("已停止");
         return decision;

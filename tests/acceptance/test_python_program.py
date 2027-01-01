@@ -84,9 +84,22 @@ def ctrl(row, action, **kwargs):
     return dict(scriptVersion=1, action=action, programId=row["programId"], runRef=row["runRef"], **kwargs)
 
 
+def scope_snapshot(client):
+    tools = client.rpc("tools/list")["tools"]
+    describe = next(tool for tool in tools if tool["name"] == "manduo_describe")
+    text = describe["description"].split("Current scope: ", 1)[1]
+    current, _ = json.JSONDecoder().raw_decode(text)
+    assert set(current) == {"apiRev", "catalogRev", "rulesRev", "ready"}
+    return current
+
+
 def check_host(exe, root):
     with Client(exe, root) as c:
         assert c.version["python"]["ready"], c.version
+        snapshot = scope_snapshot(c)
+        assert snapshot == dict(catalogRev=c.version["catalogRev"], rulesRev=c.version["rulesRev"],
+                                apiRev=c.version["python"]["apiRev"], ready=True)
+        assert "view=version" not in c.initial["instructions"]
         ops = c.call("describe", dict(view="python", symbols=["ops.manduo_connection_status"]))["operations"]
         assert len(ops) == 1 and ops[0]["effect"] == "read", ops
         sample = c.script("py-status", STATUS)
@@ -154,8 +167,13 @@ def check_project(exe, root):
     assert command("api","check","--source-file","-","--target","project:PY31","--program-id","cli-check",
                    "--project",project,source=WRITE)["state"] == "checked"
     with Client(exe, root) as c:
+        host_snapshot = scope_snapshot(c)
         c.native("open_project", path=str(project))
+        bound = scope_snapshot(c)
+        assert bound["catalogRev"] != host_snapshot["catalogRev"]
         c.refresh()
+        assert bound["catalogRev"] == c.version["catalogRev"]
+        assert bound["rulesRev"] == c.version["rulesRev"]
         c.call("check", c.script("write", WRITE, TARGET), "checked")
         c.call("read", c.script("denied", WRITE, TARGET), "failed")
         c.call("run", c.script("other", WRITE, {"kind":"project","id":"other"}), "failed")

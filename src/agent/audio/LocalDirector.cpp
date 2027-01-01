@@ -3,6 +3,7 @@
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QEventLoop>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
@@ -18,6 +19,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <stdexcept>
+#include <string_view>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #endif
@@ -159,7 +161,7 @@ struct LocalDirector::State {
         if (cancelled && cancelled()) throw std::runtime_error("cancelled");
     }
 
-    Json request(const QString& path, const QByteArray& body, int timeout, bool loading = false) {
+    Json request(const QString& path, const QByteArray& body, int timeout, bool loading = false, Json* metric = nullptr) {
         check();
         if (process.state() == QProcess::NotRunning) throw std::runtime_error("本机多模态服务已退出");
         QNetworkRequest req{QUrl(base + path)};
@@ -167,6 +169,7 @@ struct LocalDirector::State {
         req.setRawHeader("Authorization", "Bearer " + key);
         req.setRawHeader("Content-Type", "application/json");
         std::unique_ptr<QNetworkReply> reply(body.isEmpty() ? http.get(req) : http.post(req, body));
+        if (metric) (*metric)["sent"]=true;
         QEventLoop loop;
         QTimer poll;
         QDeadlineTimer deadline(timeout);
@@ -273,8 +276,18 @@ LocalDirector::LocalDirector(const QString& dataRoot, std::function<bool()> canc
 LocalDirector::~LocalDirector() = default;
 QString LocalDirector::modelName() const { return state_->model.name; }
 
+Json LocalDirector::promptSchema(const Json& schema) {
+    const auto& fields=schema.at("properties");
+    if (!fields.contains("reasonA") || !fields.contains("reasonB") ||
+        fields.at("reasonA")!=fields.at("reasonB") || !fields.at("reasonA").contains("properties"))
+        return schema;
+    auto text=schema;
+    text["properties"]["reasonB"]={{"$ref","#/properties/reasonA"}};
+    return text;
+}
+
 Json LocalDirector::complete(const QString& prompt, const Json& schema, const QList<QByteArray>& images,
-                             const QList<QByteArray>& wav, int maxTokens, const QStringList& imageLabels) {
+                             const QList<QByteArray>& wav, int maxTokens, const QStringList& imageLabels, const Observer& observe) {
     state_->check();
     Json content = Json::array();
     const bool visual = state_->role != Role::Sound;
@@ -301,11 +314,35 @@ Json LocalDirector::complete(const QString& prompt, const Json& schema, const QL
     // Only an incomplete local inference can be repeated. Never replay
     // generation, selection or writes, nor reinterpret a completed verdict.
     for (int attempt=0; attempt<2; ++attempt) {
-        const auto response = state_->request("/v1/chat/completions", QByteArray::fromStdString(body.dump()), 300000);
-        const auto& choice = response.at("choices").at(0);
-        auto result = Json::parse(choice.at("message").at("content").get<std::string>(), nullptr, false);
-        if (choice.value("finish_reason","")=="stop" && result.is_object() && conforms(result,schema))
-            return result;
+        const auto wire=QByteArray::fromStdString(body.dump());
+        Json metric={{"attempt",attempt+1},{"bytes",wire.size()},{"input",nullptr},{"output",nullptr},
+                     {"model",modelName().toStdString()},{"sent",false},{"status","failed"}};
+        Json result;
+        bool valid=false;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        try {
+            const auto response=state_->request("/v1/chat/completions",wire,300000,false,&metric);
+            metric["elapsedMs"]=elapsed.elapsed();
+            if (response.contains("usage") && response.at("usage").is_object()) {
+                const auto& usage=response.at("usage");
+                for (auto key:{"prompt_tokens","completion_tokens"}) {
+                    if (usage.contains(key) && usage.at(key).is_number_unsigned())
+                        metric[std::string_view(key)=="prompt_tokens"?"input":"output"]=usage.at(key);
+                }
+            }
+            const auto& choice=response.at("choices").at(0);
+            result=Json::parse(choice.at("message").at("content").get<std::string>(),nullptr,false);
+            valid=choice.value("finish_reason","")=="stop" && result.is_object() && conforms(result,schema);
+            metric["status"]=valid?"ok":"invalid";
+        } catch (...) {
+            if (!metric.contains("elapsedMs")) metric["elapsedMs"]=elapsed.elapsed();
+            if (state_->cancelled && state_->cancelled()) metric["status"]="cancelled";
+            observe(metric);
+            throw;
+        }
+        observe(metric);
+        if (valid) return result;
         if (attempt)break;
         state_->check();
         body["messages"][0]["content"].push_back({{"type","text"},

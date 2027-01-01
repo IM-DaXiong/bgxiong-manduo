@@ -38,7 +38,7 @@ def fixtures(root):
     b=audio("score",550,"B")
     c=audio("voice",220)
     answers.update({
-        "rules":dict(rules=[dict(ruleId="audioCandidates")],rulesRevision="1",materialDigest="test"),
+        "rules":dict(rules=[dict(ruleId="audioCandidates")],rulesRev="1",materialDigest="test"),
         "music.preflight":dict(ok=True,data=dict(ready=True)),
         "speech.preflight":dict(ok=True,data=dict(ready=True)),
         "generation.quote":dict(ok=True,data=dict(billingClass="localFree",estimatedTotal=0)),

@@ -864,7 +864,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
             view=Json::parse(receiptViewSchemaText);
             view["default"]=compactDefault(name)?"summary":"full";
         }
-        auto callback=[&state,name,native=std::move(native)](const Json& args) {
+        auto callback=[&state,name,native=std::move(native)](const Json& args,bool recordReview) {
             require(toolVisibleInProfile(name,state.profile),"OPERATION_UNAVAILABLE");
             const auto& selection=name=="manduo_plan_decisions" && args.contains("decisionsDoc") ?
                 args.at("decisionsDoc") : args;
@@ -884,10 +884,10 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                     (!state.importId.empty() && args.value("importId","")==state.importId && args.value("workspaceId","")==state.workspaceId);
                 manduo::workspace::Activity activity(state.session.get(),name,args,ensureGui,target,
                     (state.attaching || !ownImport)?nullptr:(state.shortLived?"CLI":"MCP"));
-                auto value=native(args,activity,target);
+                auto value=native(args,recordReview,activity,target);
                 activity.readResult(value);
 #else
-                auto value=native(args);
+                auto value=native(args,recordReview);
 #endif
                 if(supportsView(name) && args.value("view",compactDefault(name)?"summary":"full")=="summary") return deliveryView(state,name,value);
                 return value;
@@ -911,7 +911,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
              {"properties", {{"path", {{"type", "string"}}}, {"runId", {{"type", "string"}}}}},
              {"required", Json::array({"path"})},
              {"additionalProperties", false}}, Effect::Open,
-        [&state](const Json& arguments
+        [&state](const Json& arguments,bool
 #ifdef MANDUO_CAPTIONS
                  ,manduo::workspace::Activity& activity,const std::string& target
 #endif
@@ -937,7 +937,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
             return result;
         });
     bind("manduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), Effect::Read,
-        [&state](const Json& arguments
+        [&state](const Json& arguments,bool
 #ifdef MANDUO_CAPTIONS
                  ,manduo::workspace::Activity& activity,const std::string& target
 #endif
@@ -956,7 +956,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
             {{"type", "object"},
              {"properties", {{"batch", edits}, {"planRef", {{"type", "string"}}}}},
              {"oneOf",Json::parse(R"([{"required":["batch"]},{"required":["planRef"]}])")}, {"additionalProperties", false}}, Effect::Preview,
-        [&state](const Json& arguments
+        [&state](const Json& arguments,bool
 #ifdef MANDUO_CAPTIONS
                  ,manduo::workspace::Activity& activity,const std::string& target
 #endif
@@ -1048,7 +1048,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
             {{"type", "object"},
              {"properties", {{"workspace",Json::parse(R"({"type":"object","properties":{"workspaceId":{"type":"string","minLength":1},"projectId":{"type":"string","minLength":1},"sequenceId":{"type":"string","minLength":1}},"additionalProperties":false,"required":["workspaceId","projectId","sequenceId"]})")}, {"batch", edits}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}}},
              {"oneOf",Json::parse(R"([{"required":["batch"]},{"required":["previewRef"]}])")}, {"additionalProperties", false}}, Effect::Commit,
-        [&state](const Json& arguments
+        [&state](const Json& arguments,bool
 #ifdef MANDUO_CAPTIONS
                  ,manduo::workspace::Activity& activity,const std::string& target
 #endif
@@ -1154,7 +1154,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         });
     bind("manduo_edit_receipt", "Look up a committed edit receipt by requestId without writing. Use after a lost commit reply before any retry.",
             {{"type","object"},{"properties",{{"requestId",{{"type","string"},{"minLength",1}}}}},{"required",Json::array({"requestId"})},{"additionalProperties",false}}, Effect::Read,
-        [&state](const Json& arguments
+        [&state](const Json& arguments,bool
 #ifdef MANDUO_CAPTIONS
                  ,manduo::workspace::Activity& activity,const std::string& target
 #endif
@@ -1174,7 +1174,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                {"sfxAlignment", Json::parse(R"({"type":"object","description":"Suggest non-ripple preview_edit operations for a heard impact on an existing SFX clip.","properties":{"clipId":{"type":"string"},"cueFrame":{"type":"integer"},"sourceAnchorSample":{"type":"integer"}},"required":["clipId","cueFrame","sourceAnchorSample"],"additionalProperties":false})")},
                {"trackIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"additionalProperties", false}}, Effect::Read,
-        [&state](const Json& arguments
+        [&state](const Json& arguments,bool
 #ifdef MANDUO_CAPTIONS
                  ,manduo::workspace::Activity& activity,const std::string& target
 #endif
@@ -1253,7 +1253,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
     auto add=[&](Json (NativeActions::*method)(),const char* n,const char* description, Json input,bool readOnly) {
         std::string name(n);
         auto effect=classify(name,readOnly);
-        bind(name,description,std::move(input),effect,[&state,name,method,readOnly,media=catalog.media](Json arguments
+        bind(name,description,std::move(input),effect,[&state,name,method,readOnly,media=catalog.media](Json arguments,bool recordReview
 #ifdef MANDUO_CAPTIONS
                 ,manduo::workspace::Activity& activity,const std::string&
 #endif
@@ -1275,7 +1275,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                 if (name == "manduo_read_source_frames" && profile.contains("sampling") && !arguments.contains("samplingStrategy"))
                     arguments["samplingStrategy"] = profile["sampling"].value("preferredStrategy","stratified_chronological");
             }
-            NativeActions native{state,name,arguments,*media,readOnly
+            NativeActions native{state,name,arguments,*media,readOnly,recordReview
 #ifdef MANDUO_CAPTIONS
                 ,activity
 #endif
@@ -2301,12 +2301,17 @@ Json handle(const Json& request, ServerState& state, const std::string& sessionI
             CatalogLease lease(state);
             const auto& catalog=lease.get();
             const auto python=manduo::program::python::capabilities();
-            const Json snapshot={{"catalogRev",catalog.revision},{"rulesRev",catalog.rulesRevision},
-                                 {"apiRev",python.at("apiRev")},{"ready",python.at("ready")}};
+            // A client may echo the metadata from initialize or the last
+            // bound program. It is a hint only and never grants authority.
+            Json snapshot={{"apiRev",python.at("apiRev")},{"ready",python.at("ready")}};
+            if (!params.contains("_meta") || params.at("_meta")!=nextVersion(catalog)) {
+                snapshot["catalogRev"]=catalog.revision;
+                snapshot["rulesRev"]=catalog.rulesRevision;
+            }
             auto& description=result.at("tools").at(1).at("description").get_ref<std::string&>();
             description+=" Current scope: "+snapshot.dump();
             if(python.at("ready")==true && catalog.operations.contains("manduo_connection_status"))
-                description+=" Host read: ops.manduo_connection_status()";
+                description+=" Host read: manduo_connection_status (no arguments)";
         }
     } else if (method == "tools/call") {
         const auto name=params.value("name","");

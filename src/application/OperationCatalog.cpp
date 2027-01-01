@@ -244,11 +244,26 @@ Json tools(bool scripts) {
         props["query"]={{"type","string"}};
         props["view"]["enum"].push_back("python");props["view"]["enum"].push_back("workflows");
         props["symbols"]=props.at("ids");
+        // A tool input never consumes the program result definition. Keep
+        // the canonical contract intact for validation and explicit discovery.
+        auto input=schema();
+        if (input.contains("$defs") && input.at("$defs").size()==1 &&
+            input.at("$defs").contains("result") &&
+            input.dump().find("#/$defs/result")==std::string::npos)
+            input.erase("$defs");
         for(size_t i=2;i<5;++i){
             auto ext=python::scriptSchema();
             ext["properties"]["action"]["enum"]=i==2?Json::array({"execute"}):i==3?
                 Json::array({"execute","status","page"}):Json::array({"execute","resume","cancel","workflow.save","workflow.retire"});
-            result.at(i)["inputSchema"]={{"type","object"},{"oneOf",Json::array({ext,schema()})}};
+            // The top-level enum already excludes these actions. Never
+            // remove an input field or change runtime validation.
+            const auto& allowed=ext.at("properties").at("action").at("enum");
+            auto& branches=ext.at("oneOf").get_ref<Json::array_t&>();
+            std::erase_if(branches,[&](const auto& branch) {
+                const auto& action=branch.at("properties").at("action").at("const");
+                return std::find(allowed.begin(),allowed.end(),action)==allowed.end();
+            });
+            result.at(i)["inputSchema"]={{"type","object"},{"oneOf",Json::array({ext,input})}};
         }
     }
     return {{"tools",std::move(result)}};

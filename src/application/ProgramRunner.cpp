@@ -103,7 +103,8 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
                     journal->executing(id,args,catalog.requestId(*op,args));
                     uncertain=true;
                 }
-                value=op->execute(args);
+                // Only a run can register a review job. A read remains free of project writes.
+                value=op->execute(args,entry=="manduo_run");
                 require(value.is_object(),"INVALID_NATIVE_RESULT");
                 if(!value.value("ok",true)) {
                     auto native=value.value("error",Json::object());

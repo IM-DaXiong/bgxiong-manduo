@@ -632,6 +632,18 @@ def verify(root):
     decision = [r["data"] for r in log if r["event"] == "decision"]
     inputs = [r["data"] for r in log if r["event"] == "inference"]
     assert [d["phase"] for d in decision] == [i["phase"] for i in inputs]
+    for heard, verdict in zip(inputs, decision):
+        if heard["phase"] not in ("voice", "follow"):
+            continue
+        criteria, answer = heard["context"], verdict["result"]
+        assert answer["winner"] in criteria["allowed"]
+        for label, defect in criteria.get("nonSpeech", {}).items():
+            assert label in ("A", "B") and defect in ("静音", "持续单音")
+            assert label not in criteria["allowed"]
+            opinion = answer["reason" + label]
+            assert opinion["发音"] == "无法辨清" and opinion["音色"] == "难以判断"
+            if heard["phase"] == "follow":
+                assert opinion["同一说话人"] == "难以判断"
     assert decision[0]["phase"] == "plan" and decision[-1]["phase"] == "final"
     assert decision[-1]["result"]["verdict"] == "pass"
     assert all(i["model"] and i["imageSha256"] for i in inputs)

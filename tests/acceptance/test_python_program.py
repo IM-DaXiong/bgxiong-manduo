@@ -84,12 +84,12 @@ def ctrl(row, action, **kwargs):
     return dict(scriptVersion=1, action=action, programId=row["programId"], runRef=row["runRef"], **kwargs)
 
 
-def scope_snapshot(client):
-    tools = client.rpc("tools/list")["tools"]
+def scope_snapshot(client, **options):
+    tools = client.rpc("tools/list", **options)["tools"]
     describe = next(tool for tool in tools if tool["name"] == "manduo_describe")
     text = describe["description"].split("Current scope: ", 1)[1]
     current, _ = json.JSONDecoder().raw_decode(text)
-    assert set(current) == {"apiRev", "catalogRev", "rulesRev", "ready"}
+    assert set(current) == ({"apiRev", "ready"} if options else {"apiRev", "catalogRev", "rulesRev", "ready"})
     return current
 
 
@@ -100,6 +100,14 @@ def check_host(exe, root):
         assert snapshot == dict(catalogRev=c.version["catalogRev"], rulesRev=c.version["rulesRev"],
                                 apiRev=c.version["python"]["apiRev"], ready=True)
         assert "view=version" not in c.initial["instructions"]
+        compact = scope_snapshot(c, _meta=c.initial["_meta"])
+        assert compact == {k:snapshot[k] for k in ("apiRev","ready")}
+        tools = c.rpc("tools/list")["tools"]
+        for tool in tools[2:]:
+            py, native = tool["inputSchema"]["oneOf"]
+            assert "$defs" not in native and native["properties"]["steps"]
+            allowed = set(py["properties"]["action"]["enum"])
+            assert allowed == {branch["properties"]["action"]["const"] for branch in py["oneOf"]}
         ops = c.call("describe", dict(view="python", symbols=["ops.manduo_connection_status"]))["operations"]
         assert len(ops) == 1 and ops[0]["effect"] == "read", ops
         sample = c.script("py-status", STATUS)
@@ -171,6 +179,8 @@ def check_project(exe, root):
         c.native("open_project", path=str(project))
         bound = scope_snapshot(c)
         assert bound["catalogRev"] != host_snapshot["catalogRev"]
+        old = c.rpc("tools/list", _meta=c.initial["_meta"])["tools"]
+        assert bound["catalogRev"] in old[1]["description"] and host_snapshot["catalogRev"] not in old[1]["description"]
         c.refresh()
         assert bound["catalogRev"] == c.version["catalogRev"]
         assert bound["rulesRev"] == c.version["rulesRev"]

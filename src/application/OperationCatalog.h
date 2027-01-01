@@ -14,7 +14,7 @@ struct Operation {
     std::string name,description;
     Json schema;
     Effect effect;
-    std::function<Json(const Json&)> execute;
+    std::function<Json(const Json&,bool recordReview)> execute;
     Effect effective(const Json& args) const;
     void check(const Json& args, bool isStatic) const;
 };

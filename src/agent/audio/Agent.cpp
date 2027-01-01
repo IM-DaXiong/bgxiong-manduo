@@ -345,11 +345,13 @@ void narrate(Run& run,Judgement& director,Takes& takes,Film& film,const J& plan,
                 starts.push_back(aligned[i]?J(*aligned[i]):J(nullptr));
                 if(aligned[i] && match.at("eligible").at(i)==true)allowed.push_back(i?"B":"A");
             }
+            auto schema=choiceSchema(director.rules,phase);
+            const auto excluded=restrictNarration(voices,allowed,schema);
+            if(!excluded.empty())criteria["nonSpeech"]=excluded;
             run.log("timing",{{"cue",key.toStdString()},{"attempt",attempt+1},{"line",line},
                 {"cursor",cursor},{"starts",starts},{"allowed",allowed}});
             allowed.push_back("reject");
             criteria["allowed"]=allowed;
-            auto schema=choiceSchema(director.rules,phase);
             schema["properties"]["winner"]=oneOf(allowed);
             const auto verdict=director.ask(phase,criteria,schema,sounds);
             for(const auto& reason:reasons(verdict))notes.push_back(reason);
@@ -364,7 +366,7 @@ void narrate(Run& run,Judgement& director,Takes& takes,Film& film,const J& plan,
             const int pick=winner(verdict);
             const auto& voice=voices.at(pick);
             const auto& ref=fresh.at("items").at(pick).at("ref");
-            expect(aligned.at(pick).has_value() && match.at("eligible").at(pick)==true,"未通过人声或时序复核");
+            expect(!excluded.contains(pick?"B":"A") && aligned.at(pick).has_value() && match.at("eligible").at(pick)==true,"未通过人声或时序复核");
             const int begin=*aligned.at(pick);
             const double gain=voice.gain(plan.at("voiceRms").get<double>());
             const J placement={{"trackId","A2"},{"begin",begin},{"gainDb",gain}};

@@ -6,6 +6,7 @@ struct NativeActions {
     Json& arguments;
     Json& attachments;
     bool readOnly;
+    bool recordReview;
 #ifdef MANDUO_CAPTIONS
     manduo::workspace::Activity& activity;
 #endif
@@ -2292,7 +2293,7 @@ struct NativeActions {
                              {"succeededCount", succeeded},
                              {"failedCount", failed},
                              {"items", std::move(outItems)}};
-            if(!readOnly) {
+            if(recordReview) {
                 const auto jid = recordJob(store, "source_frames_batch", failed == 0 ? "succeeded" : "failed",
                                            store.currentRevision(), arguments, batchRes);
                 batchRes["jobId"] = jid;
@@ -2312,7 +2313,7 @@ struct NativeActions {
                                                              store.root() / "cache" / "review",
                                                              assetId, frames, maxDim, sheet, nullptr,
                                                              reqFmt, labelTiles, "", previewLut);
-                if(!readOnly) {
+                if(recordReview) {
                     const auto jid = recordJob(store, "source_frames", res.value("ok", false) ? "succeeded" : "failed",
                                                store.currentRevision(), arguments, res);
                     res["jobId"] = jid;
@@ -2347,7 +2348,7 @@ struct NativeActions {
             const auto wavPath = store.root() / "cache" / "review" / ("src-audio-" + key + ".wav");
             auto res = manduo::media::readSourceAudioWav(resolveAssetPath(store, *rec), wavPath,
                                                            assetId, startSec, durSec, streamIdx,channel);
-            if(!readOnly) {
+            if(recordReview) {
                 const auto jid = recordJob(store, "source_audio", res.value("ok", false) ? "succeeded" : "failed",
                                            store.currentRevision(), arguments, res);
                 res["jobId"] = jid;
@@ -2439,7 +2440,7 @@ struct NativeActions {
                 res["skippedRatio"] = totalDur > 0.0 ? std::round(std::max(0.0, 1.0 - covered / totalDur) * 1000.0) / 1000.0 : 0.0;
             }
             if (state.session && !arguments.contains("filePath")) {
-                if(!readOnly) {
+                if(recordReview) {
                     const auto jid = recordJob(state.session->store(), "source_audio_analysis", res.value("ok", false) ? "succeeded" : "failed",
                                                state.session->store().currentRevision(), arguments, res);
                     res["jobId"] = jid;
@@ -2494,7 +2495,7 @@ struct NativeActions {
                                                         state.programCache.engine.get(),
                                                         reqFmt, labelTiles, previewLut);
         res["engineCacheHit"] = wasHit;
-        if(!readOnly) {
+        if(recordReview) {
             const auto jid = recordJob(store, "program_frames", res.value("ok", false) ? "succeeded" : "failed",
                                        seq.revision, arguments, res);
             res["jobId"] = jid;
@@ -2553,7 +2554,7 @@ struct NativeActions {
         auto res = manduo::media::reviewProgramRange(seq, inputs, outMp4, beginFrame, endFrame,
                                                        state.programCache.engine.get());
         res["engineCacheHit"] = wasHit;
-        if(!readOnly) {
+        if(recordReview) {
             const auto jid = recordJob(store, "program_range", res.value("ok", false) ? "succeeded" : "failed",
                                        seq.revision, arguments, res);
             res["jobId"] = jid;

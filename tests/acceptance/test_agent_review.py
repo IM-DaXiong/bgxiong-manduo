@@ -32,7 +32,7 @@ class McpClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf8",
             cwd=str(mcp_exe.parent),
             env=env,
         )
@@ -315,6 +315,14 @@ def main():
         st_types = {s["codec_type"] for s in probe["streams"]}
         assert "video" in st_types and "audio" in st_types, f"Expected video+audio in {mp4_path}: {st_types}"
 
+        # A read is still unable to register a job, even for the same review.
+        prior = client.operation("manduo_job_list", {"limit":10})
+        version = pc.body(client.rpc("tools/call", dict(name="manduo_describe",arguments=dict(view="version"))))
+        query = pc.program(version,"manduo_review_program_range",
+                           {"sequenceId":"seq-1","beginFrame":0,"endFrame":72})
+        observed = pc.native(client.rpc("tools/call", dict(name="manduo_read",arguments=query)))
+        assert observed["ok"] and "jobId" not in observed
+        assert client.operation("manduo_job_list", {"limit":10}) == prior
         # Job lookup check
         js = client.operation("manduo_job_status", {"jobId": pr["jobId"]})
         assert js["ok"] and js["status"] == "succeeded" and js["frozenRevision"] == 3

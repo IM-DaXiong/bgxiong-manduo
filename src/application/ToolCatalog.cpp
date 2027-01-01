@@ -2312,6 +2312,8 @@ Json handle(const Json& request, ServerState& state, const std::string& sessionI
             description+=" Current scope: "+snapshot.dump();
             if(python.at("ready")==true && catalog.operations.contains("manduo_connection_status"))
                 description+=" Host read: manduo_connection_status (no arguments)";
+            if (catalog.operations.contains("manduo_list_assets"))
+                description+=" Keep clipId separate from assetVersionId. Collect pageOfflineAssetVersionIds (online=false) until nextCursor is null.";
         }
     } else if (method == "tools/call") {
         const auto name=params.value("name","");

@@ -219,6 +219,24 @@ def check_project(exe, root):
         c.native("read_source_frames", assetVersionId="testsrc", frames=[5], returnInline=True, format="png", maxDimension=1920)
         assert original == base64.b64decode(c.last["content"][1]["data"])
         print("PASS real numbered sheet, unavailable cell, full frame")
+        # An alias can equal an unrelated clip or asset ID. Derive the expected
+        # values from inputs, never from display order or an availability flag.
+        missing = [uuid4().hex, uuid4().hex]
+        for i, key in enumerate(missing):
+            c.native("import_asset", assetVersionId=key, alias=("testsrc","camera")[i],
+                     mediaPath=str(root/(key+".mp4")))
+        native = c.native("list_assets",limit=20)
+        assert sorted(native["pageOfflineAssetVersionIds"]) == sorted(missing)
+        assert native["offlineCount"] == 2 and native["nextCursor"] is None
+        source = PRE + """page = ops.manduo_list_assets(limit=1)
+    ids = list(page["pageOfflineAssetVersionIds"])
+    while page["nextCursor"]:
+        page = ops.manduo_list_assets(limit=1, cursor=page["nextCursor"])
+        ids.extend(page["pageOfflineAssetVersionIds"])
+    return_result([ids,page["offlineCount"]])"""
+        got = c.call("read", c.script("offline-pages", source, TARGET), "succeeded")
+        assert got["output"] == [native["pageOfflineAssetVersionIds"],2]
+        print("PASS native and Python paginated offline IDs independent of aliases")
         rev = c.native("project_status")["revision"]
         for label, event, committed in [("admit","insert on batches",False),("record","update of result on batches",True)]:
             db = sqlite3.connect(root/"manduo-python-v1.sqlite")

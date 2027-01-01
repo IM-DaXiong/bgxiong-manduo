@@ -1066,6 +1066,7 @@ struct NativeActions {
             });
             const int total = static_cast<int>(allItems.size());
             int offlineCount = 0;
+            Json pageOffline = Json::array();
             Json items = Json::array();
             const int endIdx = std::min(total, offset + limit);
             for (int i = 0; i < total; ++i) {
@@ -1074,6 +1075,8 @@ struct NativeActions {
                 if (!online) ++offlineCount;
                 if (i < offset || i >= endIdx) continue;
                 const auto& a = allItems[i].asset;
+                // Count covers the filter, while identities must stay within this page.
+                if (!online) pageOffline.push_back(a.assetVersionId);
                 Json item = {
                     {"assetVersionId", a.assetVersionId},
                     {"alias", a.alias},
@@ -1103,7 +1106,8 @@ struct NativeActions {
                 items.push_back(std::move(item));
             }
             Json out = {{"ok", true}, {"items", items}, {"total", total}, {"offset", offset},
-                        {"offlineCount", offlineCount}, {"snapshotDigest", snapDigest}};
+                        {"offlineCount", offlineCount}, {"pageOfflineAssetVersionIds", std::move(pageOffline)},
+                        {"snapshotDigest", snapDigest}};
             if (endIdx < total) {
                 out["nextCursor"] = "v1:" + snapDigest + ":" + filterKey + ":" + std::to_string(endIdx);
             } else {

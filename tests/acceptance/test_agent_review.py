@@ -220,6 +220,16 @@ def main():
         full_list = client.operation("manduo_list_assets", {"limit": 50})
         assert full_list["ok"] and full_list["total"] == 3 and full_list["offlineCount"] == 1
 
+        assert page1["pageOfflineAssetVersionIds"] == []
+        assert full_list["pageOfflineAssetVersionIds"] == ["av-offline"]
+        first = client.operation("manduo_list_assets", {"limit": 2})
+        assert first["offlineCount"] == 1 and first["pageOfflineAssetVersionIds"] == []
+        tail = client.operation("manduo_list_assets", {"limit": 2, "cursor": first["nextCursor"]})
+        assert tail["snapshotDigest"] == first["snapshotDigest"] and tail["nextCursor"] is None
+        assert tail["pageOfflineAssetVersionIds"] == ["av-offline"]
+        for page in (first, tail, full_list):
+            assert page["pageOfflineAssetVersionIds"] == [
+                item["assetVersionId"] for item in page["items"] if not item["online"]]
         det = client.operation("manduo_asset_detail", {"assetVersionId": "av-dual"})
         assert det["ok"] and det["online"] is True
         assert len(det["audioStreams"]) == 2, f"Expected 2 audio streams, got {det}"

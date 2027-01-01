@@ -115,7 +115,7 @@ def rules(call,root,state,unused):
         if not data.get("nextCursor"):break
         params["cursor"]=data["nextCursor"]
     assert any(item["ruleId"]=="audioCandidates" for item in pages)
-    revision=dict(rulesRevision=data["rulesRevision"],materialDigest=data["materialDigest"])
+    revision=dict(rulesRevision=data["rulesRev"],materialDigest=data["materialDigest"])
     if revision!=state.get("rules"):
         call("run_observe",runId=state["runId"],observation=dict(note="audioCandidates "+json.dumps(revision)))
         state["rules"]=revision

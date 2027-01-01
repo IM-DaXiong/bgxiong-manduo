@@ -186,16 +186,21 @@ struct Run {
             .at("run").at("runId").get<string>();
         J params=J::object(),rules=J::array();
         bool found=false;
+        string ruleRevision;
         for(int i=0;i<50;++i) {
             auto data=call("manduo_music",{{"action","rules"},{"params",params}}).at("data");
+            const auto current=data.value("rulesRev",string{});
+            expect(!current.empty() && (i==0 || current==ruleRevision),"音频候选规则修订缺失或已变更");
+            ruleRevision=current;
             for(const auto& r:data.at("rules")) {
                 if(r.at("ruleId")=="audioCandidates")found=true;
                 rules.push_back(r);
             }
             if(!data.contains("nextCursor") || data.at("nextCursor").is_null() || data.at("nextCursor")=="") {
-                expect(found,"缺少本机音频候选规则");
-                log("rules",{{"rulesRevision",data.at("rulesRevision")},{"materialDigest",data.at("materialDigest")},{"rules",rules}});
-                call("manduo_run_observe",{{"runId",id},{"observation",{{"note","audioCandidates "+data.at("rulesRevision").get<string>()}}}});
+                const auto ruleDigest=data.value("materialDigest",string{});
+                expect(found && !ruleDigest.empty() && !data.value("hasMore",false),"本机音频候选规则不完整");
+                log("rules",{{"rulesRevision",ruleRevision},{"materialDigest",ruleDigest},{"rules",rules}});
+                call("manduo_run_observe",{{"runId",id},{"observation",{{"note","audioCandidates "+ruleRevision+" "+ruleDigest}}}});
                 return;
             }
             params["cursor"]=data.at("nextCursor");

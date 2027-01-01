@@ -3,6 +3,9 @@
 --manifest JSON specifies an unused absolute output directory, absolute media path,
 mediaSha256, load label, and builds B0/B1/C, each with exe, sha256 and cliSha256.
 The input must be a 320x180, 25 fps synthetic testsrc2 video with 50 frames.
+R2 manifests include R1 and routeSet ("native" or "adaptive"). Both run the
+same ten tasks. The adaptive variant requires online status for the matched
+assets and compares a script, four native reads and reuse of known input.
 """
 import argparse
 from contextlib import ExitStack
@@ -29,7 +32,11 @@ def check(condition, message):
 
 
 def validate(cfg):
-    check(set(cfg["builds"]) == {"B0", "B1", "C"}, "all builds required")
+    builds = {"B0", "B1", "C"}
+    if "routeSet" in cfg:
+        check(cfg["routeSet"] in ("native", "adaptive"), "unknown route set")
+        builds.add("R1")
+    check(set(cfg["builds"]) == builds, "all builds required")
     check(digest(Path(cfg["media"])) == cfg["mediaSha256"], "fixture changed")
     for value in cfg["builds"].values():
         path = Path(value["exe"])
@@ -123,7 +130,7 @@ def bounds(seq):
 BASE = [("V1","a","camera",0,10),("V2","b","camera",10,20)]
 
 
-def workflow(c, revision, row):
+def workflow(c, revision, row, adaptive=False):
     timing = row["taskMs"] = {}
     def timed(key, fn):
         before = perf_counter()
@@ -162,7 +169,24 @@ def workflow(c, revision, row):
         tracks=[t["trackId"] for t in summary["videoTracks"] if t["clips"]]
         a=c.sequence(trackIds=tracks)
         return sorted({key for *_,key,begin,end in bounds(a) if end > 8 and begin < 12})
-    check(timed("dependent",follow)==["camera"],"conditional selection")
+    if adaptive:
+        mode = row["build"].partition("-")[2]
+        calls = c.calls
+        def branch():
+            if mode != "reuse":
+                return dependent(c, mode == "script")
+            # The same revision was already read, and nothing was written since then.
+            check(subset["revision"] == summary["revision"] == revision, "stale reuse")
+            wanted = [t["trackId"] for t in summary["videoTracks"] if t["clips"]]
+            ids = sorted({key for *_, key, begin, end in bounds(subset) if end > 8 and begin < 12})
+            online = [[key, c.native("asset_detail", assetVersionId=key)["online"]] for key in ids]
+            return [rev, subset["revision"], wanted, online]
+        check(timed("dependent", branch) == [revision, revision, ["V1","V2"], [["camera", True]]],
+              "adaptive selection")
+        row["branchRPC"] = c.calls - calls
+        check(row["branchRPC"] == (1 if mode in ("script","reuse") else 4), "unexpected calls")
+    else:
+        check(timed("dependent",follow)==["camera"],"conditional selection")
 
     def edit():
         tag=uuid4().hex
@@ -177,7 +201,7 @@ def workflow(c, revision, row):
     check(timed("detail",lambda:c.native("asset_detail",assetVersionId="camera"))["online"],"detail")
 
 
-# This is an explicit script diagnostic. It never contributes to default mixed timings.
+# Used only for explicit script diagnostics and the separate R2 adaptive workload.
 # Read the historical clients through their original native calls, not a simulated Python SDK.
 DEPENDENT = PRE + """state = ops.manduo_project_status()
     name = state['sequences'][0]
@@ -206,6 +230,13 @@ def dependent(client, script):
     return [state["revision"], data["revision"], wanted, result]
 
 
+class PythonWork(Work):
+    def init(self):
+        Client.init(self)
+        self.open()
+        check(self.version["python"]["ready"], "runtime not ready")
+
+
 def dynamic(cfg, pairs):
     validate(cfg)
     out = Path(cfg["output"])
@@ -216,11 +247,6 @@ def dynamic(cfg, pairs):
     names = ["B0-native", "B1-native", "B1-script", "C-native", "C-script"]
     for name in names:
         prepare(paths[name.split("-")[0]], out/name, Path(cfg["media"]))
-
-    class PythonWork(Work):
-        def init(self):
-            Client.init(self)
-            self.open()
 
     def open_client(name, lease):
         exe = paths[name.split("-")[0]]
@@ -274,30 +300,37 @@ def run(cfg, pairs):
     out=Path(cfg["output"])
     check(out.is_absolute() and pairs>0 and cfg["load"],"manifest")
     out.mkdir(parents=True,exist_ok=False)
-    paths={k:Path(value["exe"]) for k,value in cfg["builds"].items()}
+    adaptive = cfg.get("routeSet") == "adaptive"
+    names = ["B0","B1","R1","C"] if "routeSet" in cfg else ["B0","B1","C"]
+    if adaptive:
+        names += ["B0-reuse","B1-script","R1-script","C-script","C-reuse"]
+    paths={name:Path(cfg["builds"][name.split("-")[0]]["exe"]) for name in names}
+    def open_client(name):
+        kind = PythonWork if name.endswith("-script") else Work
+        return kind(paths[name],out/name)
     (out/"inputs.json").write_text(json.dumps(cfg,indent=2),encoding="utf8")
     for k,exe in paths.items():
         prepare(exe,out/k,Path(cfg["media"]))
-    names=["B0","B1","C"]
     records=[]
     with (out/"raw.jsonl").open("x",encoding="utf8") as stream, ExitStack() as stack:
         clients={}
         rev=1
         for phase, count in (("cold",pairs),("preheat",3),("warm",pairs)):
             if phase=="preheat":
-                clients={k:stack.enter_context(Work(v,out/k)) for k,v in paths.items()}
+                clients={k:stack.enter_context(open_client(k)) for k in names}
             for i in range(count):
                 images=None
-                for k in names[i%3:]+names[:i%3]:
+                shift = i % len(names)
+                for k in names[shift:]+names[:shift]:
                     row=dict(build=k,phase=phase,index=i,revision=rev,ok=False)
                     start=perf_counter()
                     try:
                         with ExitStack() as lease:
-                            c=clients[k] if clients else lease.enter_context(Work(paths[k],out/k))
+                            c=clients[k] if clients else lease.enter_context(open_client(k))
                             if clients:
                                 c.calls=c.received=0
                             row.update(rulesRev=c.version["rulesRev"],catalogRev=c.version["catalogRev"])
-                            workflow(c,rev,row)
+                            workflow(c,rev,row,adaptive)
                             row.update(calls=c.calls,resultBytes=c.received)
                         check(images is None or images==row["images"],"paired frame mismatch")
                         images=row["images"]
@@ -314,13 +347,15 @@ def run(cfg, pairs):
     summary = summarize(records, names, pairs)
     (out/"summary.json").write_text(json.dumps(summary,indent=2),encoding="utf8")
     print(json.dumps(summary))
-    return int("FAIL" in (summary["mixedTimeOnly"], summary["equalWeightP95"]))
+    return int("FAIL" in (summary["mixedTimeOnly"], summary["equalWeightP95"],
+                          summary.get("adaptiveTimeOnly")))
 
 
 def summarize(records, names, pairs):
     validate_records(records, names, pairs, "build")
     summary={}
     equal = {}
+    originals = [k for k in ("B0","B1","R1") if k in names]
     for phase in ("cold","warm"):
         values=summary[phase]={}
         for k in names:
@@ -333,14 +368,26 @@ def summarize(records, names, pairs):
                 values[k]["taskP95"]={key:sorted(r["taskMs"][key] for r in group)[ceil(pairs*.95)-1]
                                       for key in group[0]["taskMs"]}
         if pairs>=30:
-            for old in ("B0","B1"):
+            for old in originals:
                 prior=values[old]["taskP95"]
                 equal[phase+"-"+old]=sum(values["C"]["taskP95"][k]/v-1 for k,v in prior.items())/len(prior)
     ok=pairs>=30 and all(result["C"][stat]<=result[old][stat] for result in summary.values()
-                         for old in ("B0","B1") for stat in ("p50","p95"))
+                         for old in originals for stat in ("p50","p95"))
     summary["mixedTimeOnly"]="NOT_RUN" if pairs<30 else "PASS" if ok else "FAIL"
     summary["equalWeightChange"]=equal
     summary["equalWeightP95"]="NOT_RUN" if pairs<30 else "PASS" if max(equal.values())<=.05 else "FAIL"
+    if "C-script" in names:
+        # Local wall time only. Do not add simulated model or network delay.
+        comparators = originals + ["B0-reuse", "B1-script", "R1-script"]
+        passed = pairs >= 30 and all(summary[phase]["C-script"][stat] <= summary[phase][old][stat]
+                                     for old in comparators for phase in ("cold","warm") for stat in ("p50","p95"))
+        summary["adaptiveTimeOnly"] = "NOT_RUN" if pairs < 30 else "PASS" if passed else "FAIL"
+        for phase in ("cold", "warm"):
+            values = summary[phase]
+            extra = values["C-script"]["p50"] - values["B0"]["p50"]
+            values["extraMsVsB0"] = extra
+            values["breakEvenPerSavedRpcMs"] = max(0, extra / 3)
+            values["extraMsVsB0Reuse"] = values["C-script"]["p50"] - values["B0-reuse"]["p50"]
     return summary
 
 

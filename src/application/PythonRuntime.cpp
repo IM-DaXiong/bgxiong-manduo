@@ -177,9 +177,9 @@ Json runIsolated(const Json& request,const Handler& handler,const std::function<
         require(proc.readLine()==ready && proc.bytesAvailable()==0,"FRAME_INVALID");
         return worker;
     };
-    // The experimental spare remains opt-in pending complete workload acceptance.
-    // A single-use CLI never owns or consumes a spare.
-    const bool prewarm=!shortLived && qEnvironmentVariable("MANDUO_PYTHON_PREWARM")=="1";
+    // Only an actual script request reaches this point. Discovery, native
+    // programs and a single-use CLI must never own or consume a spare.
+    const bool prewarm=!shortLived && qEnvironmentVariable("MANDUO_PYTHON_PREWARM")!="0";
     auto worker=prewarm?takeWorker(python,check):WorkerPtr{};
     const bool spare=bool(worker);
     if(!worker)worker=prepare(check);

@@ -14,6 +14,7 @@
 #include "application/ProgramUpdate.h"
 #include "application/EditingSkills.h"
 #include <future>
+#include <deque>
 #include "application/RuntimeRegistry.h"
 #include "guide.h"
 #include "contracts.h"
@@ -279,6 +280,8 @@ struct ServerState {
     }
     bool initialized{false};
     bool pythonTools=false;
+    // HTTP clients share the operation catalog, not their negotiated tool schema.
+    std::deque<std::string> pythonSessions;
     std::string principal="local";
     std::function<bool()> disconnected;
     std::atomic<bool> cancelled{false};
@@ -2239,7 +2242,7 @@ public:
     manduo::program::Catalog& get() const {return *current;}
 };
 
-Json handle(const Json& request, ServerState& state) {
+Json handle(const Json& request, ServerState& state, const std::string& sessionId) {
     if (!request.is_object() || !request.contains("method") || !request["method"].is_string() ||
         request.value("jsonrpc", "") != "2.0")
         return failure(nullptr, -32600, "Invalid Request");
@@ -2254,18 +2257,37 @@ Json handle(const Json& request, ServerState& state) {
         const auto version = params.value("protocolVersion", "");
         result = {{"protocolVersion", version == "2025-06-18" ? version : "2025-11-25"},
                   {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}, {"prompts", Json::object()}}},
-                  {"instructions", "Use manduo_find and manduo_describe for programVersion 1. Use manduo_check before manduo_read or manduo_run. For a requested visual edit, run manduo_begin_editing first. Do not prepare an editor for a status query. See manduo://docs/connect."},
+                  {"instructions", "Use manduo_find and manduo_describe to discover authorized operations. "
+                    "Prefer Python (scriptVersion 1, initialize capabilities.manduoPython=1) for scripts, loops, paging and decisions. "
+                    "Choose JSON (programVersion 1) for simple reads or a known batch. Both use the same operations. "
+                    "Check python.ready with manduo_describe view=version. Honor explicit requests and never silently retry a write via another route. "
+                    "Use manduo_check before manduo_read or manduo_run. For a requested visual edit, run manduo_begin_editing first. "
+                    "Do not prepare an editor for a status query. See manduo://docs/connect."},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
         result["_meta"]=nextVersion(CatalogLease(state).get());
-        state.pythonTools=params.value("capabilities",Json::object()).contains("manduoPython") &&
+        const bool scripts=params.value("capabilities",Json::object()).contains("manduoPython") &&
             params.at("capabilities").at("manduoPython")==1;
+        if(sessionId.empty()) {
+            state.pythonTools=scripts;
+        } else {
+            // The loopback server issues a fresh random id at each new handshake.
+            // Bound retained ids. Older clients can always negotiate again.
+            std::erase(state.pythonSessions,sessionId);
+            if(scripts) {
+                if(state.pythonSessions.size()>=1024)state.pythonSessions.pop_front();
+                state.pythonSessions.push_back(sessionId);
+            }
+        }
         state.initialized = true;
     } else if (method == "ping") {
         result = Json::object();
     } else if (!state.initialized) {
         return failure(id, -32002, "Initialize first");
     } else if (method == "tools/list") {
-        result=manduo::program::tools(state.pythonTools);
+        const auto& sessions=state.pythonSessions;
+        const bool scripts=sessionId.empty()?state.pythonTools:
+            std::find(sessions.begin(),sessions.end(),sessionId)!=sessions.end();
+        result=manduo::program::tools(scripts);
     } else if (method == "tools/call") {
         const auto name=params.value("name","");
         if(name!="manduo_find" && name!="manduo_describe" && name!="manduo_check" &&
@@ -2407,6 +2429,8 @@ void ToolCatalog::setProfile(ToolProfile profile) {
 ToolProfile ToolCatalog::profile() const noexcept { return state_->profile; }
 void ToolCatalog::setPrincipal(const std::string& bearer) {
     state_->principal="http/"+manduo::project::sha256Bytes(bearer);
+    state_->pythonSessions.clear();
+    state_->pythonTools=false;
     state_->idleCatalog.reset();
 }
 std::function<bool()> ToolCatalog::exchangeDisconnect(std::function<bool()> probe) {
@@ -2417,8 +2441,11 @@ void ToolCatalog::setExportStatusPump(std::function<void()> pump) { state_->expo
 void ToolCatalog::setAllowedDirectories(const std::vector<std::string>& dirs) { state_->allowedDirs = dirs; }
 void ToolCatalog::cancel() noexcept { state_->cancelled.store(true); }
 Json ToolCatalog::rpc(const Json& request) {
+    return rpc(request,{});
+}
+Json ToolCatalog::rpc(const Json& request,const std::string& sessionId) {
     try {
-        return request.is_discarded() ? failure(nullptr,-32700,"Parse error") : handle(request,*state_);
+        return request.is_discarded() ? failure(nullptr,-32700,"Parse error") : handle(request,*state_,sessionId);
     } catch (const Json::exception&) {
         return failure(request.is_object()?request.value("id",Json(nullptr)):Json(nullptr),-32602,"Invalid parameters");
     }

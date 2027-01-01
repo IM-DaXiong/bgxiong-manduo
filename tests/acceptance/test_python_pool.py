@@ -27,26 +27,38 @@ def standby(parent):
 def run(exe, path):
     path.mkdir(parents=True)
     env = test_env(path)
-    env.pop("MANDUO_PYTHON_PREWARM", None)
+    env["MANDUO_PYTHON_PREWARM"] = "0"
     with Client(exe, path, env=env) as client:
         default = client.script("default", PRE+"return_result(0)")
         assert client.call("read", default, "succeeded")["output"] == 0
         assert not workers(client.p.pid)
-        print("PASS prewarming disabled by default", flush=True)
-    env["MANDUO_PYTHON_PREWARM"] = "1"
+        print("PASS prewarming explicitly disabled", flush=True)
+    env.pop("MANDUO_PYTHON_PREWARM")
     with Client(exe, path, env=env) as client:
         parent = client.p.pid
+        assert "Prefer Python" in client.initial["instructions"]
+        assert "Choose JSON" in client.initial["instructions"]
+        tools = client.rpc("tools/list")["tools"]
+        assert len(tools) == 5
+        for tool in tools[2:]:
+            script, native = tool["inputSchema"]["oneOf"]
+            assert "scriptVersion" in script["properties"] and "programVersion" in native["properties"]
+            assert "Python" in tool["description"] and "JSON" in tool["description"]
+        guide = client.rpc("resources/read", uri="manduo://docs/connect")["contents"][0]["text"]
+        assert "Prefer Python" in guide and "MANDUO_PYTHON_PREWARM=0" in guide
         client.native("connection_status")
         assert not workers(parent)
         first = client.script("first", PRE+"return_result(1)")
         assert client.call("read", first, "succeeded")["output"] == 1
         a = standby(parent)
+        assert client.native("connection_status")["serverId"] == "bgxiong-manduo"
+        assert workers(parent) == {a}, "JSON must not use a prepared interpreter"
         client.call("check", client.script("check", PRE+"return_result(2)"), "checked")
         b = standby(parent)
         assert a != b
         client.call("read", first, "succeeded")
         assert workers(parent) == {b}, "replay must not consume the spare"
-        print("PASS discovery, native, active, single-use, check, replay", flush=True)
+        print("PASS SDK guidance, discovery, native, default single-use, check, replay", flush=True)
         # Only this lifecycle test waits deliberately. Benchmark clients never wait for a spare.
         sleep(31)
         assert not workers(parent), "spare outlived idle timeout"

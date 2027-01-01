@@ -20,13 +20,20 @@ class Http(Client):
         super().__init__(exe, root, http=True)
         self.banner = json.loads(self.p.stdout.readline())
         assert self.banner["endpoint"].startswith("http://127.0.0.1:")
+        self.session = None
         self.init()
 
     def rpc(self, method, **params):
+        headers = {"Content-Type":"application/json", "Authorization":"Bearer "+self.banner["bearerToken"]}
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
         req = urllib.request.Request(self.banner["endpoint"],
                     json.dumps(dict(jsonrpc="2.0", id=uuid4().hex, method=method, params=params)).encode(),
-                    {"Content-Type":"application/json", "Authorization":"Bearer "+self.banner["bearerToken"]})
+                    headers)
         with urllib.request.urlopen(req, timeout=18) as resp:
+            if method == "initialize":
+                self.session = resp.headers["Mcp-Session-Id"]
+                assert self.session
             result = json.loads(resp.read())
         assert "error" not in result, result.get("error")
         return result["result"]
@@ -52,6 +59,24 @@ def absent(exe, root):
 
 def http(exe, root):
     with Http(exe, root) as c:
+        script_session = c.session
+        script_tools = c.rpc("tools/list")["tools"]
+        c.session = None
+        c.rpc("initialize",protocolVersion="2025-06-18",capabilities={})
+        old_session = c.session
+        assert script_session != old_session
+        old_tools = c.rpc("tools/list")["tools"]
+        assert "scriptVersion" not in json.dumps(old_tools) and len(old_tools) == 5
+        c.session = script_session
+        assert c.rpc("tools/list")["tools"] == script_tools
+        c.session = None
+        assert c.rpc("tools/list")["tools"] == old_tools
+        c.init()
+        assert c.session not in (old_session, script_session)
+        c.session = old_session
+        assert c.rpc("tools/list")["tools"] == old_tools
+        c.session = script_session
+        print("PASS independent HTTP Python and JSON tool negotiation in both orders")
         try:
             urllib.request.urlopen(c.banner["endpoint"], b"{}", timeout=3)
         except urllib.error.HTTPError as e:

@@ -36,7 +36,7 @@ class Client:
             self.init()
 
     def init(self):
-        self.rpc("initialize", protocolVersion="2025-06-18", capabilities={"manduoPython": 1})
+        self.initial = self.rpc("initialize", protocolVersion="2025-06-18", capabilities={"manduoPython": 1})
         tools = self.rpc("tools/list")["tools"]
         assert len(tools) == 5 and "scriptVersion" in json.dumps(tools)
         self.refresh()

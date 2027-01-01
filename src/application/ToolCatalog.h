@@ -21,6 +21,7 @@ public:
     void setExportStatusPump(std::function<void()> pump);
     void setAllowedDirectories(const std::vector<std::string>& dirs);
     nlohmann::json rpc(const nlohmann::json& request);
+    nlohmann::json rpc(const nlohmann::json& request, const std::string& sessionId);
     // Short-lived command clients share the same program compiler and native effects.
     void setCommandProject(const std::string& path);
     nlohmann::json api(const std::string& entry,const nlohmann::json& input);

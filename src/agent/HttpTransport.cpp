@@ -152,7 +152,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
         std::string errorMsg;
         auto previous=catalog.exchangeDisconnect([closed=item.disconnected] {return closed->load();});
         try {
-            resp = catalog.rpc(item.payload);
+            resp = catalog.rpc(item.payload,item.sessionId);
         } catch (const std::exception& ex) {
             errorMsg = ex.what();
         } catch (...) {
@@ -279,7 +279,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
                 }
 
                 std::string sessionId = req.headers.value("mcp-session-id").trimmed().toStdString();
-                if (sessionId.empty() && parsed.is_object() && parsed.value("method", "") == "initialize") {
+                if (parsed.is_object() && parsed.value("method", "") == "initialize") {
                     sessionId = newSessionId();
                 }
 

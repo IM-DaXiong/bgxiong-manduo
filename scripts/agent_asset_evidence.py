@@ -61,6 +61,30 @@ def project(action, value):
                              for t, c, a, b, d in value[field]]}
 
 
+def named_answer_schema(commands, fact_fields):
+    """Create a JSON Schema for either an action request or a verified answer.
+
+    Supply operation names and field types, never expected values. The client
+    must verify the returned facts against actual receipts before accepting.
+    """
+    names = list(commands)
+    if not names or not fact_fields:
+        raise ValueError("Provide actions and named fields")
+    types = {key: {"type": kind} for key, kind in fact_fields.items()}
+
+    def branch(actions, facts, answer):
+        return dict(type="object", properties=dict(actions=actions, facts=facts, answer=answer),
+                    required=["actions", "facts", "answer"], additionalProperties=False)
+
+    return {"oneOf": [
+        branch({"type": "array", "items": {"enum": names}, "minItems": 1},
+               {"type": "null"}, {"const": ""}),
+        branch({"const": []}, {"type": "object", "properties": types,
+                              "required": list(types), "additionalProperties": False},
+               {"type": "string", "minLength": 1}),
+    ]}
+
+
 def grouped(action, value):
     """Expose the same named ID groups on both sides of the page API upgrade.
 

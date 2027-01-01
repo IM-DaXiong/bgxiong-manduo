@@ -64,6 +64,19 @@ Windows 开发版发布和安装版安装时，会先探测当前批次的工具
 
 外部客户端可运行 `python scripts/agent_asset_evidence.py assets page.json`，把 `manduo_list_assets` 的单页结果或成功程序回执整理为[带字段名的模型输入](scripts/agent_asset_evidence.py)。调用方保留原始快照，按游标取完全部页，再核对离线总数。请保留素材版本 ID、状态和本页离线 ID，避免把片段 ID 或别名当作素材 ID。只传无字段名的布尔映射可能导致错答。旧版服务也可使用 `python scripts/agent_asset_evidence.py assets page.json --group-ids`，仅汇总有回执的本页离线项。区间追读使用 `span` 和相同选项，返回实际引用到的素材版本。
 
+使用结构化输出的客户端可调用 `scripts.agent_asset_evidence.named_answer_schema` 生成工具指令和最终答复互斥的 JSON Schema。例如，以下字段适用于要求核对一项离线素材、一项区间素材和撤销结果的任务。
+
+```python
+from scripts.agent_asset_evidence import named_answer_schema
+
+schema = named_answer_schema(available_commands, {
+    "projectId": "string", "offlineAssetVersionId": "string",
+    "intervalAssetVersionId": "string", "undoRevision": "integer",
+})
+```
+
+`available_commands` 取当前会话授予的操作名。发送请求前说明每个字段的业务含义和答案格式，工具请求使用 `facts=null`、`answer=""`。模型在最终回答时填具名结果和答案，客户端仍须检查实际操作回执、范围、修订和答案是否一致。字段数量与类型需匹配任务，不能从多个或未读完的素材中直接选第一个。
+
 ## 安装与分发
 
 新产品使用 `%LOCALAPPDATA%\Programs\BGXiong\Manduo`，旧工具和历史工程独立保留。开发人员在修改 [分发配置](contracts/manduo-distribution.json) 后运行 `python scripts/sync-distribution.py` 生成主程序和发布器副本，跨仓交付前执行 `python scripts/sync-distribution.py --check`。构建与验签流程见[更名与安装计划](docs/dev/plans/20261226-PLAN-Manduo更名与新工具安装.md)。

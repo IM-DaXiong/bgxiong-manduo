@@ -61,10 +61,27 @@ def project(action, value):
                              for t, c, a, b, d in value[field]]}
 
 
+def grouped(action, value):
+    """Expose the same named ID groups on both sides of the page API upgrade.
+
+    Group only observed rows. Never infer missing IDs from global counts.
+    The underlying projection checks a server-provided group before using it.
+    """
+    result = project(action, value)
+    if action == "assets":
+        items = result.pop("items")
+        result["pageOfflineAssetVersionIds"] = [item["assetVersionId"] for item in items if not item["online"]]
+        result["items"] = items
+    elif action == "span":
+        result["assetVersionIds"] = [item["assetVersionId"] for item in result["assets"]]
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("assets", "detail", "span", "overview", "tracks", "trial"))
     parser.add_argument("source", type=Path, nargs="?", help="Input JSON file (default: stdin)")
+    parser.add_argument("--group-ids", action="store_true", help="Label observed offline and span IDs on old and new servers")
     options = parser.parse_args()
     try:
         incoming = json.loads(options.source.read_bytes() if options.source else sys.stdin.buffer.read())
@@ -72,7 +89,7 @@ if __name__ == "__main__":
             if incoming["state"] != "succeeded":
                 raise ValueError("No successful program output")
             incoming = incoming["output"]
-        projected = project(options.action, incoming)
+        projected = (grouped if options.group_ids else project)(options.action, incoming)
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
     sys.stdout.buffer.write(json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")

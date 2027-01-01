@@ -62,7 +62,7 @@ Manduo 使用独立工程文件 `project.manduo`，请为新工程选择新目�
 
 Windows 开发版发布和安装版安装时，会先探测当前批次的工具，再将接入说明和 `mcp.json` 登记到 `%LOCALAPPDATA%\BGXiong\Manduo\mcp-connect`。在剪辑台使用「复制给智能体」，或按[接入说明](src/agent/接入说明.md)读取本机登记。连接后执行 `python tests/acceptance/mcp_connection.py` 核验服务身份、工具清单和说明资源。
 
-外部客户端可运行 `python scripts/agent_asset_evidence.py assets page.json`，把 `manduo_list_assets` 的单页结果或成功程序回执整理为[带字段名的模型输入](scripts/agent_asset_evidence.py)。调用方保留原始快照，按游标取完全部页，再核对离线总数。请保留素材版本 ID、状态和本页离线 ID，避免把片段 ID 或别名当作素材 ID。只传无字段名的布尔映射可能导致错答。
+外部客户端可运行 `python scripts/agent_asset_evidence.py assets page.json`，把 `manduo_list_assets` 的单页结果或成功程序回执整理为[带字段名的模型输入](scripts/agent_asset_evidence.py)。调用方保留原始快照，按游标取完全部页，再核对离线总数。请保留素材版本 ID、状态和本页离线 ID，避免把片段 ID 或别名当作素材 ID。只传无字段名的布尔映射可能导致错答。旧版服务也可使用 `python scripts/agent_asset_evidence.py assets page.json --group-ids`，仅汇总有回执的本页离线项。区间追读使用 `span` 和相同选项，返回实际引用到的素材版本。
 
 ## 安装与分发
 

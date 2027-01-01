@@ -8,7 +8,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from agent_asset_evidence import project
+from agent_asset_evidence import grouped, project
 
 
 def verify_cli():
@@ -33,6 +33,12 @@ def verify_cli():
     legacy = dict(page)
     del legacy["pageOfflineAssetVersionIds"]
     assert project("assets", legacy)["items"] == expected["items"]
+    assert encode(grouped("assets", legacy)) == encode(grouped("assets", page)) == encode(expected)
+    online = dict(assetVersionId=uuid4().hex, online=True, status="online")
+    current = dict(legacy, nextCursor="next", items=[online])
+    assert grouped("assets", current)["pageOfflineAssetVersionIds"] == []
+    span = [1, 1, ["V3"], [[online["assetVersionId"], True], [key, False]]]
+    assert grouped("span", span)["assetVersionIds"] == [online["assetVersionId"], key]
     for bad in (dict(state="failed", output=page), {key: False},
                 dict(page, pageOfflineAssetVersionIds=[]),
                 dict(page, items=[dict(page["items"][0], online=True)]),

@@ -13,6 +13,7 @@
 #include <QQueue>
 #include <QSet>
 #include <QSemaphore>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -58,6 +59,9 @@ struct CanvasActivity {
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool recognizing READ recognizing NOTIFY recognizingChanged)
+    Q_PROPERTY(QString recognitionStage READ recognitionStage NOTIFY recognitionStageChanged)
+    Q_PROPERTY(int recognitionDone READ recognitionDone NOTIFY recognitionStageChanged)
+    Q_PROPERTY(int recognitionTotal READ recognitionTotal NOTIFY recognitionStageChanged)
     Q_PROPERTY(QString voiceState READ voiceState NOTIFY voiceChanged)
     Q_PROPERTY(bool processingClip READ processingClip NOTIFY processingClipChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
@@ -388,21 +392,32 @@ public:
     Q_INVOKABLE void saveCanvas();
     Q_INVOKABLE bool requestCanvasClose();
     Q_INVOKABLE void resolveCanvasChange(const QString& action);
-    Q_INVOKABLE bool copyAgentHandoff(const QString& profile = {});
-    Q_INVOKABLE QString agentHandoffText() const;
+    Q_INVOKABLE bool copyAgentHandoff(const QString& profile = {},
+                                    const QStringList& allowedDirs = {},
+                                    const QString& purpose = QStringLiteral("connect"));
     Q_INVOKABLE QVariantMap agentConnectStatus(const QString& profile = QStringLiteral("lite"),
                                                const QStringList& allowedDirs = {}) const;
     Q_INVOKABLE void startAgentHttp(const QString& profile, const QStringList& allowedDirs);
     Q_INVOKABLE void stopAgentHttp();
-    Q_INVOKABLE bool copyAgentHttpConfig() const;
     Q_INVOKABLE QString pickAgentAllowedDir(const QString& initialDir = {});
     Q_INVOKABLE QString captionData() const;
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence={});
     bool recognizing() const {return bool(recognition_);}
+    QString recognitionStage() const {return recognitionStage_;}
+    int recognitionDone() const {return recognitionDone_;}
+    int recognitionTotal() const {return recognitionTotal_;}
+    Q_INVOKABLE int loadSubtitleCatalog(const QString& sourceId);
+    Q_INVOKABLE int loadCustomSubtitleSources();
+    Q_INVOKABLE QVariantMap rememberedSubtitleChoice() const;
+    Q_INVOKABLE void rememberSubtitleChoice(const QString& sourceId, const QString& modelId);
     Q_INVOKABLE bool recognizeClip(const QString& language);
-    Q_INVOKABLE bool recognizeCaptions(const QString& language,const QString& scope);
+    Q_INVOKABLE bool recognizeCaptions(const QString& language,const QString& scope,
+                                       const QString& sourceId = QStringLiteral("bigbear"),
+                                       const QString& modelId = {},
+                                       const QString& configRevision = {},
+                                       bool cloudConsent = false);
     Q_INVOKABLE bool canRetryCaptions() const {return !recognitionRetry_.isEmpty();}
-    Q_INVOKABLE void clearCaptionRetry() {recognitionRetry_={};}
+    Q_INVOKABLE void clearCaptionRetry() {recognitionRetry_={}; recognitionStaged_=QJsonArray(); recognitionFailedIds_=QJsonArray();}
     Q_INVOKABLE bool captionFontAvailable(const QString& family) const;
     Q_INVOKABLE void cancelRecognition() {if (recognition_) recognition_->store(true);}
     Q_INVOKABLE QString importCaptions(const QString& path = {});
@@ -562,7 +577,10 @@ signals:
     void skinChanged();
     void trimChanged();
     void recognizingChanged();
-    void captionDraft(QString cues,QString notice);
+    void recognitionStageChanged();
+    void subtitleCatalogLoaded(int requestId, QVariantMap catalog);
+    void subtitleSourcesLoaded(int requestId, QVariantList sources, QString error);
+    void captionRecognitionFinished(bool committed, QString notice, int addedCount, int firstBegin);
     void voiceChanged();
     void processingClipChanged();
     void importingChanged();
@@ -723,6 +741,18 @@ private:
     bool presentingAgent_=false, pendingAgentRefresh_=false;
     std::shared_ptr<std::atomic_bool> recognition_;
     QJsonObject recognitionRetry_;
+    QJsonArray recognitionStaged_;
+    QJsonArray recognitionFailedIds_;
+    QString recognitionStage_;
+    int recognitionDone_{}, recognitionTotal_{};
+    int catalogRequest_{};
+    int sourcesRequest_{};
+    void setRecognitionStage(const QString& stage, int done, int total);
+    void clearAgentHttpSession();
+    bool writeAgentHttpSession();
+    bool commitRecognizedCaptions(const QJsonArray& cues, const QString& language,
+                                  int expectedRevision, const QString& sequenceId,
+                                  QString& notice, int& addedCount, int& firstBegin);
     void releaseInput();
     void voiceTick();
     bool pumpVoice();
@@ -911,7 +941,7 @@ private:
     int nextRender_{},runningRender_{};
     QProcess* agentHttp_{};
     QVariantMap agentHttpSettings_;
-    QString agentEndpoint_, agentToken_, agentHttpError_;
+    QString agentEndpoint_, agentToken_, agentHttpError_, agentHttpSessionPath_;
     bool agentStopping_{};
     QProcess* exportWorker_{};
     void startRender();

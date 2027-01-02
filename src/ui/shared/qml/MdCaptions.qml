@@ -23,21 +23,103 @@ MdDialog {
     onOpened: (populated ? confirmCaptions : addSubtitle).forceActiveFocus()
     property int baseRevision: -1
     property string notice: ""
+    property string sourceId: "bigbear"
+    property string modelId: ""
+    property string configRevision: ""
+    property var catalogModels: []
+    property var customSources: []
+    property int catalogRequest: 0
+    property int sourcesRequest: 0
+    property bool catalogBusy: false
+    property bool cloudConsent: false
+    property bool dirty: false
+    property int elapsedSec: 0
     onAboutToHide:{
         if (backend.recognizing) backend.cancelRecognition()
         backend.clearCaptionRetry()
+        catalogTimer.stop()
     }
+    Timer { id: catalogTimer; interval: 1000; repeat: true; onTriggered: if (backend.recognizing) dlg.elapsedSec += 1 }
     Connections {
         target:backend
-        function onCaptionDraft(cues,message) {
+        function onCaptionRecognitionFinished(committed, message, added, firstBegin) {
             if (!dlg.ownsDraft) return
+            catalogTimer.stop()
             dlg.notice=message
             dlg.retryAvailable=backend.canRetryCaptions()
-            if (!cues) return
-            let start=dlg.rows.length
-            dlg.rows=dlg.rows.concat(JSON.parse(cues))
-            dlg.jump(start)
+            dlg.cloudConsent=false
+            if (!committed) return
+            dlg.rows=JSON.parse(backend.captionData())
+            dlg.initiallyPopulated=dlg.populated
+            dlg.dirty=false
+            dlg.baseRevision=backend.revision
+            let index=dlg.rows.findIndex(c=>c.begin===firstBegin)
+            if (index<0) index=0
+            if (dlg.rows.length) dlg.jump(index)
         }
+        function onSubtitleCatalogLoaded(requestId, catalog) {
+            if (requestId!==dlg.catalogRequest) return
+            dlg.catalogBusy=false
+            if (!catalog.ok) {
+                dlg.catalogModels=[]
+                dlg.modelId=""
+                dlg.notice=catalog.message || "无法读取识别模型"
+                return
+            }
+            dlg.catalogModels=catalog.models || []
+            dlg.configRevision=catalog.configRevision || ((dlg.catalogModels[0] && dlg.catalogModels[0].configRevision) || "")
+            const remembered=backend.rememberedSubtitleChoice()
+            let chosen=""
+            if (!remembered.followDefault && remembered.modelId && dlg.catalogModels.some(m=>m.id===remembered.modelId))
+                chosen=remembered.modelId
+            else {
+                const defaults=dlg.catalogModels.filter(m=>m.isDefault)
+                if (defaults.length===1) chosen=defaults[0].id
+            }
+            dlg.modelId=chosen
+            if (!dlg.catalogModels.length) dlg.notice="当前来源没有可识别且带时间码的模型"
+            else if (!chosen) dlg.notice="没有唯一默认模型，请先选择"
+            else dlg.notice=""
+        }
+        function onSubtitleSourcesLoaded(requestId, sources, error) {
+            if (requestId!==dlg.sourcesRequest) return
+            dlg.customSources=sources || []
+            if (error) { dlg.catalogBusy=false; dlg.notice=error; return }
+            if (dlg.sourceId!=="bigbear" && !dlg.customSources.some(s=>s.id===dlg.sourceId)) {
+                dlg.sourceId="bigbear"
+                dlg.refreshCatalog()
+            }
+        }
+    }
+    function refreshCatalog() {
+        catalogBusy=true
+        notice=""
+        catalogModels=[]
+        modelId=""
+        cloudConsent=false
+        sourcesRequest=backend.loadCustomSubtitleSources()
+        catalogRequest=backend.loadSubtitleCatalog(sourceId)
+    }
+    function selectedModel() {
+        return catalogModels.find(m=>m.id===modelId) || null
+    }
+    function needsCloudConsent() {
+        const model=selectedModel()
+        return !!(model && (model.location==="cloud" || model.runtimeScope==="cloud"))
+    }
+    function startRecognize(scope) {
+        if (dirty) { notice="请先保存或取消未保存的字幕编辑"; return }
+        if (!ownsDraft) { notice="请重新打开字幕"; return }
+        if (backend.projectPath!==ownerPath || backend.revision!==baseRevision) { notice="工程有新编辑，请重新打开字幕"; return }
+        if (catalogBusy) { notice="正在读取识别模型"; return }
+        if (!modelId) { notice=catalogModels.length?"请先选择识别模型":"当前来源没有可用模型"; return }
+        if (scope!=="retry" && needsCloudConsent() && !cloudConsent) { notice="请确认将所选音频发送到该服务后再识别"; return }
+        retryAvailable=false
+        elapsedSec=0
+        catalogTimer.start()
+        backend.rememberSubtitleChoice(sourceId, modelId)
+        notice=backend.recognizeCaptions(lang.text.trim(), scope, sourceId, modelId, configRevision, cloudConsent || !needsCloudConsent())?"正在准备识别":backend.statusText
+        if (!backend.recognizing) catalogTimer.stop()
     }
     readonly property var cue: rows[selected]
     readonly property color ink: backend.displaySkin.text
@@ -49,9 +131,13 @@ MdDialog {
         chosen=[]
         try {presets=JSON.parse(backend.layoutValue("captionPresets","[]"))} catch(e) {presets=[]}
         notice=""
+        dirty=false
         rows=JSON.parse(backend.captionData())
         initiallyPopulated=populated
         batchMode=false
+        const remembered=backend.rememberedSubtitleChoice()
+        sourceId=remembered.sourceId || "bigbear"
+        refreshCatalog()
         selected=i>=0 ? i : (rows.length ? 0 : -1)
         if (cue) lang.text=cue.language
         open()
@@ -63,6 +149,7 @@ MdDialog {
         copy[selected]=Object.assign({},cue)
         copy[selected][key]=value
         rows=copy
+        dirty=true
     }
     function isSubtitle(c) { return !c.title && (!c.role || c.role==="subtitle") }
     function sameTrack(c) {return isSubtitle(c) && c.language===lang.text && (c.layer||0)===(cue?.layer||0)}
@@ -73,6 +160,7 @@ MdDialog {
         return copy
     }
     function applyStyle(s) {
+        dirty=true
         rows=rows.map((c,i)=>chosen.length?chosen.includes(i)?Object.assign({},c,s):c:
             i===selected?Object.assign({},c,s):c)
     }
@@ -92,6 +180,7 @@ MdDialog {
         let marked=backend.programOut>backend.programIn
         let f=marked ? backend.programIn : backend.playhead
         let rate=JSON.parse(backend.sequenceJson).frameRate
+        dirty=true
         rows=rows.concat([{begin:f,end:marked?backend.programOut:f+Math.round(2*rate.num/rate.den),
             language:lang.text||"zh",text:lower?"人名":role==="text"?"文字":title?"标题":"字幕",
             title:title,role,background:lower||!title,layer:title?1:0,align:lower?"left":"center",
@@ -132,6 +221,7 @@ MdDialog {
         const copy=rows.slice()
         copy[selected]=Object.assign({},cue,{begin:match.timeline.begin,end:match.timeline.end})
         rows=copy
+        dirty=true
         notice=""
     }
     function exportTrack(format) {
@@ -225,6 +315,7 @@ MdDialog {
                         let fresh=JSON.parse(data)
                         for (let c of fresh) c.language=lang.text
                         dlg.rows=dlg.rows.concat(fresh)
+                        dlg.dirty=true
                         dlg.jump(start)
                     }
                 }
@@ -239,12 +330,88 @@ MdDialog {
                     visible:dlg.populated
                     text:"仅显示此轨"
                     enabled: dlg.rows.some(c=>dlg.isSubtitle(c) && c.language===lang.text)
-                    onClicked: dlg.rows=dlg.rows.map(c=>!dlg.isSubtitle(c)?c:Object.assign({},c,{visible:c.language===lang.text}))
+                    onClicked: { dlg.dirty=true; dlg.rows=dlg.rows.map(c=>!dlg.isSubtitle(c)?c:Object.assign({},c,{visible:c.language===lang.text})) }
                 }
             }
             RowLayout {
                 spacing: 8
                 SectionName { text: "语音识别" }
+                MdButton {
+                    objectName: "captionSourceBigbear"
+                    enabled:!backend.recognizing
+                    text:"比格熊"
+                    primary: dlg.sourceId==="bigbear"
+                    onClicked:{ dlg.sourceId="bigbear"; dlg.refreshCatalog() }
+                }
+                MdButton {
+                    objectName: "captionSourceCustom"
+                    enabled:!backend.recognizing
+                    text:"自配服务"
+                    primary: dlg.sourceId!=="bigbear"
+                    onClicked:{
+                        dlg.sourceId=dlg.customSources.length?dlg.customSources[0].id:"custom"
+                        dlg.refreshCatalog()
+                    }
+                }
+                MdButton {
+                    visible: dlg.sourceId!=="bigbear" && dlg.customSources.length>1
+                    enabled:!backend.recognizing
+                    text: {
+                        const row=dlg.customSources.find(s=>s.id===dlg.sourceId)
+                        return row?row.name:"选择服务"
+                    }
+                    onClicked: customSourceMenu.popup()
+                    MdMenu {
+                        id: customSourceMenu
+                        Instantiator {
+                            model: dlg.customSources
+                            delegate: MenuItem {
+                                required property var modelData
+                                text: modelData.name
+                                onTriggered: { dlg.sourceId=modelData.id; dlg.refreshCatalog() }
+                            }
+                            onObjectAdded: (index, object)=>customSourceMenu.insertItem(index, object)
+                            onObjectRemoved: (index, object)=>customSourceMenu.removeItem(object)
+                        }
+                    }
+                }
+                MdButton {
+                    objectName: "captionRefreshCatalog"
+                    enabled:!backend.recognizing && !dlg.catalogBusy
+                    text: dlg.catalogBusy?"读取中":"刷新"
+                    onClicked: dlg.refreshCatalog()
+                }
+            }
+            RowLayout {
+                spacing: 8
+                SectionName { text: "识别模型" }
+                MdButton {
+                    objectName: "captionModelPicker"
+                    enabled:!backend.recognizing && dlg.catalogModels.length>0
+                    text: {
+                        const model=dlg.selectedModel()
+                        return model?model.name:(dlg.catalogBusy?"正在读取":"选择模型")
+                    }
+                    onClicked: modelMenu.popup()
+                    MdMenu {
+                        id: modelMenu
+                        Instantiator {
+                            model: dlg.catalogModels
+                            delegate: MenuItem {
+                                required property var modelData
+                                text: modelData.name + (modelData.isDefault?" · 默认":"")
+                                onTriggered: { dlg.modelId=modelData.id; dlg.configRevision=modelData.configRevision || dlg.configRevision; dlg.cloudConsent=false }
+                            }
+                            onObjectAdded: (index, object)=>modelMenu.insertItem(index, object)
+                            onObjectRemoved: (index, object)=>modelMenu.removeItem(object)
+                        }
+                    }
+                }
+                MdButton {
+                    visible: dlg.sourceId!=="bigbear" && !dlg.customSources.length
+                    text:"复制给智能体"
+                    onClicked: dlg.notice=backend.copyAgentHandoff("lite", [], "subtitle-config")?"已复制，粘贴给智能体即可":backend.statusText
+                }
                 MdButton {
                     enabled:!backend.recognizing
                     text:dlg.scope==="clip"?"所选片段":dlg.scope==="range"?"时间线选区":"所选整轨"
@@ -268,17 +435,33 @@ MdDialog {
                 MdButton {
                     visible:dlg.ownsDraft && dlg.retryAvailable && !backend.recognizing
                     text:"重试失败段"
-                    onClicked:dlg.notice=backend.recognizeCaptions(lang.text.trim(),"retry")?"正在重试":backend.statusText
+                    onClicked: dlg.startRecognize("retry")
                 }
                 MdButton {
+                    objectName: "captionRecognize"
                     text:backend.recognizing?"停止等待":"识别字幕"
                     enabled:backend.recognizing || (dlg.ownsDraft && !!lang.text.trim())
                     onClicked:{
-                        if (backend.recognizing) {backend.cancelRecognition();dlg.notice="已停止等待，服务端任务可能仍在运行";return}
-                        if (backend.projectPath!==dlg.ownerPath || backend.revision!==dlg.baseRevision) {dlg.notice="工程有新编辑，请重新打开字幕";return}
-                        dlg.retryAvailable=false
-                        dlg.notice=backend.recognizeCaptions(lang.text.trim(),dlg.scope)?"正在转写":backend.statusText
+                        if (backend.recognizing) {backend.cancelRecognition(); dlg.notice="已停止等待，服务端任务可能仍在运行"; return}
+                        dlg.startRecognize(dlg.scope)
                     }
+                }
+            }
+            RowLayout {
+                visible: dlg.needsCloudConsent() && !backend.recognizing
+                spacing: 8
+                SectionName { text: "外发确认" }
+                LabelText { text: "将发送所选音频，可能产生费用"; color: backend.displaySkin.textMuted }
+                MdButton { text: dlg.cloudConsent?"已同意":"同意发送"; primary: !dlg.cloudConsent; onClicked: dlg.cloudConsent=true }
+            }
+            RowLayout {
+                visible: backend.recognizing
+                spacing: 8
+                BusyIndicator { running: backend.recognizing; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                LabelText {
+                    text: (backend.recognitionStage==="write"?"正在写入":backend.recognitionStage==="recognize"?"正在识别":"正在准备")
+                          + (backend.recognitionTotal>0 ? ("  " + backend.recognitionDone + "/" + backend.recognitionTotal) : "")
+                          + "  " + dlg.elapsedSec + " 秒"
                 }
             }
         }
@@ -419,6 +602,7 @@ MdDialog {
                                 let copy=dlg.rows.slice()
                                 copy.splice(dlg.selected,1,Object.assign({},dlg.cue,{end:backend.playhead}),Object.assign({},dlg.cue,{id:"",begin:backend.playhead}))
                                 dlg.chosen=[]
+                                dlg.dirty=true
                                 dlg.rows=copy
                             }
                         }
@@ -434,11 +618,13 @@ MdDialog {
                                 dlg.chosen=[]
                                 let copy=dlg.rows.slice(), next=copy.splice(dlg.selected+1,1)[0]
                                 copy[dlg.selected]=Object.assign({},dlg.cue,{begin:Math.min(dlg.cue.begin,next.begin),end:Math.max(dlg.cue.end,next.end),text:dlg.cue.text+"\n"+next.text})
+                                dlg.dirty=true
                                 dlg.rows=copy
                             }
                         }
                         MdButton { text:"删除"; onClicked: {
                             dlg.chosen=[]
+                            dlg.dirty=true
                             dlg.rows=dlg.rows.filter((c,i)=>i!==dlg.selected)
                             dlg.selected=Math.min(dlg.selected,dlg.rows.length-1)
                         } }
@@ -538,7 +724,7 @@ MdDialog {
                             Field { id: replacement; Layout.fillWidth:true }
                             MdButton {
                                 text:"替换本轨"; enabled:find.text.length>0
-                                onClicked: dlg.rows=dlg.rows.map(c=>!dlg.sameTrack(c)||!c.visible?c:Object.assign({},c,{text:c.text.split(find.text).join(replacement.text)}))
+                                onClicked: { dlg.dirty=true; dlg.rows=dlg.rows.map(c=>!dlg.sameTrack(c)||!c.visible?c:Object.assign({},c,{text:c.text.split(find.text).join(replacement.text)})) }
                             }
                         }
                         RowLayout {
@@ -550,6 +736,7 @@ MdDialog {
                                 onClicked: {
                                     const next=dlg.rows.map(c=>!dlg.sameTrack(c)||!c.visible?c:Object.assign({},c,{begin:c.begin+Number(offset.text),end:c.end+Number(offset.text)}))
                                     if (next.some(c=>c.begin<0 || c.end>2147483647)) {dlg.notice="移帧超出时间线";return}
+                                    dlg.dirty=true
                                     dlg.rows=next
                                 }
                             }

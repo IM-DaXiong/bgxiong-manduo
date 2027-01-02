@@ -219,7 +219,7 @@ if(MANDUO_ENABLE_MLT)
 endif()
 
 if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp")
-  add_library(manduo_media STATIC src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
+  add_library(manduo_media STATIC src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/SubtitleSource.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
   target_include_directories(manduo_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   if(MLT_FOUND)
     target_link_libraries(manduo_media PUBLIC mlt++)
@@ -242,6 +242,9 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
   target_include_directories(manduo_media PRIVATE "${MD_AV_HEADERS}")
   find_library(MD_swscale NAMES swscale HINTS "${_media_root}/lib" REQUIRED)
   target_link_libraries(manduo_media PUBLIC manduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}" "${MD_swscale}")
+  if(WIN32)
+    target_link_libraries(manduo_media PRIVATE winhttp advapi32)
+  endif()
   if(MANDUO_HAVE_QT)
     target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp src/application/CreatorProcess.cpp src/application/SpeechAttach.cpp
       src/application/CreatorAudio.cpp src/application/SpeechAuto.cpp src/application/AudioChoice.cpp src/application/MusicCreator.cpp)

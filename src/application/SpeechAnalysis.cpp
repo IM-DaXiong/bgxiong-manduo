@@ -1,4 +1,5 @@
 #include "SpeechAnalysis.h"
+#include "application/SubtitleSource.h"
 #include "application/AsrBatch.h"
 #include "application/RuntimeRegistry.h"
 #include "domain/SpeedMap.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <thread>
 
@@ -166,17 +168,20 @@ struct RpcResult {
 };
 
 // Each child gets isolated roots. Concurrent jobs never mutate process-wide state.
-std::vector<wchar_t> asrEnvironment(const std::filesystem::path& input,const std::filesystem::path& output) {
+std::vector<wchar_t> asrEnvironment(const std::filesystem::path& input,const std::filesystem::path& output,
+                                  const std::wstring& desktopGrant) {
     auto* inherited=GetEnvironmentStringsW();
     if (!inherited) return {};
     std::vector<std::wstring> items;
     for (const wchar_t* entry=inherited;*entry;entry+=std::wcslen(entry)+1) {
         if (_wcsnicmp(entry,L"ANY2TEXT_INPUT_ROOT=",20)!=0 &&
-            _wcsnicmp(entry,L"ANY2TEXT_OUTPUT_ROOT=",21)!=0) items.emplace_back(entry);
+            _wcsnicmp(entry,L"ANY2TEXT_OUTPUT_ROOT=",21)!=0 &&
+            _wcsnicmp(entry,L"MANDUO_SUBTITLE_GRANT=",22)!=0) items.emplace_back(entry);
     }
     FreeEnvironmentStringsW(inherited);
     items.push_back(L"ANY2TEXT_INPUT_ROOT="+input.wstring());
     items.push_back(L"ANY2TEXT_OUTPUT_ROOT="+output.wstring());
+    if (!desktopGrant.empty()) items.push_back(L"MANDUO_SUBTITLE_GRANT="+desktopGrant);
     std::sort(items.begin(),items.end(),[](const auto& a,const auto& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> block;
     for (const auto& entry:items) block.insert(block.end(),entry.c_str(),entry.c_str()+entry.size()+1);
@@ -192,8 +197,15 @@ RpcResult runAny2TextRpc(const std::string& command,
                          const std::string& language,
                          const std::string& modelId,
                          const std::atomic_bool* cancel,
-                         nlohmann::json* catalog = nullptr) {
-    auto environment=asrEnvironment(inDir,outDir);
+                         nlohmann::json* catalog = nullptr,
+                         bool desktopSubtitle = false) {
+    std::wstring grant;
+    if (desktopSubtitle) {
+        const auto token = readDesktopSubtitleGrant();
+        if (token.empty()) return {false,false,false,"asr_service_unavailable","请先打开比格熊后再读取字幕模型"};
+        grant.assign(token.begin(), token.end());
+    }
+    auto environment=asrEnvironment(inDir,outDir,grant);
     if (environment.empty()) return {false,false,false,"asr_environment_error","无法准备转写进程环境"};
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE childStdinR = nullptr, childStdinW = nullptr;
@@ -392,7 +404,34 @@ std::string configuredAny2Text() {
     return {};
 }
 
+std::filesystem::path bridgeRegistryDir() {
+#ifdef _WIN32
+    if (const auto* dir = _wgetenv(L"BGXIONG_BRIDGE_REGISTRY_DIR"); dir && *dir) return dir;
+    wchar_t local[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::filesystem::path(local) / L"BigBear" / L"local-bridge";
+#endif
+    return {};
+}
+
 }  // namespace
+
+std::string discoverAny2Text() {
+    return configuredAny2Text();
+}
+
+std::string readDesktopSubtitleGrant() {
+    const auto dir = bridgeRegistryDir();
+    if (dir.empty()) return {};
+    std::ifstream in(dir / "manduo-subtitle.grant", std::ios::binary);
+    if (!in) return {};
+    std::string grant((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!grant.empty() && (grant.back()=='\n' || grant.back()=='\r' || grant.back()==' ')) grant.pop_back();
+    if (grant.size()!=64 || !std::all_of(grant.begin(), grant.end(), [](unsigned char c){
+            return (c>='0'&&c<='9')||(c>='a'&&c<='f');
+        })) return {};
+    return grant;
+}
 
 nlohmann::json listSpeechModels() {
 #ifdef _WIN32
@@ -400,9 +439,38 @@ nlohmann::json listSpeechModels() {
     if (command.empty()) return {{"ok",false},{"code","asr_service_unavailable"},{"message","请配置比格熊 Any2Text 入口"}};
     nlohmann::json models;
     const auto result = runAny2TextRpc(command, {"--mcp"}, pathFromUtf8(command).parent_path(),
-        {}, {}, {}, {}, nullptr, &models);
+        {}, {}, {}, {}, nullptr, &models, false);
     if (!result.ok) return {{"ok",false},{"code",result.code},{"message",result.message}};
     return {{"ok",true},{"models",std::move(models)}};
+#else
+    return {{"ok",false},{"code","unsupported_platform"}};
+#endif
+}
+
+nlohmann::json listSubtitleModels() {
+#ifdef _WIN32
+    const auto command = configuredAny2Text();
+    if (command.empty()) return {{"ok",false},{"code","asr_service_unavailable"},{"message","请配置比格熊 Any2Text 入口"}};
+    if (readDesktopSubtitleGrant().empty())
+        return {{"ok",false},{"code","asr_service_unavailable"},{"message","请先打开比格熊后再读取字幕模型"}};
+    nlohmann::json models;
+    const auto result = runAny2TextRpc(command, {"--mcp"}, pathFromUtf8(command).parent_path(),
+        {}, {}, {}, {}, nullptr, &models, true);
+    if (!result.ok) return {{"ok",false},{"code",result.code},{"message",result.message}};
+    nlohmann::json timed = nlohmann::json::array();
+    for (auto& model : models) {
+        if (!model.contains("timings") || !model["timings"].is_array()) continue;
+        const bool timedOk = std::any_of(model["timings"].begin(), model["timings"].end(), [](const auto& timing) {
+            return timing == "segmentTimed" || timing == "unitTimed";
+        });
+        if (!timedOk) continue;
+        timed.push_back(std::move(model));
+    }
+    nlohmann::json revision;
+    if (!timed.empty() && timed.front().contains("configRevision")) revision = timed.front()["configRevision"];
+    auto report = nlohmann::json{{"ok",true},{"models",std::move(timed)}};
+    if (!revision.is_null()) report["configRevision"] = revision;
+    return report;
 #else
     return {{"ok",false},{"code","unsupported_platform"}};
 #endif
@@ -419,13 +487,18 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     if (!std::filesystem::exists(mediaPath)) {
         return {{"ok", false}, {"code", "media_offline"}, {"message", "media file does not exist"}};
     }
+    const bool customSource = !opts.sourceId.empty() && opts.sourceId != "bigbear";
     const auto resolvedCommand = opts.asrCommand.empty() ? configuredAny2Text() : opts.asrCommand;
-    if (resolvedCommand.empty()) {
+    if (!customSource && resolvedCommand.empty()) {
         return {{"ok", false}, {"code", "asr_service_unavailable"},
                 {"message", "no ASR service command configured (user-initiated Any2Text endpoint required)"}};
     }
+    if (!customSource && opts.desktopSubtitle && readDesktopSubtitleGrant().empty()) {
+        return {{"ok", false}, {"code", "asr_service_unavailable"},
+                {"message", "请先打开比格熊后再识别字幕"}};
+    }
     std::vector<std::string> resolvedArgs = opts.asrArgs;
-    {
+    if (!customSource) {
         std::string fname = pathToUtf8(pathFromUtf8(resolvedCommand).filename());
         std::transform(fname.begin(), fname.end(), fname.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -479,7 +552,19 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                 {"message", "failed to extract selected audio stream 0:a:" + std::to_string(opts.audioStreamIndex)}};
     }
 
-    const auto rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, opts.modelId, externalCancel);
+    nlohmann::json custom;
+    RpcResult rpcRes;
+    if (!opts.sourceId.empty() && opts.sourceId != "bigbear") {
+        custom = transcribeCustomSubtitle(opts.sourceId, opts.modelId, opts.language, wavPath, opts.configRevision);
+        rpcRes.ok = custom.value("ok", false);
+        rpcRes.code = custom.value("code", rpcRes.ok ? "ok" : "asr_file_failed");
+        rpcRes.message = custom.value("message", "");
+        rpcRes.modelId = custom.value("modelId", opts.modelId);
+        rpcRes.modelName = custom.value("modelName", "");
+        rpcRes.timing = custom.value("timing", "segmentTimed");
+    } else {
+        rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, opts.modelId, externalCancel, nullptr, opts.desktopSubtitle);
+    }
     if (!rpcRes.ok) {
         return {{"ok", false},
                 {"code", rpcRes.code},
@@ -499,7 +584,13 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                 {"tempCleaned", true}};
     }
 
-    const auto segments = parseSrtFile(outDir / "clip.wav.srt", s0);
+    nlohmann::json segments = custom.contains("segments") ? custom["segments"] : parseSrtFile(outDir / "clip.wav.srt", s0);
+    if (custom.contains("segments")) {
+        for (auto& seg : segments) {
+            seg["beginSec"] = seg.value("beginSec", 0.0) + s0;
+            seg["endSec"] = seg.value("endSec", 0.0) + s0;
+        }
+    }
     if (segments.empty()) {
         return {{"ok", false},
                 {"code", "empty_transcript"},
@@ -584,7 +675,8 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
 }
 
 nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json& request,
-                              SpeechAnalysisOptions opts,const std::atomic_bool* cancel) {
+                              SpeechAnalysisOptions opts,const std::atomic_bool* cancel,
+                              const SpeechProgress& progress) {
     using J=nlohmann::json;
     auto fail=[](const char* code,const std::string& message) -> J {
         return {{"ok",false},{"code",code},{"message",message},{"cues",J::array()}};
@@ -621,6 +713,21 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
     std::unordered_map<Id,bool> verified;
     std::unordered_map<std::string,J> takes;
     opts.saveToAnalysis=false;
+    opts.sourceId=request.value("sourceId", opts.sourceId);
+    opts.configRevision=request.value("configRevision", opts.configRevision);
+    if (request.contains("modelId") && request["modelId"].is_string())
+        opts.modelId=request["modelId"].get<std::string>();
+    opts.desktopSubtitle=request.value("desktopSubtitle", opts.desktopSubtitle);
+    int total=0, done=0;
+    for (const auto& clip:track->clips) {
+        if ((scope=="clip" && clip.clipId!=selected->clipId) || !clip.enabled || clip.audio.muted ||
+            (track->kind==TrackKind::Video && (clip.pictureOnly || clip.linkGroupId)) ||
+            (!retry.empty() && !retry.contains(clip.clipId))) continue;
+        const auto begin=std::max(lo,clip.timeline.begin),end=std::min(hi,clip.timeline.end);
+        if (end<=begin) continue;
+        ++total;
+    }
+    if (progress) progress(0, total, "prepare");
     for (const auto& clip:track->clips) {
         if ((scope=="clip" && clip.clipId!=selected->clipId) || !clip.enabled || clip.audio.muted ||
             (track->kind==TrackKind::Video && (clip.pictureOnly || clip.linkGroupId)) ||
@@ -634,7 +741,8 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
         SpeedMap map(clip.speed,u0,u1);
         const auto a=std::max(u0,map.sourceAtTimeline(double(begin-clip.timeline.begin)));
         const auto b=std::min(u1,map.sourceAtTimeline(double(end-clip.timeline.begin)));
-        if (b-a<1.e-8) continue; // Range wholly inside a silent freeze.
+        if (b-a<1.e-8) { ++done; if (progress) progress(done, total, "recognize"); continue; } // Range wholly inside a silent freeze.
+        if (progress) progress(done, total, "recognize");
         opts.assetVersionId=clip.assetVersionId;
         opts.audioStreamIndex=clip.audio.audioStreamIndex;
         opts.channel=clip.audio.channel;
@@ -657,6 +765,8 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
             if (result.value("code","")!="empty_transcript")
                 failures.push_back({{"clipId",clip.clipId},{"code",result.value("code","source_error")},
                                     {"message",result.value("message","请检查识别服务")}});
+            ++done;
+            if (progress) progress(done, total, "recognize");
             continue;
         }
         parts.push_back({{"clipId",clip.clipId},{"audioStreamIndex",opts.audioStreamIndex},
@@ -685,6 +795,8 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
             c.clipId=clip.clipId;
             cues.push_back(std::move(c));
         }
+        ++done;
+        if (progress) progress(done, total, "recognize");
     }
     if (cancel && *cancel) return fail("cancelled","已停止转写");
     if (stale()) return fail("revision_conflict","工程有新编辑，请重新选择片段");

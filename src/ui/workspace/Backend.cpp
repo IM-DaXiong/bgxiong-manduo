@@ -33,9 +33,13 @@
 #include "domain/RippleDelete.h"
 #include <QtEndian>
 #include "CaptionAsr.h"
+#ifdef MANDUO_HAS_MEDIA
+#include "application/SubtitleSource.h"
+#endif
 #include "CanvasSyncCache.h"
 #include "ProjectLibrary.h"
 #include <QDirIterator>
+#include <QSet>
 #include <mutex>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -8628,50 +8632,94 @@ bool Backend::importCanvasFile(const QString& path)
 }
 
 
-QString Backend::agentHandoffText() const
-{
-    const QStringList candidates = {
-        QCoreApplication::applicationDirPath() + "/mcp-handoff.txt",
-        repoFileIfExists(QStringLiteral("prototype/mcp-handoff.txt")),
-        QDir(QCoreApplication::applicationDirPath() + "/../../prototype").absoluteFilePath("mcp-handoff.txt")
-    };
-    for (const auto& path : candidates) {
-        QFile f(path);
-        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
-            return QString::fromUtf8(f.readAll()).trimmed();
-    }
-    return QStringLiteral("请连接独立剪辑台 bgxiong-manduo 的 MCP 服务。用户委托在剪辑台剪片时，握手和发现后用 manduo_run 执行 manduo_begin_editing，在读素材、整理提示词和分析前通知目标窗口。仅查状态、咨询或无窗任务不要调用。若已加载该服务，直接用只读调用验证。否则在运行剪辑台的 Windows 用户环境中，展开 %LOCALAPPDATA%\\BGXiong\\Manduo\\mcp-connect 并读取其中的「接入说明.md」和「mcp.json」。目录名 Manduo 是安装标识。把配置中的服务项合并到你所用客户端，保留其他 MCP 服务。也可根据该配置启动同一 stdio 程序验证。优先用 Python 编排有条件分支、循环或分页的工作，短读和固定批次可选 JSON。支持脚本时在 initialize.capabilities 声明 manduoPython=1，先用 manduo_describe 的 view=version 看 python.ready。未协商时沿用 JSON。先 initialize 和 notifications/initialized，再用 tools/list 核对 manduo_find、manduo_describe、manduo_check、manduo_read、manduo_run 五个入口。读 manduo://docs/connect，按 manduo_describe 的当前 catalogRev 用 manduo_read 执行 manduo_connection_status，操作名写在 steps 的 op。按实际发现结果报告是否连通以及有哪些能力。接入目录不存在时，请先在本机 bgxiong-manduo 接入组件中运行「复制给智能体.cmd」。比格熊可关闭；当前无需令牌。远程环境不能运行本机 stdio 时请标明限制，不使用 Creator 凭证。");
-}
-
 #include "application/EditingSkills.h"
 #include "application/RuntimeRegistry.h"
 #include <shobjidl.h>
-bool Backend::copyAgentHandoff(const QString& profile)
+
+static QString agentConfig(const QJsonObject& entry);
+
+void Backend::clearAgentHttpSession() {
+    if (agentHttpSessionPath_.isEmpty()) return;
+    QFile::remove(agentHttpSessionPath_);
+    agentHttpSessionPath_.clear();
+}
+
+bool Backend::writeAgentHttpSession() {
+    if (!agentHttp_ || agentStopping_ || agentEndpoint_.isEmpty() || agentToken_.isEmpty()) return false;
+    const auto root = QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath(QStringLiteral("BGXiong/Manduo/mcp-http-session"));
+    if (!QDir().mkpath(root)) return false;
+    QFile::setPermissions(root, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const auto path = QDir(root).filePath(QStringLiteral("session-%1.json").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    const auto json = agentConfig({{"url", agentEndpoint_}, {"headers", QJsonObject{{"Authorization", "Bearer " + agentToken_}}}});
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(json.toUtf8()) != json.toUtf8().size() || !file.commit()) return false;
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    clearAgentHttpSession();
+    agentHttpSessionPath_ = path;
+    return true;
+}
+
+bool Backend::copyAgentHandoff(const QString& profile, const QStringList& allowedDirs, const QString& purpose)
 {
-    auto text = agentHandoffText();
-    if (!profile.isEmpty()) {
-        const QString transport = agentHttp_
-            ? QStringLiteral("HTTP（本机环回，使用配置内的授权头，不要回显、记录或转发令牌）")
-            : QStringLiteral("stdio（保持配置中的命令、工具档位及所有授权目录）");
-        text = QStringLiteral("请使用漫朵接入弹窗复制的 mcpServers 配置连接 bgxiong-manduo，"
-                              "方式为 %1，工具档位为 %2。保留其他服务，不修改环境变量。"
-                              "优先用 Python 编排分支、循环和分页，短读和固定批次可选 JSON。"
-                              "支持脚本时在 initialize.capabilities 声明 manduoPython=1，未协商时沿用 JSON。"
-                              "HTTP 请求沿用初始化响应的 Mcp-Session-Id，勿回显。"
-                              "先 initialize 和 notifications/initialized，再核对 tools/list 的五个程序入口。"
-                              "读 manduo://docs/connect，按 manduo_describe 的 catalogRev 用 manduo_read 执行 manduo_connection_status。"
-                              "受托在当前窗口剪片时，先用 manduo_run 执行 manduo_begin_editing，按原 importId 导入或取消准备。"
-                              "连接验证不授权工程写入或付费。").arg(transport, profile);
-    }
-    if (text.isEmpty()) {
-        refresh("接入说明读取失败，请重试");
+    const QString normProfile = (profile == QStringLiteral("standard") || profile == QStringLiteral("full"))
+        ? profile : (profile.isEmpty() ? QStringLiteral("lite") : profile);
+    if (profile.isEmpty() && allowedDirs.isEmpty() && purpose == QStringLiteral("connect") && !agentHttp_) {
+        refresh("请从接入弹窗复制给智能体");
         return false;
     }
+    const auto status = agentConnectStatus(normProfile, allowedDirs);
+    const bool http = agentHttp_ && !agentStopping_ && !agentEndpoint_.isEmpty();
+    if (agentHttp_ && !http) {
+        refresh(agentHttpError_.isEmpty() ? QStringLiteral("本机 HTTP 尚未就绪，请稍后重试") : agentHttpError_);
+        return false;
+    }
+    if (!http && !status.value("valid").toBool()) {
+        refresh(status.value("error").toString().isEmpty() ? QStringLiteral("接入配置无效，请检查档位和授权目录") : status.value("error").toString());
+        return false;
+    }
+    QString configBlock;
+    if (http) {
+        if (!writeAgentHttpSession()) {
+            refresh("无法创建仅当前用户可读的本机会话配置，请检查权限后重试");
+            return false;
+        }
+        configBlock = QStringLiteral("当前为 HTTP 本机环回。请在这台电脑读取仅当前用户可读的会话配置文件，不要把令牌、授权头或文件内容写进聊天：\n%1")
+                          .arg(QDir::toNativeSeparators(agentHttpSessionPath_));
+    } else {
+        const auto json = status.value("mcpServersJson").toString();
+        if (json.isEmpty()) {
+            refresh("接入配置生成失败，请重试");
+            return false;
+        }
+        configBlock = QStringLiteral("把下面这一份合法 mcpServers JSON 合并到当前客户端，只提取配置块，不要把整段文字当 JSON：\n```json\n%1\n```").arg(json);
+    }
+    QString text = QStringLiteral(
+        "请连接独立剪辑台 bgxiong-manduo。方式为 %1，工具档位为 %2。保留其他 MCP 服务，不修改环境变量。"
+        "优先用 Python 编排分支、循环和分页，短读和固定批次可选 JSON。"
+        "支持脚本时在 initialize.capabilities 声明 manduoPython=1，未协商时沿用 JSON。"
+        "HTTP 请求沿用初始化响应的 Mcp-Session-Id，勿回显。"
+        "先 initialize 和 notifications/initialized，再核对 tools/list 的五个程序入口。"
+        "读 manduo://docs/connect，按 manduo_describe 的当前 catalogRev 用 manduo_read 执行 manduo_connection_status，并报告是否连通。"
+        "没有剪辑委托就不要调用 begin_editing。连接验证不授权工程写入或付费。\n\n%3")
+                       .arg(http ? QStringLiteral("HTTP") : QStringLiteral("stdio"),
+                            http ? status.value("profile").toString() : normProfile,
+                            configBlock);
+    if (purpose == QStringLiteral("subtitle-config")) {
+        const auto sourcesPath = QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath(QStringLiteral("BGXiong/Manduo/subtitle-sources.json"));
+        text += QStringLiteral(
+            "\n\n另外请按用户指定的字幕识别服务配置自配来源。优先复用已有服务，无需重配比格熊。"
+            "非敏感资料写入本机文件 %1，格式为 "
+            "{\"version\":1,\"sources\":[{\"id\":\"studio\",\"name\":\"工作室\",\"baseUrl\":\"https://speech.example.invalid/v1\","
+            "\"credentialRef\":\"studio-asr\",\"models\":[{\"id\":\"asr-1\",\"name\":\"工作室语音\",\"languages\":[\"zh\",\"en\"],\"timings\":[\"segmentTimed\"]}]}]}。"
+            "只允许 HTTPS 或本机回环 HTTP。凭据只使用系统凭据引用 BGXiong/Manduo/subtitle/{credentialRef}，由用户本机录入。"
+            "合并时只改用户指定项并保留其他项，失败恢复前版。不要把配置内容读回聊天。配置后只查目录和时间码能力，返回可用模型或具体缺项。")
+                    .arg(QDir::toNativeSeparators(sourcesPath));
+    }
     if (copyPlainText(text)) {
-        refresh("已复制 bgxiong-manduo 接入说明");
+        refresh("已复制，粘贴给智能体即可");
         return true;
     }
-    refresh("无法访问剪贴板");
+    refresh("复制失败，请检查剪贴板后重试");
     return false;
 }
 
@@ -8680,18 +8728,14 @@ static QString agentConfig(const QJsonObject& entry) {
     return QString::fromUtf8(QJsonDocument(QJsonObject{{"mcpServers", servers}}).toJson(QJsonDocument::Indented)).trimmed();
 }
 
-static QString agentHttpConfig(const QString& endpoint, const QString& token) {
-    return agentConfig({{"url", endpoint}, {"headers", QJsonObject{{"Authorization", "Bearer " + token}}}});
-}
-
 QVariantMap Backend::agentConnectStatus(const QString& profile, const QStringList& allowedDirs) const {
     if (agentHttp_) {
         auto status = agentHttpSettings_;
         status["httpActive"] = true;
         status["httpStopping"] = agentStopping_;
         status["endpoint"] = agentEndpoint_;
-        status["mcpServersJson"] = agentEndpoint_.isEmpty() ? QString() : agentHttpConfig(agentEndpoint_, "••••••");
         status["error"] = agentHttpError_;
+        status.remove(QStringLiteral("mcpServersJson"));
         return status;
     }
     const QString normProfile = (profile == QStringLiteral("standard") || profile == QStringLiteral("full"))
@@ -8708,17 +8752,13 @@ QVariantMap Backend::agentConnectStatus(const QString& profile, const QStringLis
         if (!dir.isEmpty() && !dirs.contains(dir)) dirs << dir;
     }
     QString error;
-    QString stdioCmd = QStringLiteral("\"%1\" --profile %2").arg(mcpExe, normProfile);
     for (const auto& dir : dirs) {
         if (!QDir::isAbsolutePath(dir) || !QFileInfo(dir).isDir()) error = "目录不可用，请移除后重新选择";
         args << "--allow-dir" << dir;
-        stdioCmd += QStringLiteral(" --allow-dir \"%1\"").arg(dir);
     }
     if (dirs.isEmpty()) error = "请先选择授权目录";
     if (!mcpExists) error = "缺少 manduo-mcp.exe，请修复漫朵安装";
     const auto mcpServersJson = agentConfig({{"command", mcpExe}, {"args", QJsonArray::fromStringList(args)}});
-    const QString httpCmd = stdioCmd + QStringLiteral(" --http --port 0");
-
     const auto skills = manduo::application::listEditingSkills(manduo::pathFromUtf8(appDir.toStdString()));
     QStringList skillIds;
     for (const auto& s : skills) skillIds.push_back(QString::fromStdString(s.id));
@@ -8741,8 +8781,6 @@ QVariantMap Backend::agentConnectStatus(const QString& profile, const QStringLis
     out["args"] = args;
     out["error"] = error.isEmpty() ? agentHttpError_ : error;
     out["valid"] = error.isEmpty();
-    out[QStringLiteral("stdioCommand")] = stdioCmd;
-    out[QStringLiteral("httpCommand")] = httpCmd;
     out[QStringLiteral("mcpServersJson")] = mcpServersJson;
     out[QStringLiteral("skillCount")] = static_cast<int>(skills.size());
     out[QStringLiteral("skillIds")] = skillIds;
@@ -8752,11 +8790,6 @@ QVariantMap Backend::agentConnectStatus(const QString& profile, const QStringLis
     out[QStringLiteral("creatorStatus")] = creatorStatus;
     out[QStringLiteral("registrySource")] = QString::fromStdString(rt.source);
     return out;
-}
-
-bool Backend::copyAgentHttpConfig() const {
-    return agentHttp_ && !agentStopping_ && !agentEndpoint_.isEmpty() && !agentToken_.isEmpty()
-        && copyPlainText(agentHttpConfig(agentEndpoint_, agentToken_));
 }
 
 void Backend::startAgentHttp(const QString& profile, const QStringList& allowedDirs) {
@@ -8777,6 +8810,7 @@ void Backend::startAgentHttp(const QString& profile, const QStringList& allowedD
         agentEndpoint_.clear();
         agentToken_.clear();
         agentHttpSettings_.clear();
+        clearAgentHttpSession();
         child->deleteLater();
         emit agentHttpChanged();
     };
@@ -8815,6 +8849,7 @@ void Backend::startAgentHttp(const QString& profile, const QStringList& allowedD
 void Backend::stopAgentHttp() {
     if (!agentHttp_ || agentStopping_) return;
     agentStopping_ = true;
+    clearAgentHttpSession();
     agentHttp_->closeWriteChannel();
     emit agentHttpChanged();
 }
@@ -8882,8 +8917,132 @@ static QString nativeExportPath(bool,const QString& = {}) { return {}; }
 
 QString Backend::captionData() const {
     if (!session_) return "[]";
-    auto& store=session_->store();
-    return QString::fromStdString(nlohmann::json(store.loadSequence(store.sequenceIds().front()).captions).dump());
+    return QString::fromStdString(nlohmann::json(viewSequence().captions).dump());
+}
+
+void Backend::setRecognitionStage(const QString& stage, int done, int total) {
+    recognitionStage_=stage;
+    recognitionDone_=done;
+    recognitionTotal_=total;
+    emit recognitionStageChanged();
+}
+
+int Backend::loadSubtitleCatalog(const QString& sourceId) {
+#ifdef MANDUO_HAS_MEDIA
+    const int requestId=++catalogRequest_;
+    const auto source=sourceId.isEmpty()?QStringLiteral("bigbear"):sourceId;
+    auto* job=new QFutureWatcher<QVariantMap>(this);
+    connect(job,&QFutureWatcher<QVariantMap>::finished,this,[=,this] {
+        const auto catalog=job->result();
+        job->deleteLater();
+        if (requestId!=catalogRequest_) return;
+        emit subtitleCatalogLoaded(requestId, catalog);
+    });
+    job->setFuture(QtConcurrent::run([source]()->QVariantMap {
+        nlohmann::json report;
+        if (source==QLatin1String("bigbear")) report=manduo::application::listSubtitleModels();
+        else report=manduo::application::listCustomSubtitleModels(source.toStdString());
+        return QJsonDocument::fromJson(QByteArray::fromStdString(report.dump())).object().toVariantMap();
+    }));
+    return requestId;
+#else
+    Q_UNUSED(sourceId);
+    emit subtitleCatalogLoaded(0, {{"ok",false},{"message","请检查媒体组件"}});
+    return 0;
+#endif
+}
+
+int Backend::loadCustomSubtitleSources() {
+#ifdef MANDUO_HAS_MEDIA
+    const int requestId=++sourcesRequest_;
+    auto* job=new QFutureWatcher<QVariantMap>(this);
+    connect(job,&QFutureWatcher<QVariantMap>::finished,this,[=,this] {
+        const auto report=job->result();
+        job->deleteLater();
+        if (requestId!=sourcesRequest_) return;
+        emit subtitleSourcesLoaded(requestId, report.value("sources").toList(),
+                                   report.value("ok").toBool()?QString():report.value("message").toString());
+    });
+    job->setFuture(QtConcurrent::run([]()->QVariantMap {
+        const auto report=manduo::application::listCustomSubtitleSources();
+        return QJsonDocument::fromJson(QByteArray::fromStdString(report.dump())).object().toVariantMap();
+    }));
+    return requestId;
+#else
+    emit subtitleSourcesLoaded(0, {}, QStringLiteral("请检查媒体组件"));
+    return 0;
+#endif
+}
+
+QVariantMap Backend::rememberedSubtitleChoice() const {
+    return {{"sourceId", layoutValue(QStringLiteral("subtitleSourceId"), QStringLiteral("bigbear"))},
+            {"modelId", layoutValue(QStringLiteral("subtitleModelId"), QString())},
+            {"followDefault", layoutValue(QStringLiteral("subtitleFollowDefault"), true)}};
+}
+
+void Backend::rememberSubtitleChoice(const QString& sourceId, const QString& modelId) {
+    setLayoutValue(QStringLiteral("subtitleSourceId"), sourceId.isEmpty()?QStringLiteral("bigbear"):sourceId);
+    setLayoutValue(QStringLiteral("subtitleModelId"), modelId);
+    setLayoutValue(QStringLiteral("subtitleFollowDefault"), modelId.isEmpty());
+}
+
+bool Backend::commitRecognizedCaptions(const QJsonArray& cues, const QString& language,
+                                       int expectedRevision, const QString& sequenceId,
+                                       QString& notice, int& addedCount, int& firstBegin) {
+    addedCount=0; firstBegin=-1;
+    if (!session_ || revision()!=expectedRevision || viewSequence().sequenceId!=sequenceId.toStdString()) {
+        notice=QStringLiteral("工程或序列已变化，请重新选择识别范围");
+        return false;
+    }
+    try {
+        auto existing=viewSequence().captions;
+        auto incoming=nlohmann::json::parse(QJsonDocument(cues).toJson(QJsonDocument::Compact).toStdString())
+            .get<std::vector<manduo::Cue>>();
+        if (incoming.empty()) {
+            notice=QStringLiteral("未识别到语音");
+            return false;
+        }
+        auto overlaps=[](const manduo::Cue& a,const manduo::Cue& b){return a.begin<b.end && b.begin<a.end;};
+        int layer=-1;
+        for (int candidate=0; candidate<=999; ++candidate) {
+            bool blocked=false;
+            for (size_t i=0;i<incoming.size() && !blocked;++i) {
+                incoming[i].language=language.toStdString();
+                incoming[i].layer=candidate;
+                incoming[i].title=false;
+                incoming[i].role="subtitle";
+                for (size_t j=0;j<i;++j) if (overlaps(incoming[i], incoming[j])) blocked=true;
+                for (const auto& old:existing) {
+                    if (!old.visible || !old.isSubtitle() || old.language!=language.toStdString() || old.layer!=candidate) continue;
+                    if (overlaps(old, incoming[i])) blocked=true;
+                }
+            }
+            if (!blocked) { layer=candidate; break; }
+        }
+        if (layer<0) {
+            notice=QStringLiteral("字幕层已满，请先整理现有字幕");
+            return false;
+        }
+        firstBegin=static_cast<int>(incoming.front().begin);
+        for (auto& cue:incoming) {
+            cue.layer=layer;
+            firstBegin=std::min(firstBegin, static_cast<int>(cue.begin));
+            existing.push_back(std::move(cue));
+            ++addedCount;
+        }
+        std::stable_sort(existing.begin(), existing.end(), [](const auto& a,const auto& b){return a.begin<b.begin;});
+        if (!commitOps({manduo::SetCaptions{std::move(existing)}}, "识别字幕")) {
+            notice=statusText();
+            addedCount=0;
+            return false;
+        }
+        notice=tr("已写入 %1 条字幕").arg(addedCount);
+        return true;
+    } catch (...) {
+        notice=QStringLiteral("请检查识别字幕的文字和时间");
+        addedCount=0;
+        return false;
+    }
 }
 
 bool Backend::saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence) {
@@ -8899,24 +9058,31 @@ bool Backend::saveCaptions(const QString& json,int expectedRevision,const QStrin
 }
 
 bool Backend::recognizeClip(const QString& language) {
-    return recognizeCaptions(language,QStringLiteral("clip"));
+    const auto remembered=rememberedSubtitleChoice();
+    return recognizeCaptions(language,QStringLiteral("clip"),
+                             remembered.value("sourceId").toString(),
+                             remembered.value("followDefault").toBool()?QString():remembered.value("modelId").toString());
 }
 
 bool Backend::captionFontAvailable(const QString& family) const {
     return family.isEmpty() || QFontDatabase::families().contains(family,Qt::CaseInsensitive);
 }
 
-bool Backend::recognizeCaptions(const QString& language,const QString& scope) {
+bool Backend::recognizeCaptions(const QString& language,const QString& scope,const QString& sourceId,
+                                const QString& modelId,const QString& configRevision,bool cloudConsent) {
 #ifndef MANDUO_HAS_MEDIA
     refresh("请检查媒体组件");return false;
 #else
     if (!session_ || recognition_ || language.trimmed().isEmpty()) return false;
     auto owner=session_;
-    auto& store=owner->store();
-    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto seq=viewSequence();
+    const auto source=sourceId.isEmpty()?QStringLiteral("bigbear"):sourceId;
+    const bool custom=source!=QLatin1String("bigbear");
     QJsonObject request{{"scope",scope},{"clipId",selectedClipId_},{"language",language},
         {"sequenceId",QString::fromStdString(seq.sequenceId)},{"expectedRevision",qint64(seq.revision)},
-        {"beginFrame",programIn_},{"endFrame",programOut_},{"projectPath",projectPath()}};
+        {"beginFrame",programIn_},{"endFrame",programOut_},{"projectPath",projectPath()},
+        {"sourceId",source},{"modelId",modelId},{"configRevision",configRevision},
+        {"desktopSubtitle",true},{"cloudConsent",cloudConsent}};
     if (scope=="retry") {
         request=recognitionRetry_;
         if (request["projectPath"].toString()!=projectPath() || request["expectedRevision"].toInteger()!=seq.revision ||
@@ -8927,54 +9093,128 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope) {
         if (scope=="range" && programOut_<=programIn_) {refresh("请先设置时间线入出点");return false;}
         clearCaptionRetry();
     }
-    auto service=qEnvironmentVariable("MANDUO_ANY2TEXT");
-    if (service.isEmpty()) {
-        auto name=QStringLiteral("bgxiong-any2text");
-#ifdef Q_OS_WIN
-        name+=".exe";
-#endif
-        for (const auto& relative:QStringList{name,"../"+name,"../any2text/"+name}) {
-            const auto info=QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(relative));
-            if (info.isFile()) {service=info.absoluteFilePath();break;}
-        }
-    }
+    const auto service=QString::fromStdString(manduo::application::discoverAny2Text());
     auto ff=QStandardPaths::findExecutable("ffmpeg");
-    if (ff.isEmpty() || !QFileInfo(service).isAbsolute() || !QFileInfo(service).isExecutable()) {
-        refresh("请安装 Any2Text 和 FFmpeg，或导入已有字幕");return false;
+    if (ff.isEmpty()) {refresh("请安装 FFmpeg，或导入已有字幕");return false;}
+    if (!custom && (!QFileInfo(service).isAbsolute() || !QFileInfo(service).isExecutable())) {
+        refresh("请先打开比格熊后再识别字幕");return false;
+    }
+    if (!custom && manduo::application::readDesktopSubtitleGrant().empty()) {
+        refresh("请先打开比格熊后再识别字幕");return false;
     }
     const auto rev=seq.revision;
     auto token=recognition_=std::make_shared<std::atomic_bool>(false);
+    setRecognitionStage(QStringLiteral("prepare"),0,0);
     emit recognizingChanged();
     auto* job=new QFutureWatcher<QJsonObject>(this);
     connect(job,&QFutureWatcher<QJsonObject>::finished,this,[=,this] {
         const auto result=job->result();job->deleteLater();
-        recognition_.reset();emit recognizingChanged();
-        if (*token || owner!=session_) return;
-        clearCaptionRetry();
-        if (revision()!=rev || viewSequence().sequenceId!=request["sequenceId"].toString().toStdString())
-            {emit captionDraft({},"工程或序列已变化，请重新选择片段");return;}
+        const bool cancelled=*token;
+        recognition_.reset();
+        setRecognitionStage({},0,0);
+        emit recognizingChanged();
+        if (cancelled || owner!=session_) {
+            clearCaptionRetry();
+            emit captionRecognitionFinished(false, cancelled?QStringLiteral("已停止等待，服务端任务可能仍在运行"):QStringLiteral("工程已切换"), 0, -1);
+            return;
+        }
+        if (revision()!=rev || viewSequence().sequenceId!=request["sequenceId"].toString().toStdString()) {
+            clearCaptionRetry();
+            emit captionRecognitionFinished(false, QStringLiteral("工程或序列已变化，请重新选择片段"), 0, -1);
+            return;
+        }
         QJsonArray failed;
         for (const auto& item:result.value("failures").toArray()) failed.append(item.toObject()["clipId"]);
+        auto mergeStaged=[&](const QJsonArray& fresh) {
+            QSet<QString> retryIds;
+            for (const auto& id:recognitionFailedIds_) retryIds.insert(id.toString());
+            QJsonArray kept;
+            for (const auto& cue:recognitionStaged_) {
+                const auto clip=cue.toObject().value("clipId").toString();
+                if (!retryIds.contains(clip)) kept.append(cue);
+            }
+            for (const auto& cue:fresh) kept.append(cue);
+            recognitionStaged_=kept;
+        };
+        mergeStaged(result.value("cues").toArray());
         QString notice=result.value("message").toString();
         if (!failed.isEmpty()) {
+            recognitionFailedIds_=failed;
             recognitionRetry_=request;
             recognitionRetry_.insert("retryClipIds",failed);
-            notice=tr("%1 段失败，%2").arg(failed.size()).arg(notice);
+            notice=tr("%1 段失败，%2").arg(failed.size()).arg(notice.isEmpty()?QStringLiteral("可只重试失败段"):notice);
+            emit captionRecognitionFinished(false, notice, 0, -1);
+            return;
         }
-        const auto draft=result.value("cues").toArray();
-        emit captionDraft(draft.isEmpty()?QString{}:QString::fromUtf8(QJsonDocument(draft).toJson(QJsonDocument::Compact)),notice);
+        if (recognitionStaged_.isEmpty()) {
+            clearCaptionRetry();
+            emit captionRecognitionFinished(false, notice.isEmpty()?result.value("message").toString():notice, 0, -1);
+            if (notice.isEmpty() && !result.value("message").toString().isEmpty()) refresh(result.value("message").toString());
+            return;
+        }
+        setRecognitionStage(QStringLiteral("write"), recognitionDone_, recognitionTotal_);
+        int added=0, first=-1;
+        QString commitNotice;
+        const bool committed=commitRecognizedCaptions(recognitionStaged_, request.value("language").toString(),
+                                                      rev, request.value("sequenceId").toString(),
+                                                      commitNotice, added, first);
+        clearCaptionRetry();
+        emit captionRecognitionFinished(committed, commitNotice, added, first);
+        if (!committed) refresh(commitNotice);
     });
     job->setFuture(QtConcurrent::run([=]()->QJsonObject {
         try {
+            QString chosenModel=request.value("modelId").toString();
+            QString revision=request.value("configRevision").toString();
+            QString location;
+            nlohmann::json catalog;
+            if (custom) catalog=manduo::application::listCustomSubtitleModels(source.toStdString());
+            else catalog=manduo::application::listSubtitleModels();
+            if (!catalog.value("ok", false)) {
+                return QJsonObject{{"ok",false},{"message",QString::fromStdString(catalog.value("message", std::string("无法读取识别模型")))},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+            }
+            const auto models=catalog.value("models", nlohmann::json::array());
+            int defaults=0;
+            nlohmann::json picked;
+            bool found=false;
+            for (const auto& model:models) {
+                if (model.value("isDefault", false)) ++defaults;
+                if (!chosenModel.isEmpty() && model.value("id","")==chosenModel.toStdString()) { picked=model; found=true; }
+            }
+            if (chosenModel.isEmpty()) {
+                if (defaults!=1) return QJsonObject{{"ok",false},{"message","没有唯一默认模型，请先选择"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+                for (const auto& model:models) if (model.value("isDefault", false)) { picked=model; found=true; chosenModel=QString::fromStdString(model.value("id","")); }
+            }
+            if (!found) return QJsonObject{{"ok",false},{"message","所识别模型已不可用，请刷新后重选"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+            location=QString::fromStdString(picked.value("location", picked.value("runtimeScope", std::string("local"))));
+            if (revision.isEmpty()) revision=QString::fromStdString(picked.value("configRevision", catalog.value("configRevision", std::string())));
+            if (!revision.isEmpty() && picked.contains("configRevision") && picked.value("configRevision","")!=revision.toStdString())
+                return QJsonObject{{"ok",false},{"message","识别配置已更新，请刷新后重选"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+            if (location==QLatin1String("cloud") && !request.value("cloudConsent").toBool())
+                return QJsonObject{{"ok",false},{"message","请确认将所选音频发送到云端或外部服务后再识别"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
             manduo::application::SpeechAnalysisOptions opts;
             opts.asrCommand=service.toStdString();
             opts.asrArgs={"--mcp"};
             opts.ffmpegExecutable=ff.toStdString();
             opts.language=request.value("language").toString().toStdString();
-            const auto params=nlohmann::json::parse(QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString());
-            const auto report=manduo::application::timelineSpeech(owner->store(),params,opts,token.get());
+            opts.modelId=chosenModel.toStdString();
+            opts.sourceId=source.toStdString();
+            opts.configRevision=revision.toStdString();
+            opts.desktopSubtitle=true;
+            auto params=nlohmann::json::parse(QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString());
+            params["modelId"]=opts.modelId;
+            params["configRevision"]=opts.configRevision;
+            params["sourceId"]=opts.sourceId;
+            params["desktopSubtitle"]=true;
+            const auto report=manduo::application::timelineSpeech(owner->store(),params,opts,token.get(),
+                [this](int done,int total,const std::string& stage){
+                    QMetaObject::invokeMethod(this, [this,done,total,stage]{
+                        if (!recognition_) return;
+                        setRecognitionStage(QString::fromStdString(stage), done, total);
+                    }, Qt::QueuedConnection);
+                });
             return QJsonDocument::fromJson(QByteArray::fromStdString(report.dump())).object();
-        } catch (...) {return QJsonObject{{"message","读取素材失败，请检查原件"}};}
+        } catch (...) {return QJsonObject{{"ok",false},{"message","读取素材失败，请检查原件"},{"cues",QJsonArray()},{"failures",QJsonArray()}};}
     }));
     return true;
 #endif

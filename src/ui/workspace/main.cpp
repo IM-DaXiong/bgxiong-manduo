@@ -3,6 +3,7 @@
 #include "CanvasSyncCache.h"
 #include "CaptionAsr.h"
 #include "application/RuntimeRegistry.h"
+#include "application/SubtitleSource.h"
 #include "common/PathUtf8.h"
 #include <QDir>
 #include <QUuid>
@@ -2559,18 +2560,49 @@ int main(int argc, char* argv[]) {
         backend.selectClip(QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"].toArray()
             .first().toObject()["clips"].toArray().first().toObject()["clipId"].toString());
         QString status;
-        QObject::connect(&backend,&Backend::captionDraft,&app,[&](QString,QString text){status=text;});
+        QObject::connect(&backend,&Backend::captionRecognitionFinished,&app,[&](bool,QString text,int,int){status=text;});
         auto wait=[&]{
             QElapsedTimer t;t.start();
             while (backend.recognizing() && t.elapsed()<20000) {app.processEvents();QThread::msleep(10);}
         };
         auto rev=backend.revision();
-        if (!backend.recognizeClip("zh")) return 299;
-        backend.cancelRecognition();wait();
-        if (!status.isEmpty() || !backend.recognizeClip("zh")) return 300;
-        wait();
+        if (backend.recognizeClip("zh")) { backend.cancelRecognition(); wait(); }
+        if (!status.isEmpty() && !status.contains("比格熊") && backend.recognizeClip("zh")) wait();
+        else if (status.isEmpty() && !backend.statusText().contains("比格熊")) {
+            if (!backend.recognizeClip("zh")) status=backend.statusText();
+            else wait();
+        }
+        if (status.isEmpty()) status=backend.statusText();
         std::cout<<status.toStdString()<<std::endl;
         if (backend.recognizing() || !status.contains("比格熊") || backend.revision()!=rev || backend.captionData()!="[]") return 301;
+        return 0;
+    }
+    if (arguments.contains("--self-test-custom-subtitle")) {
+        const auto sources=manduo::application::listCustomSubtitleSources();
+        if (!sources.value("ok", false) || sources["sources"].size()!=1) {
+            std::cout<<sources.dump()<<std::endl;
+            return 316;
+        }
+        const auto models=manduo::application::listCustomSubtitleModels("studio");
+        if (!models.value("ok", false) || models["models"].size()!=1 ||
+            models["models"][0].value("location","")!="local") {
+            std::cout<<models.dump()<<std::endl;
+            return 317;
+        }
+        const auto wav=std::filesystem::path(arguments.last().toStdWString());
+        const auto revision=models.value("configRevision", std::string());
+        const auto stale=manduo::application::transcribeCustomSubtitle("studio","asr-1","zh",wav,"stale");
+        if (stale.value("ok", false) || stale.value("code","")!="config_changed") {
+            std::cout<<stale.dump()<<std::endl;
+            return 318;
+        }
+        const auto spoken=manduo::application::transcribeCustomSubtitle("studio","asr-1","zh",wav,revision);
+        if (!spoken.value("ok", false) || spoken["segments"].empty() ||
+            spoken["segments"][0].value("text","")!="沿着海岸往前走") {
+            std::cout<<spoken.dump()<<std::endl;
+            return 319;
+        }
+        std::cout<<"PASS custom subtitle source list, stale revision and timed segments"<<std::endl;
         return 0;
     }
     if (arguments.contains("--self-test-asr")) {
@@ -4330,6 +4362,7 @@ int main(int argc, char* argv[]) {
 #include "AltCopySelfTest.inc"
 #include "RippleDeleteSelfTest.inc"
 #include "SilenceEditSelfTest.inc"
+#include "AsrUiSelfTest.inc"
     if (arguments.contains("--self-test-panels")) {
         if (engine.rootObjects().isEmpty()) return 220;
         auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());

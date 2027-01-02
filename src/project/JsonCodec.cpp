@@ -1,6 +1,7 @@
 #include "JsonCodec.h"
 
 #include "Cube.h"
+#include <unordered_set>
 
 namespace manduo {
 
@@ -18,6 +19,18 @@ Sequence sequenceFromJson(const nlohmann::json& document)
     seq.masterGainDb = document.value("masterGainDb",0.);
     seq.colorSpace = document.at("colorSpace").get<std::string>();
     seq.markers=document.value("markers",std::vector<Marker>{});
+    if (document.contains("notes")) {
+        const auto& notesJson = document.at("notes");
+        if (!notesJson.is_array()) throw std::invalid_argument("invalid_notes");
+        std::unordered_set<Id> seen;
+        seq.notes.reserve(notesJson.size());
+        for (const auto& item : notesJson) {
+            auto n = item.get<TimelineNote>();
+            if (!seen.insert(n.id).second) throw std::invalid_argument("invalid_notes");
+            seq.notes.push_back(std::move(n));
+        }
+        sortNotes(seq.notes);
+    }
     seq.adjustments=document.value("adjustments",std::vector<Adjustment>{});
     seq.captions=document.value("captions",std::vector<Cue>{});
     seq.revision = document.at("revision");
@@ -83,6 +96,37 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
     if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>(),j.value("id",""),j.value("binding","timeline"),j.value("clipId","")};
+    if (op=="addNote") {
+        for (const auto& [k, _] : j.items())
+            if (k != "op" && k != "id" && k != "begin" && k != "end" && k != "text")
+                throw std::invalid_argument("invalid_note_field: " + k);
+        if (!j.at("id").is_string() || !j.at("begin").is_number_integer() || !j.at("end").is_number_integer())
+            throw std::invalid_argument("invalid_note");
+        std::string text;
+        if (j.contains("text")) {
+            if (!j.at("text").is_string()) throw std::invalid_argument("invalid_note_text");
+            text = j.at("text").get<std::string>();
+        }
+        return AddNote{j.at("id").get<std::string>(), j.at("begin").get<int64_t>(), j.at("end").get<int64_t>(), std::move(text)};
+    }
+    if (op=="setNoteRange") {
+        for (const auto& [k, _] : j.items())
+            if (k != "op" && k != "id" && k != "begin" && k != "end")
+                throw std::invalid_argument("invalid_note_field: " + k);
+        if (!j.at("id").is_string() || !j.at("begin").is_number_integer() || !j.at("end").is_number_integer())
+            throw std::invalid_argument("invalid_note");
+        return SetNoteRange{j.at("id").get<std::string>(), j.at("begin").get<int64_t>(), j.at("end").get<int64_t>()};
+    }
+    if (op=="setNoteText") {
+        if (j.size() != 3 || !j.contains("id") || !j.contains("text") || !j.at("id").is_string() || !j.at("text").is_string())
+            throw std::invalid_argument("setNoteText requires exactly op, id (string), and text (string)");
+        return SetNoteText{j.at("id").get<std::string>(), j.at("text").get<std::string>()};
+    }
+    if (op=="deleteNote") {
+        if (j.size() != 2 || !j.contains("id") || !j.at("id").is_string())
+            throw std::invalid_argument("deleteNote requires exactly op and id (string)");
+        return DeleteNote{j.at("id").get<std::string>()};
+    }
     if (op=="setCaptions") return SetCaptions{j.at("cues").get<std::vector<Cue>>()};
     if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
     if (op=="setClipColor")
@@ -181,6 +225,10 @@ nlohmann::json commandToJson(const Command& command) {
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
             if constexpr (std::is_same_v<T, SetMarker>) return {{"op","setMarker"},{"frame",cmd.frame},{"name",cmd.name},{"id",cmd.id},{"binding",cmd.binding},{"clipId",cmd.clipId}};
+            else if constexpr (std::is_same_v<T, AddNote>) return {{"op","addNote"},{"id",cmd.id},{"begin",cmd.begin},{"end",cmd.end},{"text",cmd.text}};
+            else if constexpr (std::is_same_v<T, SetNoteRange>) return {{"op","setNoteRange"},{"id",cmd.id},{"begin",cmd.begin},{"end",cmd.end}};
+            else if constexpr (std::is_same_v<T, SetNoteText>) return {{"op","setNoteText"},{"id",cmd.id},{"text",cmd.text}};
+            else if constexpr (std::is_same_v<T, DeleteNote>) return {{"op","deleteNote"},{"id",cmd.id}};
             else if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
             else if constexpr (std::is_same_v<T, EditTrack>) {
                 return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};

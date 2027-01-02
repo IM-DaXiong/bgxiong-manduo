@@ -4323,6 +4323,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 #include "ClipLabelsSelfTest.inc"
+#include "TimelineNotesSelfTest.inc"
 #include "PreviewResolutionSelfTest.inc"
 #include "TimelineSelectionSelfTest.inc"
 #include "ImageDropSelfTest.inc"

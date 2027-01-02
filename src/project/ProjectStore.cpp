@@ -112,6 +112,15 @@ Json stepChanges(const Json& detail) {
         }
         if (key.starts_with("marker/")) {
             item["frame"]=std::stoll(key.substr(7));
+        } else if (key.starts_with("note/")) {
+            item["trackId"]="notes";
+            item["noteId"]=key.substr(5);
+            if (!before.is_null() && before.contains("begin") && before.contains("end"))
+                item["before"]={{"begin",before.at("begin")},{"end",before.at("end")}};
+            if (!after.is_null() && after.contains("begin") && after.contains("end"))
+                item["after"]={{"begin",after.at("begin")},{"end",after.at("end")}};
+            item["textChanged"]=(!before.is_null() && !after.is_null() && before.value("text","")!=after.value("text",""))
+                || (before.is_null() && !after.value("text","").empty());
         } else {
             item["trackId"]=current.at("trackId");
             if (key.starts_with("clip/")) {
@@ -174,6 +183,8 @@ static void ensureBin(sqlite3* db) {
         CREATE INDEX IF NOT EXISTS ix_clip_asset ON clip(asset_version_id);
         CREATE TABLE IF NOT EXISTS sequence_markers (
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, markers TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sequence_notes (
+            sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, notes TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sequence_captions (
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, cues TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sequence_nested (
@@ -747,6 +758,20 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     bindText(marks.get(),1,sequenceId);
     if (sqlite3_step(marks.get())==SQLITE_ROW)
         seq.markers=nlohmann::json::parse(columnText(marks.get(),0)).get<std::vector<Marker>>();
+    auto notes=prepare(db,"SELECT notes FROM sequence_notes WHERE sequence_id=?");
+    bindText(notes.get(),1,sequenceId);
+    if (sqlite3_step(notes.get())==SQLITE_ROW) {
+        const auto parsed=nlohmann::json::parse(columnText(notes.get(),0));
+        if (!parsed.is_array()) throw std::runtime_error("corrupt sequence_notes for " + sequenceId);
+        std::unordered_set<Id> seen;
+        seq.notes.reserve(parsed.size());
+        for (const auto& item:parsed) {
+            auto n=item.get<TimelineNote>();
+            if (!seen.insert(n.id).second) throw std::runtime_error("duplicate note id in sequence_notes");
+            seq.notes.push_back(std::move(n));
+        }
+        sortNotes(seq.notes);
+    }
     auto captions=prepare(db,"SELECT cues FROM sequence_captions WHERE sequence_id=?");
     bindText(captions.get(),1,sequenceId);
     if (sqlite3_step(captions.get())==SQLITE_ROW)
@@ -826,6 +851,15 @@ static void persistMarkers(sqlite3* db, const Sequence& seq) {
     check(sqlite3_step(marks.get()),db,"save markers");
 }
 
+static void persistNotes(sqlite3* db, const Sequence& seq) {
+    auto sorted=seq.notes;
+    sortNotes(sorted);
+    auto notes=prepare(db,"INSERT OR REPLACE INTO sequence_notes VALUES(?,?)");
+    bindText(notes.get(),1,seq.sequenceId);
+    bindText(notes.get(),2,nlohmann::json(sorted).dump());
+    check(sqlite3_step(notes.get()),db,"save notes");
+}
+
 // Applying a command can also repair stale bindings or transitions. Keep the
 // general writer whenever the actual deltas exceed the metadata-only scope.
 static bool persistMetadataOnly(sqlite3* db, const Sequence& seq, const EditBatch& batch,
@@ -874,6 +908,18 @@ static bool persistMetadataOnly(sqlite3* db, const Sequence& seq, const EditBatc
         return true;
     }
     const bool markers=std::holds_alternative<SetMarker>(first);
+    const bool notesOnly=std::all_of(batch.operations.begin(),batch.operations.end(),[](const auto& op) {
+        return std::holds_alternative<AddNote>(op) || std::holds_alternative<SetNoteRange>(op) ||
+               std::holds_alternative<SetNoteText>(op) || std::holds_alternative<DeleteNote>(op);
+    });
+    if (notesOnly) {
+        for (size_t i=0;i<batch.operations.size();++i)
+            for (const auto& change:detail.at(i).at("delta"))
+                if (!change.at("key").get_ref<const std::string&>().starts_with("note/")) return false;
+        requireCompatibleAudioLayout(db);
+        persistNotes(db,seq);
+        return true;
+    }
     for (size_t i=0;i<batch.operations.size();++i) {
         const auto& op=batch.operations[i];
         const auto* color=std::get_if<SetClipColor>(&op);
@@ -933,6 +979,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     bindText(mix.get(),3,nlohmann::json(seq.adjustments).dump());
     check(sqlite3_step(mix.get()),db,"save mix and adjustment layers");
     persistMarkers(db,seq);
+    persistNotes(db,seq);
     auto captions=prepare(db,"INSERT OR REPLACE INTO sequence_captions VALUES(?,?)");
     bindText(captions.get(),1,seq.sequenceId);
     bindText(captions.get(),2,nlohmann::json(seq.captions).dump());

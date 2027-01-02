@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="454" viewBox="0 0 980 454">
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="#b7bbcb" d="M0 0L8 4L0 8Z"/></marker></defs>
+<rect width="980" height="454" rx="12" fill="#17191c"/>
+<g fill="#f0f0f2" font-family="Microsoft YaHei UI, sans-serif" font-size="15">
+<text x="28" y="38" font-size="19">漫朵  /  便签如何交给另一个智能体</text>
+<text x="950" y="36" text-anchor="end" fill="#b7bbcb">N2 · R1 · 2027-01-02 · 方案</text>
+<g stroke="#b7bbcb" stroke-width="1.5" fill="none" marker-end="url(#a)">
+<path d="M236 102H265"/><path d="M470 102H499"/><path d="M704 102H733"/>
+<path d="M790 140V202H135V246"/><path d="M790 202H373V246"/><path d="M790 202H604V246"/>
+<path d="M373 324V373H842V324"/><path d="M604 324V372"/><path d="M843 246V143"/>
+</g>
+<text x="34" y="184" fill="#ffad79">本轮对话决定动作</text><text x="300" y="184" fill="#c5cbd2">按时间排序，冻结序号和 ID。空白也保留范围。</text>
+<text x="855" y="187" fill="#b7bbcb">提交后重读</text>
+<text x="28" y="422" fill="#b7bbcb">冲突时停止写入，重新读取目标。断线先查请求回执。写文字不动素材，改素材不清空便签。</text>
+<g text-anchor="middle"><rect x="34" y="64" width="202" height="76" rx="6" fill="#293139" stroke="#737481"/><text x="135" y="94">右键添加 / 双击编辑</text><text x="135" y="118" fill="#cdd2df" font-size="13">共享 MdTimeline</text><rect x="268" y="64" width="202" height="76" rx="6" fill="#493f57" stroke="#737481"/><text x="369" y="94">写入范围与可选原文</text><text x="369" y="118" fill="#cdd2df" font-size="13">Backend · EditBatch</text><rect x="502" y="64" width="202" height="76" rx="6" fill="#493f57" stroke="#737481"/><text x="603" y="94">随时间线保存</text><text x="603" y="118" fill="#cdd2df" font-size="13">ProjectStore · 修订历史</text><rect x="736" y="64" width="202" height="76" rx="6" fill="#493f57" stroke="#737481"/><text x="837" y="94">另一智能体读取</text><text x="837" y="118" fill="#cdd2df" font-size="13">manduo_read · 便签视图</text><rect x="34" y="247" width="202" height="76" rx="6" fill="#293139" stroke="#737481"/><text x="135" y="277">仅查看</text><text x="135" y="301" fill="#cdd2df" font-size="13">返回区间、原文和交集</text><rect x="268" y="247" width="202" height="76" rx="6" fill="#493f57" stroke="#737481"/><text x="369" y="277">填字或清空</text><text x="369" y="301" fill="#cdd2df" font-size="13">按 ID 批量 setNoteText</text><rect x="502" y="247" width="202" height="76" rx="6" fill="#293139" stroke="#737481"/><text x="603" y="277">按要求改指定段落</text><text x="603" y="301" fill="#cdd2df" font-size="13">沿用媒体编辑命令</text><rect x="736" y="247" width="202" height="76" rx="6" fill="#293139" stroke="#737481"/><text x="837" y="277">预演 → 校验 → 提交</text><text x="837" y="301" fill="#cdd2df" font-size="13">检查目标、权限和修订</text></g></g></svg>

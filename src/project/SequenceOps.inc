@@ -45,7 +45,8 @@ nlohmann::json ProjectStore::manageSequence(const nlohmann::json& req) {
         for (const auto& id:sequenceIds()) {
             const auto seq=loadSequence(id);
             rows.push_back({{"sequenceId",id},{"name",seq.name},{"width",seq.width},{"height",seq.height},
-                            {"fpsNum",seq.frameRate.num},{"fpsDen",seq.frameRate.den},{"end",sequenceEnd(seq)}});
+                            {"fpsNum",seq.frameRate.num},{"fpsDen",seq.frameRate.den},{"end",sequenceEnd(seq)},
+                            {"noteCount",seq.notes.size()}});
         }
         return {{"ok",true},{"sequences",rows},{"revision",currentRevision()}};
     }
@@ -95,7 +96,7 @@ nlohmann::json ProjectStore::manageSequence(const nlohmann::json& req) {
         auto child=before;
         if (action=="new") {
             child.masterGainDb=0;
-            child.markers.clear();child.captions.clear();child.adjustments.clear();child.nested.clear();
+            child.markers.clear();child.notes.clear();child.captions.clear();child.adjustments.clear();child.nested.clear();
             for (auto* lanes:{&child.videoTracks,&child.audioTracks}) for (auto& t:*lanes) {
                 t.clips.clear(); t.locked=t.hidden=t.muted=t.solo=false;t.pan=t.gainDb=0;
             }
@@ -107,7 +108,9 @@ nlohmann::json ProjectStore::manageSequence(const nlohmann::json& req) {
     else if (action=="delete") {
         const auto victim=req.at("childId").get<Id>();
         if (victim==active) throw std::runtime_error("请先切换到要保留的序列");
-        extras["related"][victim]=toJson(readSequence(db,victim));
+        const auto victimSeq=readSequence(db,victim);
+        extras["related"][victim]=toJson(victimSeq);
+        extras["deletedNoteCount"]=victimSeq.notes.size();
         removeSequence(victim);
     } else if (action=="compound") {
         auto child=extractSelection(seq,req.at("clipIds").get<std::vector<Id>>(),key);
@@ -157,5 +160,6 @@ nlohmann::json ProjectStore::manageSequence(const nlohmann::json& req) {
     persistHistory(db,history,{});
     tx.commit();
     undo_.swap(history);redo_.clear();
-    return {{"ok",true},{"sequenceId",resultId},{"revision",rev+1},{"undoToken",historyToken(*this,"undo",rev+1,request)}};
+    return {{"ok",true},{"sequenceId",resultId},{"revision",rev+1},{"undoToken",historyToken(*this,"undo",rev+1,request)},
+            {"deletedNoteCount",extras.value("deletedNoteCount",size_t{0})}};
 }

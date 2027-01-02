@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -226,6 +227,22 @@ struct NestedRef {
     std::vector<std::pair<Id,Id>> origins;
     bool operator==(const NestedRef&) const=default;
 };
+struct TimelineNote {
+    Id id;
+    int64_t begin{};
+    int64_t end{};
+    std::string text;
+    friend bool operator==(const TimelineNote&, const TimelineNote&) = default;
+};
+inline void sortNotes(std::vector<TimelineNote>& notes) {
+    std::sort(notes.begin(), notes.end(), [](const TimelineNote& a, const TimelineNote& b) {
+        return std::tie(a.begin, a.end, a.id) < std::tie(b.begin, b.end, b.id);
+    });
+}
+inline bool validNoteRange(int64_t begin, int64_t end) {
+    return begin >= 0 && begin < end && end <= 2147483647LL;
+}
+inline constexpr size_t kMaxNoteTextBytes = 262144;
 struct Sequence {
     Id sequenceId;
     Rational frameRate{24, 1};
@@ -241,6 +258,7 @@ struct Sequence {
     std::vector<Cue> captions;
     std::vector<Adjustment> adjustments;
     std::vector<Marker> markers;
+    std::vector<TimelineNote> notes;
     std::string name;
     std::vector<NestedRef> nested;
 };

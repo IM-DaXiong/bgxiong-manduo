@@ -114,7 +114,7 @@ constexpr auto motionInstructions =
     "先查 motion.project.get 或已有方案，再预演，不默认收费或重复选片。"
     "使用本机 manduo_import_motion_card 导入图卡，预演后再提交，motion.storage.reconcile 核对保护。"
 #endif
-    "按颜色找片段或查看 M 标记用 manduo_find_marked_clips。"
+    "按颜色找片段或查看 M 标记、范围便签（notes）用 manduo_find_marked_clips。"
     "剪后重排用 manduo_map_timeline 定位，manduo_plan_card_replacement 规划，提交后 manduo_verify_card_replacement 验收。"
     "未连接 Creator 时可以继续独立剪辑。";
 
@@ -440,6 +440,11 @@ Json withNext(Json error) {
 manduo::EditBatch agentEditBatch(manduo::project::ProjectStore& store, const Json& input) {
     using namespace manduo;
     auto batch = batchFromJson(input);
+    for (const auto& op : batch.operations) {
+        if (std::holds_alternative<AddNote>(op) || std::holds_alternative<SetNoteRange>(op) ||
+            std::holds_alternative<DeleteNote>(op))
+            throw std::invalid_argument("note_operation_not_allowed: only setNoteText is allowed externally");
+    }
     if (std::none_of(batch.operations.begin(), batch.operations.end(),
             [](const Command& op){ return std::holds_alternative<InsertClip>(op) || std::holds_alternative<OverwriteClip>(op); })) return batch;
     const auto seq = store.loadSequence(batch.sequenceId);
@@ -1204,37 +1209,210 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         return fn(*session, store.loadSequence(store.resolveSequence(requested)));
     };
     bind("manduo_find_marked_clips",
-         "List colored audio and video clips in timeline order with exact frame ranges. Filter by labelColor and/or trackId. Includes M markers separately. Never infer just one match.",
-         Json::parse(R"({"type":"object","properties":{"sequenceId":{"type":"string"},"trackId":{"type":"string","minLength":1},"labelColor":{"type":"string","enum":["red","orange","yellow","green","teal","blue","purple","pink"]},"includeMarkers":{"type":"boolean","default":true}},"additionalProperties":false})"),
-         Effect::Read, [timelineRead](const Json& args, auto&&...) {
-             return timelineRead(args,[&](auto&,const auto& seq) -> Json {
-                 const auto trackId=args.value("trackId","");
-                 const auto color=args.value("labelColor","");
-                 if (!trackId.empty() && !manduo::findTrack(seq,trackId))
-                     return {{"ok",false},{"code","TRACK_NOT_FOUND"}};
-                 Json hits=Json::array();
-                 for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) {
-                     for (const auto& track:*tracks) {
-                         if (!trackId.empty() && track.trackId!=trackId) continue;
-                         for (const auto& c:track.clips) {
-                             if (c.labelColor.empty() || (!color.empty() && c.labelColor!=color)) continue;
-                             hits.push_back({{"trackId",track.trackId},{"clipId",c.clipId},
-                                 {"kind",track.kind==manduo::TrackKind::Audio?"audio":"video"},
-                                 {"labelColor",c.labelColor},{"assetVersionId",c.assetVersionId},
-                                 {"begin",c.timeline.begin},{"end",c.timeline.end},{"enabled",c.enabled},
-                                 {"locked",track.locked},{"hidden",track.hidden},{"muted",track.muted}});
+         "List colored clips/markers or timeline notes (便签/修改意见) with view='notes'.",
+         Json::parse(R"({"type":"object","properties":{"sequenceId":{"type":"string"},"trackId":{"type":"string","minLength":1},"labelColor":{"type":"string","enum":["red","orange","yellow","green","teal","blue","purple","pink"]},"includeMarkers":{"type":"boolean"},"view":{"type":"string","enum":["clips","notes"]},"includeHits":{"type":"boolean"},"emptyOnly":{"type":"boolean"},"noteId":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":200},"textOffset":{"type":"integer","minimum":0},"hitsOffset":{"type":"integer","minimum":0}},"additionalProperties":false})"),
+         Effect::Read, [&state](const Json& args, auto&&...) -> Json {
+             auto session=requireSession(state);
+             auto& store=session->store();
+             const auto view=args.value("view","clips");
+             const bool hasNoteArg=args.contains("includeHits") || args.contains("emptyOnly") ||
+                 args.contains("noteId") || args.contains("cursor") || args.contains("limit") ||
+                 args.contains("textOffset") || args.contains("hitsOffset");
+             const bool hasClipArg=args.contains("labelColor") || args.contains("includeMarkers");
+             if ((view=="notes" && hasClipArg) || (view!="notes" && hasNoteArg))
+                 return {{"ok",false},{"code","CONFLICTING_ARGUMENTS"}};
+             const auto requested=args.value("sequenceId",session->boundSequenceId().value_or(""));
+             if (session->boundSequenceId() && requested!=*session->boundSequenceId())
+                 throw std::runtime_error("managed_write_refused");
+             if (view=="notes") {
+                 if (requested.empty()) {
+                     const auto ids=store.sequenceIds();
+                     if (ids.size()>1) {
+                         Json candidates=Json::array();
+                         for (const auto& id:ids) {
+                             const auto s=store.loadSequence(id);
+                             candidates.push_back({{"sequenceId",id},{"name",s.name}});
                          }
+                         return {{"ok",false},{"code","SEQUENCE_REQUIRED"},{"sequences",std::move(candidates)}};
                      }
                  }
-                 std::stable_sort(hits.begin(),hits.end(),[](const Json& a,const Json& b) {
-                     return a.at("begin")<b.at("begin");
-                 });
-                 Json result{{"ok",true},{"sequenceId",seq.sequenceId},{"revision",seq.revision},
-                             {"frameRate",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
-                             {"clipCount",hits.size()},{"clips",std::move(hits)}};
-                 if (args.value("includeMarkers",true)) result["markers"]=seq.markers;
-                 return result;
+                 const auto seq=store.loadSequence(store.resolveSequence(requested));
+                 const auto trackFilter=args.value("trackId","");
+                 if (!trackFilter.empty() && !manduo::findTrack(seq,trackFilter))
+                     return {{"ok",false},{"code","TRACK_NOT_FOUND"}};
+                 const bool includeHits=args.value("includeHits",false);
+                 const bool emptyOnly=args.value("emptyOnly",false);
+                 const auto noteIdFilter=args.value("noteId","");
+                 const int limit=args.value("limit",100);
+                 const size_t reqTextOffset=static_cast<size_t>(std::max<int64_t>(0,args.value("textOffset",int64_t{0})));
+                 const size_t reqHitsOffset=static_cast<size_t>(std::max<int64_t>(0,args.value("hitsOffset",int64_t{0})));
+                 const auto cursor=args.value("cursor","");
+                 if (noteIdFilter.empty() && (reqTextOffset>0 || reqHitsOffset>0))
+                     return {{"ok",false},{"code","INVALID_ARGUMENTS"}};
+                 if (!noteIdFilter.empty() && !cursor.empty())
+                     return {{"ok",false},{"code","CONFLICTING_ARGUMENTS"}};
+                 auto isBlankUtf8=[](const std::string& text) {
+                     for (size_t i=0;i<text.size();) {
+                         const unsigned char c=static_cast<unsigned char>(text[i]);
+                         if (c==' ' || c=='\t' || c=='\n' || c=='\r' || c=='\v' || c=='\f') { ++i; continue; }
+                         if (c==0xC2 && i+1<text.size() && static_cast<unsigned char>(text[i+1])==0xA0) { i+=2; continue; }
+                         if (c==0xE3 && i+2<text.size() && static_cast<unsigned char>(text[i+1])==0x80 &&
+                             static_cast<unsigned char>(text[i+2])==0x80) { i+=3; continue; }
+                         return false;
+                     }
+                     return true;
+                 };
+                 auto utf8Slice=[](const std::string& s, size_t offset, size_t maxBytes, bool& complete, size_t& nextOffset) {
+                     if (offset>=s.size()) { complete=true; nextOffset=s.size(); return std::string{}; }
+                     size_t start=offset;
+                     while (start<s.size() && (static_cast<unsigned char>(s[start])&0xC0)==0x80) ++start;
+                     if (start+maxBytes>=s.size()) { complete=true; nextOffset=s.size(); return s.substr(start); }
+                     size_t end=start+maxBytes;
+                     while (end>start && (static_cast<unsigned char>(s[end])&0xC0)==0x80) --end;
+                     if (end==start) {
+                         end=start+1;
+                         while (end<s.size() && (static_cast<unsigned char>(s[end])&0xC0)==0x80) ++end;
+                     }
+                     complete=(end>=s.size());
+                     nextOffset=end;
+                     return s.substr(start, end-start);
+                 };
+                 auto sortedNotes=seq.notes;
+                 manduo::sortNotes(sortedNotes);
+                 struct IndexedNote { int64_t index; const manduo::TimelineNote* note; };
+                 std::vector<IndexedNote> filtered;
+                 filtered.reserve(sortedNotes.size());
+                 for (size_t i=0;i<sortedNotes.size();++i) {
+                     const auto& n=sortedNotes[i];
+                     if (emptyOnly && !isBlankUtf8(n.text)) continue;
+                     if (!noteIdFilter.empty() && n.id!=noteIdFilter) continue;
+                     filtered.push_back({static_cast<int64_t>(i+1), &n});
+                 }
+                 const std::string queryDigest=manduo::project::sha256Bytes(
+                     Json::array({session->projectId(), seq.sequenceId, seq.revision, trackFilter, includeHits, emptyOnly}).dump());
+                 auto cursorToken=[&](const std::string& nextId) {
+                     return manduo::project::sha256Bytes(queryDigest+"|"+nextId).substr(0,24);
+                 };
+                 size_t startIdx=0;
+                 if (!cursor.empty()) {
+                     bool found=false;
+                     for (size_t i=0;i<filtered.size();++i) {
+                         if (cursorToken(filtered[i].note->id)==cursor) { startIdx=i; found=true; break; }
+                     }
+                     if (!found) return {{"ok",false},{"code","INVALID_CURSOR"}};
+                 }
+                 auto collectHits=[&](const manduo::TimelineNote& n) {
+                     Json hits=Json::array();
+                     for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) {
+                         for (const auto& track:*tracks) {
+                             if (!trackFilter.empty() && track.trackId!=trackFilter) continue;
+                             auto it=std::lower_bound(track.clips.begin(),track.clips.end(),n.begin,
+                                 [](const manduo::Clip& c,int64_t b){ return c.timeline.end<=b; });
+                             for (; it!=track.clips.end() && it->timeline.begin<n.end; ++it) {
+                                 const int64_t b=std::max(n.begin,it->timeline.begin);
+                                 const int64_t e=std::min(n.end,it->timeline.end);
+                                 if (e>b) {
+                                     hits.push_back({{"type","clip"},{"trackId",track.trackId},{"clipId",it->clipId},
+                                         {"kind",track.kind==manduo::TrackKind::Audio?"audio":"video"},
+                                         {"begin",b},{"end",e},{"enabled",it->enabled},
+                                         {"locked",track.locked},{"hidden",track.hidden},{"muted",track.muted}});
+                                 }
+                             }
+                         }
+                     }
+                     if (trackFilter.empty()) {
+                         for (const auto& cue:seq.captions) {
+                             const int64_t b=std::max(n.begin,cue.begin);
+                             const int64_t e=std::min(n.end,cue.end);
+                             if (e>b) hits.push_back({{"type","caption"},{"id",cue.id},{"role",cue.role},{"begin",b},{"end",e},{"visible",cue.visible}});
+                         }
+                     }
+                     for (const auto& adj:seq.adjustments) {
+                         if (!trackFilter.empty() && adj.trackId!=trackFilter) continue;
+                         const int64_t b=std::max(n.begin,adj.begin);
+                         const int64_t e=std::min(n.end,adj.end);
+                         if (e>b) hits.push_back({{"type","adjustment"},{"id",adj.id},{"trackId",adj.trackId},{"begin",b},{"end",e},{"enabled",adj.enabled}});
+                     }
+                     if (trackFilter.empty()) {
+                         for (const auto& ref:seq.nested) {
+                             const int64_t b=std::max(n.begin,ref.begin);
+                             const int64_t e=std::min(n.end,ref.end);
+                             if (e>b) hits.push_back({{"type","nested"},{"id",ref.id},{"childId",ref.childId},{"begin",b},{"end",e}});
+                         }
+                     }
+                     return hits;
+                 };
+                 constexpr size_t kPageBudget=48*1024;
+                 constexpr size_t kSingleTextCap=16*1024;
+                 constexpr size_t kSingleHitsCap=100;
+                 size_t usedBytes=0;
+                 Json rows=Json::array();
+                 Json nextCursor=nullptr;
+                 for (size_t i=startIdx;i<filtered.size();++i) {
+                     if (static_cast<int>(rows.size())>=limit) {
+                         nextCursor=cursorToken(filtered[i].note->id);
+                         break;
+                     }
+                     const auto& n=*filtered[i].note;
+                     bool textComplete=true;
+                     size_t nextTextOffset=n.text.size();
+                     const size_t tOff=!noteIdFilter.empty()?reqTextOffset:0;
+                     const auto textPart=utf8Slice(n.text,tOff,kSingleTextCap,textComplete,nextTextOffset);
+                     Json entry={{"index",filtered[i].index},{"id",n.id},{"begin",n.begin},{"end",n.end},
+                                 {"text",textPart},{"textComplete",textComplete}};
+                     if (!textComplete) entry["nextTextOffset"]=nextTextOffset;
+                     if (includeHits) {
+                         const auto allHits=collectHits(n);
+                         const size_t hOff=!noteIdFilter.empty()?reqHitsOffset:0;
+                         const size_t hStart=std::min(hOff,allHits.size());
+                         const size_t hEnd=std::min(allHits.size(),hStart+kSingleHitsCap);
+                         Json pageHits=Json::array();
+                         for (size_t h=hStart;h<hEnd;++h) pageHits.push_back(allHits[h]);
+                         const bool hitsComplete=(hEnd>=allHits.size());
+                         entry["hits"]=std::move(pageHits);
+                         entry["hitsComplete"]=hitsComplete;
+                         entry["hitsTotal"]=allHits.size();
+                         if (!hitsComplete) entry["nextHitsOffset"]=hEnd;
+                     }
+                     const size_t rowBytes=entry.dump().size();
+                     if (!rows.empty() && usedBytes+rowBytes>kPageBudget) {
+                         nextCursor=cursorToken(n.id);
+                         break;
+                     }
+                     usedBytes+=rowBytes;
+                     rows.push_back(std::move(entry));
+                 }
+                 return {{"ok",true},{"projectId",session->projectId()},{"sequenceId",seq.sequenceId},
+                         {"revision",seq.revision},{"frameRate",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
+                         {"total",filtered.size()},{"nextCursor",nextCursor},{"notes",std::move(rows)}};
+             }
+             const auto seq=store.loadSequence(store.resolveSequence(requested));
+             const auto trackId=args.value("trackId","");
+             const auto color=args.value("labelColor","");
+             if (!trackId.empty() && !manduo::findTrack(seq,trackId))
+                 return {{"ok",false},{"code","TRACK_NOT_FOUND"}};
+             Json hits=Json::array();
+             for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) {
+                 for (const auto& track:*tracks) {
+                     if (!trackId.empty() && track.trackId!=trackId) continue;
+                     for (const auto& c:track.clips) {
+                         if (c.labelColor.empty() || (!color.empty() && c.labelColor!=color)) continue;
+                         hits.push_back({{"trackId",track.trackId},{"clipId",c.clipId},
+                             {"kind",track.kind==manduo::TrackKind::Audio?"audio":"video"},
+                             {"labelColor",c.labelColor},{"assetVersionId",c.assetVersionId},
+                             {"begin",c.timeline.begin},{"end",c.timeline.end},{"enabled",c.enabled},
+                             {"locked",track.locked},{"hidden",track.hidden},{"muted",track.muted}});
+                     }
+                 }
+             }
+             std::stable_sort(hits.begin(),hits.end(),[](const Json& a,const Json& b) {
+                 return a.at("begin")<b.at("begin");
              });
+             Json result{{"ok",true},{"sequenceId",seq.sequenceId},{"revision",seq.revision},
+                         {"frameRate",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
+                         {"clipCount",hits.size()},{"clips",std::move(hits)}};
+             if (args.value("includeMarkers",true)) result["markers"]=seq.markers;
+             return result;
          });
     bind("manduo_map_timeline",
          "Map source seconds through manual edits to all surviving timeline frames. Groups never bridge removed time for interpolation. Use includeGroups=false for compact word lookup.",
@@ -1328,7 +1506,10 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
             if (arguments.contains("sfxAlignment")) {
                 result = manduo::application::sfxAlignment(store,seq,arguments.at("sfxAlignment"));
             } else if (!summaryOnly) {
-                result = {{"ok", true}, {"sequence", manduo::toJson(seq)}, {"sfxReviewRequired",review}};
+                auto seqJson = manduo::toJson(seq);
+                seqJson["noteCount"] = seq.notes.size();
+                seqJson.erase("notes");
+                result = {{"ok", true}, {"sequence", std::move(seqJson)}, {"sfxReviewRequired",review}};
             } else {
                 int64_t endFrame = 0;
                 auto summarizeTracks = [&](const std::vector<manduo::Track>& tracks) {
@@ -1364,6 +1545,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                                 {"endFrame", endFrame},
                                 {"captionCount", seq.captions.size()},
                                 {"markerCount", seq.markers.size()},
+                                {"noteCount", seq.notes.size()},
                                 {"videoTracks", std::move(vTracks)},
                                 {"audioTracks", std::move(aTracks)}};
                 result = {{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}, {"sfxReviewRequired",review}};

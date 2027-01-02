@@ -39,6 +39,8 @@ Rectangle {
         property string target
         property int revision
         property string project
+        property int targetBegin: 0
+        property int targetEnd: 1
         readonly property bool valid: target === backend.selectedClipId && !!target &&
             project === backend.projectPath && revision === backend.revision
         Action { text: qsTr("删除"); enabled: clipMenu.valid; onTriggered: backend.deleteSelected() }
@@ -66,6 +68,70 @@ Rectangle {
                 }
                 onObjectAdded: function(i, item) { colorMenu.insertAction(i, item) }
                 onObjectRemoved: function(i, item) { colorMenu.removeAction(item) }
+            }
+        }
+        MenuSeparator {}
+        Action {
+            objectName: "clipAddNoteAction"
+            text: root.english ? "Add note (cover clip)" : "添加便签（覆盖此片段）"
+            enabled: !!backend.projectPath && clipMenu.targetEnd > clipMenu.targetBegin
+            onTriggered: noteDialog.openNew(clipMenu.targetBegin, clipMenu.targetEnd, root)
+        }
+        Action {
+            objectName: "clipAddRangeNoteAction"
+            text: root.english ? "Add note for range" : "为所选区间添加便签"
+            enabled: !!backend.projectPath && backend.programOut > backend.programIn
+            onTriggered: noteDialog.openNew(backend.programIn, backend.programOut, root)
+        }
+    }
+    MdMenu {
+        id: blankTimelineMenu
+        objectName: "blankTimelineMenu"
+        property int lockedBegin: 0
+        property int lockedEnd: 75
+        Action {
+            objectName: "blankAddNoteAction"
+            text: root.english ? "Add note" : "添加便签"
+            enabled: !!backend.projectPath
+            onTriggered: noteDialog.openNew(blankTimelineMenu.lockedBegin, blankTimelineMenu.lockedEnd, root)
+        }
+        Action {
+            objectName: "blankAddRangeNoteAction"
+            text: root.english ? "Add note for range" : "为所选区间添加便签"
+            enabled: !!backend.projectPath && backend.programOut > backend.programIn
+            onTriggered: noteDialog.openNew(backend.programIn, backend.programOut, root)
+        }
+    }
+    MdMenu {
+        id: noteMenu
+        objectName: "noteContextMenu"
+        property var targetNote: null
+        Action {
+            objectName: "noteMenuEdit"
+            text: root.english ? "Edit note" : "编辑便签"
+            enabled: !!noteMenu.targetNote
+            onTriggered: if (noteMenu.targetNote) noteDialog.openEdit(noteMenu.targetNote, root)
+        }
+        Action {
+            objectName: "noteMenuDelete"
+            text: root.english ? "Delete note" : "删除便签"
+            enabled: !!noteMenu.targetNote
+            onTriggered: if (noteMenu.targetNote) root.deleteNoteById(noteMenu.targetNote.id)
+        }
+    }
+    MdNoteDialog {
+        id: noteDialog
+        parent: Overlay.overlay
+        english: root.english
+        fps: root.frameRate
+        onNoteSaved: function(id, b, e) {
+            root.selectNote(id, false)
+            root.revealNoteRange(b, e)
+        }
+        onNoteDeleted: function(id) {
+            if (root.selectedNoteId === id) {
+                root.selectedNoteId = ""
+                root.noteFocusActive = false
             }
         }
     }
@@ -1109,7 +1175,111 @@ Rectangle {
     readonly property var audioTracks: seq.audioTracks || []
     MdLayerEditor {id: adjustmentEditor}
     property string selectedAdjustment: ""
-    readonly property int layerExtent:[...(seq.adjustments || []),...(seq.nested || [])].reduce((n,a)=>Math.max(n,a.end),0)
+    property string selectedNoteId: ""
+    property string hoveredNoteId: ""
+    property bool noteFocusActive: false
+    property bool noteListOpen: false
+    property var noteDrag: null
+    readonly property var notesModel: backend.timelineNotes || []
+    readonly property bool canDeleteFocusedNote: noteFocusActive && !!selectedNoteId &&
+        notesModel.some(n => n.id === selectedNoteId)
+    readonly property bool notesWideLayout: root.width >= 760
+    readonly property int noteListWidth: (noteListOpen && notesWideLayout) ? 240 : 0
+    readonly property int noteListHeight: (noteListOpen && !notesWideLayout)
+        ? Math.min(180, Math.max(110, Math.round((root.height - timelineHead.height) * 0.36))) : 0
+    readonly property var noteLayout: {
+        const list = notesModel || []
+        const laneEnds = []
+        const rowOf = {}
+        for (const n of list) {
+            let lane = laneEnds.findIndex(end => end <= n.begin)
+            if (lane < 0) { lane = laneEnds.length; laneEnds.push(n.end) }
+            else laneEnds[lane] = n.end
+            rowOf[n.id] = lane
+        }
+        return { lanes: laneEnds.length, rowOf }
+    }
+    readonly property var activeGuideNote: {
+        if (noteDrag) return { begin: noteDrag.begin, end: noteDrag.end, id: noteDrag.id }
+        if (hoveredNoteId) {
+            const h = notesModel.find(n => n.id === hoveredNoteId)
+            if (h) return h
+        }
+        if (selectedNoteId) return notesModel.find(n => n.id === selectedNoteId) || null
+        return null
+    }
+    function formatNoteTc(frame) {
+        const fps = Math.max(1, Math.round(root.frameRate))
+        const f = Math.max(0, Math.floor(frame))
+        const ff = f % fps
+        const tot = Math.floor(f / fps)
+        const ss = tot % 60
+        const mm = Math.floor(tot / 60) % 60
+        const hh = Math.floor(tot / 3600)
+        const p = n => (n < 10 ? "0" : "") + n
+        return p(hh) + ":" + p(mm) + ":" + p(ss) + ":" + p(ff)
+    }
+    function defaultNoteEnd(beginFrame) {
+        return Math.max(beginFrame + 1, beginFrame + Math.max(1, Math.round(root.frameRate * 3)))
+    }
+    function selectNote(noteId, clearClips) {
+        selectedNoteId = noteId || ""
+        noteFocusActive = !!selectedNoteId
+        if (selectedNoteId && clearClips !== false) backend.selectClip("")
+        if (selectedNoteId && noteListOpen) {
+            const idx = notesModel.findIndex(n => n.id === selectedNoteId)
+            if (idx >= 0) Qt.callLater(() => notesListView.positionViewAtIndex(idx, ListView.Contain))
+        }
+    }
+    function revealNoteRange(b, e) {
+        const span = Math.max(40, body.width - root.nameWidth)
+        const x1 = root.xOf(b)
+        const x2 = root.xOf(e)
+        if (x1 < root.nameWidth || x1 > body.width - 36 || (x2 > body.width && (x2 - x1) <= span - 32))
+            root.panTo(b * root.pixelsPerFrame - 24)
+    }
+    function jumpToNote(noteId) {
+        if (noteDrag) return
+        const note = notesModel.find(n => n.id === noteId)
+        if (!note) return
+        takeOver()
+        backend.activateMonitor("program")
+        selectNote(note.id, true)
+        backend.setPlayhead(note.begin)
+        revealNoteRange(note.begin, note.end)
+    }
+    function deleteNoteById(noteId) {
+        if (!noteId) return false
+        const res = backend.deleteTimelineNote(noteId, backend.revision)
+        if (res && res.ok) {
+            if (selectedNoteId === noteId) { selectedNoteId = ""; noteFocusActive = false }
+            return true
+        }
+        return false
+    }
+    function deleteFocusedNote() {
+        return canDeleteFocusedNote ? deleteNoteById(selectedNoteId) : false
+    }
+    function cancelNoteDrag() {
+        if (!noteDrag) return
+        noteDrag = null
+        root.snapGuideFrame = -1
+        backend.endTimelineGesture()
+    }
+    onNotesModelChanged: {
+        if (selectedNoteId && !notesModel.some(n => n.id === selectedNoteId)) {
+            selectedNoteId = ""
+            noteFocusActive = false
+        }
+        if (hoveredNoteId && !notesModel.some(n => n.id === hoveredNoteId)) hoveredNoteId = ""
+    }
+    Connections {
+        target: backend
+        function onSelectionChanged() {
+            if (backend.selectedClipId) root.noteFocusActive = false
+        }
+    }
+    readonly property int layerExtent:[...(seq.adjustments || []),...(seq.nested || []),...(notesModel || [])].reduce((n,a)=>Math.max(n,a.end),0)
     readonly property real frameRate: seq.frameRate ? seq.frameRate.num / seq.frameRate.den : 24
     readonly property int lastFrame: videoTracks.concat(audioTracks).reduce((end, track) =>
         (track.clips || []).reduce((trackEnd, clip) => clip.enabled === false ? trackEnd : Math.max(trackEnd, clip.timeline.end), end), 0)
@@ -1128,6 +1298,11 @@ Rectangle {
         trackBrush = null
         const incoming = JSON.parse(next)
         if (sequenceProject !== backend.projectPath || seq.sequenceId !== incoming.sequenceId) {
+            root.cancelNoteDrag()
+            root.selectedNoteId = ""
+            root.hoveredNoteId = ""
+            root.noteFocusActive = false
+            if (noteDialog.visible) { noteDialog.restoreFocusOnClose = false; noteDialog.close() }
             root.pasteTrack = ""
             root.pasteTargetReset()
             // A temporary overview must not become another sequence's manual zoom.
@@ -2378,6 +2553,7 @@ Rectangle {
         id: area
         property string clipId: ""
         property bool grabbing: false
+        acceptedButtons: clipId ? Qt.LeftButton : (Qt.LeftButton | Qt.RightButton)
         readonly property bool nearPlayhead: !clipId &&
             Math.abs(mapToItem(body, mouseX, mouseY).x - root.xOf(backend.playhead)) <= 5
         hoverEnabled: true
@@ -2388,10 +2564,23 @@ Rectangle {
             backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x), dragging)
         }
         onPressed: function(mouse) {
+            if (!clipId && mouse.button === Qt.RightButton) {
+                if (root.pendingClipEdit || root.assetGesture || root.clipCaptured || root.noteDrag) return
+                const pos = mapToItem(root, mouse.x, mouse.y)
+                root.takeOver()
+                root.forceActiveFocus()
+                backend.activateMonitor("program")
+                blankTimelineMenu.lockedBegin = backend.playhead
+                blankTimelineMenu.lockedEnd = root.defaultNoteEnd(backend.playhead)
+                blankTimelineMenu.popup(root, pos)
+                mouse.accepted = true
+                return
+            }
             if (root.pendingClipEdit || root.assetGesture || root.clipCaptured) {
                 mouse.accepted = false
                 return
             }
+            root.noteFocusActive = false
             root.forceActiveFocus()
             // A press can arrive without a hover move. Hit-test the event,
             // not the previous cursor position (initially at timeline zero).
@@ -2960,6 +3149,8 @@ Rectangle {
                                             if (backend.selectedClips.includes(id)) backend.focusSelectedClip(id)
                                             else backend.chooseClip(id,false,false)
                                             clipMenu.target=id
+                                            clipMenu.targetBegin=clipRect.clipData.timeline.begin
+                                            clipMenu.targetEnd=clipRect.clipData.timeline.end
                                             clipMenu.project=backend.projectPath
                                             clipMenu.revision=backend.revision
                                             clipMenu.popup(root,pos)
@@ -3345,6 +3536,15 @@ Rectangle {
                                 MenuItem { text: "删除空隙   "+root.actionKeys["edit.closeGap"]; onTriggered: rangeDraft.present("gap","删除空隙") }
                             }
                         }
+                        TimelineButton {
+                            objectName: "timelineNotesListButton"
+                            text: (root.english ? "Notes " : "便签列表 ") + root.notesModel.length
+                            checkable: true
+                            checked: root.noteListOpen
+                            primary: checked
+                            tooltipText: root.english ? "Show or hide timeline notes list" : "展开或收起当前时间线便签列表"
+                            onClicked: root.noteListOpen = !root.noteListOpen
+                        }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.split"; text: "分割"; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; text: "波纹删除"; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.unlink"; text: "解绑"; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
@@ -3529,15 +3729,279 @@ Rectangle {
                 opacity: 0.32
                 border.color: backend.displaySkin.accentInk
             }
-            width: parent.width
-            height: Math.max(0, parent.height - timelineHead.height)
+            width: Math.max(0, parent.width - root.noteListWidth)
+            height: Math.max(0, parent.height - timelineHead.height - root.noteListHeight)
             clip: true
+
+            Rectangle {
+                id: noteStrip
+                objectName: "timelineNoteStrip"
+                visible: root.notesModel.length > 0
+                y: ruler.height
+                width: parent.width
+                height: visible ? Math.min(3, Math.max(1, root.noteLayout.lanes)) * 30 + 6 : 0
+                color: backend.displaySkin.bgSunken
+                z: 4
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: backend.displaySkin.border
+                }
+                Rectangle {
+                    width: root.nameWidth
+                    height: parent.height - 1
+                    color: backend.displaySkin.bgRaised
+                    z: 2
+                    Rectangle { anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 1; color: backend.displaySkin.border }
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.english ? "Notes" : "便签"
+                        color: backend.displaySkin.accent
+                        font.pixelSize: 12
+                        font.bold: true
+                    }
+                }
+                Flickable {
+                    id: noteStripFlick
+                    x: root.nameWidth
+                    width: Math.max(0, parent.width - x)
+                    height: parent.height - 1
+                    contentWidth: width
+                    contentHeight: Math.max(height, root.noteLayout.lanes * 30 + 4)
+                    boundsBehavior: Flickable.StopAtBounds
+                    clip: true
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    Shortcut { sequence: "Esc"; enabled: !!root.noteDrag; onActivated: root.cancelNoteDrag() }
+                    Connections {
+                        target: root.Window.window
+                        function onActiveChanged() {
+                            if (root.noteDrag && !root.Window.window.active) root.cancelNoteDrag()
+                        }
+                    }
+                    Repeater {
+                        model: root.notesModel
+                        delegate: Rectangle {
+                            id: noteBlock
+                            required property var modelData
+                            objectName: "timelineNote." + modelData.id
+                            readonly property bool draggingSelf: !!root.noteDrag && root.noteDrag.id === modelData.id
+                            readonly property int drawBegin: draggingSelf ? root.noteDrag.begin : modelData.begin
+                            readonly property int drawEnd: draggingSelf ? root.noteDrag.end : modelData.end
+                            readonly property bool isSelected: root.selectedNoteId === modelData.id
+                            readonly property bool isHovered: noteHover.hovered || root.hoveredNoteId === modelData.id
+                            readonly property bool narrow: width < 78
+                            readonly property bool tiny: width < 24
+                            x: Math.round(drawBegin * root.pixelsPerFrame - root.scrollX)
+                            y: 3 + (root.noteLayout.rowOf[modelData.id] || 0) * 30
+                            width: Math.max(4, Math.round((drawEnd - drawBegin) * root.pixelsPerFrame))
+                            height: 24
+                            radius: 4
+                            z: (isSelected || draggingSelf) ? 4 : isHovered ? 3 : 1
+                            color: backend.displaySkin.clipOverlay
+                            border.width: (isSelected || isHovered || draggingSelf) ? 2 : 1
+                            border.color: (isSelected || isHovered || draggingSelf) ? backend.displaySkin.accent : "#9086a5"
+                            HoverHandler {
+                                id: noteHover
+                                onHoveredChanged: {
+                                    if (hovered) root.hoveredNoteId = noteBlock.modelData.id
+                                    else if (root.hoveredNoteId === noteBlock.modelData.id) root.hoveredNoteId = ""
+                                }
+                            }
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: noteBlock.tiny ? 0 : 5
+                                anchors.rightMargin: noteBlock.tiny ? 0 : 5
+                                spacing: 4
+                                clip: true
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: noteBlock.width >= 18
+                                    text: (noteBlock.modelData.index < 10 ? "0" : "") + noteBlock.modelData.index
+                                    color: "#ffffff"
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: !noteBlock.narrow
+                                    width: Math.max(0, parent.width - 22)
+                                    text: (noteBlock.modelData.text || "").trim().length > 0
+                                        ? noteBlock.modelData.text.replace(/\r?\n/g, " ")
+                                        : (root.english ? "Empty note" : "空便签")
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: (noteBlock.modelData.text || "").trim().length > 0 ? "#ffffff" : "#ddd6eb"
+                                    font.pixelSize: 11
+                                }
+                            }
+                            Rectangle {
+                                visible: noteBlock.isSelected || noteBlock.isHovered || noteBlock.draggingSelf
+                                x: noteBlock.tiny ? -6 : 1
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: noteBlock.tiny ? 3 : 3
+                                height: noteBlock.tiny ? 14 : 14
+                                radius: 1.5
+                                color: backend.displaySkin.accent
+                            }
+                            Rectangle {
+                                visible: noteBlock.isSelected || noteBlock.isHovered || noteBlock.draggingSelf
+                                x: noteBlock.tiny ? parent.width + 3 : parent.width - 4
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 3
+                                height: 14
+                                radius: 1.5
+                                color: backend.displaySkin.accent
+                            }
+                            MouseArea {
+                                id: noteArea
+                                anchors.fill: parent
+                                anchors.leftMargin: (noteBlock.isSelected && noteBlock.tiny) ? -9 : 0
+                                anchors.rightMargin: (noteBlock.isSelected && noteBlock.tiny) ? -9 : 0
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                hoverEnabled: true
+                                preventStealing: true
+                                property real startX: 0
+                                property int origBegin: 0
+                                property int origEnd: 0
+                                property int dragMode: 0
+                                property int baseRev: -1
+                                property string basePath: ""
+                                property bool moved: false
+                                readonly property real grip: noteBlock.tiny ? 7 : Math.min(9, width * 0.28)
+                                cursorShape: (mouseX < grip || mouseX > width - grip) ? Qt.SizeHorCursor
+                                    : (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor)
+                                onPressed: function(mouse) {
+                                    root.takeOver()
+                                    root.forceActiveFocus()
+                                    root.selectNote(noteBlock.modelData.id, true)
+                                    if (mouse.button === Qt.RightButton) {
+                                        noteMenu.targetNote = noteBlock.modelData
+                                        noteMenu.popup(root, mapToItem(root, mouse.x, mouse.y))
+                                        return
+                                    }
+                                    startX = mapToItem(body, mouse.x, mouse.y).x
+                                    origBegin = noteBlock.modelData.begin
+                                    origEnd = noteBlock.modelData.end
+                                    dragMode = mouse.x < grip ? -1 : mouse.x > width - grip ? 1 : 0
+                                    baseRev = backend.revision
+                                    basePath = backend.projectPath
+                                    moved = false
+                                }
+                                onPositionChanged: function(mouse) {
+                                    if (!pressed || mouse.buttons !== Qt.LeftButton || basePath !== backend.projectPath) return
+                                    const curX = mapToItem(body, mouse.x, mouse.y).x
+                                    if (!moved) {
+                                        if (Math.abs(curX - startX) < 3) return
+                                        moved = true
+                                        backend.beginTimelineGesture()
+                                    }
+                                    const rawDelta = Math.round((curX - startX) / root.pixelsPerFrame)
+                                    const span = origEnd - origBegin
+                                    let delta = rawDelta
+                                    if (dragMode === 0) delta = Math.max(-origBegin, rawDelta)
+                                    else if (dragMode === -1) delta = Math.max(-origBegin, Math.min(span - 1, rawDelta))
+                                    else delta = Math.max(1 - span, rawDelta)
+                                    root.snapGuideFrame = -1
+                                    if (!(mouse.modifiers & Qt.AltModifier)) {
+                                        const edges = dragMode === 0 ? [origBegin + delta, origEnd + delta]
+                                            : [dragMode === -1 ? origBegin + delta : origEnd + delta]
+                                        delta += root.snapOffset(edges, null, function(s) {
+                                            if (dragMode === 0) return origBegin + delta + s >= 0
+                                            if (dragMode === -1) return origBegin + delta + s >= 0 && origBegin + delta + s < origEnd
+                                            return origEnd + delta + s > origBegin
+                                        })
+                                    }
+                                    const nb = dragMode === 1 ? origBegin : Math.max(0, origBegin + delta)
+                                    const ne = dragMode === -1 ? origEnd : Math.max(nb + 1, origEnd + delta)
+                                    root.noteDrag = { id: noteBlock.modelData.id, begin: nb, end: ne, mode: dragMode, rev: baseRev }
+                                }
+                                onReleased: function(mouse) {
+                                    if (!moved || !root.noteDrag) return
+                                    const d = root.noteDrag
+                                    root.noteDrag = null
+                                    root.snapGuideFrame = -1
+                                    backend.endTimelineGesture()
+                                    if (d.rev === backend.revision && basePath === backend.projectPath &&
+                                        (d.begin !== origBegin || d.end !== origEnd)) {
+                                        backend.setTimelineNoteRange(d.id, d.begin, d.end, d.rev)
+                                    }
+                                }
+                                onCanceled: root.cancelNoteDrag()
+                                onDoubleClicked: function(mouse) {
+                                    if (mouse.button !== Qt.LeftButton) return
+                                    root.cancelNoteDrag()
+                                    noteDialog.openEdit(noteBlock.modelData, root)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                id: noteDragBadge
+                visible: !!root.noteDrag
+                z: 60
+                x: Math.max(root.nameWidth + 6, Math.min(body.width - width - 6, root.noteDrag ? root.xOf(root.noteDrag.begin) : 0))
+                y: noteStrip.y + noteStrip.height + 4
+                width: badgeLabel.implicitWidth + 14
+                height: 22
+                radius: 4
+                color: backend.displaySkin.bgRaised
+                border.color: backend.displaySkin.accent
+                Text {
+                    id: badgeLabel
+                    anchors.centerIn: parent
+                    color: backend.displaySkin.text
+                    font.family: "Consolas"
+                    font.pixelSize: 11
+                    text: root.noteDrag ? (root.formatNoteTc(root.noteDrag.begin) + " – " + root.formatNoteTc(root.noteDrag.end)) : ""
+                }
+            }
+
+            Item {
+                id: noteGuideOverlay
+                objectName: "timelineNoteGuideOverlay"
+                x: root.nameWidth
+                y: noteStrip.y + noteStrip.height - 1
+                width: Math.max(0, body.width - x)
+                height: Math.max(0, body.height - y)
+                clip: true
+                enabled: false
+                z: 5
+                visible: !!root.activeGuideNote && noteStrip.visible
+                readonly property real leftPx: root.activeGuideNote ? Math.round(root.xOf(root.activeGuideNote.begin) - root.nameWidth) : 0
+                readonly property real rightPx: root.activeGuideNote ? Math.round(root.xOf(root.activeGuideNote.end) - root.nameWidth) : 0
+                Rectangle {
+                    x: noteGuideOverlay.leftPx
+                    width: Math.max(1, noteGuideOverlay.rightPx - noteGuideOverlay.leftPx)
+                    height: parent.height
+                    color: backend.displaySkin.accent
+                    opacity: 0.08
+                }
+                Rectangle {
+                    x: noteGuideOverlay.leftPx
+                    width: 1
+                    height: parent.height
+                    color: backend.displaySkin.accent
+                    opacity: 0.75
+                }
+                Rectangle {
+                    x: noteGuideOverlay.rightPx - 1
+                    width: 1
+                    height: parent.height
+                    color: backend.displaySkin.accent
+                    opacity: 0.75
+                }
+            }
 
             MdSplit {
                 id: trackSplit
                 objectName: "timelineTrackSplit"
                 anchors.fill: parent
-                anchors.topMargin: ruler.height
+                anchors.topMargin: ruler.height + noteStrip.height
                 vertical: true
                 showFirst: root.videoTracks.length > 0
                 showSecond: root.audioTracks.length > 0
@@ -3986,6 +4450,152 @@ Rectangle {
                     if (pressed) root.nameWidth = Math.max(88, Math.min(200, Math.round(mapToItem(body, mouse.x, 0).x)))
                 }
                 onReleased: backend.setLayoutValue("trackNameWidth", root.nameWidth)
+            }
+        }
+    }
+
+    Rectangle {
+        id: notePanel
+        objectName: "timelineNotesPanel"
+        visible: root.noteListOpen
+        x: root.notesWideLayout ? (root.width - width) : 0
+        y: root.notesWideLayout ? timelineHead.height : (root.height - height)
+        width: root.notesWideLayout ? root.noteListWidth : root.width
+        height: root.notesWideLayout ? Math.max(0, root.height - timelineHead.height) : root.noteListHeight
+        color: backend.displaySkin.bgRaised
+        z: 10
+        Rectangle {
+            visible: root.notesWideLayout
+            anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+            width: 1; color: backend.displaySkin.border
+        }
+        Rectangle {
+            visible: !root.notesWideLayout
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            height: 1; color: backend.displaySkin.border
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.leftMargin: root.notesWideLayout ? 1 : 0
+            anchors.topMargin: root.notesWideLayout ? 0 : 1
+            spacing: 0
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                Layout.leftMargin: 10
+                Layout.rightMargin: 6
+                spacing: 6
+                Text {
+                    Layout.fillWidth: true
+                    text: (root.english ? "Notes (" : "便签列表 (") + root.notesModel.length + ")"
+                    color: backend.displaySkin.text
+                    font.pixelSize: 13
+                    font.bold: true
+                }
+                MdButton {
+                    objectName: "notesPanelAddBtn"
+                    text: root.english ? "+ Add" : "+ 添加"
+                    pixelSize: 11
+                    implicitHeight: 24
+                    leftPadding: 6; rightPadding: 6
+                    enabled: !!backend.projectPath
+                    onClicked: noteDialog.openNew(backend.playhead, root.defaultNoteEnd(backend.playhead), root)
+                }
+                MdButton {
+                    objectName: "notesPanelCloseBtn"
+                    text: "×"
+                    flat: true
+                    width: 24; height: 24
+                    padding: 0
+                    pixelSize: 16
+                    onClicked: root.noteListOpen = false
+                }
+            }
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: backend.displaySkin.border }
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Text {
+                    anchors.centerIn: parent
+                    visible: root.notesModel.length === 0
+                    text: root.english ? "No notes in this sequence" : "当前时间线没有便签"
+                    color: backend.displaySkin.textMuted
+                    font.pixelSize: 12
+                }
+                ListView {
+                    id: notesListView
+                    objectName: "timelineNotesListView"
+                    anchors.fill: parent
+                    visible: root.notesModel.length > 0
+                    clip: true
+                    model: root.notesModel
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    delegate: Rectangle {
+                        id: noteRow
+                        required property var modelData
+                        objectName: "timelineNoteListRow." + modelData.id
+                        readonly property bool selected: root.selectedNoteId === modelData.id
+                        width: ListView.view.width
+                        height: 48
+                        color: selected ? backend.displaySkin.buttonDown : (rowHover.hovered ? backend.displaySkin.buttonHover : "transparent")
+                        activeFocusOnTab: true
+                        Rectangle {
+                            visible: noteRow.selected
+                            anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                            width: 3; color: backend.displaySkin.accent
+                        }
+                        Rectangle {
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                            height: 1; color: backend.displaySkin.border; opacity: 0.6
+                        }
+                        HoverHandler { id: rowHover }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: 8
+                            Text {
+                                text: (noteRow.modelData.index < 10 ? "0" : "") + noteRow.modelData.index
+                                color: noteRow.selected ? backend.displaySkin.accent : "#cec6de"
+                                font.pixelSize: 12
+                                font.bold: true
+                                Layout.preferredWidth: 22
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: (noteRow.modelData.text || "").trim().length > 0
+                                        ? noteRow.modelData.text.replace(/\r?\n/g, " ")
+                                        : (root.english ? "Empty note" : "空便签")
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: (noteRow.modelData.text || "").trim().length > 0 ? backend.displaySkin.text : backend.displaySkin.textMuted
+                                    font.pixelSize: 12
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: root.formatNoteTc(noteRow.modelData.begin) + " – " + root.formatNoteTc(noteRow.modelData.end)
+                                    color: backend.displaySkin.textFaint
+                                    font.family: "Consolas"
+                                    font.pixelSize: 11
+                                }
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: root.jumpToNote(noteRow.modelData.id)
+                            onDoubleClicked: noteDialog.openEdit(noteRow.modelData, noteRow)
+                        }
+                        Keys.onPressed: function(event) {
+                            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                                event.accepted = true
+                                root.jumpToNote(noteRow.modelData.id)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -1105,6 +1105,61 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
             }
             else if constexpr (std::is_same_v<T, AddTrack>) return applyAddTrack(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, UnlinkClip>) return applyUnlink(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, AddNote>) {
+                if (!isStableId(cmd.id) || !validNoteRange(cmd.begin, cmd.end) || cmd.text.size() > kMaxNoteTextBytes)
+                    return fail(std::move(sequence), {index, "invalid_note", "请检查便签编号、时间范围或文字长度"});
+                if (std::any_of(sequence.notes.begin(), sequence.notes.end(), [&](const TimelineNote& n){ return n.id == cmd.id; }))
+                    return fail(std::move(sequence), {index, "duplicate_note", "便签编号已存在"});
+                sequence.notes.push_back({cmd.id, cmd.begin, cmd.end, cmd.text});
+                sortNotes(sequence.notes);
+                ApplyOutcome o;
+                o.ok = true;
+                pushChange(o, "addNote", cmd.id, std::nullopt, HalfOpenRange{cmd.begin, cmd.end}, "notes");
+                o.sequence = std::move(sequence);
+                return o;
+            }
+            else if constexpr (std::is_same_v<T, SetNoteRange>) {
+                if (!validNoteRange(cmd.begin, cmd.end))
+                    return fail(std::move(sequence), {index, "invalid_note", "便签时间范围无效（至少 1 帧，起点 >= 0）"});
+                auto it = std::find_if(sequence.notes.begin(), sequence.notes.end(), [&](const TimelineNote& n){ return n.id == cmd.id; });
+                if (it == sequence.notes.end())
+                    return fail(std::move(sequence), {index, "note_not_found", "未找到指定便签: " + cmd.id});
+                const HalfOpenRange before{it->begin, it->end};
+                it->begin = cmd.begin;
+                it->end = cmd.end;
+                sortNotes(sequence.notes);
+                ApplyOutcome o;
+                o.ok = true;
+                pushChange(o, "setNoteRange", cmd.id, before, HalfOpenRange{cmd.begin, cmd.end}, "notes");
+                o.sequence = std::move(sequence);
+                return o;
+            }
+            else if constexpr (std::is_same_v<T, SetNoteText>) {
+                if (cmd.text.size() > kMaxNoteTextBytes)
+                    return fail(std::move(sequence), {index, "invalid_note", "便签文字超出长度上限"});
+                auto it = std::find_if(sequence.notes.begin(), sequence.notes.end(), [&](const TimelineNote& n){ return n.id == cmd.id; });
+                if (it == sequence.notes.end())
+                    return fail(std::move(sequence), {index, "note_not_found", "未找到指定便签: " + cmd.id});
+                it->text = cmd.text;
+                const HalfOpenRange span{it->begin, it->end};
+                ApplyOutcome o;
+                o.ok = true;
+                pushChange(o, "setNoteText", cmd.id, span, span, "notes");
+                o.sequence = std::move(sequence);
+                return o;
+            }
+            else if constexpr (std::is_same_v<T, DeleteNote>) {
+                auto it = std::find_if(sequence.notes.begin(), sequence.notes.end(), [&](const TimelineNote& n){ return n.id == cmd.id; });
+                if (it == sequence.notes.end())
+                    return fail(std::move(sequence), {index, "note_not_found", "未找到指定便签: " + cmd.id});
+                const HalfOpenRange before{it->begin, it->end};
+                sequence.notes.erase(it);
+                ApplyOutcome o;
+                o.ok = true;
+                pushChange(o, "deleteNote", cmd.id, before, std::nullopt, "notes");
+                o.sequence = std::move(sequence);
+                return o;
+            }
             else {
                 ApplyOutcome o;
                 o.ok = false;
@@ -1134,7 +1189,10 @@ ApplyOutcome applyBatch(Sequence sequence,const std::vector<Command>& operations
         }
         cuts.resize(n);
     }
+    std::unordered_set<Id> noteTextSeen;
     for (int i = 0; i < static_cast<int>(operations.size()); ++i) {
+        if (const auto* nt = std::get_if<SetNoteText>(&operations[i]); nt && !noteTextSeen.insert(nt->id).second)
+            return fail(std::move(sequence), {i, "duplicate_note", "duplicate setNoteText for note " + nt->id});
         const auto* replace=std::get_if<ReplaceClip>(&operations[i]);
         auto step = replace ? applyReplace(all.sequence,*replace,i,hasSound) : applyCommand(all.sequence,operations[i],i);
         if (!step.ok) {

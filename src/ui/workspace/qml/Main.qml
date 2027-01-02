@@ -616,9 +616,86 @@ ApplicationWindow {
     font.family: "Segoe UI"
     font.pixelSize: 14
     property bool isMaximized: visibility === Window.Maximized
+    property bool isFullScreen: visibility === Window.FullScreen
+    property rect lastNormalRect: Qt.rect(100, 100, 1440, 900)
+    property var fullscreenSnapshot: null
+    function captureNormalRect() {
+        if (visibility === Window.Windowed && visible && !closePhase && !fullscreenSnapshot && width > 0 && height > 0) {
+            lastNormalRect = Qt.rect(x, y, width, height)
+        }
+    }
+    onXChanged: captureNormalRect()
+    onYChanged: captureNormalRect()
+    onWidthChanged: {
+        captureNormalRect()
+        if (keysDialog.visible) keysDialog.clampToWindow(false)
+    }
+    onHeightChanged: {
+        captureNormalRect()
+        if (keysDialog.visible) keysDialog.clampToWindow(false)
+    }
+    onVisibilityChanged: function(visibility) {
+        if (visibility === Window.Windowed && !fullscreenSnapshot) captureNormalRect()
+    }
     function toggleMaximized() {
+        if (root.isFullScreen) { root.exitFullscreen(); return }
         if (root.visibility === Window.Maximized) root.showNormal()
         else root.showMaximized()
+    }
+    function enterFullscreen() {
+        if (root.isFullScreen) return
+        const wasMax = root.visibility === Window.Maximized
+        const snapRect = wasMax ? lastNormalRect : Qt.rect(root.x, root.y, root.width, root.height)
+        fullscreenSnapshot = {
+            wasMaximized: wasMax,
+            x: snapRect.x,
+            y: snapRect.y,
+            width: Math.max(400, snapRect.width),
+            height: Math.max(300, snapRect.height),
+            screenName: root.screen ? root.screen.name : ""
+        }
+        root.showFullScreen()
+    }
+    function exitFullscreen() {
+        if (!root.isFullScreen) return
+        const snap = fullscreenSnapshot
+        fullscreenSnapshot = null
+        if (snap && snap.wasMaximized) {
+            root.showMaximized()
+            return
+        }
+        root.showNormal()
+        if (snap) {
+            let nx = snap.x, ny = snap.y, nw = snap.width, nh = snap.height
+            const scr = root.screen
+            if (scr) {
+                const vx = scr.virtualX, vy = scr.virtualY, vw = scr.width, vh = scr.height
+                const visibleX = nx < vx + vw - 60 && nx + nw > vx + 60
+                const visibleY = ny < vy + vh - 60 && ny + nh > vy + 40
+                if (!visibleX || !visibleY) {
+                    nw = Math.min(nw, vw)
+                    nh = Math.min(nh, vh)
+                    nx = vx + Math.max(0, Math.round((vw - nw) / 2))
+                    ny = vy + Math.max(0, Math.round((vh - nh) / 2))
+                }
+            }
+            root.x = nx
+            root.y = ny
+            root.width = nw
+            root.height = nh
+        }
+    }
+    function toggleFullscreen() {
+        if (root.isFullScreen) root.exitFullscreen()
+        else root.enterFullscreen()
+    }
+    Connections {
+        target: backend
+        function onToggleFullscreenRequested() {
+            if (!root.active && !root.isFullScreen) return
+            if (keysDialog.visible || sequencesDialog.visible || canvasDialog.visible || mixer.visible || soundRoutes.visible || assetInfoDialog.visible) return
+            root.toggleFullscreen()
+        }
     }
 
     property alias tooltipLayer: tooltipLayer
@@ -709,22 +786,31 @@ ApplicationWindow {
         Shortcut {
             required property var modelData
             objectName: "shortcut."+modelData.id
-            context: Qt.ApplicationShortcut
+            readonly property bool fullscreenToggle: modelData.id==="window.toggleFullscreen"
+            context: fullscreenToggle ? Qt.WindowShortcut : Qt.ApplicationShortcut
             readonly property bool deletion: modelData.id==="edit.delete" || modelData.id==="edit.rippleDelete"
             readonly property bool directional: modelData.id==="edit.selectForward" || modelData.id==="edit.selectBackward"
             readonly property bool fitViewer: modelData.id==="preview.fit"
-            enabled: (!fitViewer || !root.Overlay.overlay.visible) &&
+            enabled: (!fullscreenToggle || (root.active && !timelineSurface.clipCaptured &&
+                     !timelineSurface.pendingClipEdit && !assetBin.draggingAsset && !sourceView.draggingSource &&
+                     !root.Overlay.overlay.visible)) &&
+                     (!fitViewer || !root.Overlay.overlay.visible) &&
                      (!directional || (!root.Overlay.overlay.visible && !timelineSurface.clipCaptured &&
                      !timelineSurface.pendingClipEdit && !assetBin.draggingAsset && !sourceView.draggingSource)) &&
-                     (!deletion || (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
-                     !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset)) &&
+                     (!deletion || ((modelData.id==="edit.delete" && timelineSurface.canDeleteFocusedNote) ||
+                     (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
+                     !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset))) &&
                      (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
                      !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !soundRoutes.visible && !mixer.visible && !sequencesDialog.visible && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
-            autoRepeat: !fitViewer && !ripple && !deletion && !directional && modelData.id !== "edit.paste"
+            autoRepeat: !fullscreenToggle && !fitViewer && !ripple && !deletion && !directional && modelData.id !== "edit.paste"
             sequences: root.actionBindings[modelData.id] || []
             onActivated: {
+                if (modelData.id === "edit.delete" && timelineSurface.canDeleteFocusedNote) {
+                    if (!root.Overlay.overlay.visible) timelineSurface.deleteFocusedNote()
+                    return
+                }
                 if (modelData.id !== "edit.paste" || !root.pasteArea) {
                     backend.invokeAction(modelData.id)
                     return
@@ -766,8 +852,8 @@ ApplicationWindow {
                 objectName: "headerDrag"
                 anchors.fill: parent
                 acceptedButtons: Qt.LeftButton
-                onPressed: root.startSystemMove()
-                onDoubleClicked: root.toggleMaximized()
+                onPressed: if (!root.isFullScreen) root.startSystemMove()
+                onDoubleClicked: root.isFullScreen ? root.exitFullscreen() : root.toggleMaximized()
             }
 
             RowLayout {
@@ -992,7 +1078,7 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { id: "winMin", icon: "winMin", tip: "最小化", danger: false, kind: "min" },
-                        { id: "winMax", icon: root.isMaximized ? "winRestore" : "winMax", tip: root.isMaximized ? "还原" : "最大化", danger: false, kind: "max" },
+                        { id: "winMax", icon: (root.isMaximized || root.isFullScreen) ? "winRestore" : "winMax", tip: root.isFullScreen ? "退出全屏" : (root.isMaximized ? "还原" : "最大化"), danger: false, kind: "max" },
                         { id: "winClose", icon: "winClose", tip: "关闭", danger: true, kind: "close" }
                     ]
                     delegate: Rectangle {
@@ -1412,48 +1498,214 @@ ApplicationWindow {
         id: keysDialog
         objectName: "keysDialog"
         heading: "快捷键"
-        anchors.centerIn: parent
-        width: Math.min(550,root.width*.95)
-        height: Math.min(600,root.height*.9)
         property string error: ""
+        property real userWidth: 0
+        readonly property var actionsList: JSON.parse(backend.actionsJson).actions || []
+        FontMetrics { id: keyMetrics; font.family: "Segoe UI"; font.pixelSize: 13 }
+        readonly property real minKeyFieldWidth: Math.max(132, Math.ceil(keyMetrics.advanceWidth("Ctrl+Alt+Shift+A")) + 24)
+        readonly property real longestLabelWidth: {
+            let maxW = 140
+            for (const a of actionsList) maxW = Math.max(maxW, keyMetrics.advanceWidth(a.label || ""))
+            return Math.min(220, Math.ceil(maxW) + 16)
+        }
+        readonly property real preferredDialogWidth: Math.max(590, Math.ceil(longestLabelWidth + 2 * (minKeyFieldWidth + 32) + 12 + 28 + 48))
+        function clampToWindow(recenter) {
+            const maxW = Math.max(320, root.width - 24)
+            const minW = Math.min(340, maxW)
+            const maxH = Math.max(260, root.height * 0.9)
+            const desiredW = userWidth > 0 ? userWidth : preferredDialogWidth
+            width = Math.max(minW, Math.min(maxW, desiredW))
+            height = Math.min(600, maxH)
+            if (recenter) {
+                x = Math.round((root.width - width) / 2)
+                y = Math.round((root.height - height) / 2)
+            } else {
+                x = Math.max(8, Math.min(root.width - width - 8, x))
+                y = Math.max(8, Math.min(root.height - height - 8, y))
+            }
+        }
+        onAboutToShow: clampToWindow(true)
         function assign(id,slot,key) {error=backend.changeShortcut(id,slot,key)}
-        contentItem: ColumnLayout {
-            ListView {
-                Layout.fillWidth:true
-                Layout.fillHeight:true
-                clip:true
-                model: JSON.parse(backend.actionsJson).actions
-                delegate: RowLayout {
-                    required property var modelData
-                    width:ListView.view.width
-                    height:40
-                    id:entry
-                    Text { text:entry.modelData.label; color:backend.displaySkin.text; Layout.fillWidth:true; elide:Text.ElideRight }
-                    Repeater {
-                        model:Math.max(2,entry.modelData.sequences.length)
-                        Row {
-                            required property int index
-                            spacing:2
-                            TextField {
-                                width:130
-                                color:backend.displaySkin.text
-                                selectByMouse:true
-                                enabled:index<=entry.modelData.sequences.length
-                                text:entry.modelData.sequences[index] || ""
-                                onAccepted:keysDialog.assign(entry.modelData.id,index,text)
-                                background:Rectangle { color:backend.displaySkin.bgSunken; radius:4 }
+        background: Rectangle {
+            color: backend.displaySkin.bgRaised
+            border.color: backend.displaySkin.border
+            border.width: 1
+            radius: 9
+            MouseArea {
+                id: keysResizeLeft
+                objectName: "keysDialogResizeLeft"
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.topMargin: 56
+                anchors.bottomMargin: 8
+                width: 10
+                cursorShape: Qt.SizeHorCursor
+                preventStealing: true
+                property real startGlobalX: 0
+                property real startX: 0
+                property real startW: 0
+                onPressed: function(mouse) {
+                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
+                    startGlobalX = g.x
+                    startX = keysDialog.x
+                    startW = keysDialog.width
+                }
+                onPositionChanged: function(mouse) {
+                    if (!pressed) return
+                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
+                    const rightEdge = startX + startW
+                    const maxW = Math.max(320, Math.min(rightEdge - 8, root.width - 24))
+                    const minW = Math.min(340, maxW)
+                    const nextW = Math.max(minW, Math.min(maxW, Math.round(startW - (g.x - startGlobalX))))
+                    keysDialog.width = nextW
+                    keysDialog.x = rightEdge - nextW
+                    keysDialog.userWidth = nextW
+                }
+            }
+            MouseArea {
+                id: keysResizeRight
+                objectName: "keysDialogResizeRight"
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.topMargin: 56
+                anchors.bottomMargin: 8
+                width: 10
+                cursorShape: Qt.SizeHorCursor
+                preventStealing: true
+                property real startGlobalX: 0
+                property real startX: 0
+                property real startW: 0
+                onPressed: function(mouse) {
+                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
+                    startGlobalX = g.x
+                    startX = keysDialog.x
+                    startW = keysDialog.width
+                }
+                onPositionChanged: function(mouse) {
+                    if (!pressed) return
+                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
+                    const maxW = Math.max(320, Math.min(root.width - startX - 8, root.width - 24))
+                    const minW = Math.min(340, maxW)
+                    const nextW = Math.max(minW, Math.min(maxW, Math.round(startW + (g.x - startGlobalX))))
+                    keysDialog.width = nextW
+                    keysDialog.userWidth = nextW
+                }
+            }
+        }
+        contentItem: Item {
+            id: keysContentWrap
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 10
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    ListView {
+                        id: keysListView
+                        objectName: "keysDialogList"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.rightMargin: 28
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        clip: true
+                        spacing: 4
+                        model: keysDialog.actionsList
+                        ScrollBar.vertical: keysScrollBar
+                        delegate: Item {
+                            id: entry
+                            required property var modelData
+                            readonly property int slotCount: Math.max(2, entry.modelData.sequences.length)
+                            readonly property bool stacked: keysListView.width < 460
+                            readonly property real clearW: 26
+                            readonly property real fieldGap: 6
+                            readonly property real labelColW: stacked ? keysListView.width
+                                : Math.max(110, Math.min(240, Math.round(keysListView.width * 0.28)))
+                            readonly property real slotsAreaW: stacked ? keysListView.width : Math.max(100, keysListView.width - labelColW - 8)
+                            readonly property int colsPerRow: Math.max(1, stacked ? (keysListView.width < 290 ? 1 : 2) : Math.min(slotCount, Math.max(2, Math.floor((slotsAreaW + fieldGap) / (keysDialog.minKeyFieldWidth + clearW + fieldGap)))))
+                            readonly property int slotRows: Math.ceil(slotCount / colsPerRow)
+                            readonly property real cellW: Math.max(80, Math.floor((slotsAreaW - (colsPerRow - 1) * fieldGap) / colsPerRow))
+                            readonly property real fieldW: Math.max(48, cellW - clearW - 2)
+                            width: keysListView.width
+                            height: (stacked ? 22 : 0) + slotRows * 34 + Math.max(0, slotRows - 1) * 4 + 4
+                            Text {
+                                id: actionNameText
+                                x: 0
+                                y: entry.stacked ? 2 : Math.round((entry.height - height) / 2)
+                                width: entry.labelColW
+                                text: entry.modelData.label
+                                color: backend.displaySkin.text
+                                font.pixelSize: 13
+                                elide: Text.ElideRight
                             }
-                            MdButton { text:"×"; flat:true; enabled:index<entry.modelData.sequences.length
-                                onClicked:keysDialog.assign(entry.modelData.id,index,"") }
+                            Grid {
+                                x: entry.stacked ? 0 : entry.labelColW + 8
+                                y: entry.stacked ? 24 : Math.round((entry.height - height) / 2)
+                                columns: entry.colsPerRow
+                                columnSpacing: entry.fieldGap
+                                rowSpacing: 4
+                                Repeater {
+                                    model: entry.slotCount
+                                    Row {
+                                        required property int index
+                                        spacing: 2
+                                        TextField {
+                                            objectName: "keySlotInput"
+                                            width: entry.fieldW
+                                            height: 30
+                                            color: backend.displaySkin.text
+                                            font.pixelSize: 12
+                                            selectByMouse: true
+                                            enabled: index <= entry.modelData.sequences.length
+                                            text: entry.modelData.sequences[index] || ""
+                                            onAccepted: keysDialog.assign(entry.modelData.id, index, text)
+                                            background: Rectangle {
+                                                color: backend.displaySkin.bgSunken
+                                                border.color: parent.activeFocus ? backend.displaySkin.accent : backend.displaySkin.border
+                                                radius: 4
+                                            }
+                                        }
+                                        MdButton {
+                                            objectName: "keyClearBtn"
+                                            width: entry.clearW
+                                            height: 30
+                                            padding: 0
+                                            text: "×"
+                                            flat: true
+                                            enabled: index < entry.modelData.sequences.length
+                                            onClicked: keysDialog.assign(entry.modelData.id, index, "")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    ScrollBar {
+                        id: keysScrollBar
+                        objectName: "keysDialogScrollBar"
+                        anchors.right: parent.right
+                        anchors.rightMargin: 2
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 10
+                        policy: ScrollBar.AlwaysOn
+                    }
                 }
-                ScrollBar.vertical: ScrollBar {}
-            }
-            RowLayout {
-                Text { Layout.fillWidth:true; text:keysDialog.error; color:backend.displaySkin.text }
-                MdButton { text:"恢复默认"; onClicked:keysDialog.assign("",-1,"") }
-                MdButton { text:"完成"; onClicked:keysDialog.close() }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        objectName: "keysDialogError"
+                        Layout.fillWidth: true
+                        text: keysDialog.error
+                        color: backend.displaySkin.danger
+                        elide: Text.ElideRight
+                    }
+                    MdButton { objectName: "keysResetBtn"; text: "恢复默认"; onClicked: keysDialog.assign("", -1, "") }
+                    MdButton { objectName: "keysDoneBtn"; text: "完成"; primary: true; onClicked: keysDialog.close() }
+                }
             }
         }
     }
@@ -1763,7 +2015,7 @@ ApplicationWindow {
         id: resizeBorders
         objectName: "resizeBorders"
         anchors.fill: parent
-        visible: !root.isMaximized
+        visible: !root.isMaximized && !root.isFullScreen
         z: 1000
         enabled: visible
         property int grip: 6

@@ -32,6 +32,7 @@ J flatten(const Sequence& seq) {
     out["adjustments"]=doc.at("adjustments");
     out["nested"]=doc.at("nested");
     for(const auto& m:seq.markers) out["marker/"+std::to_string(m.frame)]=m;
+    for(const auto& n:seq.notes) out["note/"+n.id]=n;
     return out;
 }
 
@@ -86,6 +87,8 @@ J operationDelta(const Sequence& before,const Sequence& after) {
         if (diffTracks(before.videoTracks,after.videoTracks) && diffTracks(before.audioTracks,after.audioTracks)) {
             for (const auto& m:before.markers) left["marker/"+std::to_string(m.frame)]=m;
             for (const auto& m:after.markers) right["marker/"+std::to_string(m.frame)]=m;
+            for (const auto& n:before.notes) left["note/"+n.id]=n;
+            for (const auto& n:after.notes) right["note/"+n.id]=n;
             auto result=difference(left,right);
             for (auto& item:delta) result.push_back(std::move(item));
             return result;
@@ -120,6 +123,7 @@ Sequence unflatten(const Sequence& original,const J& flat) {
     doc["adjustments"]=flat.at("adjustments");
     doc["nested"]=flat.at("nested");
     doc["markers"]=J::array();
+    doc["notes"]=J::array();
     std::map<std::string,J> tracks;
     std::map<int64_t,J> markers;
     for(const auto& [key,v]:flat.items()) {
@@ -128,6 +132,7 @@ Sequence unflatten(const Sequence& original,const J& flat) {
             tracks[key.substr(6)]["clips"]=J::array();
         }
         if(key.starts_with("marker/")) markers.emplace(std::stoll(key.substr(7)),v);
+        if(key.starts_with("note/")) doc["notes"].push_back(v);
     }
     for(auto& [frame,name]:markers) doc["markers"].push_back(name.is_string()?J(Marker{frame,name.get<std::string>()}):name);
     for(const auto& [key,v]:flat.items()) if(key.starts_with("clip/")) {
@@ -166,6 +171,15 @@ J summary(const J& delta) {
             item["frame"]=std::stoll(object.substr(7));
             if(b.is_string()) item["beforeName"]=b;
             if(a.is_string()) item["afterName"]=a;
+        }
+        if(object.starts_with("note/")) {
+            item["noteId"]=object.substr(5);
+            if(b.is_object() && b.contains("begin") && b.contains("end"))
+                item["before"]={{"begin",b.at("begin")},{"end",b.at("end")}};
+            if(a.is_object() && a.contains("begin") && a.contains("end"))
+                item["after"]={{"begin",a.at("begin")},{"end",a.at("end")}};
+            items.push_back(std::move(item));
+            continue;
         }
         for(auto key:{"before","after"}) {
             const auto& value=d.at(key);

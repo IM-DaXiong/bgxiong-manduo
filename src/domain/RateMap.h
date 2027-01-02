@@ -107,6 +107,15 @@ inline void convertRate(Sequence& seq,Rational rate,int64_t* begin=nullptr,int64
         marker.frame=convert(marker.frame);
         if (!marks.insert(marker.frame).second) throw RateError("short_marker","标记会重合，请先调整标记");
     }
+    for (auto& note:seq.notes) {
+        note.begin=convert(note.begin);
+        note.end=convert(note.end);
+        if (note.end<=note.begin) {
+            if (note.begin>=INT32_MAX) throw RateError("invalid_range","便签范围换算后超出工程帧数限制");
+            note.end=note.begin+1;
+        }
+    }
+    sortNotes(seq.notes);
     if (begin && end) {
         *begin=convert(*begin);
         *end=convert(*end);

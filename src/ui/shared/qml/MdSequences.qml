@@ -90,7 +90,9 @@ MdDialog {
                     onClicked:dlg.apply("switch",{childId:row.modelData.sequenceId})}
                 MdButton {text:"插入";enabled:!row.active && row.modelData.end>0
                     onClicked:dlg.apply("insert",{childId:row.modelData.sequenceId,begin:backend.playhead})}
-                MdButton {text:dlg.confirmId===row.modelData.sequenceId?"确认删除":"删除";enabled:!row.active
+                MdButton {text:dlg.confirmId===row.modelData.sequenceId
+                        ? (row.modelData.noteCount>0 ? ("确认删除("+row.modelData.noteCount+"便签)") : "确认删除")
+                        : "删除";enabled:!row.active
                     onClicked:if(dlg.confirmId===row.modelData.sequenceId)dlg.apply("delete",{childId:dlg.confirmId})
                               else dlg.confirmId=row.modelData.sequenceId}
             }

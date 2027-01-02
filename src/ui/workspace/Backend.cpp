@@ -187,6 +187,7 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
         connect(cb,&QClipboard::dataChanged,this,[this] { clipsCopiedLast_=false; });
     connect(this,&Backend::selectionChanged,this,&Backend::checkSilenceContext);
     connect(this,&Backend::projectChanged,this,&Backend::timelineMetadataChanged);
+    connect(this,&Backend::projectChanged,this,&Backend::timelineNotesChanged);
     connect(this,&Backend::projectChanged,this,&Backend::timelineColorsChanged);
     connect(this,&Backend::projectChanged,this,&Backend::timelineTrackFlagsChanged);
     visibilityTimer_.setSingleShot(true);
@@ -1936,6 +1937,120 @@ QVariantList Backend::timelineMarkers() const {
     return markers;
 }
 
+QVariantList Backend::timelineNotes() const {
+    QVariantList out;
+    if (!session_ || session_->store().sequenceIds().empty()) return out;
+    auto notes = viewSequence().notes;
+    manduo::sortNotes(notes);
+    out.reserve(static_cast<int>(notes.size()));
+    for (int i = 0; i < static_cast<int>(notes.size()); ++i) {
+        const auto& n = notes[static_cast<size_t>(i)];
+        out.append(QVariantMap{
+            {"id", QString::fromStdString(n.id)},
+            {"index", i + 1},
+            {"begin", static_cast<int>(n.begin)},
+            {"end", static_cast<int>(n.end)},
+            {"text", QString::fromStdString(n.text)}
+        });
+    }
+    return out;
+}
+
+QVariantMap Backend::addTimelineNote(int begin, int end, const QString& text, int expectedRevision) {
+    if (!session_ || session_->store().sequenceIds().empty())
+        return {{"ok", false}, {"error", tr("请先打开工程")}};
+    const auto& seq = viewSequence();
+    if (expectedRevision >= 0 && seq.revision != expectedRevision)
+        return {{"ok", false}, {"error", tr("工程已更新，请重试")}};
+    if (!manduo::validNoteRange(begin, end))
+        return {{"ok", false}, {"error", tr("范围无效：开始需 ≥ 0 且至少保留 1 帧")}};
+    const std::string rawText = text.toStdString();
+    if (rawText.size() > manduo::kMaxNoteTextBytes)
+        return {{"ok", false}, {"error", tr("修改意见超出长度限制")}};
+    const auto id = newClipId("note");
+    const bool ok = commitOps({manduo::AddNote{id, begin, end, rawText}}, tr("已添加便签"), &seq);
+    if (!ok) return {{"ok", false}, {"error", status_}};
+    return {{"ok", true}, {"id", QString::fromStdString(id)}, {"error", QString{}}};
+}
+
+QVariantMap Backend::setTimelineNoteRange(const QString& id, int begin, int end, int expectedRevision) {
+    if (!session_ || session_->store().sequenceIds().empty())
+        return {{"ok", false}, {"error", tr("请先打开工程")}};
+    const auto& seq = viewSequence();
+    if (expectedRevision >= 0 && seq.revision != expectedRevision)
+        return {{"ok", false}, {"error", tr("工程已更新，请重试")}};
+    if (!manduo::validNoteRange(begin, end))
+        return {{"ok", false}, {"error", tr("范围无效：开始需 ≥ 0 且至少保留 1 帧")}};
+    const auto noteId = id.toStdString();
+    const auto it = std::find_if(seq.notes.begin(), seq.notes.end(), [&](const manduo::TimelineNote& n){ return n.id == noteId; });
+    if (it == seq.notes.end())
+        return {{"ok", false}, {"error", tr("便签不存在或已被删除")}};
+    if (it->begin == begin && it->end == end)
+        return {{"ok", true}, {"id", id}, {"error", QString{}}};
+    const bool ok = commitOps({manduo::SetNoteRange{noteId, begin, end}}, tr("已调整便签范围"), &seq);
+    if (!ok) return {{"ok", false}, {"error", status_}};
+    return {{"ok", true}, {"id", id}, {"error", QString{}}};
+}
+
+QVariantMap Backend::setTimelineNoteText(const QString& id, const QString& text, int expectedRevision) {
+    if (!session_ || session_->store().sequenceIds().empty())
+        return {{"ok", false}, {"error", tr("请先打开工程")}};
+    const auto& seq = viewSequence();
+    if (expectedRevision >= 0 && seq.revision != expectedRevision)
+        return {{"ok", false}, {"error", tr("工程已更新，请重试")}};
+    const auto rawText = text.toStdString();
+    if (rawText.size() > manduo::kMaxNoteTextBytes)
+        return {{"ok", false}, {"error", tr("修改意见超出长度限制")}};
+    const auto noteId = id.toStdString();
+    const auto it = std::find_if(seq.notes.begin(), seq.notes.end(), [&](const manduo::TimelineNote& n){ return n.id == noteId; });
+    if (it == seq.notes.end())
+        return {{"ok", false}, {"error", tr("便签不存在或已被删除")}};
+    if (it->text == rawText)
+        return {{"ok", true}, {"id", id}, {"error", QString{}}};
+    const bool ok = commitOps({manduo::SetNoteText{noteId, rawText}}, rawText.empty() ? tr("已清空便签意见") : tr("已更新便签意见"), &seq);
+    if (!ok) return {{"ok", false}, {"error", status_}};
+    return {{"ok", true}, {"id", id}, {"error", QString{}}};
+}
+
+QVariantMap Backend::updateTimelineNote(const QString& id, int begin, int end, const QString& text, int expectedRevision) {
+    if (!session_ || session_->store().sequenceIds().empty())
+        return {{"ok", false}, {"error", tr("请先打开工程")}};
+    const auto& seq = viewSequence();
+    if (expectedRevision >= 0 && seq.revision != expectedRevision)
+        return {{"ok", false}, {"error", tr("工程已更新，请重试")}};
+    if (!manduo::validNoteRange(begin, end))
+        return {{"ok", false}, {"error", tr("范围无效：开始需 ≥ 0 且至少保留 1 帧")}};
+    const auto rawText = text.toStdString();
+    if (rawText.size() > manduo::kMaxNoteTextBytes)
+        return {{"ok", false}, {"error", tr("修改意见超出长度限制")}};
+    const auto noteId = id.toStdString();
+    const auto it = std::find_if(seq.notes.begin(), seq.notes.end(), [&](const manduo::TimelineNote& n){ return n.id == noteId; });
+    if (it == seq.notes.end())
+        return {{"ok", false}, {"error", tr("便签不存在或已被删除")}};
+    std::vector<manduo::Command> ops;
+    if (it->begin != begin || it->end != end) ops.emplace_back(manduo::SetNoteRange{noteId, begin, end});
+    if (it->text != rawText) ops.emplace_back(manduo::SetNoteText{noteId, rawText});
+    if (ops.empty()) return {{"ok", true}, {"id", id}, {"error", QString{}}};
+    const bool ok = commitOps(std::move(ops), tr("已更新便签"), &seq);
+    if (!ok) return {{"ok", false}, {"error", status_}};
+    return {{"ok", true}, {"id", id}, {"error", QString{}}};
+}
+
+QVariantMap Backend::deleteTimelineNote(const QString& id, int expectedRevision) {
+    if (!session_ || session_->store().sequenceIds().empty())
+        return {{"ok", false}, {"error", tr("请先打开工程")}};
+    const auto& seq = viewSequence();
+    if (expectedRevision >= 0 && seq.revision != expectedRevision)
+        return {{"ok", false}, {"error", tr("工程已更新，请重试")}};
+    const auto noteId = id.toStdString();
+    const auto it = std::find_if(seq.notes.begin(), seq.notes.end(), [&](const manduo::TimelineNote& n){ return n.id == noteId; });
+    if (it == seq.notes.end())
+        return {{"ok", false}, {"error", tr("便签不存在或已被删除")}};
+    const bool ok = commitOps({manduo::DeleteNote{noteId}}, tr("已删除便签"), &seq);
+    if (!ok) return {{"ok", false}, {"error", status_}};
+    return {{"ok", true}, {"id", id}, {"error", QString{}}};
+}
+
 QVariantMap Backend::timelineColors() const {
     QVariantMap colors;
     if (!session_ || session_->store().sequenceIds().empty()) return colors;
@@ -3171,6 +3286,13 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
     // color edits preserve the playing graph, timeline delegates, and video
     // thumbnails while letting colored audio clips fetch color-keyed waveforms.
     const bool markerOnly=batch.operations.size()==1 && std::holds_alternative<manduo::SetMarker>(batch.operations.front());
+    const bool notesOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
+        [](const auto& op){
+            return std::holds_alternative<manduo::AddNote>(op) ||
+                   std::holds_alternative<manduo::SetNoteRange>(op) ||
+                   std::holds_alternative<manduo::SetNoteText>(op) ||
+                   std::holds_alternative<manduo::DeleteNote>(op);
+        });
     const bool colorsOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
         [](const auto& op){return std::holds_alternative<manduo::SetClipColor>(op);});
     const bool flagsOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
@@ -3179,8 +3301,16 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
                 return edit->action=="solo" || edit->action=="hidden";
             return std::holds_alternative<manduo::SetTrackMute>(op);
         });
-    if (result.ok && (markerOnly || colorsOnly || flagsOnly) && finishingTimelineGesture==&stripSequence_) {
+    if (result.ok && (markerOnly || notesOnly || colorsOnly || flagsOnly) && finishingTimelineGesture==&stripSequence_) {
         bool visibility=false;
+        if (notesOnly) {
+            auto applied=manduo::applyBatch(stripSequence_,batch.operations);
+            if (applied.ok) {
+                stripSequence_.notes=std::move(applied.sequence.notes);
+                stripRevision_=stripSequence_.revision=result.newRevision;
+                viewJson_.clear();
+            }
+        }
         if (colorsOnly) {
             bool patched=true;
             for (const auto& op:batch.operations) {
@@ -3224,6 +3354,7 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
         (void)viewSequence();
         status_=label;
         if (colorsOnly) emit timelineColorsChanged();
+        if (notesOnly) emit timelineNotesChanged();
         if (flagsOnly) {
             emit timelineTrackFlagsChanged();
 #ifdef MANDUO_HAS_MEDIA
@@ -4772,6 +4903,7 @@ bool Backend::invokeAction(const QString& actionId) {
         }
     }
     if (command == "fitProgramView") { emit fitProgramViewRequested(); return true; }
+    if (command == "window.toggleFullscreen") { emit toggleFullscreenRequested(); return true; }
     if (command == "togglePlay") { togglePlay(); return true; }
     if (command == "pressJ") { pressJ(); return true; }
     if (command == "pressK") { pressK(); return true; }

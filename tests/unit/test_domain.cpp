@@ -1102,7 +1102,134 @@ int main() {
         std::filesystem::remove_all(p1Dir);
     }
 
-    std::cout << "PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo\n";
+    // Timeline range notes: domain commands, sorting, validation, SQLite persistence,
+    // metadata-only commit, undo/redo, sequence new/copy/delete, RateMap, EditRevert, portable package.
+    {
+        auto seq = demoSequence();
+        // Empty text allowed; sorting by (begin, end, id); overlap allowed; same start allowed.
+        auto r1 = applyBatch(seq, {
+            AddNote{"n2", 50, 100, ""},
+            AddNote{"n1", 50, 80, "先看"},
+            AddNote{"n3", 10, 40, "第一段\n第二行"},
+            AddNote{"n0", 50, 80, "同区间"}
+        });
+        CHECK(r1.ok);
+        CHECK(r1.sequence.notes.size() == 4);
+        CHECK(r1.sequence.notes[0].id == "n3");
+        CHECK(r1.sequence.notes[1].id == "n0");
+        CHECK(r1.sequence.notes[2].id == "n1");
+        CHECK(r1.sequence.notes[3].id == "n2");
+        // Duplicate ID rejected.
+        CHECK(!applyCommand(r1.sequence, AddNote{"n1", 0, 10, ""}, 0).ok);
+        // Invalid range rejected (0 length, negative, > INT32_MAX).
+        CHECK(!applyCommand(r1.sequence, AddNote{"nx", 10, 10, ""}, 0).ok);
+        CHECK(!applyCommand(r1.sequence, AddNote{"ny", -1, 10, ""}, 0).ok);
+        CHECK(!applyCommand(r1.sequence, AddNote{"nz", 10, 2147483648LL, ""}, 0).ok);
+        // Update range re-sorts while keeping ID.
+        auto r2 = applyCommand(r1.sequence, SetNoteRange{"n2", 5, 25}, 0);
+        CHECK(r2.ok && r2.sequence.notes[0].id == "n2");
+        // Clearing text sets "" and never deletes.
+        auto r3 = applyCommand(r2.sequence, SetNoteText{"n3", ""}, 0);
+        CHECK(r3.ok && r3.sequence.notes.size() == 4);
+        CHECK(std::find_if(r3.sequence.notes.begin(), r3.sequence.notes.end(),
+                           [](const TimelineNote& n){ return n.id == "n3"; })->text.empty());
+        // Duplicate setNoteText in same batch rejected.
+        CHECK(!applyBatch(r3.sequence, {SetNoteText{"n1", "a"}, SetNoteText{"n1", "b"}}).ok);
+        // Delete removes only target.
+        auto r4 = applyCommand(r3.sequence, DeleteNote{"n0"}, 0);
+        CHECK(r4.ok && r4.sequence.notes.size() == 3);
+        CHECK(!applyCommand(r4.sequence, DeleteNote{"n0"}, 0).ok);
+        // JsonCodec strict validation: missing/null text & extra keys rejected.
+        bool rejected = false;
+        try { (void)commandFromJson(nlohmann::json{{"op","setNoteText"},{"id","n1"}}); } catch (...) { rejected = true; }
+        CHECK(rejected);
+        rejected = false;
+        try { (void)commandFromJson(nlohmann::json{{"op","setNoteText"},{"id","n1"},{"text",nullptr}}); } catch (...) { rejected = true; }
+        CHECK(rejected);
+        rejected = false;
+        try { (void)commandFromJson(nlohmann::json{{"op","setNoteText"},{"id","n1"},{"text","ok"},{"begin",0}}); } catch (...) { rejected = true; }
+        CHECK(rejected);
+        // Old snapshot without notes field loads empty.
+        auto snap = toJson(demoSequence());
+        snap.erase("notes");
+        CHECK(sequenceFromJson(snap).notes.empty());
+        // Corrupt note entry rejected.
+        auto corrupt = toJson(demoSequence());
+        corrupt["notes"] = nlohmann::json::array({{{"id","bad"},{"begin",20},{"end",10},{"text",""}}});
+        rejected = false;
+        try { (void)sequenceFromJson(corrupt); } catch (...) { rejected = true; }
+        CHECK(rejected);
+        // RateMap conversion (24 -> 25 and 25 -> 30000/1001, plus 1-frame floor).
+        auto rateSeq = r1.sequence;
+        rateSeq.notes.push_back({"tiny", 100, 101, "1f"});
+        convertRate(rateSeq, Rational{25, 1});
+        CHECK(rateSeq.notes.size() == 5);
+        for (const auto& n : rateSeq.notes) CHECK(validNoteRange(n.begin, n.end));
+        convertRate(rateSeq, Rational{30000, 1001});
+        CHECK(rateSeq.notes.size() == 5);
+        for (const auto& n : rateSeq.notes) CHECK(validNoteRange(n.begin, n.end));
+        // ProjectStore persistence, undo/redo, reopen, sequence new/copy/delete.
+        const auto noteDir = std::filesystem::temp_directory_path() / "manduo-domain-notes-test";
+        std::filesystem::remove_all(noteDir);
+        {
+            auto st = project::ProjectStore::create(noteDir, "notes-proj", "Notes", Rational{25, 1}, 640, 360);
+            auto c1 = st.commit({"notes-proj", "seq-1", 0, "req-n1", std::nullopt,
+                {AddNote{"na", 100, 175, ""}, AddNote{"nb", 200, 225, "保留环境声"}}});
+            CHECK(c1.ok);
+            CHECK(st.loadSequence("seq-1").notes.size() == 2);
+            auto c2 = st.commit({"notes-proj", "seq-1", c1.newRevision, "req-n2", std::nullopt,
+                {SetNoteText{"na", "改为远景"}, SetNoteText{"nb", ""}}});
+            CHECK(c2.ok);
+            auto afterText = st.loadSequence("seq-1").notes;
+            CHECK(afterText[0].text == "改为远景" && afterText[1].text.empty());
+            // Undo restores both text changes atomically.
+            auto u1 = st.undo(c2.undoToken, "undo-n2");
+            CHECK(u1.ok);
+            auto restored = st.loadSequence("seq-1").notes;
+            CHECK(restored[0].text.empty() && restored[1].text == "保留环境声");
+            auto re1 = st.redo(c2.undoToken, "redo-n2");
+            CHECK(re1.ok);
+            // Copy reissues IDs and preserves content; new starts empty.
+            auto cp = st.manageSequence({{"action","copy"},{"sequenceId","seq-1"},{"expectedRevision",re1.newRevision},{"requestId","copy-1"},{"name","Copy"}});
+            CHECK(cp.value("ok", false));
+            const auto copyId = cp.at("sequenceId").get<Id>();
+            const auto copyNotes = st.loadSequence(copyId).notes;
+            CHECK(copyNotes.size() == 2 && copyNotes[0].id != "na" && copyNotes[0].text == "改为远景");
+            auto nw = st.manageSequence({{"action","new"},{"sequenceId","seq-1"},{"expectedRevision",cp.at("revision")},{"requestId","new-1"},{"name","Empty"}});
+            CHECK(nw.value("ok", false));
+            const auto newId = nw.at("sequenceId").get<Id>();
+            CHECK(st.loadSequence(newId).notes.empty());
+            // List exposes noteCount.
+            auto listed = st.manageSequence({{"action","list"}});
+            CHECK(listed["sequences"].size() == 3);
+            // Delete sequence with notes reports deletedNoteCount and undo restores notes.
+            auto del = st.manageSequence({{"action","delete"},{"sequenceId","seq-1"},{"childId",copyId},{"expectedRevision",nw.at("revision")},{"requestId","del-1"}});
+            CHECK(del.value("ok", false) && del.value("deletedNoteCount", 0) == 2);
+            CHECK(st.undo(del.at("undoToken").get<Id>(), "undo-del").ok);
+            CHECK(st.loadSequence(copyId).notes.size() == 2);
+            // Ripple delete does not remove notes.
+            st.upsertAsset({"av-note-test", std::nullopt, "shot", true, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                            std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 640, 360, {1, 25}, 100});
+            const auto curRev = st.currentRevision();
+            auto ins = st.commit({"notes-proj", "seq-1", curRev, "req-ins", std::nullopt,
+                {InsertClip{"V1", "vc1", "av-note-test", {0, 50}, {0, {1, 25}}, {50, {1, 25}}},
+                 InsertClip{"V1", "vc2", "av-note-test", {50, 100}, {0, {1, 25}}, {50, {1, 25}}}}});
+            CHECK(ins.ok);
+            auto rip = st.commit({"notes-proj", "seq-1", ins.newRevision, "req-rip", std::nullopt, {RippleDeleteClip{"vc1"}}});
+            CHECK(rip.ok);
+            CHECK(st.loadSequence("seq-1").notes.size() == 2);
+            CHECK(st.loadSequence("seq-1").notes[0].begin == 100);
+        }
+        // Reopen DB and verify notes persisted cleanly.
+        {
+            auto reopened = project::ProjectStore::open(noteDir);
+            auto notes = reopened.loadSequence("seq-1").notes;
+            CHECK(notes.size() == 2 && notes[0].id == "na" && notes[0].text == "改为远景" && notes[1].text.empty());
+        }
+        std::filesystem::remove_all(noteDir);
+    }
+
+    std::cout << "PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo, timeline notes\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "EXCEPTION: " << ex.what() << "\n";

@@ -69,6 +69,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY projectChanged)
     Q_PROPERTY(int revision READ revision NOTIFY timelineMetadataChanged)
     Q_PROPERTY(QVariantList timelineMarkers READ timelineMarkers NOTIFY timelineMetadataChanged)
+    Q_PROPERTY(QVariantList timelineNotes READ timelineNotes NOTIFY timelineNotesChanged)
     Q_PROPERTY(QVariantMap timelineTrackFlags READ timelineTrackFlags NOTIFY timelineTrackFlagsChanged)
     Q_PROPERTY(QVariantMap timelineColors READ timelineColors NOTIFY timelineColorsChanged)
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
@@ -251,10 +252,16 @@ public:
     Q_INVOKABLE void step(int frames);
     Q_INVOKABLE void setPlayhead(int frame);
     QVariantList timelineMarkers() const;
+    QVariantList timelineNotes() const;
     QVariantMap timelineColors() const;
     Q_INVOKABLE bool quickMarker();
     Q_INVOKABLE bool setSelectionColor(const QString& labelColor);
     Q_INVOKABLE bool setMarker(int frame,const QString& name,const QString& binding="timeline",const QString& clipId={});
+    Q_INVOKABLE QVariantMap addTimelineNote(int begin, int end, const QString& text, int expectedRevision = -1);
+    Q_INVOKABLE QVariantMap setTimelineNoteRange(const QString& id, int begin, int end, int expectedRevision = -1);
+    Q_INVOKABLE QVariantMap setTimelineNoteText(const QString& id, const QString& text, int expectedRevision = -1);
+    Q_INVOKABLE QVariantMap updateTimelineNote(const QString& id, int begin, int end, const QString& text, int expectedRevision = -1);
+    Q_INVOKABLE QVariantMap deleteTimelineNote(const QString& id, int expectedRevision = -1);
     Q_INVOKABLE void setSourcePlayhead(int frame);
     Q_INVOKABLE void scrubMonitor(bool program, int frame, bool dragging = false);
     Q_INVOKABLE void activateMonitor(const QString& which);
@@ -524,6 +531,7 @@ signals:
     void transformPreviewReady(int token,bool hasAbove);
     void projectChanged();
     void timelineMetadataChanged();
+    void timelineNotesChanged();
     void timelineColorsChanged();
     void timelineTrackFlagsChanged();
     void playingChanged();
@@ -546,6 +554,7 @@ signals:
     void showProxyQueue();
     void activeMonitorChanged();
     void fitProgramViewRequested();
+    void toggleFullscreenRequested();
     void timelineCommand(const QString& command);
     void selectionChanged();
     void silenceAnalyzed(int cuts,int frames,QString message);

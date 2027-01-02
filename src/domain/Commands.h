@@ -126,6 +126,10 @@ struct SpliceRange {
 struct SetMarker { int64_t frame; std::string name; Id id; std::string binding{"timeline"}; Id clipId; };
 struct SetCaptions { std::vector<Cue> cues; };
 struct SetAdjustments { std::vector<Adjustment> adjustments; };
+struct AddNote { Id id; int64_t begin{}; int64_t end{}; std::string text; };
+struct SetNoteRange { Id id; int64_t begin{}; int64_t end{}; };
+struct SetNoteText { Id id; std::string text; };
+struct DeleteNote { Id id; };
 
 struct SetClipColor { Id clipId; std::string labelColor; };
 
@@ -144,7 +148,8 @@ struct EditTrack {
 
 using Command = std::variant<EditTrack,SetCaptions,SetMarker,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetSpeedCurve, SetTrackLock, SetTrackMute, SetTrackGain,
-                             AddTrack, UnlinkClip, SetMasterGain, SetAdjustments, SetClipColor>;
+                             AddTrack, UnlinkClip, SetMasterGain, SetAdjustments, SetClipColor,
+                             AddNote, SetNoteRange, SetNoteText, DeleteNote>;
 
 struct EditBatch {
     Id projectId;

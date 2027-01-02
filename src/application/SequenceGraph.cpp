@@ -27,6 +27,8 @@ void freshIds(Sequence& seq,const Id& key) {
     }
     for (auto& cue:seq.captions) {id("s",cue.id);id("c",cue.clipId);}
     for (auto& m:seq.markers) {id("m",m.id);id("c",m.clipId);}
+    for (auto& n:seq.notes) id("note",n.id);
+    sortNotes(seq.notes);
     for (auto& a:seq.adjustments) {id("a",a.id);id("t",a.trackId);}
     for (auto& r:seq.nested) {
         id("n",r.id);
@@ -63,7 +65,7 @@ Sequence extractSelection(Sequence& parent,const std::vector<Id>& selected,const
         }
     } while (grew);
     auto child=parent;
-    child.nested.clear();child.adjustments.clear();child.masterGainDb=0;
+    child.nested.clear();child.adjustments.clear();child.notes.clear();child.masterGainDb=0;
     int64_t start=INT64_MAX,end=0;
     for (auto* lanes:{&child.videoTracks,&child.audioTracks}) for (auto& track:*lanes) {
         std::erase_if(track.clips,[&](auto& c){return !ids.contains(c.clipId);});

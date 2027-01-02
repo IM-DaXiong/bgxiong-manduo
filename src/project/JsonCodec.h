@@ -6,6 +6,27 @@
 
 namespace manduo {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Marker,frame,name,id,binding,clipId)
+inline void to_json(nlohmann::json& j, const TimelineNote& n) {
+    j = {{"id", n.id}, {"begin", n.begin}, {"end", n.end}, {"text", n.text}};
+}
+inline void from_json(const nlohmann::json& j, TimelineNote& n) {
+    if (!j.is_object() || !j.contains("id") || !j.contains("begin") || !j.contains("end") || !j.contains("text"))
+        throw std::invalid_argument("invalid_note");
+    const auto& id = j.at("id");
+    const auto& begin = j.at("begin");
+    const auto& end = j.at("end");
+    const auto& text = j.at("text");
+    if (!id.is_string() || !begin.is_number_integer() || !end.is_number_integer() || !text.is_string())
+        throw std::invalid_argument("invalid_note");
+    if (begin.is_number_unsigned() || end.is_number_unsigned()) {
+        if (begin.is_number_unsigned() && begin.get<uint64_t>() > 2147483647ULL) throw std::invalid_argument("invalid_note");
+        if (end.is_number_unsigned() && end.get<uint64_t>() > 2147483647ULL) throw std::invalid_argument("invalid_note");
+    }
+    TimelineNote out{id.get<std::string>(), begin.get<int64_t>(), end.get<int64_t>(), text.get<std::string>()};
+    if (!isStableId(out.id) || !validNoteRange(out.begin, out.end) || out.text.size() > kMaxNoteTextBytes)
+        throw std::invalid_argument("invalid_note");
+    n = std::move(out);
+}
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline,id,binding,clipId,x,layer,align,role,color,outlineColor,backgroundColor)
 
 
@@ -112,7 +133,7 @@ inline nlohmann::json toJson(const Sequence& s) {
             {"colorSpace", s.colorSpace},
             {"revision", s.revision},
             {"adjustments",s.adjustments},
-            {"name",s.name},{"nested",s.nested},{"captions",s.captions},{"markers",s.markers},
+            {"name",s.name},{"nested",s.nested},{"captions",s.captions},{"markers",s.markers},{"notes",s.notes},
             {"videoTracks", video},
             {"audioTracks", audio}};
 }

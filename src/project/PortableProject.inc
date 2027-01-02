@@ -232,6 +232,7 @@ void prunePackage(sqlite3* db,const std::set<Id>& keep,const std::set<Id>& versi
         DELETE FROM clip_intent_ref WHERE sequence_id NOT IN chosen_sequence;
         DELETE FROM clip WHERE track_id IN (SELECT track_id FROM track WHERE sequence_id NOT IN chosen_sequence);
         DELETE FROM track WHERE sequence_id NOT IN chosen_sequence;
+        DELETE FROM sequence_notes WHERE sequence_id NOT IN chosen_sequence;
         DELETE FROM sequence WHERE sequence_id NOT IN chosen_sequence;
         DELETE FROM intent WHERE asset_version_id NOT IN chosen_asset;
         DELETE FROM generation WHERE asset_version_id NOT IN chosen_asset;

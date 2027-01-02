@@ -23,6 +23,8 @@ inline const char* label(const std::string& name, const Json& args) {
     if (name=="manduo_read_source_frames") return "读取素材画面";
     if (name=="manduo_read_source_audio") return "读取素材音频";
     if (name=="manduo_dump_sequence") return "读取时间线";
+    if (name=="manduo_find_marked_clips")
+        return args.value("view","")=="notes" ? "读取时间线便签" : "读取标记片段";
     if (name=="manduo_inspect_cut") return "检查剪辑点";
     if (name=="manduo_inspect_visual") return "检查画面设置";
     if (name=="manduo_review_program_frames") return "读取成片画面";

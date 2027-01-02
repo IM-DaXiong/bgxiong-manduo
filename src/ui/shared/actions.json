@@ -306,6 +306,12 @@
       "command": "fitProgramView"
     },
     {
+      "id": "window.toggleFullscreen",
+      "label": "切换剪辑台全屏",
+      "sequences": ["Ctrl+Alt+Shift+A"],
+      "command": "window.toggleFullscreen"
+    },
+    {
       "id": "preview.audition",
       "label": "扬声器试听",
       "sequences": [

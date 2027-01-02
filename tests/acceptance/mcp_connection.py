@@ -149,7 +149,8 @@ for version in ("2025-11-25", "2025-06-18"):
         "Re-run scripts/register-mcp.ps1 against the current complete development package."
     )
     assert pc.native(call)["scope"] == "connection-discovery"
-    assert resources["resources"][0]["uri"] == "manduo://docs/connect"
+    guides = [r for r in resources["resources"] if r["uri"] == "manduo://docs/connect"]
+    assert len(guides) == 1 and guides[0]["mimeType"] == "text/markdown"
     server_guide = read["contents"][0]["text"].strip()
     assert server_guide and "bgxiong-manduo" in server_guide and "mcp-connect" in server_guide
     for required in REQUIRED_EDIT_TOOLS:

@@ -107,6 +107,14 @@ Rectangle {
         }
     }
     function followImport(item, landed) {
+        if (!root.visible) {
+            // D10: Skip visual follow/scroll animation when hidden behind the subtitle tab; keep hits fresh.
+            const target = Math.floor(item.binIndex / 60)
+            if (target !== page || !hits.some(h => h.assetVersionId === item.id)) {
+                refreshHits(target)
+            }
+            return
+        }
         const target = Math.floor(item.binIndex / 60)
         if (target !== page || !hits.some(h => h.assetVersionId === item.id)) {
             if (!landed && landedAssetId && target !== page) return
@@ -116,7 +124,7 @@ Rectangle {
         if (landed) landedAssetId = item.id
     }
     function restoreLanding() {
-        if (landedAssetId && !followScroll.running) reveal(landedAssetId)
+        if (root.visible && landedAssetId && !followScroll.running) reveal(landedAssetId)
     }
     onActiveListChanged: if (landedAssetId) {
         followScroll.stop()
@@ -125,6 +133,7 @@ Rectangle {
     onHeightChanged: if (landedAssetId) Qt.callLater(restoreLanding)
     onWidthChanged: if (landedAssetId) Qt.callLater(restoreLanding)
     function targetRect(item, layer) {
+        if (!root.visible) return Qt.rect(0, 0, 0, 0)
         const view = activeList
         const cell = cellFor(item.id)
         if (!cell) return Qt.rect(0, 0, 0, 0)
@@ -635,9 +644,11 @@ Rectangle {
         id: binDrop
         objectName: "binDrop"
         anchors.fill: parent
+        enabled: root.visible
         keys: ["text/uri-list"]
-        onEntered: function(d) { d.accepted = d.hasUrls }
+        onEntered: function(d) { d.accepted = root.visible && d.hasUrls }
         onDropped: function(drop) {
+            if (!root.visible) { drop.accepted = false; return }
             if (drop.hasUrls || (drop.urls && drop.urls.length)) backend.queueImport(drop.urls)
             drop.acceptProposedAction()
         }

@@ -4473,6 +4473,7 @@ int main(int argc, char* argv[]) {
 #include "RippleDeleteSelfTest.inc"
 #include "SilenceEditSelfTest.inc"
 #include "AsrUiSelfTest.inc"
+#include "CaptionWorkspaceSelfTest.inc"
     if (arguments.contains("--self-test-panels")) {
         if (engine.rootObjects().isEmpty()) return 220;
         auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());

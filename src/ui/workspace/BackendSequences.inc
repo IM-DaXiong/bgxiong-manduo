@@ -55,8 +55,15 @@ bool Backend::sequenceAction(const QString& action,const QVariantMap& params) {
 }
 
 void Backend::focusSequence(const manduo::Id& id) {
+    // D14: Same-sequence refocus with unchanged revision must NOT stop an active recognition task.
+    const bool sameSeq = session_ && (QString::fromStdString(id) == currentSequenceIdQml());
     pause();endTimelineGesture();cancelRangeEdit();cancelGainMarquee();
-    endThumbBatch();cancelRecognition();clearCaptionRetry();cancelMixerEdit();cancelDuck();
+    endThumbBatch();
+    if (!sameSeq) {
+        cancelRecognitionForLeave();
+        clearCaptionRetry();
+    }
+    cancelMixerEdit();cancelDuck();
     session_->store().preferSequence(id);
     appSettings().setValue(sequencePreference(projectPath()),QString::fromStdString(id));
     stripRevision_=-1; stripClips_.clear();

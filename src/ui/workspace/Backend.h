@@ -62,6 +62,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString recognitionStage READ recognitionStage NOTIFY recognitionStageChanged)
     Q_PROPERTY(int recognitionDone READ recognitionDone NOTIFY recognitionStageChanged)
     Q_PROPERTY(int recognitionTotal READ recognitionTotal NOTIFY recognitionStageChanged)
+    Q_PROPERTY(QVariantMap recognitionTask READ recognitionTask NOTIFY recognitionTaskChanged)
+    Q_PROPERTY(QString captionStyleScope READ captionStyleScope NOTIFY captionStyleScopeChanged)
+    Q_PROPERTY(bool captionWorkspaceForeground READ captionWorkspaceForeground WRITE setCaptionWorkspaceForeground NOTIFY captionWorkspaceForegroundChanged)
     Q_PROPERTY(QString voiceState READ voiceState NOTIFY voiceChanged)
     Q_PROPERTY(bool processingClip READ processingClip NOTIFY processingClipChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
@@ -313,8 +316,17 @@ public:
     Q_INVOKABLE QString allocateCaptionId(const QString& prefix = QStringLiteral("cue"));
     Q_INVOKABLE void ensureSystemFontsLoaded(bool forceRefresh = false);
     Q_INVOKABLE QVariantList captionBoxesAt(int frame) const;
+    Q_INVOKABLE QVariantList previewCaptionDelta(const QStringList& targetIds, const QVariantMap& patch, int gestureGen);
     Q_INVOKABLE void setCaptionPreview(const QString& json, int gestureGen);
     Q_INVOKABLE void clearCaptionPreview();
+    QString captionStyleScope() const { return captionStyleScope_; }
+    Q_INVOKABLE void setCaptionStyleScope(const QString& scope);
+    bool captionWorkspaceForeground() const { return captionWorkspaceForeground_; }
+    Q_INVOKABLE void setCaptionWorkspaceForeground(bool fg);
+    Q_INVOKABLE QStringList resolveStyleTargetIds(const QString& scopeMode, const QString& activeCueId,
+                                                    const QStringList& selectedIds) const;
+    Q_INVOKABLE bool moveCaptionPosition(const QString& cueId, int x, int y,
+                                         int expectedRevision, const QString& expectedSequence = {});
     Q_INVOKABLE QVariantMap planCaptionMixdown(const QVariantMap& request) const;
     Q_INVOKABLE QVariantMap relayoutLastRecognition(int minChars, int maxChars);
     Q_INVOKABLE bool canRelayoutLastRecognition() const;
@@ -449,10 +461,16 @@ public:
     Q_INVOKABLE QString pickAgentAllowedDir(const QString& initialDir = {});
     Q_INVOKABLE QString captionData() const;
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence={});
-    bool recognizing() const {return bool(recognition_);}
-    QString recognitionStage() const {return recognitionStage_;}
-    int recognitionDone() const {return recognitionDone_;}
-    int recognitionTotal() const {return recognitionTotal_;}
+    bool recognizing() const { return recognitionTask_.active; }
+    QString recognitionStage() const { return recognitionTask_.stage; }
+    int recognitionDone() const { return recognitionTask_.progressDone; }
+    int recognitionTotal() const { return recognitionTask_.progressTotal; }
+    QVariantMap recognitionTask() const;
+    Q_INVOKABLE bool stopRecognitionTask(const QString& taskId = {}, int attempt = -1);
+    Q_INVOKABLE void dismissRecognitionResult();
+    Q_INVOKABLE bool locateRecognitionResult();
+    Q_INVOKABLE bool canUndoLastRecognition() const;
+    Q_INVOKABLE void setPendingCaptionEditFlag(bool pending) { hasPendingCaptionEdit_ = pending; }
     Q_INVOKABLE int loadSubtitleCatalog(const QString& sourceId);
     Q_INVOKABLE int loadCustomSubtitleSources();
     Q_INVOKABLE QVariantMap rememberedSubtitleChoice() const;
@@ -468,10 +486,11 @@ public:
                                        bool allowChunking = false,
                                        qint64 maxInputBytes = 0,
                                        qint64 maxDurationMs = 0);
-    Q_INVOKABLE bool canRetryCaptions() const {return !recognitionWindows_.isEmpty();}
+    Q_INVOKABLE bool canRetryCaptions() const { return recognitionHasRetryableFailures_ && !recognitionRetry_.isEmpty(); }
     Q_INVOKABLE void clearCaptionRetry();
     Q_INVOKABLE bool captionFontAvailable(const QString& family) const;
-    Q_INVOKABLE void cancelRecognition() {if (recognition_) recognition_->store(true);}
+    Q_INVOKABLE void cancelRecognition() { stopRecognitionTask(); }
+    Q_INVOKABLE void cancelRecognitionForLeave();
     Q_INVOKABLE QString importCaptions(const QString& path = {});
     Q_INVOKABLE bool exportCaptions(const QString& json,const QString& format,const QString& path = {});
     Q_INVOKABLE bool exportProjectPrompt();
@@ -626,6 +645,8 @@ signals:
     void selectionChanged();
     void editTargetChanged();
     void captionSelectionChanged();
+    void captionStyleScopeChanged();
+    void captionWorkspaceForegroundChanged();
     void referenceClipChanged();
     void systemFontFamiliesChanged();
     void captionsChanged();
@@ -635,6 +656,7 @@ signals:
     void trimChanged();
     void recognizingChanged();
     void recognitionStageChanged();
+    void recognitionTaskChanged();
     void subtitleCatalogLoaded(int requestId, QVariantMap catalog);
     void subtitleSourcesLoaded(int requestId, QVariantList sources, QString error);
     void captionRecognitionFinished(bool committed, QString notice, int addedCount, QStringList addedIds);
@@ -797,18 +819,56 @@ private:
     std::shared_ptr<manduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
     bool presentingAgent_=false, pendingAgentRefresh_=false;
+    struct RecognitionTaskState {
+        QString taskId;
+        int attempt{0};
+        quint64 sessionGen{0};
+        QString sequenceId;
+        int expectedRevision{-1};
+        QString status{QStringLiteral("idle")}; // idle|running|stopping|succeeded|failed|stopped|unconfirmed_stop
+        QString stage;
+        bool active{false};
+        bool committing{false};
+        bool writeEligible{false};
+        bool stopConfirmed{false};
+        bool unknownOutcome{false};
+        bool hasDeterminateProgress{false};
+        int progressDone{0};
+        int progressTotal{0};
+        int windowIndex{0};
+        int windowCount{0};
+        QString summary;
+        QString message;
+        int addedCount{0};
+        QStringList addedIds;
+        qint64 startedAtMs{0};
+        int elapsedSec{0};
+        bool terminalEmitted{false};
+    };
+    RecognitionTaskState recognitionTask_;
+    QTimer recognitionElapsedTimer_;
+    QElapsedTimer recognitionClock_;
     std::shared_ptr<std::atomic_bool> recognition_;
+    std::shared_ptr<std::atomic_bool> alive_{std::make_shared<std::atomic_bool>(true)};
     quint64 recognitionToken_{0};
+    quint64 sessionGen_{0};
+    quint64 taskIdSerial_{0};
+    bool recognitionHasRetryableFailures_{false};
+    bool hasPendingCaptionEdit_{false};
+    bool captionWorkspaceForeground_{false};
+    QString captionStyleScope_{QStringLiteral("track")};
     QJsonObject recognitionRetry_;
-    QJsonArray recognitionStaged_;
-    QJsonArray recognitionFailedIds_;
     QVariantMap recognitionWindows_;
     QJsonObject lastRecognitionBatch_;
-    QString recognitionStage_;
-    int recognitionDone_{}, recognitionTotal_{};
     int catalogRequest_{};
     int sourcesRequest_{};
-    void setRecognitionStage(const QString& stage, int done, int total);
+    void setRecognitionStage(const QString& stage, int done, int total,
+                             bool determinate = false, int winIdx = 0, int winCount = 0);
+    void publishRecognitionTerminal(const QString& status, const QString& message,
+                                    bool committed, int addedCount, const QStringList& addedIds,
+                                    bool stopConfirmed, bool unknownOutcome);
+    bool baseDecodeInFlight_{false};
+    bool baseDecodePending_{false};
     void clearAgentHttpSession();
     bool writeAgentHttpSession();
     bool commitRecognizedCaptions(const QJsonArray& segments, const QString& language,

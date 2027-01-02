@@ -1,4 +1,5 @@
 #include "application/ClipProcess.h"
+#include <iostream>
 #include <QKeySequence>
 #include "application/PrecisionEdit.h"
 #include "domain/Placement.h"
@@ -162,6 +163,8 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
 }
 
 Backend::~Backend() {
+    alive_->store(false);
+    recognitionElapsedTimer_.stop();
     cancelSilence();
     if (agentHttp_) {
         agentHttp_->disconnect(this);
@@ -175,7 +178,8 @@ Backend::~Backend() {
 #endif
     cancelProjectCopy();
     cancelRelink();
-    cancelRecognition();
+    if (recognition_) recognition_->store(true);
+    recognitionToken_++;
     releaseInput();
     if (processing_) processing_->store(true);
     // A static pool could still be writing pending strips during Qt teardown.
@@ -199,6 +203,15 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
     visibilityTimer_.setSingleShot(true);
     connect(&visibilityTimer_,&QTimer::timeout,this,[this]{
         if (session_) rebuildEngine(true,false,true);
+    });
+    recognitionElapsedTimer_.setInterval(1000);
+    connect(&recognitionElapsedTimer_,&QTimer::timeout,this,[this]{
+        if (!recognitionTask_.active) { recognitionElapsedTimer_.stop(); return; }
+        const int sec = static_cast<int>(recognitionClock_.elapsed() / 1000);
+        if (sec != recognitionTask_.elapsedSec) {
+            recognitionTask_.elapsedSec = sec;
+            emit recognitionTaskChanged();
+        }
     });
     connect(this,&Backend::timelineMetadataChanged,this,&Backend::checkSilenceContext);
     stripPool_.setMaxThreadCount(1);
@@ -1033,11 +1046,12 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     stripClips_.clear();
     requestThumb(audioDemand_,false);
     audioDemand_.clear();
-    cancelRecognition();
+    cancelRecognitionForLeave();
     endVoice(false);
     priorVoice_.clear();
     cancelRangeEdit();
     cancelProcessing();
+    ++sessionGen_;
     QString clipId;
     QString assetId;
     sequenceParents_.clear();
@@ -5517,15 +5531,23 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
 // high-DPI windows and leave the UI thread frozen until that invisible dialog ends.
 static QWindow* nativeDialogOwnerWindow()
 {
-    // Prefer the Manduo main window. focusWindow() is often the popup Menu that
-    // is closing as the action runs; owning IFileDialog to that HWND leaves a
-    // modal picker stranded after the menu destroys itself (invisible freeze).
+    // Prefer the currently active visible non-popup business window (e.g. detached
+    // captionManagerWindow or curvePopupWindow). Never return a closing Menu/Popup
+    // HWND, which would leave IFileDialog/GetOpenFileName stranded.
+    if (auto* focused = QGuiApplication::focusWindow()) {
+        if (focused->isVisible() && focused->visibility() != QWindow::Minimized
+            && !focused->flags().testFlag(Qt::Popup)
+            && !focused->flags().testFlag(Qt::ToolTip)
+            && focused->type() != Qt::Popup
+            && focused->type() != Qt::ToolTip)
+            return focused;
+    }
     QWindow* best = nullptr;
     QWindow* titled = nullptr;
     for (auto* w : QGuiApplication::topLevelWindows()) {
         if (!w || !w->isVisible() || w->visibility() == QWindow::Minimized) continue;
-        // Skip transient popups / menus: they are small or lack the app title.
-        if (w->flags().testFlag(Qt::Popup) || w->flags().testFlag(Qt::ToolTip))
+        if (w->flags().testFlag(Qt::Popup) || w->flags().testFlag(Qt::ToolTip)
+            || w->type() == Qt::Popup || w->type() == Qt::ToolTip)
             continue;
         if (w->title().contains(QString::fromUtf8("剪辑台"))) {
             titled = w;
@@ -5536,11 +5558,6 @@ static QWindow* nativeDialogOwnerWindow()
     }
     if (titled) return titled;
     if (best) return best;
-    if (auto* focused = QGuiApplication::focusWindow()) {
-        if (focused->isVisible() && focused->visibility() != QWindow::Minimized
-            && !focused->flags().testFlag(Qt::Popup))
-            return focused;
-    }
     return nullptr;
 }
 
@@ -9025,11 +9042,229 @@ QString Backend::captionData() const {
     return QString::fromStdString(nlohmann::json(viewSequence().captions).dump());
 }
 
-void Backend::setRecognitionStage(const QString& stage, int done, int total) {
-    recognitionStage_=stage;
-    recognitionDone_=done;
-    recognitionTotal_=total;
+void Backend::setRecognitionStage(const QString& stage, int done, int total,
+                                  bool determinate, int winIdx, int winCount) {
+    recognitionTask_.stage = stage;
+    recognitionTask_.progressDone = done;
+    recognitionTask_.progressTotal = total;
+    recognitionTask_.hasDeterminateProgress = determinate;
+    if (winIdx > 0) recognitionTask_.windowIndex = winIdx;
+    if (winCount > 0) recognitionTask_.windowCount = winCount;
     emit recognitionStageChanged();
+    emit recognitionTaskChanged();
+}
+
+QVariantMap Backend::recognitionTask() const {
+    const auto& t = recognitionTask_;
+    bool canLocate = false;
+    if (t.status == QLatin1String("succeeded") && session_ && !t.addedIds.isEmpty()) {
+        const auto& seq = viewSequence();
+        if (QString::fromStdString(seq.sequenceId) == t.sequenceId) {
+            const auto firstId = t.addedIds.first().toStdString();
+            for (const auto& c : seq.captions) {
+                if (c.id == firstId) { canLocate = true; break; }
+            }
+        }
+    }
+    return QVariantMap{
+        {"taskId", t.taskId},
+        {"attempt", t.attempt},
+        {"sessionGen", static_cast<qulonglong>(t.sessionGen)},
+        {"sequenceId", t.sequenceId},
+        {"expectedRevision", t.expectedRevision},
+        {"status", t.status},
+        {"stage", t.stage},
+        {"active", t.active},
+        {"committing", t.committing},
+        {"canStop", t.active && !t.committing && t.status != QLatin1String("stopping")},
+        {"canRetry", t.status == QLatin1String("failed") && canRetryCaptions() && !t.unknownOutcome},
+        {"unknownOutcome", t.unknownOutcome},
+        {"stopConfirmed", t.stopConfirmed},
+        {"elapsedSec", t.elapsedSec},
+        {"progressDone", t.progressDone},
+        {"progressTotal", t.progressTotal},
+        {"hasDeterminateProgress", t.hasDeterminateProgress},
+        {"windowIndex", t.windowIndex},
+        {"windowCount", t.windowCount},
+        {"summary", t.summary},
+        {"message", t.message},
+        {"addedCount", t.addedCount},
+        {"addedIds", t.addedIds},
+        {"canLocateAdded", canLocate},
+        {"canUndo", canUndoLastRecognition()}
+    };
+}
+
+void Backend::publishRecognitionTerminal(const QString& status, const QString& message,
+                                         bool committed, int addedCount, const QStringList& addedIds,
+                                         bool stopConfirmed, bool unknownOutcome) {
+    if (recognitionTask_.terminalEmitted) return;
+    recognitionTask_.terminalEmitted = true;
+    recognitionTask_.active = false;
+    recognitionTask_.committing = false;
+    recognitionTask_.writeEligible = false;
+    recognitionTask_.status = status;
+    recognitionTask_.stage.clear();
+    recognitionTask_.message = message;
+    recognitionTask_.addedCount = addedCount;
+    recognitionTask_.addedIds = addedIds;
+    recognitionTask_.stopConfirmed = stopConfirmed;
+    recognitionTask_.unknownOutcome = unknownOutcome;
+    recognitionTask_.hasDeterminateProgress = false;
+    if (recognitionClock_.isValid()) {
+        recognitionTask_.elapsedSec = static_cast<int>(recognitionClock_.elapsed() / 1000);
+    }
+    recognitionElapsedTimer_.stop();
+    recognition_.reset();
+    emit recognizingChanged();
+    emit recognitionStageChanged();
+    emit recognitionTaskChanged();
+    emit captionRecognitionFinished(committed, message, addedCount, addedIds);
+}
+
+bool Backend::stopRecognitionTask(const QString& taskId, int attempt) {
+    if (!recognitionTask_.active || !recognition_) return false;
+    if (!taskId.isEmpty() && taskId != recognitionTask_.taskId) return false;
+    if (attempt >= 0 && attempt != recognitionTask_.attempt) return false;
+    if (recognitionTask_.committing) {
+        // Atomic write critical section cannot be stopped.
+        return false;
+    }
+    if (recognitionTask_.status == QLatin1String("stopping")) return true; // idempotent
+    recognitionTask_.writeEligible = false;
+    recognitionTask_.status = QStringLiteral("stopping");
+    recognitionTask_.message = QStringLiteral("正在请求停止识别…");
+    recognition_->store(true);
+    emit recognitionTaskChanged();
+    return true;
+}
+
+void Backend::cancelRecognitionForLeave() {
+    if (!recognitionTask_.active && !recognition_) return;
+    recognitionTask_.writeEligible = false;
+    if (recognition_) recognition_->store(true);
+    if (recognitionTask_.active && !recognitionTask_.committing) {
+        recognitionTask_.status = QStringLiteral("stopping");
+        recognitionTask_.message = QStringLiteral("正在离开当前工程或序列，已停止采纳结果");
+        emit recognitionTaskChanged();
+    }
+}
+
+void Backend::dismissRecognitionResult() {
+    if (recognitionTask_.active) return;
+    recognitionTask_ = RecognitionTaskState{};
+    emit recognitionTaskChanged();
+}
+
+bool Backend::locateRecognitionResult() {
+    if (!session_ || recognitionTask_.status != QLatin1String("succeeded") || recognitionTask_.addedIds.isEmpty()) {
+        return false;
+    }
+    const auto& seq = viewSequence();
+    if (QString::fromStdString(seq.sequenceId) != recognitionTask_.sequenceId) {
+        refresh(QStringLiteral("原序列已切换，无法定位本次新增字幕"));
+        return false;
+    }
+    const auto firstId = recognitionTask_.addedIds.first();
+    const auto firstStd = firstId.toStdString();
+    const manduo::Cue* found = nullptr;
+    for (const auto& c : seq.captions) {
+        if (c.id == firstStd) { found = &c; break; }
+    }
+    if (!found) {
+        refresh(QStringLiteral("该批字幕已被删除或撤销"));
+        emit recognitionTaskChanged();
+        return false;
+    }
+    selectCaptions({firstId}, firstId, seq.revision, recognitionTask_.sequenceId);
+    setPlayhead(static_cast<int>(found->begin));
+    return true;
+}
+
+bool Backend::canUndoLastRecognition() const {
+    if (!session_ || recognitionTask_.status != QLatin1String("succeeded")) return false;
+    if (lastRecognitionBatch_.isEmpty()) return false;
+    return lastRecognitionBatch_.value("sequenceId").toString() == currentSequenceIdQml() &&
+           lastRecognitionBatch_.value("revision").toInt(-1) == revision();
+}
+
+void Backend::setCaptionStyleScope(const QString& scope) {
+    const QString norm = (scope == QLatin1String("single") || scope == QLatin1String("selected"))
+        ? scope : QStringLiteral("track");
+    if (captionStyleScope_ == norm) return;
+    captionStyleScope_ = norm;
+    emit captionStyleScopeChanged();
+}
+
+void Backend::setCaptionWorkspaceForeground(bool fg) {
+    if (captionWorkspaceForeground_ == fg) return;
+    captionWorkspaceForeground_ = fg;
+    emit captionWorkspaceForegroundChanged();
+}
+
+QStringList Backend::resolveStyleTargetIds(const QString& scopeMode, const QString& activeCueId,
+                                           const QStringList& selectedIds) const {
+    if (!session_) return {};
+    const auto& seq = viewSequence();
+    const manduo::Cue* active = nullptr;
+    for (const auto& c : seq.captions) {
+        if (c.id == activeCueId.toStdString()) { active = &c; break; }
+    }
+    if (!active) return {};
+    QStringList out;
+    if (scopeMode == QLatin1String("single") || !active->isSubtitle()) {
+        out.append(activeCueId);
+    } else if (scopeMode == QLatin1String("selected")) {
+        QSet<QString> sel(selectedIds.begin(), selectedIds.end());
+        for (const auto& c : seq.captions) {
+            const auto qid = QString::fromStdString(c.id);
+            if (sel.contains(qid)) out.append(qid);
+        }
+        if (out.isEmpty()) out.append(activeCueId);
+    } else {
+        for (const auto& c : seq.captions) {
+            if (c.isSubtitle() && c.language == active->language && c.layer == active->layer) {
+                out.append(QString::fromStdString(c.id));
+            }
+        }
+    }
+    return out;
+}
+
+bool Backend::moveCaptionPosition(const QString& cueId, int x, int y,
+                                  int expectedRevision, const QString& expectedSequence) {
+    if (!session_ || cueId.isEmpty()) return false;
+    const auto curSeq = currentSequenceIdQml();
+    if (curSeq.isEmpty() || (!expectedSequence.isEmpty() && expectedSequence != curSeq)) {
+        refresh(QStringLiteral("序列已切换，未保存位置"));
+        return false;
+    }
+    if (revision() != expectedRevision) {
+        refresh(QStringLiteral("工程已变化，未保存位置"));
+        return false;
+    }
+    auto cues = viewSequence().captions;
+    const std::string targetId = cueId.toStdString();
+    bool found = false;
+    bool changed = false;
+    const int cx = std::clamp(x, 0, 100);
+    const int cy = std::clamp(y, 0, 100);
+    for (auto& c : cues) {
+        if (c.id == targetId) {
+            found = true;
+            if (c.x != cx || c.y != cy) {
+                c.x = cx;
+                c.y = cy;
+                changed = true;
+            }
+            break;
+        }
+    }
+    if (!found) return false;
+    if (!changed) return true;
+    lastRecognitionBatch_ = {};
+    return commitOps({manduo::SetCaptions{std::move(cues)}}, QStringLiteral("移动字幕"),
+                     nullptr, false, curSeq, expectedRevision);
 }
 
 int Backend::loadSubtitleCatalog(const QString& sourceId) {
@@ -9093,9 +9328,8 @@ void Backend::rememberSubtitleChoice(const QString& sourceId, const QString& mod
 
 void Backend::clearCaptionRetry() {
     recognitionRetry_ = {};
-    recognitionStaged_ = QJsonArray();
-    recognitionFailedIds_ = QJsonArray();
     recognitionWindows_.clear();
+    recognitionHasRetryableFailures_ = false;
 }
 
 void Backend::resetCaptionEditState() {
@@ -9296,18 +9530,25 @@ QVariantList Backend::captionBoxesAt(int frame) const {
             cues = nlohmann::json::parse(captionPreviewJson_.toStdString()).get<std::vector<manduo::Cue>>();
         } catch (...) {}
     }
-    const auto boxes = manduo::media::layoutCaptions(seq.width, seq.height, cues, frame);
+    // D16: Use the active base frame dimensions when valid so hit boxes match rendered proxy text.
+    const bool useBase = !baseProgramFrame_.isNull() && baseProgramFrameIndex_ == frame &&
+                         baseProgramSequence_ == currentSequenceIdQml() && baseProgramRevision_ == revision();
+    const int lw = useBase ? baseProgramFrame_.width() : seq.width;
+    const int lh = useBase ? baseProgramFrame_.height() : seq.height;
+    const double sx = (lw > 0 && seq.width > 0) ? (double(seq.width) / double(lw)) : 1.0;
+    const double sy = (lh > 0 && seq.height > 0) ? (double(seq.height) / double(lh)) : 1.0;
+    const auto boxes = manduo::media::layoutCaptions(lw, lh, cues, frame);
     for (const auto& b : boxes) {
         out.append(QVariantMap{
             {"id", QString::fromStdString(b.id)},
             {"layer", b.layer},
             {"role", QString::fromStdString(b.role)},
-            {"x", b.x},
-            {"y", b.y},
-            {"w", b.w},
-            {"h", b.h},
-            {"anchorX", b.anchorX},
-            {"anchorY", b.anchorY},
+            {"x", b.x * sx},
+            {"y", b.y * sy},
+            {"w", b.w * sx},
+            {"h", b.h * sy},
+            {"anchorX", b.anchorX * sx},
+            {"anchorY", b.anchorY * sy},
             {"size", b.size}
         });
     }
@@ -9315,6 +9556,57 @@ QVariantList Backend::captionBoxesAt(int frame) const {
     Q_UNUSED(frame);
 #endif
     return out;
+}
+
+QVariantList Backend::previewCaptionDelta(const QStringList& targetIds, const QVariantMap& patch, int gestureGen) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || targetIds.isEmpty()) return captionBoxesAt(playhead_);
+    const auto& seq = viewSequence();
+    std::vector<manduo::Cue> tempCues = seq.captions;
+    QSet<QString> ids(targetIds.begin(), targetIds.end());
+    const bool hasX = patch.contains("x");
+    const bool hasY = patch.contains("y");
+    const bool hasSize = patch.contains("size");
+    const bool hasText = patch.contains("text");
+    for (auto& c : tempCues) {
+        if (!ids.contains(QString::fromStdString(c.id))) continue;
+        if (hasX) c.x = std::clamp(patch.value("x").toInt(), 0, 100);
+        if (hasY) c.y = std::clamp(patch.value("y").toInt(), 0, 100);
+        if (hasSize) c.size = std::clamp(patch.value("size").toInt(), 8, 360);
+        if (hasText) c.text = patch.value("text").toString().toStdString();
+    }
+    captionPreviewActive_ = true;
+    captionPreviewGestureGen_ = gestureGen;
+    captionPreviewJson_ = QString::fromStdString(nlohmann::json(tempCues).dump());
+    renderCaptionPreviewOverlay();
+
+    const bool useBase = !baseProgramFrame_.isNull() && baseProgramFrameIndex_ == playhead_ &&
+                         baseProgramSequence_ == currentSequenceIdQml() && baseProgramRevision_ == revision();
+    const int lw = useBase ? baseProgramFrame_.width() : seq.width;
+    const int lh = useBase ? baseProgramFrame_.height() : seq.height;
+    const double sx = (lw > 0 && seq.width > 0) ? (double(seq.width) / double(lw)) : 1.0;
+    const double sy = (lh > 0 && seq.height > 0) ? (double(seq.height) / double(lh)) : 1.0;
+    const auto boxes = manduo::media::layoutCaptions(lw, lh, tempCues, playhead_);
+    QVariantList out;
+    for (const auto& b : boxes) {
+        out.append(QVariantMap{
+            {"id", QString::fromStdString(b.id)},
+            {"layer", b.layer},
+            {"role", QString::fromStdString(b.role)},
+            {"x", b.x * sx},
+            {"y", b.y * sy},
+            {"w", b.w * sx},
+            {"h", b.h * sy},
+            {"anchorX", b.anchorX * sx},
+            {"anchorY", b.anchorY * sy},
+            {"size", b.size}
+        });
+    }
+    return out;
+#else
+    Q_UNUSED(targetIds); Q_UNUSED(patch); Q_UNUSED(gestureGen);
+    return {};
+#endif
 }
 
 void Backend::setCaptionPreview(const QString& json, int gestureGen) {
@@ -9374,26 +9666,43 @@ void Backend::renderCaptionPreviewOverlay() {
     };
 
     if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == curFrame &&
-        baseProgramSequence_ == curSeq && baseProgramRevision_ == curRev) {
+        baseProgramSequence_ == curSeq && baseProgramRevision_ == curRev &&
+        baseProgramLimit_ == previewLimit_) {
         drawOnBase(baseProgramFrame_);
         return;
     }
     if (!scrubGraph_) return;
+    if (baseDecodeInFlight_) {
+        baseDecodePending_ = true;
+        return;
+    }
+    baseDecodeInFlight_ = true;
+    baseDecodePending_ = false;
     auto graph = scrubGraph_;
     const int limit = previewLimit_;
+    auto alive = alive_;
+    QPointer<Backend> self(this);
     auto* watcher = new QFutureWatcher<QImage>(this);
-    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, curSeq, curRev, curFrame, gen, limit] {
+    connect(watcher, &QFutureWatcher<QImage>::finished, this, [self, alive, watcher, curSeq, curRev, curFrame, gen, limit] {
         const auto base = watcher->result();
         watcher->deleteLater();
-        if (!captionPreviewActive_ || captionPreviewGestureGen_ != gen ||
-            playhead_ != curFrame || revision() != curRev || currentSequenceIdQml() != curSeq) return;
-        if (base.isNull()) return;
-        baseProgramFrame_ = base;
-        baseProgramFrameIndex_ = curFrame;
-        baseProgramRevision_ = curRev;
-        baseProgramLimit_ = limit;
-        baseProgramSequence_ = curSeq;
-        renderCaptionPreviewOverlay();
+        if (!alive->load() || !self) return;
+        self->baseDecodeInFlight_ = false;
+        const bool currentKeyMatches = (self->playhead_ == curFrame && self->revision() == curRev &&
+                                        self->currentSequenceIdQml() == curSeq && self->previewLimit_ == limit);
+        if (!base.isNull() && currentKeyMatches) {
+            self->baseProgramFrame_ = base;
+            self->baseProgramFrameIndex_ = curFrame;
+            self->baseProgramRevision_ = curRev;
+            self->baseProgramLimit_ = limit;
+            self->baseProgramSequence_ = curSeq;
+        }
+        if (self->captionPreviewActive_ && (self->baseDecodePending_ || self->captionPreviewGestureGen_ == gen)) {
+            self->baseDecodePending_ = false;
+            self->renderCaptionPreviewOverlay();
+        } else {
+            self->baseDecodePending_ = false;
+        }
     });
     watcher->setFuture(QtConcurrent::run([graph, curFrame, limit]() -> QImage {
         try {
@@ -10018,45 +10327,20 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
 #ifndef MANDUO_HAS_MEDIA
     refresh("请检查媒体组件");return false;
 #else
-    if (!session_ || recognition_ || language.trimmed().isEmpty()) return false;
-    std::string prefErr;
-    if (!manduo::application::validateLengthPrefs(minChars, maxChars, &prefErr)) {
-        refresh(QString::fromStdString(prefErr));
-        return false;
-    }
+    if (!session_ || recognitionTask_.active) return false;
     auto owner=session_;
     const auto seq=viewSequence();
-    const auto source=sourceId.isEmpty()?QStringLiteral("bigbear"):sourceId;
-    const bool custom=source!=QLatin1String("bigbear");
-    QJsonArray tracksArr;
-    for (const auto& tid : trackIds) if (!tid.isEmpty()) tracksArr.append(tid);
-    const QString clipTarget = (scope == QLatin1String("clip")) ? referenceClipId_ : QString();
-
-    QJsonObject request{
-        {"scope", scope},
-        {"trackIds", tracksArr},
-        {"clipId", clipTarget},
-        {"language", language},
-        {"sequenceId", QString::fromStdString(seq.sequenceId)},
-        {"expectedRevision", qint64(seq.revision)},
-        {"beginFrame", programIn_},
-        {"endFrame", programOut_},
-        {"projectPath", projectPath()},
-        {"sourceId", source},
-        {"modelId", modelId},
-        {"configRevision", configRevision},
-        {"desktopSubtitle", true},
-        {"cloudConsent", cloudConsent},
-        {"minChars", minChars},
-        {"maxChars", maxChars},
-        {"allowChunking", allowChunking},
-        {"maxInputBytes", maxInputBytes},
-        {"maxDurationMs", maxDurationMs}
-    };
+    QJsonObject request;
     QVariantMap retryWindows;
+    int attempt = 1;
+    QString taskId;
     if (scope=="retry") {
-        if (recognitionRetry_.isEmpty()) { refresh("没有可重试的失败窗口"); return false; }
-        request=recognitionRetry_;
+        if (recognitionRetry_.isEmpty() || !recognitionHasRetryableFailures_) {
+            refresh("没有可重试的失败窗口");
+            return false;
+        }
+        // D12: Restore frozen request FIRST before validating source/model/consent.
+        request = recognitionRetry_;
         retryWindows = recognitionWindows_;
         if (request["projectPath"].toString()!=projectPath() || request["expectedRevision"].toInteger()!=seq.revision ||
             request["sequenceId"].toString().toStdString()!=seq.sequenceId) {
@@ -10064,7 +10348,19 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
             refresh("工程已变化，请重新选择识别范围");
             return false;
         }
+        taskId = recognitionTask_.taskId.isEmpty() ? QStringLiteral("asr-%1").arg(++taskIdSerial_) : recognitionTask_.taskId;
+        attempt = recognitionTask_.attempt + 1;
     } else {
+        if (language.trimmed().isEmpty()) return false;
+        std::string prefErr;
+        if (!manduo::application::validateLengthPrefs(minChars, maxChars, &prefErr)) {
+            refresh(QString::fromStdString(prefErr));
+            return false;
+        }
+        const auto source=sourceId.isEmpty()?QStringLiteral("bigbear"):sourceId;
+        QJsonArray tracksArr;
+        for (const auto& tid : trackIds) if (!tid.isEmpty()) tracksArr.append(tid);
+        const QString clipTarget = (scope == QLatin1String("clip")) ? referenceClipId_ : QString();
         if (scope == QLatin1String("range") && programOut_ <= programIn_) {
             refresh("请先设置时间线入出点");
             return false;
@@ -10077,8 +10373,36 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
             refresh("片段模式下请先选择一个声音片段");
             return false;
         }
+        request = QJsonObject{
+            {"scope", scope},
+            {"trackIds", tracksArr},
+            {"clipId", clipTarget},
+            {"language", language},
+            {"sequenceId", QString::fromStdString(seq.sequenceId)},
+            {"expectedRevision", qint64(seq.revision)},
+            {"beginFrame", programIn_},
+            {"endFrame", programOut_},
+            {"projectPath", projectPath()},
+            {"sourceId", source},
+            {"modelId", modelId},
+            {"configRevision", configRevision},
+            {"desktopSubtitle", true},
+            {"cloudConsent", cloudConsent},
+            {"minChars", minChars},
+            {"maxChars", maxChars},
+            {"allowChunking", allowChunking},
+            {"maxInputBytes", maxInputBytes},
+            {"maxDurationMs", maxDurationMs}
+        };
         clearCaptionRetry();
+        taskId = QStringLiteral("asr-%1").arg(++taskIdSerial_);
     }
+
+    const QString effSource = request.value("sourceId").toString(QStringLiteral("bigbear"));
+    const bool custom = effSource != QLatin1String("bigbear");
+    const QString effLang = request.value("language").toString();
+    const QString effScope = request.value("scope").toString();
+    const int effTrackCount = request.value("trackIds").toArray().size();
     const auto service=QString::fromStdString(manduo::application::discoverAny2Text());
     if (!custom && (!QFileInfo(service).isAbsolute() || !QFileInfo(service).isExecutable())) {
         refresh("请先打开比格熊后再识别字幕");return false;
@@ -10086,29 +10410,94 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
     if (!custom && manduo::application::readDesktopSubtitleGrant().empty()) {
         refresh("请先打开比格熊后再识别字幕");return false;
     }
-    const auto rev=seq.revision;
+
+    const auto rev = seq.revision;
+    const QString seqId = request.value("sequenceId").toString();
     const quint64 batchToken = ++recognitionToken_;
-    auto token=recognition_=std::make_shared<std::atomic_bool>(false);
-    setRecognitionStage(QStringLiteral("prepare"),0,0);
+    const quint64 sessGen = sessionGen_;
+    auto token = recognition_ = std::make_shared<std::atomic_bool>(false);
+    auto alive = alive_;
+    QPointer<Backend> self(this);
+
+    recognitionTask_ = RecognitionTaskState{};
+    recognitionTask_.taskId = taskId;
+    recognitionTask_.attempt = attempt;
+    recognitionTask_.sessionGen = sessGen;
+    recognitionTask_.sequenceId = seqId;
+    recognitionTask_.expectedRevision = rev;
+    recognitionTask_.status = QStringLiteral("running");
+    recognitionTask_.stage = QStringLiteral("prepare");
+    recognitionTask_.active = true;
+    recognitionTask_.committing = false;
+    recognitionTask_.writeEligible = true;
+    recognitionTask_.summary = QStringLiteral("%1 · %2 · %3 · %4")
+        .arg(custom ? QStringLiteral("自配服务") : QStringLiteral("比格熊"))
+        .arg(effScope == QLatin1String("clip") ? QStringLiteral("所选片段")
+             : effScope == QLatin1String("range") ? QStringLiteral("时间线选区")
+             : QStringLiteral("%1 轨整轨").arg(effTrackCount))
+        .arg(effLang)
+        .arg(request.value("modelId").toString().isEmpty() ? QStringLiteral("默认模型") : request.value("modelId").toString());
+    recognitionTask_.startedAtMs = QDateTime::currentMSecsSinceEpoch();
+    recognitionTask_.elapsedSec = 0;
+    recognitionClock_.restart();
+    recognitionElapsedTimer_.start();
     emit recognizingChanged();
+    emit recognitionStageChanged();
+    emit recognitionTaskChanged();
+
+    auto logDiag = [&](const QString& status, bool stopConfirmed, int addedCount, const QString& rejectReason) {
+        const nlohmann::json diag{
+            {"taskId", taskId.toStdString()},
+            {"attempt", attempt},
+            {"sessionGen", sessGen},
+            {"status", status.toStdString()},
+            {"elapsedSec", recognitionTask_.elapsedSec},
+            {"stopConfirmed", stopConfirmed},
+            {"addedCount", addedCount},
+            {"rejectReason", rejectReason.toStdString()}
+        };
+        std::cerr << "[MANDUO_ASR_DIAG] " << diag.dump() << std::endl;
+    };
+
     auto* job=new QFutureWatcher<QJsonObject>(this);
     connect(job,&QFutureWatcher<QJsonObject>::finished,this,[=,this] {
         const auto result=job->result();job->deleteLater();
+        if (!alive->load()) return;
         if (batchToken != recognitionToken_) return;
-        const bool cancelled=*token;
-        recognition_.reset();
-        setRecognitionStage({},0,0);
-        emit recognizingChanged();
-        if (cancelled || owner!=session_) {
+
+        // D12: Do NOT release active slot before validation & atomic commit.
+        const bool cancelled = (*token) || !recognitionTask_.writeEligible ||
+                               result.value("code").toString() == QLatin1String("cancelled");
+        if (cancelled) {
+            const bool stopConfirmed = result.value("stopConfirmed").toBool(false);
+            const QString msg = stopConfirmed
+                ? QStringLiteral("已停止识别")
+                : QStringLiteral("已停止等待，本次结果不会写入，服务可能仍在运行或计费");
+            const QString st = stopConfirmed ? QStringLiteral("stopped") : QStringLiteral("unconfirmed_stop");
             clearCaptionRetry();
-            emit captionRecognitionFinished(false, cancelled?QStringLiteral("已停止等待，服务端任务可能仍在运行"):QStringLiteral("工程已切换"), 0, {});
+            logDiag(st, stopConfirmed, 0, QStringLiteral("cancelled"));
+            publishRecognitionTerminal(st, msg, false, 0, {}, stopConfirmed, !stopConfirmed);
             return;
         }
-        if (revision()!=rev || viewSequence().sequenceId!=request["sequenceId"].toString().toStdString()) {
+        if (owner != session_) {
             clearCaptionRetry();
-            emit captionRecognitionFinished(false, QStringLiteral("工程或序列已变化，未写入识别结果"), 0, {});
+            logDiag(QStringLiteral("failed"), false, 0, QStringLiteral("project_changed"));
+            publishRecognitionTerminal(QStringLiteral("failed"), QStringLiteral("工程已切换，未写入识别结果"), false, 0, {}, false, false);
             return;
         }
+        if (revision() != rev || viewSequence().sequenceId != seqId.toStdString()) {
+            clearCaptionRetry();
+            logDiag(QStringLiteral("failed"), false, 0, QStringLiteral("stale_revision"));
+            publishRecognitionTerminal(QStringLiteral("failed"), QStringLiteral("工程或序列已有新编辑，已拒绝过期识别结果"), false, 0, {}, false, false);
+            return;
+        }
+        if (captionPreviewActive_ || hasPendingCaptionEdit_) {
+            clearCaptionRetry();
+            logDiag(QStringLiteral("failed"), false, 0, QStringLiteral("pending_user_edit"));
+            publishRecognitionTerminal(QStringLiteral("failed"), QStringLiteral("存在未提交的字幕编辑，已保留您的编辑并拒绝覆盖"), false, 0, {}, false, false);
+            return;
+        }
+
         const auto failedWindows = result.value("failedWindows").toArray();
         const bool unknownOutcome = result.value("unknownOutcome").toBool(false);
         QString notice = result.value("message").toString();
@@ -10122,6 +10511,7 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
                 if (allRetryable) {
                     recognitionWindows_ = winResults;
                     recognitionRetry_ = request;
+                    recognitionHasRetryableFailures_ = true;
                     notice = tr("%1 个窗口失败，可仅重试失败窗口：%2").arg(failedWindows.size()).arg(notice);
                 } else {
                     clearCaptionRetry();
@@ -10129,21 +10519,27 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
             } else {
                 clearCaptionRetry();
             }
-            emit captionRecognitionFinished(false, notice, 0, {});
+            logDiag(QStringLiteral("failed"), false, 0, result.value("code").toString());
+            publishRecognitionTerminal(QStringLiteral("failed"), notice, false, 0, {}, false, unknownOutcome);
             return;
         }
         if (!result.value("ok").toBool(false)) {
             clearCaptionRetry();
-            emit captionRecognitionFinished(false, notice.isEmpty()?QStringLiteral("识别未完成"):notice, 0, {});
+            const QString msg = notice.isEmpty() ? QStringLiteral("识别未完成") : notice;
+            logDiag(QStringLiteral("failed"), false, 0, result.value("code").toString());
+            publishRecognitionTerminal(QStringLiteral("failed"), msg, false, 0, {}, false, unknownOutcome);
             return;
         }
-        setRecognitionStage(QStringLiteral("write"), 100, 100);
+
+        // Enter non-cancellable atomic write critical section.
+        recognitionTask_.committing = true;
+        setRecognitionStage(QStringLiteral("write"), 100, 100, true);
         int added=0;
         QStringList addedIds;
         QString commitNotice;
         const bool committed = commitRecognizedCaptions(
             result.value("segments").toArray(),
-            request.value("language").toString(),
+            effLang,
             result.value("scope").toString(),
             result.value("clipId").toString(),
             result.value("f0").toInteger(),
@@ -10151,13 +10547,17 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
             request.value("minChars").toInt(6),
             request.value("maxChars").toInt(16),
             rev,
-            request.value("sequenceId").toString(),
+            seqId,
             commitNotice, added, addedIds, true);
         clearCaptionRetry();
-        if (committed && !addedIds.isEmpty()) {
-            selectCaptions({addedIds.first()}, addedIds.first(), revision(), request.value("sequenceId").toString());
+        // D12: Only auto-select & steal focus when the user is actively viewing the recognition page.
+        if (committed && !addedIds.isEmpty() && captionWorkspaceForeground_ && !playing_) {
+            selectCaptions({addedIds.first()}, addedIds.first(), revision(), seqId);
         }
-        emit captionRecognitionFinished(committed, commitNotice, added, addedIds);
+        logDiag(committed ? QStringLiteral("succeeded") : QStringLiteral("failed"),
+                false, added, committed ? QString() : QStringLiteral("commit_failed"));
+        publishRecognitionTerminal(committed ? QStringLiteral("succeeded") : QStringLiteral("failed"),
+                                   commitNotice, committed, added, addedIds, false, false);
         if (!committed) refresh(commitNotice);
     });
     job->setFuture(QtConcurrent::run([=]()->QJsonObject {
@@ -10166,7 +10566,7 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
             QString cfgRev=request.value("configRevision").toString();
             QString location;
             nlohmann::json catalog;
-            if (custom) catalog=manduo::application::listCustomSubtitleModels(source.toStdString());
+            if (custom) catalog=manduo::application::listCustomSubtitleModels(effSource.toStdString());
             else catalog=manduo::application::listSubtitleModels();
             if (!catalog.value("ok", false)) {
                 return QJsonObject{{"ok",false},{"code","asr_catalog_error"},
@@ -10195,9 +10595,9 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
             manduo::application::SpeechAnalysisOptions opts;
             opts.asrCommand=service.toStdString();
             opts.asrArgs={"--mcp"};
-            opts.language=request.value("language").toString().toStdString();
+            opts.language=effLang.toStdString();
             opts.modelId=chosenModel.toStdString();
-            opts.sourceId=source.toStdString();
+            opts.sourceId=effSource.toStdString();
             opts.configRevision=cfgRev.toStdString();
             opts.expectedLocation=location.toStdString();
             opts.desktopSubtitle=true;
@@ -10208,10 +10608,15 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
                 params["maxDurationMs"] = picked["maxDurationMs"];
             auto retryJson = nlohmann::json::parse(QJsonDocument(QJsonObject::fromVariantMap(retryWindows)).toJson(QJsonDocument::Compact).toStdString());
             const auto report=manduo::application::runDesktopMixdownSpeech(owner->store(),params,opts,token.get(),
-                [this, batchToken](int done,int total,const std::string& stage){
-                    QMetaObject::invokeMethod(this, [this,batchToken,done,total,stage]{
-                        if (batchToken != recognitionToken_ || !recognition_) return;
-                        setRecognitionStage(QString::fromStdString(stage), done, total);
+                [self, alive, batchToken](int done,int total,const std::string& stage){
+                    if (!alive->load() || !self) return;
+                    const QString qstage = QString::fromStdString(stage);
+                    QMetaObject::invokeMethod(self.data(), [self,alive,batchToken,done,total,qstage]{
+                        if (!alive->load() || !self || batchToken != self->recognitionToken_ || !self->recognitionTask_.active) return;
+                        const bool isMix = (qstage == QLatin1String("mix"));
+                        const int winIdx = (!isMix && total > 1) ? std::min(total, done + 1) : 0;
+                        const int winCnt = (!isMix && total > 1) ? total : 0;
+                        self->setRecognitionStage(qstage, done, total, isMix && total > 0, winIdx, winCnt);
                     }, Qt::QueuedConnection);
                 }, retryJson);
             return QJsonDocument::fromJson(QByteArray::fromStdString(report.dump())).object();
@@ -10225,7 +10630,7 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
 
 QString Backend::importCaptions(const QString& path) {
     if (!session_) return {};
-    auto file=path.isEmpty()?nativeOpenJsonFile(QGuiApplication::focusWindow(),true):path;
+    auto file=path.isEmpty()?nativeOpenJsonFile(nativeDialogOwnerWindow(),true):path;
     if (file.isEmpty()) return {};
     QFile input(file);
     if (!input.open(QIODevice::ReadOnly) || input.size()>16*1024*1024) {refresh("请检查字幕文件及大小（最大 16 MB）");return {}; }

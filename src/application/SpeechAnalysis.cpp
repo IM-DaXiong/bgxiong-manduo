@@ -166,6 +166,7 @@ struct RpcResult {
     bool ok{false};
     bool waitStopped{false};
     bool serviceTerminated{false};
+    bool stopConfirmed{false};
     bool noSpeech{false};
     bool retryable{false};
     bool unknownOutcome{false};
@@ -216,11 +217,11 @@ RpcResult runAny2TextRpc(const std::string& command,
     std::wstring grant;
     if (desktopSubtitle) {
         const auto token = readDesktopSubtitleGrant();
-        if (token.empty()) return {false,false,false,false,false,false,-1,{},"asr_service_unavailable","请先打开比格熊后再读取字幕模型"};
+        if (token.empty()) return {false,false,false,false,false,false,false,-1,{},"asr_service_unavailable","请先打开比格熊后再读取字幕模型"};
         grant.assign(token.begin(), token.end());
     }
     auto environment=asrEnvironment(inDir,outDir,grant);
-    if (environment.empty()) return {false,false,false,false,false,false,-1,{},"asr_environment_error","无法准备转写进程环境"};
+    if (environment.empty()) return {false,false,false,false,false,false,false,-1,{},"asr_environment_error","无法准备转写进程环境"};
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE childStdinR = nullptr, childStdinW = nullptr;
     HANDLE childStdoutR = nullptr, childStdoutW = nullptr;
@@ -228,7 +229,7 @@ RpcResult runAny2TextRpc(const std::string& command,
         !CreatePipe(&childStdoutR, &childStdoutW, &sa, 0)) {
         if (childStdinR) CloseHandle(childStdinR);
         if (childStdinW) CloseHandle(childStdinW);
-        return {false, false, false, false, false, false, -1, {}, "pipe_error", "cannot create stdio pipes"};
+        return {false, false, false, false, false, false, false, -1, {}, "pipe_error", "cannot create stdio pipes"};
     }
     SetHandleInformation(childStdinW, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(childStdoutR, HANDLE_FLAG_INHERIT, 0);
@@ -254,7 +255,7 @@ RpcResult runAny2TextRpc(const std::string& command,
     if (!started) {
         CloseHandle(childStdinW);
         CloseHandle(childStdoutR);
-        return {false, false, false, false, false, false, -1, {}, "asr_service_unavailable", "failed to start ASR service process"};
+        return {false, false, false, false, false, false, false, -1, {}, "asr_service_unavailable", "failed to start ASR service process"};
     }
 
     auto shutdown = [&](bool forceKill) -> bool {
@@ -273,20 +274,36 @@ RpcResult runAny2TextRpc(const std::string& command,
 
     std::string readBuf;
     int reqId = 0;
-    auto rpc = [&](const std::string& method, const nlohmann::json& params) -> nlohmann::json {
-        if (cancel && cancel->load()) return {};
+    auto sendRequest = [&](const std::string& method, const nlohmann::json& params) -> int {
         const int id = ++reqId;
         std::string line = nlohmann::json{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}}.dump() + "\n";
         DWORD written = 0;
-        if (!WriteFile(childStdinW, line.data(), static_cast<DWORD>(line.size()), &written, nullptr)) return {};
+        if (!WriteFile(childStdinW, line.data(), static_cast<DWORD>(line.size()), &written, nullptr)) return -1;
+        return id;
+    };
+    auto readResponse = [&](int id, int timeoutMs, bool abortOnCancel, int cancelGraceMs = 0) -> nlohmann::json {
+        if (id <= 0) return {};
         auto t0 = std::chrono::steady_clock::now();
-        while (!(cancel && cancel->load())) {
+        bool sawCancel = false;
+        auto cancelT0 = t0;
+        while (!(abortOnCancel && cancel && cancel->load())) {
+            if (!abortOnCancel && cancelGraceMs > 0 && cancel && cancel->load()) {
+                if (!sawCancel) {
+                    sawCancel = true;
+                    cancelT0 = std::chrono::steady_clock::now();
+                } else if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - cancelT0).count() > cancelGraceMs) {
+                    break;
+                }
+            }
             const auto nl = readBuf.find('\n');
             if (nl != std::string::npos) {
                 std::string one = readBuf.substr(0, nl);
                 readBuf.erase(0, nl + 1);
                 auto j = nlohmann::json::parse(one, nullptr, false);
-                if (j.is_object() && j.contains("id") && j["id"]==id && j["result"].is_object()) return j["result"];
+                if (j.is_object() && j.contains("id") && j["id"] == id) {
+                    return j.contains("result") && j["result"].is_object() ? j["result"] : nlohmann::json::object();
+                }
                 continue;
             }
             DWORD avail = 0;
@@ -295,43 +312,72 @@ RpcResult runAny2TextRpc(const std::string& command,
                 char tmp[4096];
                 DWORD got = 0;
                 if (!ReadFile(childStdoutR, tmp, std::min<DWORD>(avail, sizeof(tmp)), &got, nullptr) || got == 0) break;
-                if (readBuf.size() + got > 8*1024*1024) return {};
+                if (readBuf.size() + got > 8 * 1024 * 1024) return {};
                 readBuf.append(tmp, got);
             } else {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - t0).count();
-                if (elapsed > 45000) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (elapsed > timeoutMs) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
             }
         }
         return {};
     };
+    auto rpc = [&](const std::string& method, const nlohmann::json& params, int timeoutMs = 45000, bool abortOnCancel = true) -> nlohmann::json {
+        if (abortOnCancel && cancel && cancel->load()) return {};
+        const int id = sendRequest(method, params);
+        return readResponse(id, timeoutMs, abortOnCancel);
+    };
 
     auto cancelledNow = [&] { return cancel && cancel->load(); };
-    auto stopCancelled = [&]() -> RpcResult {
+    auto stopCancelled = [&](bool confirmed, bool unknown, const std::string& msg) -> RpcResult {
         const bool term = shutdown(true);
-        return {false, true, term, false, false, true, -1, {}, "cancelled", "stopped waiting for Any2Text result"};
+        RpcResult r;
+        r.ok = false;
+        r.waitStopped = true;
+        r.serviceTerminated = term;
+        r.stopConfirmed = confirmed;
+        r.unknownOutcome = unknown;
+        r.code = "cancelled";
+        r.message = msg;
+        return r;
     };
     auto init = rpc("initialize", {{"protocolVersion", "2025-11-25"}, {"capabilities", nlohmann::json::object()},
                                    {"clientInfo", {{"name", "Manduo"}, {"version", "1"}}}});
-    if (cancelledNow()) return stopCancelled();
+    if (cancelledNow()) return stopCancelled(true, false, "已在提交前停止");
     if (!init.contains("capabilities")) {
         bool term = shutdown(true);
-        return {false, false, term, false, false, false, -1, {}, "asr_protocol_error", "ASR service did not return capabilities"};
+        return {false, false, term, false, false, false, false, -1, {}, "asr_protocol_error", "ASR service did not return capabilities"};
     }
     std::string notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
     DWORD nw = 0;
     WriteFile(childStdinW, notif.data(), static_cast<DWORD>(notif.size()), &nw, nullptr);
 
-    auto callTool = [&](const std::string& tool, const nlohmann::json& a) -> nlohmann::json {
-        auto rep = rpc("tools/call", {{"name", "any2text_" + tool}, {"arguments", a}});
+    // D14: Probe tools/list once to detect whether this session advertises any2text_cancel.
+    bool supportsCancel = false;
+    auto toolsRes = rpc("tools/list", nlohmann::json::object(), 10000, true);
+    if (cancelledNow()) return stopCancelled(true, false, "已在提交前停止");
+    if (toolsRes.is_object() && toolsRes.contains("tools") && toolsRes["tools"].is_array()) {
+        for (const auto& t : toolsRes["tools"]) {
+            if (t.is_object() && t.value("name", std::string{}) == "any2text_cancel") {
+                supportsCancel = true;
+                break;
+            }
+        }
+    }
+
+    auto parseToolReply = [](const std::string& tool, const nlohmann::json& rep) -> nlohmann::json {
         if (!rep.is_object() || !rep["content"].is_array() || rep["content"].empty() ||
             !rep["content"][0].is_object() || !rep["content"][0]["text"].is_string()) return nlohmann::json::object();
-        const auto text=rep["content"][0]["text"].get<std::string>();
-        if (rep["isError"]!=false) return {{"error",text}};
-        auto parsed=nlohmann::json::parse(text,nullptr,false);
-        if (tool=="models" && parsed.is_array()) return parsed;
-        return parsed.is_object()?parsed:nlohmann::json::object();
+        const auto text = rep["content"][0]["text"].get<std::string>();
+        if (rep["isError"] != false) return {{"error", text}};
+        auto parsed = nlohmann::json::parse(text, nullptr, false);
+        if (tool == "models" && parsed.is_array()) return parsed;
+        return parsed.is_object() ? parsed : nlohmann::json::object();
+    };
+    auto callTool = [&](const std::string& tool, const nlohmann::json& a, int timeoutMs = 45000, bool abortOnCancel = true) -> nlohmann::json {
+        auto rep = rpc("tools/call", {{"name", "any2text_" + tool}, {"arguments", a}}, timeoutMs, abortOnCancel);
+        return parseToolReply(tool, rep);
     };
     auto detail=[](const nlohmann::json& result,const std::string& fallback) {
         return result.contains("error") && result["error"].is_string() && result["error"]!="" ?
@@ -340,29 +386,29 @@ RpcResult runAny2TextRpc(const std::string& command,
 
     if (catalog) {
         auto rows = callTool("models", nlohmann::json::object());
-        if (cancelledNow()) return stopCancelled();
+        if (cancelledNow()) return stopCancelled(true, false, "已停止读取模型列表");
         const bool term = shutdown(true);
         if (!rows.is_array() || !std::all_of(rows.begin(), rows.end(), [](const auto& m) {
                 return m.is_object() && m.contains("id") && m["id"].is_string() && m["id"] != "" &&
                     m.contains("name") && m["name"].is_string() && m.contains("isDefault") && m["isDefault"].is_boolean() &&
                     m.contains("canPrepare") && m["canPrepare"].is_boolean() && m.contains("languages") &&
                     m["languages"].is_array() && m.contains("timings") && m["timings"].is_array();
-            })) return {false,false,term,false,false,false,-1,{},"asr_catalog_error",detail(rows,"比格熊识别模型列表不完整")};
+            })) return {false,false,term,false,false,false,false,-1,{},"asr_catalog_error",detail(rows,"比格熊识别模型列表不完整")};
         *catalog = std::move(rows);
-        return {true,false,term,false,false,false,-1,{},"ok","ok"};
+        return {true,false,term,false,false,false,false,-1,{},"ok","ok"};
     }
+
+    if (cancelledNow()) return stopCancelled(true, false, "已在提交前停止");
 
     nlohmann::json params={{"inputDir","."},{"outputDir","."},{"language",language}};
     if (!modelId.empty()) params["modelId"]=modelId;
     if (desktopSubtitle && !configRevision.empty()) params["configRevision"]=configRevision;
     if (desktopSubtitle && !expectedLocation.empty()) params["expectedLocation"]=expectedLocation;
-    auto startRes=callTool("start",params);
-    if (cancelledNow()) return stopCancelled();
-    if (!startRes["batchId"].is_string() || startRes["batchId"]=="" || startRes["total"]!=1 ||
-        !startRes["running"].is_boolean()) {
-        bool term = shutdown(true);
-        return {false, false, term, false, false, false, -1, {}, "asr_start_failed", detail(startRes,"请启动比格熊并检查已安装的本地转写模型")};
-    }
+    // Send start and digest its matching JSON-RPC reply even if cancel is toggled mid-flight
+    // so we can capture batchId and deliver a single any2text_cancel instead of leaking the job.
+    const int startReqId = sendRequest("tools/call", {{"name", "any2text_start"}, {"arguments", params}});
+    auto startRep = readResponse(startReqId, 45000, false, 5000);
+    auto startRes = parseToolReply("start", startRep);
     const auto identity = [](const nlohmann::json& row) {
         auto text = [&](const char* name) {
             const auto entry = row.find(name);
@@ -372,36 +418,85 @@ RpcResult runAny2TextRpc(const std::string& command,
     };
     const auto batch = identity(startRes);
     const auto& activeModel = batch.modelId;
+
+    auto sendCancelAndConfirm = [&]() -> RpcResult {
+        if (!supportsCancel || batch.batchId.empty()) {
+            return stopCancelled(false, true, "已停止等待，本次结果不会写入，服务可能仍在运行或计费");
+        }
+        auto cancelReply = callTool("cancel", {{"batchId", batch.batchId}}, 5000, false);
+        if (cancelReply.contains("error")) {
+            return stopCancelled(false, true, "已停止等待，本次结果不会写入，服务可能仍在运行或计费");
+        }
+        if (cancelReply.value("status", std::string{}) == "cancelled") {
+            return stopCancelled(true, false, "已停止识别");
+        }
+        // Poll status for up to 8 seconds (ignoring the already-set cancel flag) to confirm cancelled.
+        auto confirmStart = std::chrono::steady_clock::now();
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - confirmStart).count() < 8000) {
+            auto st = callTool("status", {{"batchId", batch.batchId}}, 4000, false);
+            if (st.is_object() && st.contains("running") && st["running"].is_boolean() && !st["running"].get<bool>()) {
+                const bool batchCancelled = st.value("cancelStatus", std::string{}) == "cancelled";
+                bool fileCancelled = false;
+                if (st.contains("files") && st["files"].is_array() && !st["files"].empty() && st["files"][0].is_object()) {
+                    fileCancelled = st["files"][0].value("status", std::string{}) == "cancelled";
+                }
+                if (batchCancelled || fileCancelled) {
+                    return stopCancelled(true, false, "已停止识别");
+                }
+                return stopCancelled(false, true, "已停止等待，本次结果不会写入，服务可能仍在运行或计费");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        return stopCancelled(false, true, "已停止等待，本次结果不会写入，服务可能仍在运行或计费");
+    };
+
+    if (!startRes["batchId"].is_string() || startRes["batchId"]=="" || startRes["total"]!=1 ||
+        !startRes["running"].is_boolean()) {
+        if (cancelledNow()) return stopCancelled(false, true, "已停止等待，本次结果不会写入，服务可能仍在运行或计费");
+        bool term = shutdown(true);
+        return {false, false, term, false, false, false, false, -1, {}, "asr_start_failed", detail(startRes,"请启动比格熊并检查已安装的本地转写模型")};
+    }
+    if (cancelledNow()) {
+        auto r = sendCancelAndConfirm();
+        r.modelId = activeModel;
+        return r;
+    }
     if (!batch.validFor(modelId))
-        return {false,false,shutdown(true),false,false,false,-1,{},"asr_protocol_error","识别模型回执不完整或选择方式不符",activeModel};
+        return {false,false,shutdown(true),false,false,false,false,-1,{},"asr_protocol_error","识别模型回执不完整或选择方式不符",activeModel};
     if (!modelId.empty() && modelId!=activeModel)
-        return {false,false,shutdown(true),false,false,false,-1,{},"asr_model_mismatch","转写服务返回了其他模型，请核对所选模型。",activeModel};
+        return {false,false,shutdown(true),false,false,false,false,-1,{},"asr_model_mismatch","转写服务返回了其他模型，请核对所选模型。",activeModel};
 
     auto res = startRes;
     auto pollStart = std::chrono::steady_clock::now();
     int consecutiveMisses = 0;
     while (res.value("running", false)) {
-        if (cancel && cancel->load()) {
-            bool term = shutdown(true);
-            return {false, true, term, false, false, true, -1, {}, "cancelled", "stopped waiting for Any2Text result", activeModel};
+        if (cancelledNow()) {
+            auto r = sendCancelAndConfirm();
+            r.modelId = activeModel;
+            return r;
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - pollStart).count();
         // Follow host 7200s execution budget instead of cutting off long audio at 300s.
         if (elapsed > 7200) {
             bool term = shutdown(true);
-            return {false, true, term, false, false, true, -1, {}, "timeout", "等待转写服务超过执行预算，结果未知（可能仍在运行或计费）", activeModel};
+            return {false, true, term, false, false, false, true, -1, {}, "timeout", "等待转写服务超过执行预算，结果未知（可能仍在运行或计费）", activeModel};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         auto nextRes = callTool("status", {{"batchId", batch.batchId}});
-        if (cancelledNow()) return stopCancelled();
+        if (cancelledNow()) {
+            auto r = sendCancelAndConfirm();
+            r.modelId = activeModel;
+            return r;
+        }
         if (!nextRes["running"].is_boolean() || identity(nextRes)!=batch) {
             if (++consecutiveMisses < 3) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 continue;
             }
             bool term = shutdown(true);
-            return {false, false, term, false, false, true, -1, {}, "asr_disconnected", detail(nextRes,"转写连接中断，结果未知（可能已受理或计费），未自动重发。"),activeModel};
+            return {false, false, term, false, false, false, true, -1, {}, "asr_disconnected", detail(nextRes,"转写连接中断，结果未知（可能已受理或计费），未自动重发。"),activeModel};
         }
         consecutiveMisses = 0;
         res = std::move(nextRes);
@@ -410,38 +505,44 @@ RpcResult runAny2TextRpc(const std::string& command,
     const auto srt = outDir / (wavName + ".srt");
     const auto& files=res["files"];
     if (!files.is_array() || files.size()!=1 || !files[0].is_object() || !files[0].contains("status"))
-        return {false,false,term,false,false,false,-1,{},"asr_protocol_error","转写服务未返回单个音频文件的处理结果。",activeModel};
+        return {false,false,term,false,false,false,false,-1,{},"asr_protocol_error","转写服务未返回单个音频文件的处理结果。",activeModel};
     const auto& item=files[0];
     const std::string fileStatus = item.value("status", std::string{});
+    if (fileStatus == "cancelled") {
+        return {false,true,term,true,false,false,false,-1,{},"cancelled","已停止识别",activeModel,batch.modelName,batch.timing};
+    }
     if (fileStatus == "empty") {
         const bool verifiedNoSpeech = item.value("errorCode", std::string{}) == "no_speech";
         if (verifiedNoSpeech)
-            return {false,false,term,true,false,false,0,{},"empty_transcript","服务明确返回无语音",activeModel,batch.modelName,batch.timing};
-        return {false,false,term,false,false,false,-1,{},"asr_no_valid_segments",detail(item,"服务未返回有效句段"),activeModel,batch.modelName,batch.timing};
+            return {false,false,term,false,true,false,false,0,{},"empty_transcript","服务明确返回无语音",activeModel,batch.modelName,batch.timing};
+        return {false,false,term,false,false,false,false,-1,{},"asr_no_valid_segments",detail(item,"服务未返回有效句段"),activeModel,batch.modelName,batch.timing};
     }
     if (fileStatus!="saved") {
         const auto reason=detail(item,"转写未成功，请检查原声区间及模型。");
         if (desktopSubtitle) {
-            // Do not infer no_speech from Chinese error messages on desktop path.
-            const std::string code = item.value("errorCode", std::string{}) == "no_speech" ? "empty_transcript" : "asr_file_failed";
-            const bool isNoSpeech = (code == "empty_transcript");
-            return {false,false,term,isNoSpeech,!isNoSpeech,false,isNoSpeech?0:-1,{},code,reason,activeModel,batch.modelName,batch.timing};
+            // D15: Consume structured receipt fields directly. Never infer retryable from generic errors.
+            const std::string rawCode = item.value("errorCode", std::string{});
+            const bool isNoSpeech = (rawCode == "no_speech");
+            const bool isUnknown = item.value("unknownOutcome", false);
+            const bool isRetryable = !isNoSpeech && !isUnknown && item.value("retryable", false);
+            const std::string code = isNoSpeech ? "empty_transcript" : (rawCode.empty() ? "asr_file_failed" : rawCode);
+            return {false,false,term,false,isNoSpeech,isRetryable,isUnknown,isNoSpeech?0:-1,{},code,reason,activeModel,batch.modelName,batch.timing};
         }
-        return {false,false,term,reason=="未识别到语音",false,false,-1,{},reason=="未识别到语音"?"empty_transcript":"asr_file_failed",reason,activeModel,batch.modelName,batch.timing};
+        return {false,false,term,false,reason=="未识别到语音",false,false,-1,{},reason=="未识别到语音"?"empty_transcript":"asr_file_failed",reason,activeModel,batch.modelName,batch.timing};
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(srt,ec) || std::filesystem::is_symlink(srt,ec) || ec)
-        return {false,false,term,false,false,false,-1,{},"asr_no_output","服务报告已保存，但未找到本次转写的字幕文件。",activeModel};
+        return {false,false,term,false,false,false,false,-1,{},"asr_no_output","服务报告已保存，但未找到本次转写的字幕文件。",activeModel};
     if (item.contains("output") && (!item["output"].is_string() ||
         !std::filesystem::equivalent(srt,pathFromUtf8(item["output"].get<std::string>()),ec)))
-        return {false,false,term,false,false,false,-1,{},"asr_output_mismatch","转写字幕与本次任务不匹配。",activeModel};
+        return {false,false,term,false,false,false,false,-1,{},"asr_output_mismatch","转写字幕与本次任务不匹配。",activeModel};
     std::string timingPath;
     if (item.contains("timingPath") && item["timingPath"].is_string()) {
         timingPath = item["timingPath"].get<std::string>();
     }
     const int reportedSegments = item.contains("segments") && item["segments"].is_number_integer()
         ? item["segments"].get<int>() : -1;
-    return {true, false, term, false, false, false, reportedSegments, timingPath, "ok", "ok", activeModel, batch.modelName, batch.timing};
+    return {true, false, term, false, false, false, false, reportedSegments, timingPath, "ok", "ok", activeModel, batch.modelName, batch.timing};
 }
 #endif
 
@@ -1562,13 +1663,35 @@ nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
         }
     }
 
-    // Reuse previously succeeded windows on retry.
-    J windowResults = retryWindowState.is_object() ? retryWindowState : J::object();
+    // D15: Compute mixdown SHA-256 and exact window specs so retry NEVER reuses stale results
+    // from a modified audio file (even if the replacement has the same length).
+    const std::string mixdownSha256 = project::sha256File(fullWav);
+    J windowSpecs = J::array();
+    for (const auto& w : windows) {
+        windowSpecs.push_back({{"key", w.key}, {"sampleStart", w.sampleStart},
+                               {"sampleCount", w.sampleCount}, {"ownStartMs", w.ownStartMs},
+                               {"ownEndMs", w.ownEndMs}});
+    }
+    const bool priorFingerprintMatches = retryWindowState.is_object()
+        && retryWindowState.value("mixdownSha256", std::string{}) == mixdownSha256
+        && retryWindowState.contains("windowSpecs")
+        && retryWindowState["windowSpecs"] == windowSpecs;
+    J windowResults = priorFingerprintMatches && retryWindowState.contains("results") && retryWindowState["results"].is_object()
+        ? retryWindowState["results"] : J::object();
+    if (retryWindowState.is_object() && !retryWindowState.empty() && !priorFingerprintMatches && !retryWindowState.contains("results")) {
+        // Reject legacy retry cache lacking mixdownSha256 verification.
+        windowResults = J::object();
+    }
+    auto packRetryState = [&](const J& resMap) -> J {
+        return J{{"mixdownSha256", mixdownSha256}, {"windowSpecs", windowSpecs}, {"results", resMap}};
+    };
     J failedWindows = J::array();
     int doneCount = 0;
     const int winTotal = static_cast<int>(windows.size());
     bool anyUnknown = false;
     bool allNoSpeech = true;
+    bool stopConfirmedOut = false;
+    bool wasCancelled = false;
     std::string activeModelId = opts.modelId;
 
     for (size_t wi = 0; wi < windows.size(); ++wi) {
@@ -1579,8 +1702,9 @@ nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
             continue;
         }
         if (cancel && cancel->load()) {
-            return failRes("cancelled", "已停止等待，服务端任务可能仍在运行",
-                           {{"windowResults", windowResults}, {"unknownOutcome", true}});
+            wasCancelled = true;
+            stopConfirmedOut = true;
+            break;
         }
         if (progress) progress(doneCount, winTotal, "recognize");
 
@@ -1604,16 +1728,22 @@ nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
         bool wNoSpeech = false;
         bool wRetryable = false;
         bool wUnknown = false;
+        bool wCancelled = false;
+        bool wStopConfirmed = false;
         std::string wCode, wMsg;
 
         if (customSource) {
             const auto custom = transcribeCustomSubtitle(opts.sourceId, opts.modelId, opts.language, wWav, opts.configRevision, cancel);
             wOk = custom.value("ok", false);
             wNoSpeech = custom.value("noSpeech", false);
-            wRetryable = custom.value("retryable", false);
+            wRetryable = !wNoSpeech && !custom.value("unknownOutcome", false) && custom.value("retryable", false);
             wUnknown = custom.value("unknownOutcome", false);
             wCode = custom.value("code", wOk ? "ok" : "asr_file_failed");
             wMsg = custom.value("message", "");
+            if (wCode == "cancelled") {
+                wCancelled = true;
+                wStopConfirmed = custom.value("stopConfirmed", false);
+            }
             if (custom.contains("modelId") && custom["modelId"].is_string()) activeModelId = custom["modelId"].get<std::string>();
             if (wOk && custom.contains("segments") && custom["segments"].is_array()) {
                 for (const auto& s : custom["segments"]) {
@@ -1638,6 +1768,10 @@ nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
                 wUnknown = rpc.unknownOutcome;
                 wCode = rpc.code;
                 wMsg = rpc.message;
+                if (rpc.code == "cancelled") {
+                    wCancelled = true;
+                    wStopConfirmed = rpc.stopConfirmed;
+                }
             } else {
                 J parsedSegs;
                 if (!parseSrtAndTimingStrict(outDir / "clip.wav.srt", rpc.timingPath, rpc.reportedSegments, wDurMs, parsedSegs, wCode, wMsg)) {
@@ -1659,6 +1793,14 @@ nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
             }
         }
 
+        if (wCancelled) {
+            wasCancelled = true;
+            stopConfirmedOut = wStopConfirmed;
+            anyUnknown |= wUnknown;
+            failedWindows.push_back({{"key", w.key}, {"code", wCode}, {"message", wMsg},
+                                     {"retryable", false}, {"unknownOutcome", wUnknown}});
+            break;
+        }
         if (wOk) {
             allNoSpeech = false;
             windowResults[w.key] = {{"ok", true}, {"noSpeech", false}, {"ownStartMs", w.ownStartMs},
@@ -1670,19 +1812,27 @@ nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
             anyUnknown |= wUnknown;
             failedWindows.push_back({{"key", w.key}, {"code", wCode}, {"message", wMsg},
                                      {"retryable", wRetryable}, {"unknownOutcome", wUnknown}});
+            // D15: Stop dispatching subsequent windows immediately when outcome is unknown!
+            if (wUnknown) break;
         }
         ++doneCount;
     }
 
-    if (cancel && cancel->load()) {
-        return failRes("cancelled", "已停止等待，服务端任务可能仍在运行",
-                       {{"windowResults", windowResults}, {"unknownOutcome", true}});
+    if (wasCancelled || (cancel && cancel->load())) {
+        const std::string cancelMsg = stopConfirmedOut
+            ? "已停止识别"
+            : "已停止等待，本次结果不会写入，服务可能仍在运行或计费";
+        return failRes("cancelled", cancelMsg,
+                       {{"windowResults", packRetryState(windowResults)},
+                        {"stopConfirmed", stopConfirmedOut},
+                        {"unknownOutcome", !stopConfirmedOut},
+                        {"diagnostics", diag}});
     }
     if (!failedWindows.empty()) {
         const auto& firstErr = failedWindows.front();
         return failRes(anyUnknown ? "unknown_outcome" : firstErr.value("code", "asr_failed"),
                        firstErr.value("message", "部分窗口识别失败"),
-                       {{"windowResults", windowResults}, {"failedWindows", failedWindows},
+                       {{"windowResults", packRetryState(windowResults)}, {"failedWindows", failedWindows},
                         {"unknownOutcome", anyUnknown}, {"diagnostics", diag}});
     }
 

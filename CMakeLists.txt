@@ -380,9 +380,12 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdInspector.qml
       src/ui/shared/qml/MdEpisodeContext.qml
       src/ui/shared/qml/MdDialog.qml
+      src/ui/shared/qml/MdDialogHeader.qml
+      src/ui/shared/qml/MdDialogFrame.qml
       src/ui/shared/qml/MdNoteDialog.qml
       src/ui/shared/qml/MdCaptionManager.qml
       src/ui/shared/qml/MdCaptions.qml
+      src/ui/shared/qml/MdRecognitionTask.qml
       src/ui/shared/qml/MdMotionProject.qml
       src/ui/shared/qml/MdMenu.qml
       src/ui/shared/qml/MdTransportButton.qml

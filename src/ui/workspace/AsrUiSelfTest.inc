@@ -10,13 +10,14 @@
         win->resize(1366,768);
         win->show();
         settle();
-        auto* captions=win->findChild<QObject*>("captionsDialog");
+        auto* recPage=win->findChild<QObject*>("captionRecognizePage");
+        auto* capWinObj=win->findChild<QObject*>("captionManagerWindow");
         auto* agent=win->findChild<QObject*>("agentConnectDialog");
-        if (!captions || !agent) return 305;
-        if (!QMetaObject::invokeMethod(captions,"openRecognize")) return 306;
+        if (!recPage || !capWinObj || !agent) return 305;
+        if (!QMetaObject::invokeMethod(win,"openCaptionRecognize",Q_ARG(QVariant,false))) return 306;
         settle();
         QElapsedTimer catalogWait; catalogWait.start();
-        while (captions->property("catalogBusy").toBool() && catalogWait.elapsed()<8000) {
+        while (recPage->property("catalogBusy").toBool() && catalogWait.elapsed()<8000) {
             app.processEvents(); QThread::msleep(20);
         }
         auto lookup=[&](const QString& name)->QQuickItem* {
@@ -37,33 +38,48 @@
             }
             return true;
         };
-        auto* closeBtn = lookup("dialogCloseButton");
         auto* recBtn = lookup("captionRecognize");
         auto* srcBb = lookup("captionSourceBigbear");
         auto* srcCu = lookup("captionSourceCustom");
         auto* refBtn = lookup("captionRefreshCatalog");
         auto* modelBtn = lookup("captionModelPicker");
-        if (!srcBb || !srcCu || !refBtn || !recBtn || !modelBtn || !closeBtn) return 307;
-        // V7: Verify actual button rects lie inside host window and never clip/overflow.
-        if (!checkInside(closeBtn, win->contentItem(), "dialogCloseButton") ||
-            !checkInside(recBtn, win->contentItem(), "captionRecognize")) return 316;
-        // V7: Verify single close button header height == 40, title drag & maximize/restore work.
-        const qreal origW = captions->property("width").toReal();
-        const qreal origH = captions->property("height").toReal();
-        if (!QMetaObject::invokeMethod(captions, "toggleMaximize")) return 317;
+        if (!srcBb || !srcCu || !refBtn || !recBtn || !modelBtn) return 307;
+        if (!checkInside(recBtn, win->contentItem(), "captionRecognize")) return 316;
+
+        // Verify detached captionManagerWindow switches cleanly and stays on screen.
+        if (!QMetaObject::invokeMethod(win,"setCaptionDetached",Q_ARG(QVariant,true))) return 317;
         settle();
-        if (captions->property("width").toReal() <= origW && win->width() > 800) return 318;
-        if (!QMetaObject::invokeMethod(captions, "toggleMaximize")) return 319;
+        auto* capWin = qobject_cast<QQuickWindow*>(capWinObj);
+        if (!capWin || !capWin->isVisible()) return 318;
+        if (capWin->title() != QStringLiteral("语音识别字幕")) return 319;
+        if (!QMetaObject::invokeMethod(win,"setCaptionDetached",Q_ARG(QVariant,false))) return 320;
         settle();
-        if (std::abs(captions->property("width").toReal() - origW) > 4 ||
-            std::abs(captions->property("height").toReal() - origH) > 4) return 320;
-        // V7: Shrunk host clamping keeps dialog & close button inside bounds.
+        if (!QMetaObject::invokeMethod(win,"closeCaptionManager")) return 321;
+        settle();
+
+        // Verify shared MdDialog maximize/restore/clamp on keysDialog.
+        auto* keysDlg = win->findChild<QObject*>("keysDialog");
+        if (!keysDlg) return 322;
+        QMetaObject::invokeMethod(keysDlg, "open");
+        settle();
+        const qreal origW = keysDlg->property("width").toReal();
+        const qreal origH = keysDlg->property("height").toReal();
+        if (!QMetaObject::invokeMethod(keysDlg, "toggleMaximize")) return 323;
+        settle();
+        if (keysDlg->property("width").toReal() <= origW && win->width() > 800) return 324;
+        if (!QMetaObject::invokeMethod(keysDlg, "toggleMaximize")) return 325;
+        settle();
+        if (std::abs(keysDlg->property("width").toReal() - origW) > 4 ||
+            std::abs(keysDlg->property("height").toReal() - origH) > 4) return 326;
+        auto* closeBtn = lookup("dialogCloseButton");
         win->resize(640, 420);
         settle();
-        if (!checkInside(closeBtn, win->contentItem(), "closeBtnShrunk") ||
-            !checkInside(recBtn, win->contentItem(), "recBtnShrunk")) return 321;
+        if (!checkInside(closeBtn, win->contentItem(), "keysCloseShrunk")) return 327;
         win->resize(1366, 768);
         settle();
+        QMetaObject::invokeMethod(keysDlg, "close");
+        settle();
+
         auto hasText=[&](const QString& text) {
             QList<QQuickItem*> stack{win->contentItem()};
             while (!stack.isEmpty()) {
@@ -75,12 +91,10 @@
         };
         if (hasText(QStringLiteral("复制 MCP JSON")) || hasText(QStringLiteral("复制 HTTP JSON")) ||
             hasText(QStringLiteral("复制引导词")) || hasText(QStringLiteral("复制 HTTP 命令"))) return 308;
-        QMetaObject::invokeMethod(captions,"close");
-        settle();
-        // V7: Spot-check shared MdDialog instances open cleanly within host bounds.
-        for (const char* dlgName : {"assetInfoDialog", "keysDialog"}) {
+
+        for (const char* dlgName : {"assetInfoDialog", "renderDialog"}) {
             auto* d = win->findChild<QObject*>(dlgName);
-            if (!d) return 322;
+            if (!d) return 328;
             QMetaObject::invokeMethod(d, "open");
             settle();
             QMetaObject::invokeMethod(d, "close");
@@ -127,6 +141,6 @@
             app.processEvents(); QThread::msleep(20);
         }
         if (leaked || !hasRef) return 315;
-        std::cout<<"PASS captions source/model controls, V7 dialog geometry/max/restore/clamp and single copy without token leak"<<std::endl;
+        std::cout<<"PASS R3 captions subpage, detached window, MdDialog max/restore/clamp and single copy without token leak"<<std::endl;
         return 0;
     }

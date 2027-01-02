@@ -22,7 +22,6 @@ ApplicationWindow {
         id: reviewDialog
         agentActivity: agentBar
         parent: Overlay.overlay
-        anchors.centerIn: parent
         onLocate: frame => timelineSurface.panTo(frame * timelineSurface.pixelsPerFrame
             - (timelineSurface.width - timelineSurface.nameWidth) * 0.2)
     }
@@ -269,14 +268,52 @@ ApplicationWindow {
         }
     }
     MdMotionProject { id: motion; initialWidth: 700 }
-    MdCaptions {
-        id: subtitles
-        parent: Overlay.overlay
-        initialWidth: 760
-        initialHeight: 480
-        minDialogWidth: 340
-        minDialogHeight: 260
+    // R3 / D10 / D11: Single persistent caption workspace host (manages BOTH edit & recognize subpages).
+    property string captionViewMode: "manage" // "manage" | "recognize"
+    property bool captionWinPositioned: false
+    property real captionDockOverrideWidth: 0
+    Item {
+        id: captionWorkspaceHost
+        objectName: "captionWorkspaceHost"
+        parent: root.captionManagerDetached ? captionWinFrame.contentItem : dockedCaptionContent
+        anchors.fill: parent
+        visible: root.captionManagerOpen && !!backend.projectPath
+
+        MdCaptionManager {
+            id: captionMgr
+            anchors.fill: parent
+            visible: root.captionViewMode === "manage"
+            detached: root.captionManagerDetached
+            showEmbeddedHeader: false
+            onOpenRecognizeRequested: root.openCaptionRecognize(false)
+            onCloseRequested: root.closeCaptionManager()
+            onPopoutRequested: detach => root.setCaptionDetached(detach)
+        }
+        MdCaptions {
+            id: captionRecognizePage
+            anchors.fill: parent
+            visible: root.captionViewMode === "recognize"
+            onBackRequested: {
+                captionRecognizePage.closePopups()
+                root.captionViewMode = "manage"
+            }
+            onLocateRequested: {
+                if (backend.locateRecognitionResult()) {
+                    root.openCaptionManager(backend.activeCaptionId, false)
+                }
+            }
+            onUndoRequested: {
+                if (backend.canUndoLastRecognition()) backend.undo()
+            }
+        }
     }
+    function syncCaptionForeground() {
+        const winActive = root.captionManagerDetached ? (captionManagerWin.visible && captionManagerWin.active) : true
+        backend.setCaptionWorkspaceForeground(root.captionManagerOpen && root.captionViewMode === "recognize" && winActive)
+    }
+    onCaptionManagerOpenChanged: syncCaptionForeground()
+    onCaptionViewModeChanged: syncCaptionForeground()
+    onCaptionManagerDetachedChanged: syncCaptionForeground()
     MdDialog {
         id: syncDialog
         objectName: "firstSyncDialog"
@@ -827,16 +864,83 @@ ApplicationWindow {
     property real binRatio: Number(backend.layoutValue("binRatio", 0.21))
     property bool captionManagerOpen: false
     property bool captionManagerDetached: false
-    function openCaptionManager(cueId, focusBody) {
-        captionManagerOpen = true
-        if (captionManagerDetached) {
-            captionManagerWin.show()
-            captionManagerWin.raise()
-            captionManagerWin.requestActivate()
-            popoutCaptionMgr.openCue(cueId || "", !!focusBody)
-        } else {
-            dockedCaptionMgr.openCue(cueId || "", !!focusBody)
+    readonly property bool captionDockedActive: captionManagerOpen && !captionManagerDetached && !!backend.projectPath
+    readonly property bool narrowDockStack: captionDockedActive && workArea.width < 826
+    function effectiveBinRatio(availW, fallbackRatio) {
+        if (!captionDockedActive || availW <= 0) return fallbackRatio
+        const desired = captionDockOverrideWidth > 0 ? captionDockOverrideWidth : Math.min(420, Math.max(320, Math.round(availW * 0.30)))
+        const clamped = Math.max(260, Math.min(availW - 500, desired))
+        return Math.max(0.18, Math.min(0.55, clamped / Math.max(1, availW)))
+    }
+    function ensureCaptionWinOnScreen() {
+        const scr = captionManagerWin.screen || root.screen
+        if (!scr) return
+        const vx = scr.virtualX, vy = scr.virtualY
+        const vw = scr.desktopAvailableWidth || scr.width
+        const vh = scr.desktopAvailableHeight || scr.height
+        if (!captionWinPositioned) {
+            const w = Math.min(480, Math.max(320, vw - 16))
+            const h = Math.min(540, Math.max(360, vh - 16))
+            captionManagerWin.width = Math.round(w)
+            captionManagerWin.height = Math.round(h)
+            captionManagerWin.x = Math.round(vx + (vw - w) / 2)
+            captionManagerWin.y = Math.round(vy + (vh - h) / 2)
+            captionWinPositioned = true
+            return
         }
+        const cw = Math.min(captionManagerWin.width, Math.max(320, vw - 16))
+        const ch = Math.min(captionManagerWin.height, Math.max(360, vh - 16))
+        captionManagerWin.width = Math.round(cw)
+        captionManagerWin.height = Math.round(ch)
+        captionManagerWin.x = Math.round(Math.max(vx + 8, Math.min(vx + vw - cw - 8, captionManagerWin.x)))
+        captionManagerWin.y = Math.round(Math.max(vy + 8, Math.min(vy + vh - ch - 8, captionManagerWin.y)))
+    }
+    function flushCaptionBeforeTransition() {
+        captionMgr.closePopups()
+        captionRecognizePage.closePopups()
+        if (typeof Qt !== "undefined" && Qt.inputMethod) Qt.inputMethod.commit()
+        return captionMgr.flushPending()
+    }
+    function wakeDetachedCaptionWindow() {
+        ensureCaptionWinOnScreen()
+        if (captionManagerWin.visibility === Window.Minimized) captionManagerWin.showNormal()
+        else captionManagerWin.show()
+        captionManagerWin.raise()
+        captionManagerWin.requestActivate()
+    }
+    function setCaptionDetached(detach) {
+        if (detach === captionManagerDetached) return
+        if (!flushCaptionBeforeTransition()) return
+        captionManagerDetached = detach
+        if (detach) {
+            wakeDetachedCaptionWindow()
+        } else {
+            captionManagerWin.hide()
+        }
+        syncCaptionForeground()
+    }
+    function closeCaptionManager() {
+        if (!flushCaptionBeforeTransition()) return
+        captionManagerOpen = false
+        if (captionManagerWin.visible) captionManagerWin.hide()
+        syncCaptionForeground()
+    }
+    function openCaptionManager(cueId, focusBody) {
+        if (!backend.projectPath) return
+        captionManagerOpen = true
+        captionViewMode = "manage"
+        if (captionManagerDetached) wakeDetachedCaptionWindow()
+        captionMgr.openCue(cueId || "", !!focusBody)
+        syncCaptionForeground()
+    }
+    function openCaptionRecognize(focusTask) {
+        if (!backend.projectPath) return
+        if (!flushCaptionBeforeTransition()) return
+        captionManagerOpen = true
+        captionViewMode = "recognize"
+        if (captionManagerDetached) wakeDetachedCaptionWindow()
+        captionRecognizePage.prepareDraft(!focusTask)
+        syncCaptionForeground()
     }
     property bool episodeContextOpen: false
     property bool shotReviewOpen: false
@@ -939,7 +1043,7 @@ ApplicationWindow {
                         Action { text: "多机位剪辑…"; enabled: backend.projectPath.length > 0; onTriggered: multicamDialog.open() }
                         Action { text: motion.label("动态模板…", "Motion templates…"); enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
                         Action { text: "字幕管理"; enabled: backend.projectPath.length > 0; onTriggered: root.openCaptionManager("", false) }
-                        Action { text: "识别字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.openRecognize() }
+                        Action { text: "识别字幕…"; enabled: backend.projectPath.length > 0; onTriggered: root.openCaptionRecognize(false) }
                         Action { text:"打包全部原件…"; enabled:!backend.copyingProject && !backend.canvasBusy && !!backend.projectPath; onTriggered:backend.inspectPackage(false) }
                         Action { text:"仅打包当前序列已用原件…"; enabled:!backend.copyingProject && !backend.canvasBusy && !!backend.projectPath; onTriggered:backend.inspectPackage(true) }
                         MenuItem { text:"取消复制"; visible:backend.copyingProject; height:visible?implicitHeight:0; onTriggered:backend.cancelProjectCopy() }
@@ -1035,6 +1139,92 @@ ApplicationWindow {
                         maximumLineCount: 1
                         wrapMode: Text.NoWrap
                         clip: true
+                    }
+                }
+                // R3 / D13: Independent top-right task entry (always accessible, never blocks monitors).
+                MdButton {
+                    id: workspaceTaskBtn
+                    objectName: "workspaceTaskButton"
+                    readonly property var asrTask: backend.recognitionTask || ({})
+                    readonly property bool hasAsrTask: String(asrTask.status || "idle") !== "idle"
+                    readonly property bool asrActive: !!asrTask.active
+                    flat: !asrActive
+                    primary: false
+                    pixelSize: 12
+                    implicitHeight: 26
+                    visible: hasAsrTask || root.width >= 900
+                    text: {
+                        if (asrActive) {
+                            const st = asrTask.status === "stopping" ? "停止中"
+                                : asrTask.stage === "mix" ? "混音"
+                                : asrTask.stage === "write" ? "写入"
+                                : "识别"
+                            return root.width < 1040 ? ("1 · " + st) : ("任务 1 · " + st + " " + Number(asrTask.elapsedSec || 0) + "s")
+                        }
+                        if (asrTask.status === "succeeded") return "任务 · 完成"
+                        if (asrTask.status === "failed") return "任务 · 未完成"
+                        if (asrTask.status === "stopped") return "任务 · 已停"
+                        if (asrTask.status === "unconfirmed_stop") return "任务 · 待确认"
+                        return "任务"
+                    }
+                    tooltipText: asrActive ? "查看或停止当前识别任务" : "查看最近识别任务"
+                    onClicked: workspaceTaskPanel.opened ? workspaceTaskPanel.close() : workspaceTaskPanel.open()
+                    Popup {
+                        id: workspaceTaskPanel
+                        objectName: "workspaceTaskPanel"
+                        parent: Overlay.overlay
+                        x: Math.max(8, Math.min(root.width - width - 12, workspaceTaskBtn.mapToItem(root.contentItem, workspaceTaskBtn.width, 0).x - width))
+                        y: root.headerHeight + 6
+                        width: Math.min(340, Math.max(260, root.width - 24))
+                        padding: 10
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                        background: Rectangle {
+                            color: backend.displaySkin.bgRaised
+                            border.color: backend.displaySkin.border
+                            border.width: 1
+                            radius: 9
+                        }
+                        contentItem: ColumnLayout {
+                            spacing: 8
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: "任务"
+                                    color: backend.displaySkin.text
+                                    font.pixelSize: 15
+                                    font.weight: Font.Bold
+                                    Layout.fillWidth: true
+                                }
+                                MdButton {
+                                    flat: true
+                                    pixelSize: 12
+                                    text: "关闭"
+                                    onClicked: workspaceTaskPanel.close()
+                                }
+                            }
+                            MdRecognitionTask {
+                                Layout.fillWidth: true
+                                compact: true
+                                onOpenDetailsRequested: {
+                                    workspaceTaskPanel.close()
+                                    root.openCaptionRecognize(true)
+                                }
+                                onLocateRequested: {
+                                    workspaceTaskPanel.close()
+                                    if (backend.locateRecognitionResult()) {
+                                        root.openCaptionManager(backend.activeCaptionId, false)
+                                    }
+                                }
+                                onUndoRequested: {
+                                    if (backend.canUndoLastRecognition()) backend.undo()
+                                }
+                                onRetryRequested: {
+                                    workspaceTaskPanel.close()
+                                    root.openCaptionRecognize(true)
+                                    captionRecognizePage.startRecognize("retry")
+                                }
+                            }
+                        }
                     }
                 }
                 MdButton {
@@ -1143,18 +1333,24 @@ ApplicationWindow {
             Layout.fillHeight: true
 
             MdSplit {
+                id: tallBinSplit
                 anchors.fill: parent
                 visible: root.tallMediaPool
+                vertical: root.narrowDockStack
                 emphasized: true
                 defaultRatio: 0.21
                 minRatio: 0.12
-                maxRatio: 0.45
-                minFirst: 150
-                minSecond: 500
-                ratio: root.tallBinRatio
+                maxRatio: 0.55
+                minFirst: root.captionDockedActive ? (root.narrowDockStack ? 200 : 280) : 150
+                minSecond: root.narrowDockStack ? 200 : 500
+                ratio: root.effectiveBinRatio(vertical ? height : width, root.tallBinRatio)
                 onResizeFinished: {
-                    root.tallBinRatio = ratio
-                    backend.setLayoutValue("tallBinRatio", ratio)
+                    if (root.captionDockedActive) {
+                        root.captionDockOverrideWidth = Math.round((vertical ? height : width) * ratio)
+                    } else {
+                        root.tallBinRatio = ratio
+                        backend.setLayoutValue("tallBinRatio", ratio)
+                    }
                 }
                 leftItem: Item { id: tallBinSlot; anchors.fill: parent }
                 rightItem: Item { id: tallEditorSlot; anchors.fill: parent }
@@ -1194,16 +1390,21 @@ ApplicationWindow {
                         objectName: "binSplit"
                         anchors.fill: parent
                         visible: !root.tallMediaPool
+                        vertical: root.narrowDockStack
                         emphasized: true
                         defaultRatio: 0.21
                         minRatio: 0.12
-                        maxRatio: 0.45
-                        minFirst: 150
-                        minSecond: 500
-                        ratio: root.binRatio
+                        maxRatio: 0.55
+                        minFirst: root.captionDockedActive ? (root.narrowDockStack ? 160 : 280) : 150
+                        minSecond: root.narrowDockStack ? 180 : 500
+                        ratio: root.effectiveBinRatio(vertical ? height : width, root.binRatio)
                         onResizeFinished: {
-                            root.binRatio = ratio
-                            backend.setLayoutValue("binRatio", ratio)
+                            if (root.captionDockedActive) {
+                                root.captionDockOverrideWidth = Math.round((vertical ? height : width) * ratio)
+                            } else {
+                                root.binRatio = ratio
+                                backend.setLayoutValue("binRatio", ratio)
+                            }
                         }
                         leftItem: Item { id: standardBinSlot; anchors.fill: parent }
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
@@ -1212,17 +1413,124 @@ ApplicationWindow {
                 bottomItem: MdTimeline { id: timelineSurface; onChooseAudio: soundRoutes.showChoices(false); english: motion.english; presentation: workspaceFlow; onEditCaption: cueId => root.openCaptionManager(cueId, !!cueId); anchors.fill: parent }
             }
 
-            MdBin {
-                id: assetBin
-                onPoolPressed: root.pasteArea = "bin"
-                presentation: workspaceFlow
-                actionBarHeight: workArea.actionBarHeight
-                onOpenEpisodeContext: root.episodeContextOpen = !root.episodeContextOpen
+            // R3 / D10: Real-space left Bin / Subtitle tabbed pane (never overlaps monitors or timeline).
+            Item {
+                id: leftPoolContainer
+                objectName: "leftPoolContainer"
                 parent: root.tallMediaPool ? tallBinSlot : standardBinSlot
                 anchors.fill: parent
-                onAssetDragMoved: (position, alias, duration, info) => timelineSurface.queueAssetDrag(position, alias, duration,info)
-                onAssetDragFinished: (position, assetId, alias, duration,info) => timelineSurface.finishAssetDrag(position, assetId, alias, duration,info)
-                onAssetDragCanceled: timelineSurface.cancelAssetDrag()
+
+                Rectangle {
+                    id: leftTabStrip
+                    objectName: "leftPoolTabs"
+                    visible: root.captionDockedActive
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    height: visible ? 32 : 0
+                    color: backend.displaySkin.bgRaised
+                    Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: backend.displaySkin.border }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 6
+                        anchors.rightMargin: 6
+                        spacing: 4
+                        MdButton {
+                            objectName: "leftTabMedia"
+                            text: "素材"
+                            pixelSize: 12
+                            implicitHeight: 24
+                            flat: true
+                            onClicked: root.closeCaptionManager()
+                        }
+                        MdButton {
+                            objectName: "leftTabCaptions"
+                            text: root.captionViewMode === "recognize" ? "语音识别" : "字幕"
+                            pixelSize: 12
+                            implicitHeight: 24
+                            primary: true
+                            onClicked: {}
+                        }
+                        Item { Layout.fillWidth: true }
+                        MdButton {
+                            objectName: "captionMgrRecognize"
+                            visible: root.captionViewMode === "manage"
+                            text: "识别字幕"
+                            pixelSize: 11
+                            implicitHeight: 24
+                            primary: true
+                            onClicked: root.openCaptionRecognize(false)
+                        }
+                        MdButton {
+                            objectName: "captionMgrPopout"
+                            text: "弹出"
+                            pixelSize: 11
+                            implicitHeight: 24
+                            onClicked: root.setCaptionDetached(true)
+                        }
+                        MdButton {
+                            objectName: "captionMgrClose"
+                            width: 26; height: 24; padding: 0; flat: true; pixelSize: 15
+                            text: "×"
+                            Accessible.name: "收起字幕管理"
+                            onClicked: root.closeCaptionManager()
+                        }
+                    }
+                }
+
+                MdBin {
+                    id: assetBin
+                    visible: !root.captionDockedActive
+                    onPoolPressed: root.pasteArea = "bin"
+                    presentation: workspaceFlow
+                    actionBarHeight: workArea.actionBarHeight
+                    onOpenEpisodeContext: root.episodeContextOpen = !root.episodeContextOpen
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: leftTabStrip.bottom
+                    anchors.bottom: parent.bottom
+                    onAssetDragMoved: (position, alias, duration, info) => timelineSurface.queueAssetDrag(position, alias, duration,info)
+                    onAssetDragFinished: (position, assetId, alias, duration,info) => timelineSurface.finishAssetDrag(position, assetId, alias, duration,info)
+                    onAssetDragCanceled: timelineSurface.cancelAssetDrag()
+                }
+
+                Rectangle {
+                    id: dockedCaptionSlot
+                    objectName: "dockedCaptionSlot"
+                    visible: root.captionDockedActive
+                    color: backend.displaySkin.bgRaised
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: leftTabStrip.bottom
+                    anchors.bottom: parent.bottom
+
+                    MdDialogHeader {
+                        id: dockedCaptionHeader
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        height: 40
+                        title: root.captionViewMode === "recognize" ? "语音识别字幕" : "字幕管理"
+                        badgeText: root.captionViewMode === "manage" && captionMgr.rows.length > 0 ? (captionMgr.rows.length + " 条") : ""
+                        showBack: root.captionViewMode === "recognize"
+                        backLabel: "返回字幕管理"
+                        showClose: false
+                        draggable: false
+                        onBackClicked: {
+                            captionRecognizePage.closePopups()
+                            root.captionViewMode = "manage"
+                        }
+                    }
+
+                    Item {
+                        id: dockedCaptionContent
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: dockedCaptionHeader.bottom
+                        anchors.bottom: parent.bottom
+                        clip: true
+                    }
+                }
             }
             MdWorkspaceFlow {
                 id: workspaceFlow
@@ -1239,7 +1547,6 @@ ApplicationWindow {
                            exchangeDialog.busy ? qsTr("正在导出时间线") :
                            projectLibrary.busy ? qsTr("正在清理工程") :
                            episodeContextDrawer.visible && episodeContextDrawer.loading ? qsTr("正在读取剧集内容") :
-                           backend.recognizing ? qsTr("正在识别字幕") :
                            backend.voiceState || (backend.exporting ? qsTr("正在导出") : "")
             }
             ShotReview {
@@ -1305,6 +1612,7 @@ ApplicationWindow {
                         reviewWindow: root
                         onChooseAudio: soundRoutes.showChoices(false)
                         onEditCaptionRequested: cueId => root.openCaptionManager(cueId, true)
+                        onFlushCaptionPendingRequested: { if (root.captionManagerOpen) captionMgr.flushPending() }
                         objectName: "programMonitor"
                         timelineEnd: timelineSurface.lastFrame - 1
                         frameRate: timelineSurface.frameRate
@@ -1465,92 +1773,73 @@ ApplicationWindow {
     MdSequences { id: sequencesDialog }
     MdMixer { id: mixer }
 
-    // D2a / S10: Docked subtitle manager keeping program monitor and timeline visible & draggable.
-    Rectangle {
-        id: captionDockPanel
-        objectName: "captionDockPanel"
-        parent: monitorTop
-        visible: root.captionManagerOpen && !root.captionManagerDetached && !!backend.projectPath
-        z: 38
-        color: backend.displaySkin.bgRaised
-        border.color: backend.displaySkin.border
-        border.width: 1
-        x: 0
-        y: 0
-        width: monitorTop.width < 720 ? monitorTop.width : Math.min(Math.max(330, monitorTop.width * 0.34), monitorTop.width - 260)
-        height: monitorTop.width < 720 ? Math.min(monitorTop.height * 0.52, monitorTop.height - 120) : monitorTop.height
-        MdCaptionManager {
-            id: dockedCaptionMgr
-            anchors.fill: parent
-            detached: false
-            onOpenRecognizeRequested: subtitles.openRecognize()
-            onCloseRequested: { root.captionManagerOpen = false }
-            onPopoutRequested: detach => {
-                if (detach) {
-                    dockedCaptionMgr.flushPending()
-                    root.captionManagerDetached = true
-                    captionManagerWin.show()
-                    captionManagerWin.raise()
-                    captionManagerWin.requestActivate()
-                    popoutCaptionMgr.syncFromBackend(true)
-                }
-            }
-        }
-    }
-
-    // D2a / S6: Frameless non-modal popout window for independent subtitle management.
+    // R3 / D9 / D10 / D11: Frameless rounded non-modal popout tool window sharing MdDialogFrame.
     Window {
         id: captionManagerWin
         objectName: "captionManagerWindow"
-        visible: root.captionManagerOpen && root.captionManagerDetached
-        flags: Qt.Window | Qt.FramelessWindowHint
-        width: 460
-        height: 620
+        visible: root.captionManagerOpen && root.captionManagerDetached && !!backend.projectPath
+        flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint | Qt.WindowCloseButtonHint
+        width: 480
+        height: 540
         minimumWidth: 320
         minimumHeight: 360
-        color: backend.displaySkin.bgRaised
-        title: "字幕管理"
-        onClosing: { popoutCaptionMgr.flushPending(); root.captionManagerOpen = false }
-        Shortcut { sequence: "Esc"; context: Qt.WindowShortcut; onActivated: { popoutCaptionMgr.flushPending(); root.captionManagerOpen = false } }
-        Rectangle {
-            anchors.fill: parent
-            color: backend.displaySkin.bgRaised
-            border.width: 1
-            border.color: backend.displaySkin.windowFrame || backend.displaySkin.border
-            MouseArea {
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                height: 36
-                onPressed: captionManagerWin.startSystemMove()
-                onDoubleClicked: captionManagerWin.visibility === Window.Maximized ? captionManagerWin.showNormal() : captionManagerWin.showMaximized()
-            }
-            MdCaptionManager {
-                id: popoutCaptionMgr
-                anchors.fill: parent
-                anchors.margins: 1
-                detached: true
-                onOpenRecognizeRequested: subtitles.openRecognize()
-                onCloseRequested: { popoutCaptionMgr.flushPending(); root.captionManagerOpen = false }
-                onPopoutRequested: detach => {
-                    if (!detach) {
-                        popoutCaptionMgr.flushPending()
-                        root.captionManagerDetached = false
-                        dockedCaptionMgr.syncFromBackend(true)
-                    }
+        color: "transparent"
+        title: root.captionViewMode === "recognize" ? "语音识别字幕" : "字幕管理"
+        onActiveChanged: root.syncCaptionForeground()
+        onScreenChanged: if (visible) root.ensureCaptionWinOnScreen()
+        onXChanged: if (visible && visibility === Window.Windowed) root.captionWinPositioned = true
+        onYChanged: if (visible && visibility === Window.Windowed) root.captionWinPositioned = true
+        onWidthChanged: if (visible && visibility === Window.Windowed) root.captionWinPositioned = true
+        onHeightChanged: if (visible && visibility === Window.Windowed) root.captionWinPositioned = true
+        onClosing: function(close) {
+            close.accepted = false
+            root.closeCaptionManager()
+        }
+        Shortcut {
+            sequence: "Esc"
+            context: Qt.WindowShortcut
+            onActivated: {
+                if (root.captionViewMode === "recognize") {
+                    captionRecognizePage.closePopups()
+                    root.captionViewMode = "manage"
+                } else {
+                    root.closeCaptionManager()
                 }
             }
-            Item {
-                anchors.fill: parent
-                z: 100
-                readonly property int grip: 6
-                MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.LeftEdge | Qt.TopEdge) }
-                MouseArea { anchors.right: parent.right; anchors.top: parent.top; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.RightEdge | Qt.TopEdge) }
-                MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.LeftEdge | Qt.BottomEdge) }
-                MouseArea { anchors.right: parent.right; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.RightEdge | Qt.BottomEdge) }
-                MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.topMargin: parent.grip; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: captionManagerWin.startSystemResize(Qt.LeftEdge) }
-                MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: parent.grip; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: captionManagerWin.startSystemResize(Qt.RightEdge) }
-                MouseArea { anchors.top: parent.top; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: parent.grip; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: captionManagerWin.startSystemResize(Qt.TopEdge) }
-                MouseArea { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: parent.grip; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: captionManagerWin.startSystemResize(Qt.BottomEdge) }
+        }
+        MdDialogFrame {
+            id: captionWinFrame
+            targetWindow: captionManagerWin
+            title: root.captionViewMode === "recognize" ? "语音识别字幕" : "字幕管理"
+            badgeText: root.captionViewMode === "manage" && captionMgr.rows.length > 0 ? (captionMgr.rows.length + " 条") : ""
+            showBack: root.captionViewMode === "recognize"
+            backLabel: "返回字幕管理"
+            closeLabel: "关闭" + title
+            closeObjectName: "captionWinCloseButton"
+            padContent: false
+            onBackClicked: {
+                captionRecognizePage.closePopups()
+                root.captionViewMode = "manage"
             }
+            onCloseClicked: root.closeCaptionManager()
+            headerActions: [
+                MdButton {
+                    objectName: "captionWinRecognize"
+                    visible: root.captionViewMode === "manage"
+                    text: "识别字幕"
+                    pixelSize: 12
+                    implicitHeight: 26
+                    primary: true
+                    onClicked: root.openCaptionRecognize(false)
+                },
+                MdButton {
+                    objectName: "captionWinDockBack"
+                    text: "停回"
+                    pixelSize: 12
+                    implicitHeight: 26
+                    onClicked: root.setCaptionDetached(false)
+                }
+            ]
         }
     }
     MdDialog {
@@ -1609,7 +1898,6 @@ ApplicationWindow {
         objectName: "keysDialog"
         heading: "快捷键"
         property string error: ""
-        property real userWidth: 0
         readonly property var actionsList: JSON.parse(backend.actionsJson).actions || []
         FontMetrics { id: keyMetrics; font.family: "Segoe UI"; font.pixelSize: 13 }
         readonly property real minKeyFieldWidth: Math.max(132, Math.ceil(keyMetrics.advanceWidth("Ctrl+Alt+Shift+A")) + 24)
@@ -1619,91 +1907,15 @@ ApplicationWindow {
             return Math.min(220, Math.ceil(maxW) + 16)
         }
         readonly property real preferredDialogWidth: Math.max(590, Math.ceil(longestLabelWidth + 2 * (minKeyFieldWidth + 32) + 12 + 28 + 48))
+        initialWidth: preferredDialogWidth
+        initialHeight: 580
+        minDialogWidth: 340
+        minDialogHeight: 260
         function clampToWindow(recenter) {
-            const maxW = Math.max(320, root.width - 24)
-            const minW = Math.min(340, maxW)
-            const maxH = Math.max(260, root.height * 0.9)
-            const desiredW = userWidth > 0 ? userWidth : preferredDialogWidth
-            width = Math.max(minW, Math.min(maxW, desiredW))
-            height = Math.min(600, maxH)
-            if (recenter) {
-                x = Math.round((root.width - width) / 2)
-                y = Math.round((root.height - height) / 2)
-            } else {
-                x = Math.max(8, Math.min(root.width - width - 8, x))
-                y = Math.max(8, Math.min(root.height - height - 8, y))
-            }
+            if (recenter) applyInitialGeometry()
+            else clampToHost()
         }
-        onAboutToShow: clampToWindow(true)
         function assign(id,slot,key) {error=backend.changeShortcut(id,slot,key)}
-        background: Rectangle {
-            color: backend.displaySkin.bgRaised
-            border.color: backend.displaySkin.border
-            border.width: 1
-            radius: 9
-            MouseArea {
-                id: keysResizeLeft
-                objectName: "keysDialogResizeLeft"
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                anchors.topMargin: 56
-                anchors.bottomMargin: 8
-                width: 10
-                cursorShape: Qt.SizeHorCursor
-                preventStealing: true
-                property real startGlobalX: 0
-                property real startX: 0
-                property real startW: 0
-                onPressed: function(mouse) {
-                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
-                    startGlobalX = g.x
-                    startX = keysDialog.x
-                    startW = keysDialog.width
-                }
-                onPositionChanged: function(mouse) {
-                    if (!pressed) return
-                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
-                    const rightEdge = startX + startW
-                    const maxW = Math.max(320, Math.min(rightEdge - 8, root.width - 24))
-                    const minW = Math.min(340, maxW)
-                    const nextW = Math.max(minW, Math.min(maxW, Math.round(startW - (g.x - startGlobalX))))
-                    keysDialog.width = nextW
-                    keysDialog.x = rightEdge - nextW
-                    keysDialog.userWidth = nextW
-                }
-            }
-            MouseArea {
-                id: keysResizeRight
-                objectName: "keysDialogResizeRight"
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                anchors.topMargin: 56
-                anchors.bottomMargin: 8
-                width: 10
-                cursorShape: Qt.SizeHorCursor
-                preventStealing: true
-                property real startGlobalX: 0
-                property real startX: 0
-                property real startW: 0
-                onPressed: function(mouse) {
-                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
-                    startGlobalX = g.x
-                    startX = keysDialog.x
-                    startW = keysDialog.width
-                }
-                onPositionChanged: function(mouse) {
-                    if (!pressed) return
-                    const g = mapToItem(root.contentItem, mouse.x, mouse.y)
-                    const maxW = Math.max(320, Math.min(root.width - startX - 8, root.width - 24))
-                    const minW = Math.min(340, maxW)
-                    const nextW = Math.max(minW, Math.min(maxW, Math.round(startW + (g.x - startGlobalX))))
-                    keysDialog.width = nextW
-                    keysDialog.userWidth = nextW
-                }
-            }
-        }
         contentItem: Item {
             id: keysContentWrap
             ColumnLayout {
@@ -1842,6 +2054,8 @@ ApplicationWindow {
             backend.pause()
             return
         }
+        // D14: Only invalidate/stop active recognition AFTER user approved leaving & exports finished.
+        backend.cancelRecognitionForLeave()
         hideForClose("quit")
         Qt.callLater(function() { Qt.exit(0) })
     }

@@ -3,8 +3,9 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Manduo
 
-// Shared workbench modal (S6): compact 40px header, single close button, title drag,
-// double-click maximize/restore, 8-way resize, clamped to host overlay with >= 8px margin.
+// Shared workbench modal (R3 / D9): 40px header with 15px/700 title and vector close button,
+// 9px rounded frame (0px when maximized), title drag, double-click maximize/restore,
+// 8-way resize, clamped to host overlay with >= 8px margin, focus restoration on close.
 Dialog {
     id: root
     modal: true
@@ -18,6 +19,9 @@ Dialog {
     margins: 8
     property string heading: ""
     property string closeLabel: "关闭" + heading
+    property string badgeText: ""
+    property bool showBack: false
+    property string backLabel: "返回"
     property real initialWidth: 420
     property real initialHeight: 0
     property real minDialogWidth: 320
@@ -28,6 +32,12 @@ Dialog {
     property bool maximized: false
     property rect restoreRect: Qt.rect(0, 0, 0, 0)
     property bool _applyingBounds: false
+    property Item _previousFocusItem: null
+    property point _dragOrigin: Qt.point(0, 0)
+    property point _dialogOrigin: Qt.point(0, 0)
+
+    signal backClicked()
+
     title: heading
     standardButtons: Dialog.NoButton
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -112,10 +122,22 @@ Dialog {
     }
 
     onAboutToShow: {
+        const w = root.Window.window
+        _previousFocusItem = w ? w.activeFocusItem : null
         if (!userPositioned) {
             applyInitialGeometry()
         } else {
             clampToHost()
+        }
+    }
+
+    onClosed: {
+        const prev = _previousFocusItem
+        _previousFocusItem = null
+        if (prev && prev.visible && prev.enabled) {
+            Qt.callLater(function() {
+                if (prev && prev.visible && prev.enabled) prev.forceActiveFocus()
+            })
         }
     }
 
@@ -138,7 +160,8 @@ Dialog {
         color: backend.displaySkin.bgRaised
         border.color: backend.displaySkin.border
         border.width: 1
-        radius: 9
+        radius: root.maximized ? 0 : 9
+        clip: true
 
         // 8-way resize hit zones placed on the background frame so they never cover close/inputs/scrollbars.
         Item {
@@ -202,74 +225,31 @@ Dialog {
         }
     }
 
-    header: Item {
+    header: MdDialogHeader {
         id: headerBar
-        implicitHeight: 40
-        height: 40
-        implicitWidth: 200
-        Rectangle {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.bottom: parent.bottom
-            height: 1
-            color: backend.displaySkin.border
+        title: root.heading
+        badgeText: root.badgeText
+        closeLabel: root.closeLabel
+        showBack: root.showBack
+        backLabel: root.backLabel
+        draggable: root.draggable
+        maximized: root.maximized
+        onBackClicked: root.backClicked()
+        onCloseClicked: root.close()
+        onTitleDoubleClicked: root.toggleMaximize()
+        onDragStarted: (sx, sy) => {
+            root._dragOrigin = Qt.point(sx, sy)
+            root._dialogOrigin = Qt.point(root.x, root.y)
         }
-        MouseArea {
-            id: titleDrag
-            objectName: "dialogTitleDrag"
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            anchors.right: closeButton.left
-            anchors.topMargin: 5
-            enabled: root.draggable
-            cursorShape: pressed && !root.maximized ? Qt.ClosedHandCursor : Qt.ArrowCursor
-            preventStealing: true
-            property point pressOrigin: Qt.point(0, 0)
-            property point dialogOrigin: Qt.point(0, 0)
-            onPressed: mouse => {
-                pressOrigin = mapToItem(root.hostItem(), mouse.x, mouse.y)
-                dialogOrigin = Qt.point(root.x, root.y)
-            }
-            onPositionChanged: mouse => {
-                if (!pressed || root.maximized) return
-                const p = mapToItem(root.hostItem(), mouse.x, mouse.y)
-                const nx = dialogOrigin.x + (p.x - pressOrigin.x)
-                const ny = dialogOrigin.y + (p.y - pressOrigin.y)
-                const maxX = Math.max(8, root.hostWidth() - root.width - 8)
-                const maxY = Math.max(8, root.hostHeight() - root.height - 8)
-                root.x = Math.round(Math.max(8, Math.min(maxX, nx)))
-                root.y = Math.round(Math.max(8, Math.min(maxY, ny)))
-                root.userPositioned = true
-            }
-            onDoubleClicked: root.toggleMaximize()
-        }
-        Text {
-            anchors.left: parent.left
-            anchors.leftMargin: 16
-            anchors.right: closeButton.left
-            anchors.rightMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            text: root.heading
-            color: backend.displaySkin.text
-            font.pixelSize: 19
-            font.letterSpacing: 0.4
-            elide: Text.ElideRight
-        }
-        MdButton {
-            id: closeButton
-            objectName: "dialogCloseButton"
-            anchors.right: parent.right
-            anchors.rightMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            width: 32
-            height: 32
-            flat: true
-            padding: 0
-            pixelSize: 20
-            text: "×"
-            Accessible.name: root.closeLabel
-            onClicked: root.close()
+        onDragMoved: (sx, sy) => {
+            if (root.maximized) return
+            const nx = root._dialogOrigin.x + (sx - root._dragOrigin.x)
+            const ny = root._dialogOrigin.y + (sy - root._dragOrigin.y)
+            const maxX = Math.max(8, root.hostWidth() - root.width - 8)
+            const maxY = Math.max(8, root.hostHeight() - root.height - 8)
+            root.x = Math.round(Math.max(8, Math.min(maxX, nx)))
+            root.y = Math.round(Math.max(8, Math.min(maxY, ny)))
+            root.userPositioned = true
         }
     }
 }

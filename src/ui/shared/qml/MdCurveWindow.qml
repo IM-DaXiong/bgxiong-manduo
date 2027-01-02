@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Manduo
 
 Window {
     id: win
@@ -11,7 +12,7 @@ Window {
     height: Math.max(420, Math.min(Screen.desktopAvailableHeight || 560, Number(backend.layoutValue("curveWindow.height", 560))))
     minimumWidth: 600
     minimumHeight: 420
-    color: backend.displaySkin.bg
+    color: "transparent"
     title: (activeTab === "speed" ? "速度曲线" : "关键帧曲线") + (draft.clipName ? (" · " + draft.clipName) : "")
 
     property string activeTab: "speed" // speed | scale | position | rotation | opacity | volume
@@ -281,93 +282,23 @@ Window {
         }
     }
 
-    Rectangle {
-        z: 999
-        anchors.fill: parent
-        color: "transparent"
-        border.width: 1
-        border.color: backend.displaySkin.windowFrame
-    }
-
-    ColumnLayout {
-        anchors.fill: parent
-        anchors.margins: 1
-        spacing: 0
-
-        // Self-drawn frameless dark title bar (no Windows system title bar or white border)
-        Rectangle {
-            id: titleBar
-            objectName: "curveWindowTitleBar"
-            Layout.fillWidth: true
-            Layout.preferredHeight: 38
-            color: backend.displaySkin.bgRaised
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: backend.displaySkin.border
-            }
-
-            MouseArea {
-                id: headerDrag
-                objectName: "curveWindowHeaderDrag"
-                anchors.fill: parent
-                anchors.rightMargin: 44
-                acceptedButtons: Qt.LeftButton
-                onPressed: win.startSystemMove()
-            }
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 6
-                spacing: 8
-                z: 1
-
-                Text {
-                    objectName: "curveWindowTitleText"
-                    text: win.title
-                    color: backend.displaySkin.text
-                    font.pixelSize: 13
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                    Layout.minimumWidth: 0
-                    Layout.fillWidth: true
-                }
-                Rectangle {
-                    id: closeBtn
-                    objectName: "curveWindowCloseBtn"
-                    Layout.preferredWidth: 32
-                    Layout.preferredHeight: 32
-                    radius: 4
-                    color: closeHover.hovered ? backend.displaySkin.bgLocked : "transparent"
-                    MdChromeIcon {
-                        objectName: "windowGlyph"
-                        anchors.centerIn: parent
-                        width: 12
-                        height: 12
-                        kind: "winClose"
-                        ink: closeHover.hovered ? backend.displaySkin.danger : backend.displaySkin.textMuted
-                    }
-                    HoverHandler { id: closeHover }
-                    MouseArea {
-                        id: closePress
-                        anchors.fill: parent
-                        acceptedButtons: Qt.LeftButton
-                        hoverEnabled: false
-                        onClicked: win.visible = false
-                    }
-                    MdToolTip { anchorItem: closeBtn; text: "关闭 (Esc)"; interested: closeHover.hovered; pressed: closePress.pressed }
-                }
-            }
-        }
+    MdDialogFrame {
+        id: curveFrame
+        targetWindow: win
+        title: win.title
+        headerBarObjectName: "curveWindowTitleBar"
+        dragObjectName: "curveWindowHeaderDrag"
+        titleObjectName: "curveWindowTitleText"
+        closeObjectName: "curveWindowCloseBtn"
+        closeLabel: "关闭 (Esc)"
+        contentLeftMargin: 16
+        contentRightMargin: 16
+        contentTopMargin: 10
+        contentBottomMargin: 10
+        onCloseClicked: win.visible = false
 
         ColumnLayout {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.margins: 12
+            anchors.fill: parent
             spacing: 8
 
         // Top tab bar
@@ -859,22 +790,6 @@ Window {
             }
 
         }
-            }
-    }
-
-    Item {
-        id: resizeBorders
-        anchors.fill: parent
-        z: 1000
-        readonly property int grip: 6
-        function edgeMove(edges) { win.startSystemResize(edges) }
-        MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: resizeBorders.edgeMove(Qt.LeftEdge | Qt.TopEdge) }
-        MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.rightMargin: 44; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: resizeBorders.edgeMove(Qt.RightEdge | Qt.TopEdge) }
-        MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: resizeBorders.edgeMove(Qt.LeftEdge | Qt.BottomEdge) }
-        MouseArea { anchors.right: parent.right; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: resizeBorders.edgeMove(Qt.RightEdge | Qt.BottomEdge) }
-        MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.topMargin: parent.grip; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: resizeBorders.edgeMove(Qt.LeftEdge) }
-        MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: 40; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: resizeBorders.edgeMove(Qt.RightEdge) }
-        MouseArea { anchors.top: parent.top; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: 44; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: resizeBorders.edgeMove(Qt.TopEdge) }
-        MouseArea { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: parent.grip; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: resizeBorders.edgeMove(Qt.BottomEdge) }
+        }
     }
 }

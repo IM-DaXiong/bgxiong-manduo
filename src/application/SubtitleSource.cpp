@@ -466,7 +466,11 @@ nlohmann::json transcribeCustomSubtitle(const std::string& sourceId, const std::
     std::wstring headers = L"Content-Type: multipart/form-data; boundary=" + utf8ToWide(boundary) + L"\r\n";
     if (!secret.empty()) headers += L"Authorization: Bearer " + utf8ToWide(secret) + L"\r\n";
     const auto http = winHttpPostMultipartFile(url, prefix, wavPath, wavSize, suffix, headers, cancel);
-    if (!http.ok) return fail(http.code.c_str(), http.error, http.retryable, http.unknownOutcome);
+    if (!http.ok) {
+        auto r = fail(http.code.c_str(), http.error, http.retryable, http.unknownOutcome);
+        if (http.code == "cancelled") r["stopConfirmed"] = !http.unknownOutcome;
+        return r;
+    }
 
     auto parsed = nlohmann::json::parse(http.body, nullptr, false);
     if (!parsed.is_object() || !parsed.contains("segments") || !parsed["segments"].is_array())

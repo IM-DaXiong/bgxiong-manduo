@@ -4,9 +4,9 @@ import QtQuick.Layouts
 import QtQuick.Window
 import Manduo
 
-// D2a / S5 / S9 / S10: Independent real-time subtitle manager.
-// Docks inside the left workspace (keeping program monitor & timeline visible)
-// or pops out as a frameless Window. Zero extra "Apply" step — live preview +
+// R3 / D10 / S5 / S9 / S10: Single persistent real-time subtitle manager page.
+// Reparented seamlessly between the left Bin/Subtitle tab slot and the frameless
+// tool Window (captionManagerWin). Zero extra "Apply" step — live preview +
 // 300ms debounced serial commit with IME preedit guard.
 Item {
     id: mgr
@@ -14,10 +14,13 @@ Item {
     signal openRecognizeRequested()
     signal closeRequested()
     signal popoutRequested(bool detached)
+    signal styleScopeChangedByUser(string scope)
 
     property bool detached: false
+    property bool showEmbeddedHeader: true
     property bool fullTextMode: false
     property bool precisionExpanded: true
+    property bool toolsExpanded: false
     property bool batchMode: false
     property string styleScope: "track" // "track" | "single" | "selected"
     property string langFilter: ""      // empty = all
@@ -34,10 +37,12 @@ Item {
     property string fontSearch: ""
     property bool fontPopupOpen: false
     property bool pendingFlush: false
+    onPendingFlushChanged: if (typeof backend !== "undefined" && backend) backend.setPendingCaptionEditFlag(pendingFlush)
     property string pendingCueId: ""
     property string pendingText: ""
     property int lastDeleteAt: 0
     property bool _syncingEditor: false
+    property string _lastActiveCueId: ""
     property int gestureGen: 0
 
     readonly property var skin: backend.displaySkin
@@ -181,8 +186,12 @@ Item {
                 nextIds = list.slice(lo, hi + 1).map(c => c.id)
             }
         }
-        // Reset style scope to whole subtitle track on new cue selection (S9).
-        if (!additive && !range) styleScope = isSubtitle(cue) ? "track" : "single"
+        // Reset style scope to whole subtitle track ONLY when actually switching to a different cue (S9 / D16).
+        if (!additive && !range && cueId !== _lastActiveCueId) {
+            styleScope = isSubtitle(cue) ? "track" : "single"
+            _lastActiveCueId = cueId
+            backend.setCaptionStyleScope(styleScope)
+        }
         backend.selectCaptions(nextIds, cueId, baseRevision, ownerSequence)
         if (backend.playhead < cue.begin || backend.playhead >= cue.end) {
             backend.setPlayhead(cue.begin)
@@ -220,28 +229,44 @@ Item {
 
     function flushPending() {
         debounceTimer.stop()
-        if (!pendingFlush || !pendingCueId) return
+        if (typeof Qt !== "undefined" && Qt.inputMethod) Qt.inputMethod.commit()
+        if (!pendingFlush || !pendingCueId) return true
         const id = pendingCueId
         const text = pendingText
         pendingFlush = false
         pendingCueId = ""
         if (!text.trim()) {
             notice = "正文不能为空；如需移除请点击卡片右上 ×"
+            errorState = true
+            pendingCueId = id
+            pendingText = text
+            pendingFlush = true
             backend.clearCaptionPreview()
-            return
+            return false
         }
         const next = rows.map(c => c.id === id ? Object.assign({}, c, {text: text}) : c)
         if (backend.saveCaptions(JSON.stringify(next), baseRevision, ownerSequence)) {
             notice = ""
             errorState = false
             syncFromBackend(true)
+            return true
         } else {
             notice = backend.statusText || "写入失败，已保留本地输入"
             errorState = true
             pendingCueId = id
             pendingText = text
             pendingFlush = true
+            return false
         }
+    }
+
+    function discardPendingIfUnrecoverable() {
+        debounceTimer.stop()
+        pendingFlush = false
+        pendingCueId = ""
+        pendingText = ""
+        errorState = false
+        backend.clearCaptionPreview()
     }
 
     function commitRowsImmediate(nextRows, label) {
@@ -530,7 +555,16 @@ Item {
                 bodyEdit.text = c.text || ""
                 mgr._syncingEditor = false
             }
-            if (c && mgr.isSubtitle(c)) mgr.styleScope = "track"
+            // D16 / S9: Only reset styleScope when actually switching to a different cue,
+            // never when re-selecting the same cue or grabbing its corner handle.
+            const nextId = backend.activeCaptionId || ""
+            if (nextId !== mgr._lastActiveCueId) {
+                mgr._lastActiveCueId = nextId
+                if (c) {
+                    mgr.styleScope = mgr.isSubtitle(c) ? "track" : "single"
+                    backend.setCaptionStyleScope(mgr.styleScope)
+                }
+            }
         }
     }
 
@@ -539,22 +573,49 @@ Item {
         syncFromBackend(true)
     }
 
+    function importCaptionsFile() {
+        flushPending()
+        const data = backend.importCaptions()
+        if (!data) { notice = backend.statusText; return }
+        const fresh = JSON.parse(data).map(c => Object.assign({}, c, {
+            id: c.id || backend.allocateCaptionId("cue"),
+            language: langFilter.trim() || c.language || "zh",
+            binding: "timeline",
+            clipId: ""
+        }))
+        if (commitRowsImmediate(rows.concat(fresh), "已导入 " + fresh.length + " 条") && fresh.length) {
+            selectSingle(fresh[0].id)
+        }
+    }
+
+    function closePopups() {
+        if (fontPopup.opened) fontPopup.close()
+        if (mgrLangMenu.opened) mgrLangMenu.close()
+        if (stylePresetMenu.opened) stylePresetMenu.close()
+    }
+
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 8
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        anchors.topMargin: mgr.showEmbeddedHeader ? 0 : 10
+        anchors.bottomMargin: 10
         spacing: 6
 
-        // Header
+        // Embedded header shown only when host does not provide MdDialogHeader (detached window uses MdDialogFrame).
         RowLayout {
+            visible: mgr.showEmbeddedHeader
             Layout.fillWidth: true
+            Layout.preferredHeight: 36
             spacing: 6
             Text {
                 text: "字幕管理"
                 color: mgr.ink
                 font.pixelSize: 15
-                font.bold: true
+                font.weight: Font.Bold
             }
             Text {
+                visible: mgr.rows.length > 0
                 text: mgr.rows.length + " 条"
                 color: mgr.skin.textMuted
                 font.pixelSize: 12
@@ -575,39 +636,88 @@ Item {
             }
             MdButton {
                 objectName: "captionMgrClose"
-                width: 28; height: 28; padding: 0; flat: true; pixelSize: 18
+                width: 32; height: 32; padding: 0; flat: true; pixelSize: 18
                 text: "×"
                 Accessible.name: "收起字幕管理"
                 onClicked: { mgr.flushPending(); mgr.closeRequested() }
             }
         }
 
-        // Create / Import / Mode bar
+        // Empty state (R31 / D10): when zero captions exist, prioritize recognize, import, and create.
+        Rectangle {
+            objectName: "captionEmptyState"
+            visible: mgr.rows.length === 0
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            radius: 6
+            color: mgr.skin.bgSunken
+            border.color: mgr.skin.border
+            border.width: 1
+
+            ColumnLayout {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 28, 300)
+                spacing: 10
+
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    text: "当前时间线暂无字幕"
+                    color: mgr.ink
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                }
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    text: "可语音识别自动生成，也可导入 SRT/VTT 或新建手动字幕。"
+                    color: mgr.skin.textMuted
+                    font.pixelSize: 12
+                }
+                RowLayout {
+                    Layout.alignment: Qt.AlignHCenter
+                    spacing: 8
+                    MdButton {
+                        objectName: "captionEmptyRecognize"
+                        text: "识别字幕"
+                        primary: true
+                        pixelSize: 13
+                        onClicked: { if (mgr.flushPending()) mgr.openRecognizeRequested() }
+                    }
+                    MdButton {
+                        objectName: "captionEmptyImport"
+                        text: "导入"
+                        pixelSize: 13
+                        onClicked: mgr.importCaptionsFile()
+                    }
+                    MdButton {
+                        objectName: "captionEmptyAdd"
+                        text: "+新建字幕"
+                        pixelSize: 13
+                        onClicked: mgr.appendCue("subtitle")
+                    }
+                }
+                Flow {
+                    Layout.alignment: Qt.AlignHCenter
+                    spacing: 6
+                    MdButton { text: "+标题"; pixelSize: 12; flat: true; onClicked: mgr.appendCue("title") }
+                    MdButton { text: "+文字"; pixelSize: 12; flat: true; onClicked: mgr.appendCue("text") }
+                    MdButton { text: "+人名"; pixelSize: 12; flat: true; onClicked: mgr.appendCue("name") }
+                }
+            }
+        }
+
+        // Create / Import / Mode bar (shown when captions exist)
         Flow {
+            visible: mgr.rows.length > 0
             Layout.fillWidth: true
             spacing: 4
             MdButton { objectName: "captionMgrAddSub"; text: "+字幕"; pixelSize: 12; onClicked: mgr.appendCue("subtitle") }
             MdButton { text: "+标题"; pixelSize: 12; onClicked: mgr.appendCue("title") }
             MdButton { text: "+文字"; pixelSize: 12; onClicked: mgr.appendCue("text") }
             MdButton { text: "+人名"; pixelSize: 12; onClicked: mgr.appendCue("name") }
-            MdButton {
-                text: "导入"
-                pixelSize: 12
-                onClicked: {
-                    mgr.flushPending()
-                    const data = backend.importCaptions()
-                    if (!data) { mgr.notice = backend.statusText; return }
-                    const fresh = JSON.parse(data).map(c => Object.assign({}, c, {
-                        id: c.id || backend.allocateCaptionId("cue"),
-                        language: mgr.langFilter.trim() || c.language || "zh",
-                        binding: "timeline",
-                        clipId: ""
-                    }))
-                    if (mgr.commitRowsImmediate(mgr.rows.concat(fresh), "已导入 " + fresh.length + " 条") && fresh.length) {
-                        mgr.selectSingle(fresh[0].id)
-                    }
-                }
-            }
+            MdButton { text: "导入"; pixelSize: 12; onClicked: mgr.importCaptionsFile() }
             MdButton {
                 text: "导出SRT"
                 pixelSize: 12
@@ -629,8 +739,9 @@ Item {
             }
         }
 
-        // Batch / structure operations
+        // Batch / structure operations (shown when captions exist)
         Flow {
+            visible: mgr.rows.length > 0
             Layout.fillWidth: true
             spacing: 4
             MdButton { text: "光标拆分"; pixelSize: 11; enabled: !!mgr.activeCue; onClicked: mgr.splitAtCursor() }
@@ -653,8 +764,9 @@ Item {
             }
         }
 
-        // Find / replace row
+        // Find / replace row (shown when captions exist)
         RowLayout {
+            visible: mgr.rows.length > 0
             Layout.fillWidth: true
             spacing: 4
             TextField {
@@ -711,8 +823,9 @@ Item {
                 onClicked: mgr.replaceAllMatches()
             }
         }
-        // Language filter & frame offset row
+        // Language filter & frame offset row (shown when captions exist)
         RowLayout {
+            visible: mgr.rows.length > 0
             Layout.fillWidth: true
             spacing: 4
             Text { text: "语言"; color: mgr.skin.textMuted; font.pixelSize: 11 }
@@ -776,6 +889,7 @@ Item {
         ListView {
             id: cueList
             objectName: "captionMgrList"
+            visible: mgr.rows.length > 0
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: 80
@@ -867,6 +981,7 @@ Item {
 
         // Precision editor (collapsible, real-time)
         Rectangle {
+            visible: mgr.rows.length > 0 && mgr.precisionExpanded && !!mgr.activeCue
             Layout.fillWidth: true
             height: 1
             color: mgr.skin.border
@@ -930,13 +1045,13 @@ Item {
                     pixelSize: 11
                     primary: mgr.styleScope === "track"
                     enabled: mgr.isSubtitle(mgr.activeCue)
-                    onClicked: mgr.styleScope = "track"
+                    onClicked: { mgr.styleScope = "track"; backend.setCaptionStyleScope("track"); mgr.styleScopeChangedByUser("track") }
                 }
                 MdButton {
                     text: "仅此条"
                     pixelSize: 11
                     primary: mgr.styleScope === "single"
-                    onClicked: mgr.styleScope = "single"
+                    onClicked: { mgr.styleScope = "single"; backend.setCaptionStyleScope("single"); mgr.styleScopeChangedByUser("single") }
                 }
                 Text {
                     text: mgr.activeCue

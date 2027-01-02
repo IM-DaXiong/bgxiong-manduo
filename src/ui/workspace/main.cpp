@@ -2069,7 +2069,9 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         auto* bottom = item(root,outerAudio);
         auto* video = item(root,"timelineTrack.V1");
         auto* audio = item(root,"timelineTrack.A1");
-        return top && bottom && video && audio && y(top) <= y(split) + 1
+        return top && bottom && video && audio && y(top) < y(splitHandle)
+            && std::abs(top->height()-top->property("preferred").toReal()) <= 1
+            && std::abs(video->height()-video->property("preferred").toReal()) <= 1
             && std::abs(y(video) + video->height() - y(splitHandle)) <= 1
             && std::abs(y(audio) - y(splitHandle) - splitHandle->height()) <= 1
             && y(bottom) + bottom->height() >= y(split) + split->height() - 1;
@@ -2080,7 +2082,13 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
     if (!window.grabWindow().save(QDir(evidence).filePath("expanded-tracks.png"))) return 203;
     const auto videoHeight = v1->height();
     drag(splitHandle->mapToScene({310,3}), {0,50}, Qt::LeftButton);
-    if (!waitFor([&]{return v1->height()>videoHeight && filled();}, 1500)) return 204;
+    if (!waitFor([&]{return v1->height()==videoHeight && filled() && y(v3)>y(split);}, 1500)) return 204;
+    auto* resizeV1=item(root,"timelineTrackResize.V1");
+    if (!resizeV1) return 585;
+    drag(resizeV1->mapToScene({20,0}),{0,12},Qt::LeftButton);
+    if (!waitFor([&]{return v1->height()==videoHeight-12 && filled();},1500)) return 586;
+    drag(resizeV1->mapToScene({20,0}),{0,-12},Qt::LeftButton);
+    if (!waitFor([&]{return v1->height()==videoHeight && filled();},1500)) return 587;
     if (std::abs(backend.layoutValue("timelineTrackSplit",0).toDouble()-split->property("ratio").toDouble())>1e-5) return 205;
     if (!QMetaObject::invokeMethod(mainSplit,"reset") || !QMetaObject::invokeMethod(split,"reset")) return 206;
     if (!waitFor([&]{return std::abs(split->height()-originalPane)<=1 && filled();}, 1500)) return 207;
@@ -2225,7 +2233,7 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         !waitFor([&]{return filled("timelineTrack.V1","timelineTrack.A1");},1500)) return 221;
     if (!window.grabWindow().save(QDir(evidence).filePath("single-pair.png"))) return 222;
     std::cout << "PASS Esc, collision, lock, 2+2 and 1+1 track layouts" << std::endl;
-    std::cout << "PASS pane fill, reset, 1px ticks, 20 live edge trims and stale guards" << std::endl;
+    std::cout << "PASS independent video height, reset, 1px ticks, 20 live edge trims and stale guards" << std::endl;
     return 0;
 }
 
@@ -3422,7 +3430,7 @@ int main(int argc, char* argv[]) {
     const int realTest=arguments.indexOf("--self-test-real-cadence");
     const int spaceTest=arguments.indexOf("--self-test-space-start");
     if(realTest>=0 && (realTest!=1 || testRoot.isEmpty()))return 571;
-    if(spaceTest>=0 && (spaceTest!=1 || arguments.size()!=2 || testRoot.isEmpty()))return 571;
+    if(spaceTest>=0 && (spaceTest!=1 || (arguments.size()!=2 && !(arguments.size()==3 && arguments.last()=="--bench-zoom")) || testRoot.isEmpty()))return 571;
     auto cadence=(realTest>=0 || spaceTest>=0)?std::make_shared<RealCadenceTrace>():nullptr;
     engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend,cadence));
     engine.addImportPath(QCoreApplication::applicationDirPath());

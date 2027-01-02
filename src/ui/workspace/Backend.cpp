@@ -174,8 +174,10 @@ Backend::~Backend() {
     // A static pool could still be writing pending strips during Qt teardown.
     // Do not run a backlog of stale requests after this workspace closes.
     stripPool_.clear();
+    waveformPool_.clear();
     thumbnails_->close();
     stripPool_.waitForDone();
+    waveformPool_.waitForDone();
     proxyQueue_.close();
 }
 
@@ -183,6 +185,7 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
     connect(this,&Backend::selectionChanged,this,&Backend::checkSilenceContext);
     connect(this,&Backend::projectChanged,this,&Backend::checkSilenceContext);
     stripPool_.setMaxThreadCount(1);
+    waveformPool_.setMaxThreadCount(1);
 #ifdef MANDUO_HAS_MEDIA
     listeningPool_.setMaxThreadCount(1);
     prepareTimer_.setSingleShot(true);
@@ -3446,7 +3449,7 @@ QVariantMap Backend::previewRangeEdit(const QString& action) {
         refresh("无法应用，请检查锁轨、源余量和工程修订");
         return {};
     }
-    if (ripple && !plan.confirm) { applyRangeEdit();return {}; }
+    if (ripple) { applyRangeEdit();return {}; }
     auto draft=manduo::applyBatch(seq,rangeOps_);
     if (!draft.ok) {cancelRangeEdit();return {};}
     auto span=[](const auto& range) {return QString("[%1, %2)").arg(range.begin).arg(range.end);};
@@ -8992,7 +8995,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
         watcher->deleteLater();
         if (watcher->result() && stripClips_.contains(clipId.toStdString())) emit stripReady(clipId);
     });
-    watcher->setFuture(QtConcurrent::run(&stripPool_,make));
+    watcher->setFuture(QtConcurrent::run(audioClip ? &waveformPool_ : &stripPool_,make));
 #endif
     return {};
 }

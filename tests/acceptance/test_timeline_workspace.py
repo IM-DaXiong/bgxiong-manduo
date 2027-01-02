@@ -112,7 +112,7 @@ def main() -> None:
     result = invoke(runtime, "manduo-app.exe", "--open", multi, "--self-test-timeline", folder)
     assert "PASS gesture lease, retained draft, explicit preview, apply, undo and redo" in result
     assert "PASS Esc, collision, lock, 2+2 and 1+1 track layouts" in result
-    assert "PASS pane fill, reset, 1px ticks, 20 live edge trims and stale guards" in result
+    assert "PASS independent video height, reset, 1px ticks, 20 live edge trims and stale guards" in result
     audio = project(runtime, folder, "audio-only", media, [clip("A1", "audio-only", "audio", 0, 72)])
     audio_evidence = folder / "audio-only-frames"
     invoke(runtime, "manduo-app.exe", "--open", audio, "--self-test-monitors", audio_evidence, expected=5)

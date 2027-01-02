@@ -237,7 +237,49 @@ Rectangle {
                 root.gainRange = null
         }
     }
-    property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
+    property int nameWidth: Math.max(88, Number(backend.layoutValue("trackNameWidth", 132)))
+    property bool selectionFollows: Boolean(backend.layoutValue("selectionFollowsPlayhead",false))
+    property var excludedTracks: ({})
+    function toggleSelectionTrack(id) {
+        const next = Object.assign({},excludedTracks)
+        next[id] = !next[id]
+        excludedTracks = next
+        syncSelection()
+    }
+    function syncSelection() {
+        if (!selectionFollows || backend.activeMonitor !== "program" || clipCaptured ||
+            pendingClipEdit || gainRange || root.Overlay.overlay.visible) return
+        const frame = backend.playhead
+        let hit = ""
+        for (const group of [videoTracks,audioTracks]) {
+            for (const lane of group) {
+                if (lane.locked || excludedTracks[lane.trackId]) continue
+                const clips = lane.clips || []
+                let lo = 0, hi = clips.length
+                while (lo < hi) {
+                    const mid = (lo+hi) >>> 1
+                    if (clips[mid].timeline.end <= frame) lo = mid+1
+                    else hi = mid
+                }
+                if (lo < clips.length && clips[lo].timeline.begin <= frame) {
+                    hit = clips[lo].clipId
+                    break
+                }
+            }
+            if (hit) break
+        }
+        if (hit !== backend.selectedClipId || backend.selectedClips.length > 1)
+            backend.selectClip(hit)
+    }
+    component TrackButton: MdButton {
+        width: 22
+        height: Math.min(22,parent.height-3)
+        anchors.verticalCenter: parent.verticalCenter
+        pixelSize: 11
+        padding: 0
+        leftPadding: 0
+        rightPadding: 0
+    }
     property real scrollX: 0
     property bool rippleTrim: Boolean(backend.layoutValue("rippleTrim",false))
     property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
@@ -693,6 +735,7 @@ Rectangle {
     Connections {
         target: backend
         function onPlayheadChanged() {
+            if (root.selectionFollows) root.syncSelection()
             if (!root.autoFollow || !backend.playing || backend.activeMonitor!=="program" ||
                     root.clipCaptured || root.gainRange) return
             const x=root.xOf(backend.playhead)
@@ -702,7 +745,7 @@ Rectangle {
         function onTimelineCommand(command) {
             if (command==="timeline.leftRipple" || command==="timeline.rightRipple") {
                 if (!root.pendingClipEdit && !dragGhost.shown && !rangeDraft.visible)
-                    rangeDraft.present(command,command==="timeline.leftRipple"?"向前波纹剪辑":"向后波纹剪辑")
+                    backend.previewRangeEdit(command)
                 return
             }
             if (command==="timeline.marker") {marker.showAt(backend.playhead);return}
@@ -944,6 +987,7 @@ Rectangle {
         if (sequenceProject !== backend.projectPath && conflict.visible) conflict.close()
         const next = backend.sequenceJson || "{}"
         if (next === sequenceText && sequenceProject === backend.projectPath) return
+        if (sequenceProject !== backend.projectPath) excludedTracks = ({})
         sequenceProject = backend.projectPath
         sequenceText = next
         seq = JSON.parse(next)
@@ -952,6 +996,7 @@ Rectangle {
         for (const track of videoTracks.concat(audioTracks))
             heights[track.trackId] = boundedHeight(Number(backend.layoutValue("trackHeight." + track.trackId, fallback)))
         trackHeights = heights
+        if (selectionFollows) Qt.callLater(root.syncSelection)
     }
     function boundedHeight(height) { return Math.max(18, Math.min(120, Math.round(height))) }
     Connections {
@@ -969,6 +1014,9 @@ Rectangle {
     function xOf(frame) { return nameWidth + frame * pixelsPerFrame - scrollX }
     function panTo(x) { scrollX = Math.max(0, Math.min(maxScroll, x)) }
     property real stripScale: pixelsPerFrame
+    property bool zoomActive: false
+    property int zoomPage: 0
+    readonly property int previewPage: zoomActive ? zoomPage : viewportPage
     function takeOver() {
         if (backend.agentWatching) backend.pauseAgentFollow(true)
         if (presentation.presenting) presentation.skip()
@@ -981,7 +1029,11 @@ Rectangle {
     }
     function zoomAt(next, x) {
         takeOver()
-        if (!saveZoom.running) stripScale = pixelsPerFrame
+        if (!zoomActive) {
+            stripScale = pixelsPerFrame
+            zoomPage = viewportPage
+            zoomActive = true
+        }
         const frame = Math.max(0, (x - nameWidth + scrollX) / pixelsPerFrame)
         pixelsPerFrame = Math.max(0.001, Math.min(8, next))
         panTo(nameWidth + frame * pixelsPerFrame - x)
@@ -993,6 +1045,7 @@ Rectangle {
         interval: 160
         onTriggered: {
             root.stripScale = root.pixelsPerFrame
+            root.zoomActive = false
             backend.setLayoutValue("timelineScale", root.pixelsPerFrame)
         }
     }
@@ -1012,10 +1065,12 @@ Rectangle {
     Timer { id: releaseCapture; interval: 0; onTriggered: root.clipCaptured=false }
     readonly property int pageSize: Math.max(128,Math.floor(body.width/4))
     readonly property int viewportPage: clipCaptured ? heldPage : Math.floor(scrollX/pageSize)
-    function viewportClips(clips) {
+    function viewportClips(clips, live=false) {
         if (clips.length<40) return clips
-        const left=(viewportPage-1)*pageSize/pixelsPerFrame
-        const right=((viewportPage+2)*pageSize+body.width)/pixelsPerFrame
+        const page = live ? viewportPage : previewPage
+        const scale = live || !zoomActive ? pixelsPerFrame : stripScale
+        const left=(page-1)*pageSize/scale
+        const right=((page+2)*pageSize+body.width)/scale
         let first=0, end=clips.length
         while (first<end) {
             const m=(first+end)>>>1
@@ -2089,12 +2144,12 @@ Rectangle {
         interactive: false
         contentWidth: width
         contentHeight: rows.height
-        // Saved heights remain independent of the split. Only stretch to fill spare room.
+        // Keep V1 aligned to the divider without stretching the video tracks.
         readonly property real preferredHeight: tracks.reduce(
             (total, t) => total + (root.trackHeights[t.trackId] ?? 46), 0)
         readonly property bool hasSpeed: !!root.speedRow && root.speedRow.trackPane === pane
         readonly property real spareHeight: height - (hasSpeed ? timelineSpeedLaneItem.height : 0)
-        readonly property real fillScale: preferredHeight > 0 ? Math.max(1, spareHeight/preferredHeight) : 1
+        readonly property real fillScale: !video && preferredHeight > 0 ? Math.max(1, spareHeight/preferredHeight) : 1
         readonly property real maxY: Math.max(0, contentHeight - height)
 
         function panTo(y) { contentY = Math.max(0, Math.min(maxY, y)) }
@@ -2331,10 +2386,47 @@ Rectangle {
                                     }
                                 }
                             }
+                            // During a zoom keep existing interactive clips and stretch their cached
+                            // strips. Newly exposed cuts only need geometry until the wheel settles.
+                            Canvas {
+                                // Bound the work to the viewport, without creating a control per cut.
+                                x: root.scrollX
+                                width: body.width-root.nameWidth
+                                height: parent.height
+                                visible: root.zoomActive && (trackRow.modelData.clips || []).length >= 40
+                                readonly property real scaleX: root.pixelsPerFrame
+                                onScaleXChanged: if (visible) requestPaint()
+                                onXChanged: if (visible) requestPaint()
+                                onVisibleChanged: if (visible) requestPaint()
+                                onPaint: {
+                                    const ctx = getContext("2d")
+                                    ctx.clearRect(0,0,width,height)
+                                    if (!visible) return
+                                    const loaded = new Set(visibleClips.items.map(c => c.clipId))
+                                    const selected = backend.selectedClips
+                                    const base = pane.video ? backend.displaySkin.clipVideo : backend.displaySkin.clipAudio
+                                    for (const c of root.viewportClips(trackRow.modelData.clips,true)) {
+                                        if (loaded.has(c.clipId)) continue
+                                        const start = c.timeline.begin * scaleX - x
+                                        const end = c.timeline.end * scaleX - x
+                                        if (end < 0 || start > width) continue
+                                        ctx.fillStyle = selected.includes(c.clipId) ? backend.displaySkin.clipSelected : base
+                                        ctx.fillRect(start,3,Math.max(1,end-start-1),height-6)
+                                    }
+                                }
+                            }
                             Repeater {
                                 id: visibleClips
                                 readonly property var items: root.viewportClips(trackRow.modelData.clips || [])
-                                model: items.length
+                                // Numeric Repeater models recreate every delegate on a count change.
+                                model: ListModel { id: slotsModel }
+                                function syncSlots() {
+                                    const n = items.length
+                                    if (slotsModel.count > n) slotsModel.remove(n,slotsModel.count-n)
+                                    while (slotsModel.count < n) slotsModel.append({slot:slotsModel.count})
+                                }
+                                onItemsChanged: if (slotsModel) syncSlots()
+                                Component.onCompleted: syncSlots()
                                 delegate: Rectangle {
                                     id: clipRect
                                     opacity: root.presentation && root.presentation.waiting("cut", "clip:" + clipData.clipId) ? 0 : 1
@@ -2376,10 +2468,12 @@ Rectangle {
                                         readonly property int fullPixels: Math.max(8, Math.round(
                                             (clipRect.duration * root.stripScale - (clipRect.audioClip ? 2 : 0)) * density))
                                         readonly property int pagePixels: 1536
+                                        readonly property real previewX: root.zoomActive ?
+                                            clipRect.clipData.timeline.begin * root.stripScale : clipRect.x
                                         readonly property int firstPage: Math.max(0,
-                                            Math.floor((root.viewportPage * root.pageSize - clipRect.x) * density / pagePixels)-1)
+                                            Math.floor((root.previewPage * root.pageSize - previewX) * density / pagePixels)-1)
                                         readonly property int endPage: Math.min(Math.ceil(fullPixels/pagePixels),
-                                            Math.ceil(((root.viewportPage+1)*root.pageSize + body.width - clipRect.x)*density/pagePixels)+1)
+                                            Math.ceil(((root.previewPage+1)*root.pageSize + body.width - previewX)*density/pagePixels)+1)
                                         Repeater {
                                             model: parent ? Math.max(0,parent.endPage-parent.firstPage) : 0
                                             delegate: Image {
@@ -2396,15 +2490,31 @@ Rectangle {
                                                 fillMode: Image.Stretch
                                                 smooth: !clipRect.audioClip
                                                 asynchronous: true
+                                                retainWhileLoading: true
                                                 cache: true
                                                 property int refreshStrip: 0
-                                                source: {
+                                                readonly property bool nearView:
+                                                    parent.previewX + (offset+pixels)/parent.density >= (root.previewPage-1)*root.pageSize &&
+                                                    parent.previewX + offset/parent.density <= (root.previewPage+2)*root.pageSize+body.width
+                                                readonly property string requestedUrl: {
                                                     void refreshStrip
                                                     void clipRect.clipData.sourceStart
-                                                    if (pixels<=0) return ""
+                                                    if (pixels<=0 || (!clipRect.audioClip && trackRow.mediaHeight < 26)) return ""
+                                                    if (!nearView) return ""
                                                     const h=Math.max(16,Math.ceil(parent.height*parent.density/16)*16)
                                                     return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,h,true,offset,parent.fullPixels)
                                                 }
+                                                // Retain a stretched single-page preview only for the same
+                                                // unedited clip while a new resolution is being produced.
+                                                property string lastUrl: ""
+                                                property string lastKey: ""
+                                                readonly property string previewKey: root.sequenceProject + ":" + clipRect.clipData.clipId + ":" + backend.revision
+                                                readonly property bool whole: offset === 0 && pixels === parent.fullPixels
+                                                onRequestedUrlChanged: if (requestedUrl) {
+                                                    lastKey = whole ? previewKey : ""
+                                                    lastUrl = requestedUrl
+                                                }
+                                                source: requestedUrl || (whole && lastKey === previewKey && trackRow.mediaHeight >= 26 ? lastUrl : "")
                                                 Connections {
                                                     target: backend
                                                     function onStripReady(id) {
@@ -2622,23 +2732,61 @@ Rectangle {
                         width: root.nameWidth
                         height: trackRow.mediaHeight
                         color: backend.displaySkin.bgTrackName
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            x: 6
-                            color: backend.displaySkin.text
-                            font.pixelSize: 11
-                            width: parent.width - 9
-                            elide: Text.ElideRight
-                            text: (trackRow.modelData.target?"▶":"") + (trackRow.modelData.solo?"S ":"") + (trackRow.modelData.hidden?"◌ ":"") + (trackRow.modelData.muted?"M ":"") + (trackRow.modelData.locked?"L ":"") + (trackRow.modelData.name || trackRow.modelData.trackId)
+                        Row {
+                            id: trackHeader
+                            readonly property var lane: trackRow.modelData
+                            readonly property string key: lane.trackId
+                            anchors.fill: parent
+                            anchors.leftMargin: 3
+                            anchors.rightMargin: 4
+                            spacing: 2
+                            TrackButton {
+                                objectName: "trackActive." + trackHeader.key
+                                width: 30
+                                text: trackHeader.key
+                                primary: !root.excludedTracks[trackHeader.key]
+                                tooltipText: primary ? "已激活跟随选择，点击停用" : "点击激活跟随选择"
+                                onClicked: root.toggleSelectionTrack(trackHeader.key)
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(0,trackHeader.width - (pane.video ? 66 : 80))
+                                color: backend.displaySkin.text
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                                text: (trackHeader.lane.locked?"锁 ":"") + (trackHeader.lane.target?"▶":"") +
+                                      (trackHeader.lane.name === trackHeader.key ? "" : trackHeader.lane.name || "")
+                            }
+                            TrackButton {
+                                visible: !pane.video
+                                objectName: "trackMute." + trackHeader.key
+                                text: "M"
+                                primary: !!trackHeader.lane.muted
+                                tooltipText: primary ? "取消静音" : "静音"
+                                onClicked: backend.setTrackMuted(trackHeader.key,!primary)
+                            }
+                            TrackButton {
+                                visible: !pane.video
+                                objectName: "trackSolo." + trackHeader.key
+                                text: "S"
+                                primary: !!trackHeader.lane.solo
+                                tooltipText: primary ? "取消独听" : "独听"
+                                onClicked: backend.editTrack(trackHeader.key,"solo",primary?"0":"1")
+                            }
+                            TrackButton {
+                                visible: pane.video
+                                objectName: "trackVideo." + trackHeader.key
+                                width: 32
+                                text: primary ? "显示" : "隐藏"
+                                primary: !trackHeader.lane.hidden
+                                tooltipText: primary ? "关闭此轨画面，也影响导出" : "恢复此轨画面"
+                                onClicked: backend.editTrack(trackHeader.key,"hidden",primary?"1":"0")
+                            }
                         }
                         MouseArea {
                             anchors.fill: parent
-                            acceptedButtons: Qt.RightButton | Qt.LeftButton
-                            onClicked: function(mouse) {
-                                const track = trackRow.modelData
-                                if (mouse.button === Qt.RightButton) { root.editingTrack=track; trackSettings.open() }
-                                else backend.setTrackMuted(track.trackId, !track.muted)
-                            }
+                            acceptedButtons: Qt.RightButton
+                            onClicked: { root.editingTrack=trackRow.modelData; trackSettings.open() }
                         }
                     }
                     Rectangle {
@@ -2864,7 +3012,7 @@ Rectangle {
                             id: clipProperties
                             visible: !!backend.selectedClipId || root.height>=265
                             previewGainDb: root.activeGainLine ? root.activeGainLine.db : null
-                            width: Math.min(implicitWidth, headWrap.width - snapButton.width - rippleSwitch.width - 8)
+                            width: Math.min(implicitWidth, headWrap.width - snapButton.width - rippleSwitch.width - followButton.width - 12)
                             height: implicitHeight
                             showDivider: !editCluster.wrapped
                         }
@@ -2883,6 +3031,23 @@ Rectangle {
                             onToggled: {
                                 root.rippleTrim = checked
                                 backend.setLayoutValue("rippleTrim", checked)
+                            }
+                        }
+                        MdButton {
+                            id: followButton
+                            objectName: "timelineSelectionFollow"
+                            text: "选区跟随播放头"
+                            pixelSize: 12
+                            leftPadding: 7
+                            rightPadding: 7
+                            checkable: true
+                            checked: root.selectionFollows
+                            primary: checked
+                            tooltipText: "自动选择播放头下最高的激活轨片段，点击轨号切换参与选择的轨道"
+                            onToggled: {
+                                root.selectionFollows = checked
+                                backend.setLayoutValue("selectionFollowsPlayhead",checked)
+                                root.syncSelection()
                             }
                         }
                         MdIconButton {
@@ -3340,7 +3505,9 @@ Rectangle {
 
             component ZoomWheel: WheelHandler {
                 onWheel: function(event) {
-                    const delta = event.angleDelta.y || event.pixelDelta.y * 2
+                    const horizontal = orientation === Qt.Horizontal
+                    const delta = horizontal ? event.angleDelta.x || event.pixelDelta.x * 2
+                                             : event.angleDelta.y || event.pixelDelta.y * 2
                     if (delta)
                         root.zoomAt(root.pixelsPerFrame * Math.pow(1.15, delta / 120), event.x)
                     event.accepted = true
@@ -3348,6 +3515,8 @@ Rectangle {
             }
             ZoomWheel { acceptedModifiers: Qt.NoModifier }
             ZoomWheel { acceptedModifiers: Qt.AltModifier }
+            // Qt on Windows maps Alt + WM_MOUSEWHEEL to the horizontal axis.
+            ZoomWheel { acceptedModifiers: Qt.AltModifier; orientation: Qt.Horizontal }
             WheelHandler {
                 acceptedModifiers: Qt.ShiftModifier
                 onWheel: function(event) {
@@ -3394,7 +3563,7 @@ Rectangle {
                     backend.setLayoutValue("trackNameWidth", 88)
                 }
                 onPositionChanged: function(mouse) {
-                    if (pressed) root.nameWidth = Math.max(56, Math.min(200, Math.round(mapToItem(body, mouse.x, 0).x)))
+                    if (pressed) root.nameWidth = Math.max(88, Math.min(200, Math.round(mapToItem(body, mouse.x, 0).x)))
                 }
                 onReleased: backend.setLayoutValue("trackNameWidth", root.nameWidth)
             }

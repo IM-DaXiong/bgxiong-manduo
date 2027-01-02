@@ -61,6 +61,52 @@ if (arguments.contains("--self-test-ripple-delete")) {
         settle();
     };
     if (!mode(false)) return 845;
+    // An unrelated picture crosses both cuts. Exercise the shortcuts, including undo.
+    for (auto bracket:{Qt::Key_BracketLeft,Qt::Key_BracketRight}) {
+        backend.activateMonitor("program");
+        backend.setPlayhead(24);
+        const auto rev=backend.revision();
+        key(bracket,Qt::ControlModifier|Qt::ShiftModifier);
+        if (backend.revision()!=rev+1 || restored() ||
+            backend.playhead()!=(bracket==Qt::Key_BracketLeft?12:24)) return 852;
+        key(Qt::Key_Z,Qt::ControlModifier);
+        if (!restored()) return 853;
+    }
+    auto click=[&](const QString& name) {
+        QVector<QQuickItem*> hits;
+        collectNamed(win->contentItem(),name,hits);
+        if (hits.isEmpty() || !hits.front()->isVisible()) { qWarning()<<"missing"<<name;return false; }
+        const auto pt=hits.front()->mapToScene(hits.front()->boundingRect().center());
+        for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+            QMouseEvent e(type,pt,pt,win->mapToGlobal(pt),Qt::LeftButton,
+                type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+            QCoreApplication::sendEvent(win,&e);
+        }
+        settle();
+        qInfo()<<"track click"<<name<<backend.selectedClipId()<<backend.revision();
+        return true;
+    };
+    const auto rev0=backend.revision();
+    backend.selectClip(id);
+    backend.setPlayhead(20);
+    if (backend.selectedClipId()!=id || !click("timelineSelectionFollow") ||
+        backend.selectedClipId()!=before.first().toObject()["clipId"].toString()) return 854;
+    if (!click("trackActive.V1") || backend.selectedClipId()!=id) return 855;
+    backend.setPlayhead(36);
+    if (!backend.selectedClipId().isEmpty()) return 856;
+    backend.setPlayhead(12);
+    if (backend.selectedClipId()!=id || !click("trackActive.A1") || !backend.selectedClipId().isEmpty()) return 857;
+    if (!click("trackActive.A1") || !click("trackActive.V1") || !click("timelineSelectionFollow") ||
+        backend.revision()!=rev0) return 858;
+    for (const auto& control:QStringList{"trackMute.A1","trackSolo.A1","trackVideo.V1"}) {
+        const auto rev=backend.revision();
+        if (!click(control) || backend.revision()!=rev+1) return 859;
+        const auto tracks=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+        const auto field=control.contains("Mute")?"muted":control.contains("Solo")?"solo":"hidden";
+        if (!tracks[control.endsWith("V1")?"videoTracks":"audioTracks"].toArray().first().toObject()[field].toBool() ||
+            !backend.undo()) return 860;
+        settle();
+    }
     const auto width=ripple->width();
     // A separate instance writes the same preferences but must not silently
     // change the scope of Delete in an already-open window.

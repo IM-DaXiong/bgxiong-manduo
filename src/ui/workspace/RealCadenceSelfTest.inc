@@ -105,6 +105,46 @@ int spaceStart(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QString
     QMetaObject::invokeMethod(flow,"skip");
     backend.activateMonitor("program");
     const int revision=backend.revision();
+    if (QCoreApplication::arguments().contains("--bench-zoom")) {
+        auto* line=win->findChild<QQuickItem*>("timeline");
+        if (!line || !wait([&]{return win->isExposed() && line->width()>500;})) return finish(580);
+        auto settle=[&](int ms){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
+        const QVariant anchor=line->property("nameWidth");
+        auto zoom=[&](double value) {
+            return QMetaObject::invokeMethod(line,"zoomAt",Q_ARG(QVariant,value),Q_ARG(QVariant,anchor));
+        };
+        if (!zoom(.8)) return finish(581);
+        settle(800);
+        QFile samples(dir.filePath("zoom.tsv"));
+        if (!samples.open(QIODevice::WriteOnly)) return finish(582);
+        for (int i=0;i<40;i++) {
+            QElapsedTimer tick; tick.start();
+            if (!zoom(.8-.15*(i%10<5?i%10+1:9-i%10))) return finish(583);
+            auto usec=tick.nsecsElapsed()/1000;
+            settle(16);
+            samples.write(QByteArray::number(usec)+'\t'+QByteArray::number(tick.nsecsElapsed()/1000)+'\n');
+        }
+        settle(1000);
+        win->grabWindow().save(dir.filePath("zoom.png"));
+        // Optional known cut on the disposable fixture. Require selection to
+        // change during normal playback, without a second seek or mouse click.
+        const auto cut=qEnvironmentVariableIntValue("MANDUO_TEST_FOLLOW_CUT");
+        if (cut>2) {
+            line->setProperty("selectionFollows",true);
+            backend.monitorOptions(true,0,0,true);
+            backend.setPlayhead(cut-2);
+            win->requestActivate();
+            if (!wait([&]{return win->isActive() && !backend.selectedClipId().isEmpty();})) return finish(593);
+            const auto first=backend.selectedClipId();
+            space();
+            if (!wait([&]{return backend.playhead()>=cut+3;})) return finish(594);
+            const auto second=backend.selectedClipId();
+            std::cerr<<"playback selection changed="<<(second!=first)<<" at "<<backend.playhead()<<std::endl;
+            if (second.isEmpty() || second==first) return finish(595);
+            space();
+        }
+        return finish(backend.revision()==revision ? 0 : 584);
+    }
     QFile data(dir.filePath("space.tsv"));
     if(!data.open(QIODevice::WriteOnly|QIODevice::Truncate))return finish(580);
     data.write("case\tframe\treturn_us\taudio_us\tswap_us\tpause_us\tend_frame\n");

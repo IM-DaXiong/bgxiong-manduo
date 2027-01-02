@@ -608,6 +608,7 @@ private:
     void nextBinInfo();
     std::shared_ptr<ThumbnailSchedule> thumbnails_=std::make_shared<ThumbnailSchedule>();
     QThreadPool stripPool_;
+    QThreadPool waveformPool_;
     QSet<QString> pendingStrips_;
     const manduo::Sequence& viewSequence() const;
     int labelRevision_{};

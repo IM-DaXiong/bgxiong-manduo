@@ -74,17 +74,22 @@ if (arguments.contains("--self-test-filter-zoom")) {
     auto* video=lookup(timeline,"timelineTrack.V1");
     auto* audio=lookup(timeline,"timelineTrack.A1");
     if (!video || !audio) return 944;
+    for (int height:{60,22,46}) {
+        QMetaObject::invokeMethod(timeline,"resizeTrack",Q_ARG(QVariant,QString("V1")),Q_ARG(QVariant,height));
+        settle();
+        if (video->property("mediaHeight").toInt()!=height) return 948;
+    }
     timeline->setProperty("pixelsPerFrame",.8);
     timeline->setProperty("scrollX",20.);
     settle();
-    auto wheel=[&](QQuickItem* row,Qt::KeyboardModifiers modifiers,int direction) {
+    auto wheel=[&](QQuickItem* row,Qt::KeyboardModifiers modifiers,int direction,bool horizontal=false) {
         const auto pos=row->mapToScene({timeline->property("nameWidth").toReal()+80,row->height()/2});
         const auto x=timeline->mapFromScene(pos).x()-timeline->property("nameWidth").toReal();
         auto scale=[&]{return timeline->property("pixelsPerFrame").toReal();};
         auto offset=[&]{return timeline->property("scrollX").toReal();};
         const auto frame=(x+offset())/scale(),before=scale();
         const auto v=video->property("preferred").toReal(),a=audio->property("preferred").toReal();
-        QWheelEvent event(pos,win->mapToGlobal(pos),{},QPoint(0,120*direction),Qt::NoButton,
+        QWheelEvent event(pos,win->mapToGlobal(pos),{},horizontal ? QPoint(120*direction,0) : QPoint(0,120*direction),Qt::NoButton,
                           modifiers,Qt::NoScrollPhase,false);
         QCoreApplication::sendEvent(win,&event);
         settle();
@@ -98,5 +103,7 @@ if (arguments.contains("--self-test-filter-zoom")) {
     for (auto* row:{video,audio})
         for (auto modifier:{Qt::AltModifier,Qt::NoModifier,Qt::ShiftModifier})
             if (!wheel(row,modifier,1) || !wheel(row,modifier,-1)) return 945;
+    for (auto* row:{video,audio})
+        if (!wheel(row,Qt::AltModifier,1,true) || !wheel(row,Qt::AltModifier,-1,true)) return 947;
     return backend.revision()==revision && capture("filter-zoom.png") ? 0 : 946;
 }

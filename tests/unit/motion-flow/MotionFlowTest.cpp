@@ -170,6 +170,8 @@ int main(int argc, char **argv) {
     }
     if (!image.save(dir + "/thumb.png")) return 2;
     engine.rootContext()->setContextProperty("fixture", QUrl::fromLocalFile(dir + "/thumb.png").toString()+"?t=123");
+    const bool pool = app.arguments().contains("--pool");
+    engine.rootContext()->setContextProperty("testPool", pool);
     const int total = argc > 1 ? app.arguments().at(1).toInt() : 12;
     if (!renderOrbit(dir,total)) return 6;
     engine.rootContext()->setContextProperty("batchTotal", total);
@@ -189,6 +191,7 @@ int main(int argc, char **argv) {
             }
             MdMotionFlow {
                 anchors.fill: parent; id: flow
+                poolImport: testPool
                 sourceItem: viewer
                 targetFor: i => i === 4 ? Qt.rect(0,0,0,0) : Qt.rect(30 + 130 * (i % 2), 40 + Math.floor(i/2) * 80, 120, 64)
                 onLaunching: i => {
@@ -221,6 +224,7 @@ int main(int argc, char **argv) {
     if (cards.size() != 8 || beams.size() != 8) return 4;
     QTimer::singleShot(250, window, [window] { QMetaObject::invokeMethod(window, "run"); });
     QTimer::singleShot(15000, window, [] { QCoreApplication::exit(5); });
+    bool drawing = false, holding = false, erasing = false;
     int maxBeams = 0;
     QElapsedTimer elapsed;
     elapsed.start();
@@ -237,6 +241,19 @@ int main(int argc, char **argv) {
             if (!burst || burst->objectName() != "motionBurst") { intact = false; continue; }
             if (burst->property("indexInQueue").toInt()==0 && lineStart<0) lineStart=elapsed.elapsed();
             const auto origin = QPointF(burst->property("originX").toReal(), burst->property("originY").toReal());
+            if (pool && burst->property("indexInQueue").toInt() == 0) {
+                const auto ms = burst->property("beamTime").toReal() * 1700.;
+                const auto t = beam->property("t").toReal();
+                const auto u = beam->property("u").toReal();
+                const QPointF head(beam->property("headX").toReal(), beam->property("headY").toReal());
+                const QPointF tail(beam->property("tailX").toReal(), beam->property("tailY").toReal());
+                if (ms < 1000) drawing |= t > .2 && t < .8 && tail == origin;
+                else {
+                    intact &= QLineF(head, QPointF(90,72)).length() < .01;
+                    if (ms < 1100) holding |= t == 1 && u == 0;
+                    else erasing |= u > .2 && u < .8 && tail != origin && tail != head;
+                }
+            }
             starts.insert(origin.toPoint());
             auto *card = namedItems(burst, "motionCard").first();
             const auto center = card->position() + QPointF(card->width(), card->height()) / 2;
@@ -280,7 +297,8 @@ int main(int argc, char **argv) {
         if (window->property("ends").toInt() == 0) return;
         observe.stop();
         const auto rate = window->property("sampledRate").toReal();
-        const bool ok = (total > 20 ? rate > 1. : rate == 1.) &&
+        const bool ok = (!pool || (drawing && holding && erasing && lineEnd-lineStart >= 1600)) &&
+                        (total > 20 ? rate > 1. : rate == 1.) &&
                         window->property("started").toInt() == 12 && window->property("shown").toInt() == 12 &&
                         window->property("ends").toInt() == 1 && maxBeams >= 3 && maxBeams <= 4 && intact &&
                         lineStart-popStart >= 340 && lineEnd-lineStart >= 730 && shrinkEnd-lineEnd >= 180 &&

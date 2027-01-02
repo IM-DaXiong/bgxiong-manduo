@@ -601,7 +601,7 @@ Rectangle {
     ColumnLayout {
         anchors.fill: parent
         anchors.leftMargin: 16
-        anchors.rightMargin: 16
+        anchors.rightMargin: 3
         anchors.topMargin: 8
         anchors.bottomMargin: root.actionBarHeight
         spacing: 0
@@ -903,7 +903,8 @@ Rectangle {
             readonly property int columns: Math.max(1, Math.floor((width-16) / minimumCellWidth))
             readonly property real cardWidth: Math.max(0, cellWidth - cardGap)
             readonly property int thumbnailHeight: Math.round(Math.max(0, cardWidth - 12) * 9 / 16)
-            cellWidth: Math.max(1, (width-16) / columns)
+            // The last column needs no trailing gap.
+            cellWidth: Math.max(1, (width - 16 + cardGap) / columns)
             cellHeight: thumbnailHeight + 56
             model: root.hits
             delegate: Rectangle {

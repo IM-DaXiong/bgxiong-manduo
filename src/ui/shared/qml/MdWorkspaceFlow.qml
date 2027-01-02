@@ -414,6 +414,7 @@ Item {
 
     MdMotionFlow {
         id: effect
+        poolImport: root.inPool
         anchors.fill: parent
         sourceItem: root.sourceScreen
         targetFor: function(index) {

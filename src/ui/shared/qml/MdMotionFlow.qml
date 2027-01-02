@@ -5,6 +5,11 @@ import Manduo
 // Presentation only. No timers, commands or writes on the editing backend.
 Item {
     id: flow
+    property bool poolImport: false
+    readonly property int drawMs: 1000
+    readonly property int holdMs: 100
+    readonly property int eraseMs: 600
+    readonly property real beamDuration: poolImport ? drawMs + holdMs + eraseMs : (settings ? settings.beamMs : 0)
     required property Item sourceItem
     required property var targetFor
     readonly property bool running: visible
@@ -20,7 +25,7 @@ Item {
     property real launchIn: 0
     property real launchRate: 1
     property int runId: 0
-    readonly property real cycleMs: settings ? settings.popMs + settings.beamMs + settings.shrinkMs : 0
+    readonly property real cycleMs: settings ? settings.popMs + flow.beamDuration + settings.shrinkMs : 0
 
     function stop() {
         ++runId
@@ -81,7 +86,7 @@ Item {
             if (card.indexInQueue === next) {
                 card.anchorPoint = field.pickAnchor()
                 card.age = 0
-                launchIn = Math.max(settings.intervalMs / launchRate, settings.beamMs / 4, cycleMs / (cards.count - 1))
+                launchIn = Math.max(settings.intervalMs / launchRate, flow.beamDuration / 4, cycleMs / (cards.count - 1))
                 ++next
             }
         }
@@ -94,7 +99,7 @@ Item {
             const wasLanded = card.atTarget
             // Pan just before a landing, not when a burst starts. Other
             // beams can already be in flight for still-hidden rows.
-            const lead = Math.max(0, card.travel - Math.min(125 / settings.beamMs, .22))
+            const lead = Math.max(0, card.travel - Math.min(125 / flow.beamDuration, .22))
             const wasDistant = card.beamTime < lead
             card.age += dt
             if (wasPopping && card.beamTime >= 0) {
@@ -109,7 +114,7 @@ Item {
                 landed(index)
                 if (runId !== token) return
             }
-            if (card.age >= settings.popMs && card.age < settings.popMs + settings.beamMs)
+            if (card.age >= settings.popMs && card.age < settings.popMs + flow.beamDuration)
                 card.target = targetFor(index)
             if (card.age >= cycleMs) {
                 card.reset()
@@ -161,10 +166,10 @@ Item {
                 kind === "caption" ? flow.settings.captionColor :
                 kind === "video" ? flow.settings.videoColor : backend.displaySkin.accentFill
             readonly property real birth: record ? Math.min(1, age / flow.settings.popMs) : 0
-            readonly property real beamTime: record ? (age - flow.settings.popMs) / flow.settings.beamMs : -1
-            readonly property real travel: .72
+            readonly property real beamTime: record ? (age - flow.settings.popMs) / flow.beamDuration : -1
+            readonly property real travel: flow.poolImport ? flow.drawMs / flow.beamDuration : .72
             readonly property bool atTarget: beamTime >= travel
-            readonly property real tail: record ? Math.max(0, (age - flow.settings.popMs - flow.settings.beamMs) / flow.settings.shrinkMs) : 0
+            readonly property real tail: record ? Math.max(0, (age - flow.settings.popMs - flow.beamDuration) / flow.settings.shrinkMs) : 0
             readonly property real originX: field.x + anchorPoint.x * field.width
             readonly property real originY: field.y + anchorPoint.y * field.height
             visible: age >= 0 && anchorPoint.x > 0 && anchorPoint.y > 0
@@ -231,8 +236,6 @@ Item {
                 visible: opacity > 0
             }
 
-            // Draw only the prefix of the curve reached by the light. The card
-            // and the launch spark share one origin until the whole beam fades.
             Item {
                 id: beam
                 parent: wires
@@ -240,13 +243,18 @@ Item {
                 anchors.fill: parent
                 visible: burst.visible && burst.beamTime >= 0 && burst.beamTime < 1 &&
                          burst.target.width > 0 && burst.target.height > 0
-                opacity: visible ? burst.ease(Math.min(1, burst.beamTime / .11, (1 - burst.beamTime) / .23)) : 0
+                opacity: visible ? flow.poolImport ? 1 : burst.ease(Math.min(1, burst.beamTime / .11, (1 - burst.beamTime) / .23)) : 0
                 readonly property real t: burst.ease(Math.max(0, Math.min(1, burst.beamTime / burst.travel)))
                 readonly property real dx: burst.target.x + burst.target.width / 2 - burst.originX
                 readonly property real dy: burst.target.y + burst.target.height / 2 - burst.originY
                 readonly property real bend: burst.record ? flow.settings.beamBend * (burst.indexInQueue % 2 ? -1 : 1) : 0
-                readonly property real cx: burst.originX + t * (.5 * dx - bend * dy)
-                readonly property real cy: burst.originY + t * (.5 * dy + bend * dx)
+                // Restrict the original quadratic to [u,t] as the tail advances.
+                readonly property real u: flow.poolImport ? burst.ease(Math.max(0, Math.min(1,
+                    (burst.beamTime * flow.beamDuration - flow.drawMs - flow.holdMs) / flow.eraseMs))) : 0
+                readonly property real tailX: burst.originX + u * dx - 2 * (1 - u) * u * bend * dy
+                readonly property real tailY: burst.originY + u * dy + 2 * (1 - u) * u * bend * dx
+                readonly property real cx: tailX + (t - u) * (.5 * dx - (1 - 2 * u) * bend * dy)
+                readonly property real cy: tailY + (t - u) * (.5 * dy + (1 - 2 * u) * bend * dx)
                 readonly property real headX: burst.originX + t * dx - 2 * (1 - t) * t * bend * dy
                 readonly property real headY: burst.originY + t * dy + 2 * (1 - t) * t * bend * dx
 
@@ -257,8 +265,8 @@ Item {
                         strokeColor: Qt.alpha(burst.ink, .23)
                         strokeWidth: burst.record ? flow.settings.beamWidth * 3.6 : 0
                         capStyle: ShapePath.RoundCap
-                        startX: burst.originX
-                        startY: burst.originY
+                        startX: beam.tailX
+                        startY: beam.tailY
                         PathQuad { x: beam.headX; y: beam.headY; controlX: beam.cx; controlY: beam.cy }
                     }
                     ShapePath {
@@ -266,12 +274,12 @@ Item {
                         strokeColor: burst.ink
                         strokeWidth: burst.record ? flow.settings.beamWidth : 0
                         capStyle: ShapePath.RoundCap
-                        startX: burst.originX
-                        startY: burst.originY
+                        startX: beam.tailX
+                        startY: beam.tailY
                         PathQuad { x: beam.headX; y: beam.headY; controlX: beam.cx; controlY: beam.cy }
                     }
                 }
-                Spark { x: burst.originX; y: burst.originY; ink: burst.ink }
+                Spark { x: beam.tailX; y: beam.tailY; ink: burst.ink }
                 Spark {
                     x: beam.headX; y: beam.headY; ink: burst.ink
                     scale: .8 + .65 * burst.ease(Math.max(0, Math.min(1, (burst.beamTime - .6) / .2)))

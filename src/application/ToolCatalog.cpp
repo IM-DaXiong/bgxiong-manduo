@@ -2289,7 +2289,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
         true);
     add(&NativeActions::apply_asr_models, "manduo_asr_models", "List BGXiong local ASR models, isDefault and canPrepare without loading a model.",
         emptyObjectSchema(), true);
-    add(&NativeActions::apply_transcribe_source, "manduo_transcribe_source", "Any2Text ASR. Supply assetVersionId for source analysis, optionally with zero-based audioStreamIndex, channel and seconds. For a read-only timeline draft supply scope, clipId and expectedRevision. The clip selects one audible track and its recorded channel settings. Range requires project frames [beginFrame,endFrame). Retry with retryClipIds from failures. Review returned cues and merge with existing captions via setCaptions before committing.",
+    add(&NativeActions::apply_transcribe_source, "manduo_transcribe_source", "Any2Text ASR. Read-only when asrCommand and asrArgs are absent and either scope is a string or saveToAnalysis is false. Supply assetVersionId for source analysis, optionally with zero-based audioStreamIndex, channel and seconds. A timeline draft needs scope, clipId and expectedRevision. Range requires project frames [beginFrame,endFrame). Default save still writes analysis. Retry with retryClipIds from failures. Review returned cues and merge with existing captions via setCaptions before committing.",
         {{"type", "object"},
          {"properties",
           {{"assetVersionId", {{"type", "string"}}},
@@ -2309,10 +2309,10 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
            {"modelId", {{"type", "string"}, {"minLength", 1}, {"description", "Omit for the BGXiong default. An explicit ID from manduo_asr_models must match exactly."}}},
            {"asrCommand", {{"type", "string"}}},
            {"asrArgs", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-           {"saveToAnalysis", {{"type", "boolean"}}},
-           {"cancelBeforeWrite", {{"type", "boolean"}}}}},
+           {"saveToAnalysis", {{"type", "boolean"}}}}},
          {"oneOf",Json::array({{{"required",Json::array({"assetVersionId"})}},
-                               {{"required",Json::array({"clipId","scope","expectedRevision"})}}})}},
+                               {{"required",Json::array({"clipId","scope","expectedRevision"})}}})},
+         {"additionalProperties", false}},
         false);
     add(&NativeActions::apply_revise_transcript, "manduo_revise_transcript", "T10: Apply manual text/speaker revision to a persisted speech_transcript analysis record while preserving originalText.",
         {{"type", "object"},

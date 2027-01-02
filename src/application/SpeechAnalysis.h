@@ -29,7 +29,6 @@ struct SpeechAnalysisOptions {
     std::vector<std::string> asrArgs;
     std::string ffmpegExecutable{"ffmpeg"};
     bool saveToAnalysis{true};
-    bool cancelBeforeWrite{false}; // for late-write refusal testing
     std::string channel{"stereo"};
 };
 

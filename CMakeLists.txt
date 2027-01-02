@@ -66,7 +66,6 @@ endif()
 
 # Existing MCP stdio component. Additional write tools are compiled when the application layer is linked.
 add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
-  src/application/TimelineMap.cpp
   src/application/CardReplacement.cpp
   src/application/ProgramExpr.cpp
   src/application/ProgramRunner.cpp
@@ -219,7 +218,7 @@ if(MANDUO_ENABLE_MLT)
 endif()
 
 if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp")
-  add_library(manduo_media STATIC src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/SubtitleSource.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
+  add_library(manduo_media STATIC src/application/TimelineMap.cpp src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/SubtitleSource.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
   target_include_directories(manduo_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   if(MLT_FOUND)
     target_link_libraries(manduo_media PUBLIC mlt++)
@@ -322,6 +321,8 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
   target_compile_definitions(manduo_tools PRIVATE MANDUO_HAS_MEDIA=1)
   target_link_libraries(manduo-mcp PRIVATE manduo_media)
   target_compile_definitions(manduo-mcp PRIVATE MANDUO_HAS_MEDIA=1)
+else()
+  target_sources(manduo_tools PRIVATE src/application/TimelineMap.cpp)
 endif()
 
 if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.cpp")

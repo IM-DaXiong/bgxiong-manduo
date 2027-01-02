@@ -16,9 +16,18 @@
 #include <sstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using manduo::application::SessionRegistry;
 using Json = nlohmann::json;
+#ifdef _WIN32
+static BOOL WINAPI consoleInterrupt(DWORD type);
+#endif
 
 static int fail(const std::string& code, const std::string& message, int status = 2, Json extra = Json::object()) {
     Json j = {{"ok", false}, {"code", code}, {"message", message}};
@@ -147,6 +156,10 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
     if(!input.is_object()) return fail("invalid_input","Expected an object");
     Json result;
     try {
+#ifdef _WIN32
+        SetConsoleCtrlHandler(nullptr, FALSE);
+        SetConsoleCtrlHandler(consoleInterrupt, TRUE);
+#endif
         result=catalog.api(entry,input);
     } catch(const manduo::program::Error& error) {
         auto explained=manduo::program::explain(error.what(), error.detail);
@@ -173,8 +186,24 @@ static int emitResult(const Json& result,int error=3) {
 static std::atomic<manduo::application::ToolCatalog*> activeCatalog{};
 static std::atomic_bool cancelRecovery{};
 static void interrupt(int) { cancelRecovery=true; if(auto* live=activeCatalog.load()) live->cancel(); }
+#ifdef _WIN32
+static BOOL WINAPI consoleInterrupt(DWORD type) {
+    if(type==CTRL_C_EVENT || type==CTRL_BREAK_EVENT || type==CTRL_CLOSE_EVENT) {
+        interrupt(0);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 struct ClearHandler {
-    ~ClearHandler() { activeCatalog.store(nullptr); std::signal(SIGINT,SIG_DFL); }
+    ~ClearHandler() {
+        activeCatalog.store(nullptr);
+        std::signal(SIGINT,SIG_DFL);
+#ifdef _WIN32
+        std::signal(SIGBREAK,SIG_DFL);
+        SetConsoleCtrlHandler(consoleInterrupt, FALSE);
+#endif
+    }
 };
 
 int main(int argc, char** argv) {
@@ -197,12 +226,20 @@ int main(int argc, char** argv) {
         ClearHandler cleanup;
         activeCatalog=&catalog;
         std::signal(SIGINT,interrupt);
+#ifdef _WIN32
+        std::signal(SIGBREAK,interrupt);
+#endif
 #if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
         manduo::agent::OffscreenGuiAppGuard guiGuard(argc,argv);
         if(cmd=="auto-audio") {
             if(argc!=2)return emitResult({{"ok",false},{"error","请通过标准输入提供单个任务"}});
             return emitResult(manduo::agent::runAudio(catalog,parseInput(slurp("-")),cancelRecovery));
         }
+#endif
+#ifdef _WIN32
+        // Qt may replace the CRT handler; keep cancel on the catalog after the GUI app exists.
+        SetConsoleCtrlHandler(nullptr, FALSE);
+        SetConsoleCtrlHandler(consoleInterrupt, TRUE);
 #endif
         if(cmd=="api") return programCommand(catalog,argc,argv);
         if(cmd=="--help" || cmd=="help") {

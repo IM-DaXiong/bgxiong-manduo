@@ -2,6 +2,7 @@
 #include "application/SubtitleSource.h"
 #include "application/AsrBatch.h"
 #include "application/RuntimeRegistry.h"
+#include "application/TimelineMap.h"
 #include "domain/SpeedMap.h"
 #include "media/MediaProbe.h"
 #include "project/JsonCodec.h"
@@ -293,8 +294,14 @@ RpcResult runAny2TextRpc(const std::string& command,
         return {};
     };
 
+    auto cancelledNow = [&] { return cancel && cancel->load(); };
+    auto stopCancelled = [&]() -> RpcResult {
+        const bool term = shutdown(true);
+        return {false, true, term, "cancelled", "stopped waiting for Any2Text result"};
+    };
     auto init = rpc("initialize", {{"protocolVersion", "2025-11-25"}, {"capabilities", nlohmann::json::object()},
                                    {"clientInfo", {{"name", "Manduo"}, {"version", "1"}}}});
+    if (cancelledNow()) return stopCancelled();
     if (!init.contains("capabilities")) {
         bool term = shutdown(true);
         return {false, false, term, "asr_protocol_error", "ASR service did not return capabilities"};
@@ -320,6 +327,7 @@ RpcResult runAny2TextRpc(const std::string& command,
 
     if (catalog) {
         auto rows = callTool("models", nlohmann::json::object());
+        if (cancelledNow()) return stopCancelled();
         const bool term = shutdown(true);
         if (!rows.is_array() || !std::all_of(rows.begin(), rows.end(), [](const auto& m) {
                 return m.is_object() && m.contains("id") && m["id"].is_string() && m["id"] != "" &&
@@ -334,6 +342,7 @@ RpcResult runAny2TextRpc(const std::string& command,
     nlohmann::json params={{"inputDir","."},{"outputDir","."},{"language",language}};
     if (!modelId.empty()) params["modelId"]=modelId;
     auto startRes=callTool("start",params);
+    if (cancelledNow()) return stopCancelled();
     if (!startRes["batchId"].is_string() || startRes["batchId"]=="" || startRes["total"]!=1 ||
         !startRes["running"].is_boolean()) {
         bool term = shutdown(true);
@@ -368,6 +377,7 @@ RpcResult runAny2TextRpc(const std::string& command,
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         res = callTool("status", {{"batchId", batch.batchId}});
+        if (cancelledNow()) return stopCancelled();
         if (!res["running"].is_boolean() || identity(res)!=batch) {
             bool term = shutdown(true);
             return {false, false, term, "asr_disconnected", detail(res,"转写连接中断，请检查比格熊后重试。"),activeModel};
@@ -575,7 +585,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                 {"tempCleaned", true}};
     }
 
-    if (opts.cancelBeforeWrite || (externalCancel && externalCancel->load())) {
+    if (externalCancel && externalCancel->load()) {
         return {{"ok", false},
                 {"code", "late_write_refused"},
                 {"message", "analysis cancelled before write; late result discarded"},
@@ -739,8 +749,7 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
         const auto frame=[&](const SourceTime& p){return ticksToProjectFrameDouble(p.pts,p.timeBase,seq.frameRate);};
         const auto u0=frame(clip.sourceStart),u1=frame(clip.sourceEnd);
         SpeedMap map(clip.speed,u0,u1);
-        const auto a=std::max(u0,map.sourceAtTimeline(double(begin-clip.timeline.begin)));
-        const auto b=std::min(u1,map.sourceAtTimeline(double(end-clip.timeline.begin)));
+        const auto [a,b]=sourceFramesInRange(clip,begin,end,seq.frameRate);
         if (b-a<1.e-8) { ++done; if (progress) progress(done, total, "recognize"); continue; } // Range wholly inside a silent freeze.
         if (progress) progress(done, total, "recognize");
         opts.assetVersionId=clip.assetVersionId;

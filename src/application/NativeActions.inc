@@ -2594,7 +2594,6 @@ struct NativeActions {
             for (const auto& a : arguments["asrArgs"]) opts.asrArgs.push_back(a.get<std::string>());
         }
         opts.saveToAnalysis = arguments.value("saveToAnalysis", true);
-        opts.cancelBeforeWrite = arguments.value("cancelBeforeWrite", false);
         if (arguments.contains("scope")) {
             if (arguments.contains("assetVersionId") || arguments.contains("channel") ||
                 arguments.contains("audioStreamIndex") || arguments.contains("startSec") ||

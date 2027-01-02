@@ -24,11 +24,36 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
+def interrupt(child):
+    if os.name != "nt":
+        child.send_signal(2)
+        return
+    # Same private-console membership check as test_exchange_render.interrupt.
+    action = """
+import ctypes as c, os, sys, time
+pid=int(sys.argv[1])
+k=c.windll.kernel32
+k.FreeConsole()
+assert k.AttachConsole(pid)
+try:
+    assert k.SetConsoleCtrlHandler(None,True)
+    members=(c.c_ulong*3)()
+    assert k.GetConsoleProcessList(members,3)==2 and set(members[:2])=={pid,os.getpid()}
+    assert k.GenerateConsoleCtrlEvent(0,0)
+    time.sleep(.2)
+finally:
+    k.FreeConsole()
+"""
+    subprocess.run([sys.executable, "-B", "-c", action, str(child.pid)], check=True, timeout=5,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 class McpClient:
-    def __init__(self, exe: str):
+    def __init__(self, exe: str, env=None):
         self.proc = subprocess.Popen(
             [exe],
             stdin=subprocess.PIPE,
@@ -36,6 +61,7 @@ class McpClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            env=env,
         )
         self.seq = 0
         self.log: list[dict] = []
@@ -83,7 +109,7 @@ def ff(args: list[str]):
 
 def write_mock_asr(path: Path):
     path.write_text(
-        r'''import json, os, pathlib, sys
+        r'''import json, os, pathlib, sys, time
 for line in sys.stdin:
     req = json.loads(line)
     m = req.get("method")
@@ -103,6 +129,8 @@ for line in sys.stdin:
                 "2\n00:00:02,000 --> 00:00:03,800\n第二次拉花成功了\n\n",
                 encoding="utf-8",
             )
+            if os.environ.get("MANDUO_ASR_HOLD") == "1":
+                time.sleep(30)
             res = {"isError": False, "content": [{"type": "text", "text": json.dumps({"batchId": "b1", "modelId": "default-id", "modelName": "Test", "modelSelection": "default", "timing": "unitTimed", "total": 1, "running": False, "files": [{"status": "saved"}]})}]}
         else:
             res = {"isError": False, "content": [{"type": "text", "text": json.dumps({"batchId": "b1", "modelId": "default-id", "modelName": "Test", "modelSelection": "default", "timing": "unitTimed", "running": False, "files": [{"status": "saved"}]})}]}
@@ -144,8 +172,11 @@ def main():
     ])
     mock_asr = out_dir / "mock_asr.py"
     write_mock_asr(mock_asr)
-
-    client = McpClient(mcp_exe)
+    # Keep this end-to-end path on the mock ASR double. A discovered Any2Text
+    # runtime would otherwise accept the no-command call.
+    isolated = dict(os.environ, BGXIONG_DISABLE_RUNTIME_REGISTRY="1")
+    isolated.pop("MANDUO_ANY2TEXT", None)
+    client = McpClient(mcp_exe, env=isolated)
     try:
         # Discovery
         tools = pc.operations(client.rpc)
@@ -192,11 +223,44 @@ def main():
         asr_no_cmd = client.operation("manduo_transcribe_source", {"assetVersionId": "av-coffee"})
         assert not asr_no_cmd["ok"] and asr_no_cmd["code"] == "asr_service_unavailable", asr_no_cmd
 
-        asr_cancel = client.operation("manduo_transcribe_source", {
-            "assetVersionId": "av-coffee", "audioStreamIndex": 1, "startSec": 0.0, "durationSec": 4.0,
-            "asrCommand": sys.executable, "asrArgs": [str(mock_asr)], "cancelBeforeWrite": True
-        })
-        assert not asr_cancel["ok"] and asr_cancel["code"] == "late_write_refused", asr_cancel
+        cli = Path(mcp_exe).with_name("manduo-cli.exe")
+        listed = client.operation("manduo_list_analysis", {"kind": "speech_transcript"})
+        before_interrupt = len(listed.get("rows", []))
+        version = json.loads(subprocess.check_output(
+            [str(cli), "api", "describe", "--project", str(proj), "--args", '{"view":"version"}'],
+            env=isolated, timeout=30))
+        hold_req = out_dir / "interrupt.json"
+        hold_req.write_text(json.dumps(dict(
+            programVersion=1, catalogRev=version["catalogRev"], programId="t7-interrupt",
+            steps=[dict(id="s", op="manduo_transcribe_source", args=dict(
+                assetVersionId="av-coffee", audioStreamIndex=1, startSec=0.0, durationSec=4.0,
+                asrCommand=sys.executable, asrArgs=[str(mock_asr)]))],
+            **{"return": {"$ref": "s#"}})), encoding="utf-8")
+        options = {}
+        if os.name == "nt":
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+            options.update(creationflags=subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP,
+                           startupinfo=startup)
+        child = subprocess.Popen(
+            [str(cli), "api", "run", "--project", str(proj), "--file", str(hold_req)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(isolated, MANDUO_ASR_HOLD="1"), **options)
+        deadline = time.monotonic() + 20
+        saw = False
+        while child.poll() is None and time.monotonic() < deadline:
+            if list((proj / "cache").glob("speech-stage-*/output/clip.wav.srt")):
+                interrupt(child)
+                saw = True
+                break
+            time.sleep(0.05)
+        raw, err = child.communicate(timeout=20)
+        assert saw and child.returncode, (saw, child.returncode, raw[:400], err[:200])
+        body = json.loads(raw)
+        assert body.get("state") in ("failed", "cancelled") or not body.get("output", {}).get("ok", True), body
+        listed = client.operation("manduo_list_analysis", {"kind": "speech_transcript"})
+        assert len(listed.get("rows", [])) == before_interrupt, listed
 
         asr_ok = client.operation("manduo_transcribe_source", {
             "assetVersionId": "av-coffee", "audioStreamIndex": 1, "startSec": 0.0, "durationSec": 4.0,

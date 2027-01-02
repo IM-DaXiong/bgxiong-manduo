@@ -12,7 +12,7 @@ Effect classify(const std::string& name,bool declaredRead) {
        name=="manduo_package" || name=="manduo_multicam" || name=="manduo_timeline_exchange" ||
        name=="manduo_music_budget" || name=="manduo_speech" || name=="manduo_music" ||
        name=="manduo_revert_edit" || name=="manduo_apply_cuts" || name=="manduo_attach_sfx" ||
-       name=="manduo_duck_audio") return Effect::Mixed;
+       name=="manduo_duck_audio" || name=="manduo_transcribe_source") return Effect::Mixed;
     return declaredRead ? Effect::Read : Effect::Commit;
 }
 
@@ -21,6 +21,15 @@ Effect Operation::effective(const Json& args) const {
     // Unresolved selectors are always admitted under the strictest effect.
     const auto action=args.contains("action") && args.at("action").is_string() ?
         args.at("action").get<std::string>() : std::string{};
+    if(name=="manduo_transcribe_source") {
+        // Read-only only when the caller neither supplies a custom ASR process nor asks to persist.
+        const bool custom=args.contains("asrCommand") || args.contains("asrArgs");
+        const bool scoped=args.contains("scope") && args.at("scope").is_string();
+        const bool unsaved=args.contains("saveToAnalysis") && args.at("saveToAnalysis").is_boolean() &&
+            args.at("saveToAnalysis")==false;
+        if(!custom && (scoped || unsaved)) return Effect::Read;
+        return Effect::Commit;
+    }
     if(name=="manduo_run_status" && (!args.contains("bind") || args.at("bind")==false)) return Effect::Read;
     if(name=="manduo_sequence" && action=="list") return Effect::Read;
     if(name=="manduo_package" && args.contains("checkOnly") && args.at("checkOnly")==true) return Effect::Read;

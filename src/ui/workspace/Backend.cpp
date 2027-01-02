@@ -3099,8 +3099,9 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
         return false;
     }
     const auto dbMs=traceTimer.restart();
-    // Marker and label edits do not change a single video frame or audio sample.
-    // Preserve the playing graph, timeline delegates, waveforms and thumbnail cache.
+    // Marker edits do not change any video frame or audio sample. Clip label
+    // color edits preserve the playing graph, timeline delegates, and video
+    // thumbnails while letting colored audio clips fetch color-keyed waveforms.
     const bool markerOnly=batch.operations.size()==1 && std::holds_alternative<manduo::SetMarker>(batch.operations.front());
     const bool colorsOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
         [](const auto& op){return std::holds_alternative<manduo::SetClipColor>(op);});
@@ -3112,6 +3113,20 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
         });
     if (result.ok && (markerOnly || colorsOnly || flagsOnly) && finishingTimelineGesture==&stripSequence_) {
         bool visibility=false;
+        if (colorsOnly) {
+            bool patched=true;
+            for (const auto& op:batch.operations) {
+                const auto& sc=std::get<manduo::SetClipColor>(op);
+                if (auto* clip=manduo::findClip(stripSequence_,sc.clipId))
+                    clip->labelColor=sc.labelColor;
+                else
+                    patched=false;
+            }
+            if (patched) {
+                stripRevision_=stripSequence_.revision=result.newRevision;
+                viewJson_.clear();
+            }
+        }
         if (flagsOnly) {
             // Patch scalar flags only after the revision-checked transaction.
             // No clips move, so the cached clip pointers stay valid.
@@ -4955,6 +4970,26 @@ static QColor mixColor(const QColor& base, const QColor& tint, double amount) {
                             base.blueF() + (tint.blueF() - base.blueF()) * amount);
 }
 
+static const QList<QPair<QString, QString>>& clipLabelPalette() {
+    static const QList<QPair<QString, QString>> palette = {
+        {QStringLiteral("red"), QStringLiteral("#f56461")},
+        {QStringLiteral("orange"), QStringLiteral("#ff9945")},
+        {QStringLiteral("yellow"), QStringLiteral("#f5d24a")},
+        {QStringLiteral("green"), QStringLiteral("#6acb62")},
+        {QStringLiteral("teal"), QStringLiteral("#39c9ba")},
+        {QStringLiteral("blue"), QStringLiteral("#5599fa")},
+        {QStringLiteral("purple"), QStringLiteral("#ad80ee")},
+        {QStringLiteral("pink"), QStringLiteral("#fa87bd")},
+    };
+    return palette;
+}
+
+static QColor clipLabelSwatchColor(const QString& key) {
+    for (const auto& entry : clipLabelPalette())
+        if (entry.first == key) return QColor(entry.second);
+    return {};
+}
+
 static QColor readableColor(const QColor& color, const QColor& background, double minimum) {
     if (contrast(color, background) >= minimum) return color;
     const QColor black(Qt::black);
@@ -5003,6 +5038,18 @@ void Backend::updateDisplaySkin() {
     set("clipVideoText", readableColor(get("textOnClip"), get("clipVideo"), 4.5));
     set("clipAudioText", readableColor(get("textOnClip"), get("clipAudio"), 4.5));
     set("clipSelectedText", readableColor(get("textOnClip"), get("clipSelected"), 4.5));
+    QVariantMap labelColors, labelText, labelWave;
+    const auto matte = get("mediaMatte");
+    const auto onClip = get("textOnClip");
+    for (const auto& entry : clipLabelPalette()) {
+        const QColor swatch(entry.second);
+        labelColors.insert(entry.first, entry.second);
+        labelText.insert(entry.first, readableColor(onClip, swatch, 4.5).name());
+        labelWave.insert(entry.first, readableColor(swatch, mixColor(matte, swatch, 0.16), 5.0).name());
+    }
+    displaySkin_.insert(QStringLiteral("clipLabelColors"), labelColors);
+    displaySkin_.insert(QStringLiteral("clipLabelText"), labelText);
+    displaySkin_.insert(QStringLiteral("clipLabelWave"), labelWave);
 }
 
 QString Backend::lastAuditionJson() const { return lastAuditionJson_; }
@@ -9212,9 +9259,23 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     if (rec && rec->originalPath) mediaPath = QString::fromStdString(*rec->originalPath);
     const auto* lane=manduo::findTrack(seq,clip->trackId);
     const bool audioClip=lane && lane->kind==manduo::TrackKind::Audio;
-    const auto accent=audioClip ? readableColor(QColor(displaySkin_.value("dot").toString()),
-                                                 QColor(displaySkin_.value("mediaMatte").toString()), 5.).name()
-                                : skinToken("accent");
+    QString accent = skinToken("accent");
+    if (audioClip) {
+        const QColor matte(displaySkin_.value("mediaMatte").toString());
+        if (!clip->labelColor.empty()) {
+            const auto key = QString::fromStdString(clip->labelColor);
+            const auto waveMap = displaySkin_.value("clipLabelWave").toMap();
+            accent = waveMap.value(key).toString();
+            if (accent.isEmpty()) {
+                const auto swatch = clipLabelSwatchColor(key);
+                accent = swatch.isValid()
+                    ? readableColor(swatch, mixColor(matte, swatch, 0.16), 5.0).name()
+                    : readableColor(QColor(displaySkin_.value("dot").toString()), matte, 5.).name();
+            }
+        } else {
+            accent = readableColor(QColor(displaySkin_.value("dot").toString()), matte, 5.).name();
+        }
+    }
     const auto keySrc = (audioClip ? (clip->speed?"wave7|":"wave6|")+QString::number(clip->audio.audioStreamIndex)+"|"+
         QString::fromStdString(clip->audio.channel)+"|" : QStringLiteral("strip4|"))+QString::number(offset)+"|"+QString::number(fullWidth)+"|"
         + (pixelsPerFrame>0 ? QString::number(pixelsPerFrame,'g',16)+"|" : QString{})

@@ -5,6 +5,7 @@ Rectangle {
     property bool shown: false
     property string label
     property bool allowed: true
+    property color textColor: backend.displaySkin.text
     visible: opacity > 0
     opacity: shown ? 0.82 : 0
     radius: 4
@@ -18,7 +19,7 @@ Rectangle {
         verticalAlignment: Text.AlignVCenter
         horizontalAlignment: Text.AlignHCenter
         text: root.label
-        color: backend.displaySkin.text
+        color: root.textColor
         elide: Text.ElideRight
         font.pixelSize: 11
     }

@@ -17,7 +17,7 @@ Rectangle {
     }
     property bool english: false
     // Label colors are persistent clip metadata, independent of selection and theme.
-    readonly property var clipPalette: ({
+    readonly property var clipPalette: backend.displaySkin.clipLabelColors || ({
         red:"#f56461", orange:"#ff9945", yellow:"#f5d24a", green:"#6acb62",
         teal:"#39c9ba", blue:"#5599fa", purple:"#ad80ee", pink:"#fa87bd"
     })
@@ -25,6 +25,11 @@ Rectangle {
     function labelSwatch(clipId) {
         const key = root.clipLabels[clipId]
         return typeof key === "string" && root.clipPalette[key] || ""
+    }
+    function labelTextColor(clipId) {
+        const key = root.clipLabels[clipId]
+        const map = backend.displaySkin.clipLabelText
+        return typeof key === "string" && map && map[key] || ""
     }
     MdMenu {
         id: clipMenu
@@ -1248,13 +1253,15 @@ Rectangle {
     function rowAt(y) {
         return videoPane.rowAt(y) || audioPane.rowAt(y)
     }
-    function showGhost(row, begin, width, label, allowed) {
+    function showGhost(row, begin, width, label, allowed, fillColor, inkColor) {
         dragGhost.x = root.xOf(begin)
         dragGhost.y = row ? row.mapToItem(body, 0, 0).y : ruler.height
         dragGhost.width = width
         dragGhost.height = row ? row.mediaHeight - 2 : 24
         dragGhost.allowed = allowed
         dragGhost.label = label
+        dragGhost.color = fillColor || (row && row.modelData.kind === "audio" ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
+        dragGhost.textColor = inkColor || backend.displaySkin.text
         dragGhost.shown = true
     }
     function sameGroup(first, other) {
@@ -1392,7 +1399,7 @@ Rectangle {
         showPartner(audio,frame,length)
         return allowed ? {frame:frame,trackId:row.modelData.trackId,partner:audio} : null
     }
-    function showPartner(id,begin,length) {
+    function showPartner(id,begin,length,fillColor,inkColor) {
         const second=id ? audioPane.trackItem(id) : null
         audioGhost.shown=!!second
         if (!second) return
@@ -1403,6 +1410,8 @@ Rectangle {
         audioGhost.width=Math.max(4,length*pixelsPerFrame)
         audioGhost.y=second.mapToItem(body,0,0).y
         audioGhost.height=second.mediaHeight-2
+        audioGhost.color=fillColor || backend.displaySkin.clipAudio
+        audioGhost.textColor=inkColor || backend.displaySkin.text
     }
     function previewAssetDrag(scenePosition, alias, duration, info) {
         const point = body.mapFromItem(null, scenePosition.x, scenePosition.y)
@@ -1495,12 +1504,14 @@ Rectangle {
                      trimDraft.shift !== shift || trimDraft.delta !== change)
                 trimDraft = {clip:clip, shift:shift, head:head, duration:end-begin, delta:change}
         }
-        showGhost(row, rippleHead ? clip.timeline.begin : begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed)
+        showGhost(row, rippleHead ? clip.timeline.begin : begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed,
+                  root.labelSwatch(clip.clipId), root.labelTextColor(clip.clipId))
         const partner=allowed && edge==="move" && track.kind==="video" && clip.linkGroupId
             ? (links.get(clip.linkGroupId)||[]).find(entry=>entry.track.kind==="audio") : null
         if (partner) {
             const span=partner.clip.timeline
-            showPartner(partner.track.trackId,span.begin+begin-clip.timeline.begin,span.end-span.begin)
+            showPartner(partner.track.trackId,span.begin+begin-clip.timeline.begin,span.end-span.begin,
+                        root.labelSwatch(partner.clip.clipId), root.labelTextColor(partner.clip.clipId))
         } else audioGhost.shown=false
         return {begin: begin, end: end, track: track, allowed: allowed}
     }
@@ -2636,14 +2647,28 @@ Rectangle {
                                     readonly property bool selected: backend.selectedClips.includes(clipRect.clipData.clipId) || backend.selectedClipId === clipRect.clipData.clipId
                                     readonly property bool audioClip: trackRow.modelData.kind === "audio"
                                     readonly property string labelSwatch: root.labelSwatch(clipData.clipId)
-                                    color: selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
-                                    border.color: backend.displaySkin.clipBorder
-                                    border.width: selected ? 1 : 0
+                                    readonly property string labelText: root.labelTextColor(clipData.clipId)
+                                    color: labelSwatch
+                                        ? labelSwatch
+                                        : (selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo))
+                                    border.color: labelSwatch || backend.displaySkin.clipBorder
+                                    border.width: selected || !!labelSwatch ? 1 : 0
                                     Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: 1
                                         visible: clipRect.audioClip
                                         color: backend.displaySkin.mediaMatte
+                                    }
+                                    // Keep the waveform and thumbnails readable under a translucent wash.
+                                    // Audio tints the matte behind the waveform; video washes above thumbnails.
+                                    Rectangle {
+                                        objectName: "clipLabelTint"
+                                        visible: !!clipRect.labelSwatch
+                                        anchors.fill: parent
+                                        anchors.margins: 1
+                                        z: clipRect.audioClip ? 0 : 1
+                                        color: clipRect.labelSwatch || "transparent"
+                                        opacity: clipRect.audioClip ? 0.16 : 0.25
                                     }
                                     Item {
                                         anchors.fill: parent
@@ -2696,6 +2721,7 @@ Rectangle {
                                                 readonly property string requestedUrl: {
                                                     void refreshStrip
                                                     void clipRect.clipData.sourceStart
+                                                    if (clipRect.audioClip) void clipRect.labelSwatch
                                                     if (pixels<=0 || (!clipRect.audioClip && trackRow.mediaHeight < 26)) return ""
                                                     if (!nearView) return ""
                                                     return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,previewViewport.sampleHeight,true,
@@ -2759,6 +2785,7 @@ Rectangle {
                                                         property int refreshStrip: 0
                                                         source: {
                                                             void refreshStrip
+                                                            if (clipRect.audioClip) void clipRect.labelSwatch
                                                             return backend.clipPreviewUrl(clipRect.clipData.clipId,extraPages.pixels,
                                                                 previewViewport.sampleHeight,true,offset,previewViewport.fullPixels,
                                                                 previewViewport.sampleScale)
@@ -2774,16 +2801,7 @@ Rectangle {
                                             }
                                         }
                                     }
-                                    // Keep the waveform and thumbnails readable under a translucent wash.
                                     // The solid band remains visible inside the selection outline.
-                                    Rectangle {
-                                        objectName: "clipLabelTint"
-                                        visible: !!clipRect.labelSwatch
-                                        anchors.fill: parent
-                                        anchors.margins: 1
-                                        color: clipRect.labelSwatch || "transparent"
-                                        opacity: clipRect.audioClip ? 0.32 : 0.25
-                                    }
                                     Rectangle {
                                         objectName: "clipLabelBand"
                                         visible: !!clipRect.labelSwatch
@@ -2802,6 +2820,7 @@ Rectangle {
                                         width: Math.min(parent.width - 2, clipLabel.implicitWidth + 8)
                                         height: clipLabel.implicitHeight + 2
                                         radius: 2
+                                        z: 1
                                         color: clipRect.color
                                         clip: true
                                         Text {
@@ -2819,8 +2838,9 @@ Rectangle {
                                                 }
                                                 return (hasSpd ? "◆ " : "") + base
                                             }
-                                            color: clipRect.selected ? backend.displaySkin.clipSelectedText
-                                                                       : (clipRect.audioClip ? backend.displaySkin.clipAudioText : backend.displaySkin.clipVideoText)
+                                            color: clipRect.labelText || (clipRect.selected
+                                                ? backend.displaySkin.clipSelectedText
+                                                : (clipRect.audioClip ? backend.displaySkin.clipAudioText : backend.displaySkin.clipVideoText))
                                             font.pixelSize: 9
                                             elide: Text.ElideRight
                                         }

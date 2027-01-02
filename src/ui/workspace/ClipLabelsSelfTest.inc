@@ -57,16 +57,135 @@ if (arguments.contains("--self-test-clip-labels")) {
         if(!backend.undo() || !backend.timelineColors().isEmpty() || !backend.redo()) return 909;
         settle();
     }
-    backend.selectClip(audio);
-    if(!backend.setSelectionColor("red") || backend.timelineColors().value(audio).toString()!="red") return 910;
-    if(!backend.setSelectionColor("") || backend.timelineColors().contains(audio)) return 911;
-    settle();
     auto item=[&](QString name)->QQuickItem* {
         QVector<QQuickItem*> all;
         collectNamed(win->contentItem(),name,all);
         for(auto* i:all) if(i->isVisible()) return i;
         return nullptr;
     };
+    auto firstChild=[&](QQuickItem* parent,QString name)->QQuickItem* {
+        QVector<QQuickItem*> all;
+        if(parent) collectNamed(parent,name,all);
+        return all.isEmpty()?nullptr:all.first();
+    };
+    auto borderColorOf=[](QQuickItem* rect)->QColor {
+        auto* pen=rect?rect->property("border").value<QObject*>():nullptr;
+        return pen?pen->property("color").value<QColor>():QColor{};
+    };
+    auto waitForWave=[&](QQuickItem* wave,const QUrl& avoid,int timeoutMs)->QUrl {
+        QElapsedTimer t;t.start();
+        while(t.elapsed()<timeoutMs) {
+            const auto src=wave->property("source").toUrl();
+            if(!src.isEmpty() && src!=avoid && QFileInfo::exists(src.toLocalFile())) return src;
+            settle(30);
+        }
+        return {};
+    };
+    auto countWavePixels=[](const QUrl& url,int& greenDom,int& redDom)->bool {
+        greenDom=0; redDom=0;
+        QImage img(url.toLocalFile());
+        if(img.isNull()) return false;
+        const auto argb=img.convertToFormat(QImage::Format_ARGB32);
+        for(int y=0;y<argb.height();++y) {
+            const auto* row=reinterpret_cast<const QRgb*>(argb.constScanLine(y));
+            for(int x=0;x<argb.width();++x) {
+                if(qAlpha(row[x])<32) continue;
+                const int r=qRed(row[x]), g=qGreen(row[x]);
+                if(g>r+20) ++greenDom;
+                if(r>g+60) ++redDom;
+            }
+        }
+        return true;
+    };
+    if(!full) {
+        auto* videoItem=item("timelineClip."+video);
+        if(!videoItem || videoItem->property("color").value<QColor>()!=QColor("#ff9945") ||
+           borderColorOf(videoItem)!=QColor("#ff9945") ||
+           videoItem->property("labelText").toString().isEmpty()) return 946;
+    }
+    auto* audioItem=item("timelineClip."+audio);
+    auto* audioWave=firstChild(audioItem,"clipPreview");
+    if(!audioItem || !audioWave) return 947;
+    const QColor defaultAudioFill=backend.displaySkin().value("clipAudio").value<QColor>();
+    const QUrl defaultWaveUrl=waitForWave(audioWave,{},5000);
+    int defGreen=0, defRed=0;
+    if(defaultWaveUrl.isEmpty() || !countWavePixels(defaultWaveUrl,defGreen,defRed) || defGreen<=0 ||
+       audioItem->property("color").value<QColor>()!=defaultAudioFill) {
+        qWarning()<<"default-wave-check"<<defaultWaveUrl<<defGreen<<defRed<<audioItem->property("color");
+        return 948;
+    }
+    backend.selectClip(audio);
+    if(!backend.setSelectionColor("red") || backend.timelineColors().value(audio).toString()!="red") return 910;
+    settle(60);
+    auto* audioTint=firstChild(audioItem,"clipLabelTint");
+    if(audioItem->property("color").value<QColor>()!=QColor("#f56461") ||
+       borderColorOf(audioItem)!=QColor("#f56461") ||
+       !audioTint || audioTint->z()!=0) {
+        qWarning()<<"red-audio-style"<<audioItem->property("color")<<borderColorOf(audioItem)<<(audioTint?audioTint->z():-1);
+        return 949;
+    }
+    const QUrl redWaveUrl=waitForWave(audioWave,defaultWaveUrl,5000);
+    int redGreen=0, redStrong=0;
+    if(redWaveUrl.isEmpty() || !countWavePixels(redWaveUrl,redGreen,redStrong) || redStrong<=0 || redGreen!=0) {
+        qWarning()<<"red-wave-check"<<redWaveUrl<<redGreen<<redStrong;
+        return 950;
+    }
+    if(!full) {
+        const auto output=qEnvironmentVariable("MANDUO_LABEL_TEST_IMAGE");
+        if(!output.isEmpty()) {
+            settle(220);
+            const auto img=win->grabWindow();
+            const auto dpr=img.devicePixelRatio();
+            if(auto* tl=item("timeline")) {
+                const auto top=std::max(0,qRound(tl->mapToScene({0,0}).y()*dpr));
+                const auto h=std::min(img.height()-top,qRound(tl->height()*dpr));
+                if(!img.copy(0,top,img.width(),h).save(QFileInfo(output).dir().filePath("clip-colors.png"))) return 951;
+            }
+        }
+    }
+    backend.selectClip("");
+    settle(120);
+    if(audioItem->property("color").value<QColor>()!=QColor("#f56461") ||
+       borderColorOf(audioItem)!=QColor("#f56461")) {
+        qWarning()<<"unselected-red-audio-style"<<audioItem->property("color")<<borderColorOf(audioItem);
+        return 953;
+    }
+    if(!full) {
+        const auto output=qEnvironmentVariable("MANDUO_LABEL_TEST_IMAGE");
+        if(!output.isEmpty()) {
+            settle(120);
+            const auto img=win->grabWindow();
+            const auto dpr=img.devicePixelRatio();
+            if(auto* tl=item("timeline")) {
+                const auto top=std::max(0,qRound(tl->mapToScene({0,0}).y()*dpr));
+                const auto h=std::min(img.height()-top,qRound(tl->height()*dpr));
+                if(!img.copy(0,top,img.width(),h).save(QFileInfo(output).dir().filePath("clip-colors-unselected.png"))) return 954;
+            }
+        }
+    }
+    backend.selectClip(audio);
+    settle(40);
+    if(!backend.setSelectionColor("") || backend.timelineColors().contains(audio)) return 911;
+    settle(60);
+    const QColor expectedResetFill=audioItem->property("selected").toBool()
+        ? QColor(backend.displaySkin().value("clipSelected").toString())
+        : defaultAudioFill;
+    const QColor expectedResetBorder(backend.displaySkin().value("clipBorder").toString());
+    const QUrl resetWaveUrl=waitForWave(audioWave,redWaveUrl,5000);
+    int resetGreen=0, resetRed=0;
+    const bool resetRead=countWavePixels(resetWaveUrl,resetGreen,resetRed);
+    if(audioItem->property("color").value<QColor>()!=expectedResetFill ||
+       borderColorOf(audioItem)!=expectedResetBorder ||
+       resetWaveUrl.isEmpty() || !resetRead || resetGreen<=0 || resetRed!=0) {
+        qWarning()<<"reset-wave-check"
+                  <<"color"<<audioItem->property("color")<<"expected"<<expectedResetFill
+                  <<"border"<<borderColorOf(audioItem)<<"expectedBorder"<<expectedResetBorder
+                  <<"defaultWave"<<defaultWaveUrl<<"redWave"<<redWaveUrl<<"resetWave"<<resetWaveUrl
+                  <<"requested"<<audioWave->property("requestedUrl")<<"source"<<audioWave->property("source")
+                  <<"read"<<resetRead<<"green"<<resetGreen<<"red"<<resetRed;
+        return 952;
+    }
+    settle();
     auto* timeline=item("timeline");
     if (!timeline) return 916;
     if (!full) {

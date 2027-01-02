@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>漫朵 · 时间线字幕识别 ｜ 交互稿 A1</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101113;color:#f0f0f2;font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;color-scheme:dark;--o:#ff9858;--m:#b6b8bf;--l:#36383b;--g:#89d9b8}
+main{width:min(100% - 28px,1000px);margin:26px auto}h1,h2,h3,p{margin:0}h1{font-size:20px;letter-spacing:.6px}h2{font-size:17px}h3{font-size:15px}small,.small,label,footer{font-size:13px;color:var(--m)}
+a{color:var(--o)}.row,header,nav,.tools,.actions,.opt,.bar,footer{display:flex;align-items:center;gap:10px}.row,header,.actions,.bar,footer{justify-content:space-between}header,nav,footer,.actions{flex-wrap:wrap}header{margin-bottom:19px}nav{margin:0 0 13px;gap:6px}
+button,select,input{font:inherit;color:inherit;background:#2c2e32;border:1px solid #424448;border-radius:5px;padding:6px 12px;cursor:pointer;max-width:100%}button:hover,select:hover{background:#414347}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--o);outline-offset:2px}button:disabled{opacity:.45;cursor:default}.on,.opt.active{border-color:var(--o);background:#382c25;color:#ffb387}.primary{font-weight:600;color:#241811;background:var(--o);border-color:var(--o)}.primary:hover{background:#ffad79}nav button{border:none;background:none;color:var(--m)}nav button.on{color:var(--o)}nav span{color:#65676b}.grow{flex:1}.shell{background:#17191c;border:1px solid var(--l);border-radius:9px;overflow:hidden}.bar{padding:12px 20px;border-bottom:1px solid var(--l);background:#202124}.bar span,.muted{color:var(--m)}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--g);vertical-align:2px;margin-right:7px}
+#panel{padding:22px 24px}.cols{display:grid;grid-template-columns:1.04fr 1fr;gap:32px}.opt{width:100%;margin-top:8px;text-align:left;padding:10px 12px;justify-content:space-between;background:#24262a}.opt:before{content:"";width:12px;height:12px;border:1px solid #858990;border-radius:50%}.opt.active:before{background:var(--o);box-shadow:inset 0 0 0 3px #382c25;border-color:var(--o)}.opt b{flex:1;font-weight:500}.opt small{font-size:12px}.form{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:12px 15px}.form select{width:100%}.form p{grid-column:1/-1;font-size:13px;color:var(--m)}.actions{margin-top:18px;border-top:1px solid var(--l);padding-top:16px}.actions small{flex:1;min-width:175px}.orange{color:var(--o)}.green{color:var(--g)}.progress{height:5px;border-radius:3px;background:#414347;overflow:hidden;margin:16px 0 9px}.progress i{display:block;height:100%;background:var(--o);border-radius:3px;transition:width .4s}.ind i{animation:load 1.6s infinite ease-in-out;width:32%}@keyframes load{from{transform:translateX(-100%)}to{transform:translateX(320%)}}
+.spinner{width:22px;height:22px;border:3px solid #604633;border-top-color:var(--o);border-radius:50%;animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(1turn)}}.focus{display:flex;gap:12px;align-items:center}.focus h2{flex:1}.check{border-radius:50%;width:23px;height:23px;text-align:center;background:var(--g);color:#14261e;font-weight:700}.body{margin-top:10px;color:var(--m)}.tools{padding:10px 15px 10px;gap:12px;border-block:1px solid var(--l);background:#202124;flex-wrap:wrap}.tools button{padding:4px 12px}.time{font:14px Consolas,monospace;color:var(--o)}.tracks{display:grid;grid-template-columns:102px minmax(0,1fr);padding-bottom:18px;background:#17191c}.head{background:#212327;border-right:1px solid #424448;padding:0 13px;display:flex;align-items:center;color:#d4d5db;font-size:13px}.head,.track{border-bottom:2px solid #17191c}.track{background:#212327;position:relative;min-width:0;display:flex;align-items:stretch;gap:2px;padding:3px 0}.ticks{height:36px;font:12px Consolas,monospace;color:var(--m);background:repeating-linear-gradient(90deg,#53565c 0px 1px,transparent 1px 2.5%) bottom/100% 6px no-repeat}.ticks span{width:25%;padding-left:6px}.track:after{content:"";position:absolute;top:0;bottom:-2px;left:7%;width:1px;background:var(--o);pointer-events:none;z-index:2}.ticks:before{content:"";position:absolute;left:calc(7% - 5px);bottom:0;border:6px solid transparent;border-top:8px solid var(--o)}.ticks:after{top:auto;height:6px}.cue,.clip{min-width:0;flex:1;overflow:hidden;border:0;white-space:nowrap;text-overflow:ellipsis;text-align:left;border-radius:3px;font-size:13px;padding:9px 10px}.cue{background:#5a516b}.cue:hover{background:#796d8f}.clip{background:#345d74;color:#eff6f8}.audio{height:55px}.audio svg{width:100%;height:100%;display:block}.audio div{background:#28564f;flex:1;min-width:0;border-radius:3px}.sel{outline:1px solid var(--o);outline-offset:-1px}.empty{padding:8px 11px;color:#a0a2a7;font-size:13px}.ghost{background:transparent;border-color:transparent;padding:2px 5px;color:var(--m)}.headerIcon{display:inline-flex;gap:4px;align-items:center;margin-right:10px;vertical-align:middle}.headerIcon i{width:3px;height:13px;background:var(--o);border-radius:3px}.headerIcon i:nth-child(2){height:23px}.headerIcon i:nth-child(3){height:17px}.headerIcon i:last-child{height:8px}footer{margin-top:15px}footer a{margin-left:12px}#board{display:none}.board main{display:none}.board #board{display:block;width:920px;margin:0 auto;padding:24px 26px}.board .shell{margin-top:15px}.board .bar{padding:9px 20px}.board .actions{padding-top:12px;margin-top:14px}.board .bar b{color:var(--o);margin-right:14px}.board #panel{padding:16px 20px}.board header{margin:0}
+@media(max-width:730px){main{width:calc(100% - 16px);margin:14px auto}.cols{grid-template-columns:1fr;gap:18px}#panel{padding:16px}.tracks{grid-template-columns:70px minmax(0,1fr)}.head{padding:0 6px}.cue,.clip{padding:9px 4px}.tools{padding:8px;gap:7px}.bar{padding:11px;flex-wrap:wrap}nav .grow{display:none}.opt{padding:8px;gap:7px}.actions small{flex-basis:100%}.actions{justify-content:flex-end}nav button{padding:6px 9px}.time{font-size:12px}.focus{flex-wrap:wrap}.focus h2{font-size:16px}.ticks span{font-size:11px}.form{gap:10px}.tools .muted{display:none}}
+dialog{padding:0;width:min(510px,95%);border-radius:9px;background:#202124;border:1px solid #424448;color:inherit}dialog::backdrop{background:#090a0cb0}pre{font:13px/1.6 Consolas,"Microsoft YaHei UI";background:#17191c;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}#agent{border:1px solid var(--l)}.sources{display:flex;gap:5px;flex-wrap:wrap}.sources button{padding:4px 10px;font-size:13px}.sources .on{color:#ffb387}.sources button:not(.on){background:#2c2e32}.sources button:disabled{opacity:.5}
+</style>
+<main><header><h1><span class="headerIcon"><i></i><i></i><i></i><i></i></span>漫朵 · 时间线字幕识别</h1><small>A1　交互演示 · 仅示例数据</small></header>
+<nav><button onclick="reset('setup')">01　选模型</button><span>→</span><button onclick="demoRun()">02　识别中</button><span>→</span><button onclick="demoDone()">03　已上轨</button><button id="agent" onclick="openAgent()">外部智能体接入</button><div class="grow"></div><label for="scene">演示情景</label><select id="scene" onchange="reset('setup')"><option>正常识别</option><option>比格熊未连接</option><option>暂无模型</option><option>缺少本地资源</option><option>部分失败</option><option>没有人声</option><option>已有字幕重叠</option><option>序列已变化</option><option>服务中断</option><option>自配服务未设置</option></select></nav>
+<section class="shell"><div class="bar" id="bar"></div><div id="panel" aria-live="polite"></div><div id="timeline"></div></section>
+<footer><span>切换情景可体验异常流程。演示不会上传音频、安装模型或改动工程。</span><span><a href="timeline-asr-flow.svg">通信流程</a><a href="../plans/20270102-PLAN-时间线字幕识别.md">审核计划</a></span></footer></main><div id="board"></div>
+<dialog id="handoff" aria-labelledby="dlgTitle"><div class="bar"><h2 id="dlgTitle">外部智能体接入</h2><button class="ghost" aria-label="关闭" onclick="$('handoff').close()">✕</button></div>
+<div style="padding:20px"><div class="row"><span class="green" id="state">●　可以连接</span><small id="transport">本机连接 · lite</small></div>
+<p class="body" id="purpose"></p>
+<details style="margin:16px 0"><summary style="cursor:pointer">接入设置</summary>
+<div class="form" style="margin:16px 0">
+<label for="profile">工具档位</label><select id="profile" onchange="syncAgent()"><option>lite</option><option>standard</option><option>full</option></select>
+<label for="path">授权目录</label><select id="path" onchange="syncAgent()"><option>当前工程 · 海岸短片</option><option>当前工程和素材目录</option><option>未授权目录</option></select>
+<span class="small">本机 HTTP</span><button id="http" onclick="httpOn=!httpOn;syncAgent()"></button></div>
+<small>语音识别已连接　·　配乐未绑定　·　5 个剪辑风格</small></details>
+<div class="actions"><small id="feedback" role="status"></small><button id="oneCopy" class="primary" onclick="simulate()">复制给智能体</button></div>
+<div id="example" hidden><p class="body">演示 · 粘贴内容预览</p><pre id="payload"></pre></div></div></dialog>
+<script>
+const $=id=>document.getElementById(id),models=['Qwen3-ASR','Whisper large-v3','云端语音识别'],scopes=['所选片段','时间线选区','所选整轨'],langs=['中文','英语'],words=['沿着海岸往前走','穿过这片松林','就能看见灯塔','我们在那儿见'],en=['Follow the coast','Through the pines','Look for the light','See you there']
+let mode,model=0,scope=2,lang=0,timer,step=0,installed=false,attempt=0,added=[],old=false,selected=0,fix=false
+let custom=false,httpOn=false,configure=false
+function openAgent(setup=false){configure=setup;document.querySelector("details").open=false;syncAgent();$('handoff').showModal();if(setup&&!$('oneCopy').disabled)simulate()}
+function syncAgent(){
+ let ok=$('path').selectedIndex!==2
+ $('profile').disabled=$('path').disabled=httpOn
+ $('http').disabled=!ok
+ $('http').textContent=httpOn?'停止 HTTP':'启动 HTTP'
+ $('state').textContent=ok?'●　可以连接':'请选择授权目录'
+ $('transport').textContent=(httpOn?'本机 HTTP':'本机连接')+' · '+$('profile').value
+ $('purpose').textContent=configure?'复制后粘贴给智能体，让它按你的要求配置字幕服务。请勿在聊天中发送密钥。':'复制后粘贴给本机智能体，它会按当前授权连接漫朵并检查可用工具。'
+ $('feedback').textContent=ok?(httpOn?'连接凭据只留在本机':'已包含引导词和连接配置'):'请先展开接入设置'
+ $('oneCopy').disabled=!ok;$('example').hidden=true
+}
+function simulate(){
+ $('feedback').textContent='已模拟复制 · 请粘贴给智能体'
+ $('example').hidden=false
+ $('payload').textContent='请连接漫朵，保留其他服务，先只读验证连接。'+(configure?'按用户指定的服务配置字幕识别并检查模型列表。':'')+'\n'+(httpOn?'请在本机读取当前会话配置 %LOCALAPPDATA%\\BGXiong\\Manduo\\mcp-connect\\演示会话\\mcp.json，不回显凭据。':JSON.stringify({mcpServers:{'bgxiong-manduo':{command:'示例目录\\manduo-mcp.exe',args:['--profile',$('profile').value,'--allow-dir','海岸短片',...($('path').selectedIndex===1?['--allow-dir','素材']:[])]}}},null,2))
+}
+function source(v){custom=v;model=0;back()}
+const scenario=()=>fix?0:(custom&&[1,2,3].includes($('scene').selectedIndex)?0:$('scene').selectedIndex)
+const modelName=()=>custom?'工作室 · ASR':models[model], count=()=>[1,2,4][scope], target=()=>langs[lang]+'字幕'+(old&&lang===0?' · 新层 1':''), clips=['海岸','松林','灯塔','码头']
+function button(t,f,p=''){return '<button class="'+p+'" onclick="'+f+'">'+t+'</button>'}
+function opts(a,x){return a.map((v,i)=>'<option '+(i===x?'selected':'')+'>'+v+'</option>').join('')}
+function reset(to){custom=$('scene').selectedIndex===9;fix=false;attempt=0;installed=false;added=[];model=lang=0;scope=2;old=scenario()===6;show(to)}
+function demoRun(){$('scene').selectedIndex=0;reset('setup');step=3;show('running');tick()}
+function demoDone(){$('scene').selectedIndex=0;reset('setup');complete()}
+function actions(h,s,p){return '<div class="actions"><small>'+h+'</small>'+s+p+'</div>'}
+function msg(title,detail,s='',p=''){return '<h2>'+title+'</h2><p class="body">'+detail+'</p>'+actions('未改动时间线',s,p)}
+function back(){attempt=0;show('setup')}
+function connect(){let recover=[1,2,5,7,8,9].includes(scenario());show('loading');timer=setTimeout(()=>{if(recover)fix=true;back()},770)}
+function go(){if(custom)return run();if(scenario()===3&&model===0&&!installed)return show('install');if(model===2)return show('cloud');run()}
+function run(){step=0;show('running');tick()}
+function tick(){timer=setTimeout(()=>{step++;if(step>=(attempt?1:count())+3){if(scenario()===4&&!attempt&&count()>1)show('partial');else if([5,7,8].includes(scenario())||scenario()===4&&!attempt)show('error');else complete()}else{show('running');tick()}},1100)}
+function complete(){added=(lang?en:words).slice(0,count());show('done')}
+function retry(){attempt++;if(model===2)return show('cloud');run()}
+function edit(i){selected=i;show('edit');$('line').value=added[i];$('line').focus()}
+function save(){if(!$('line').value.trim())return $('line').focus();added[selected]=$('line').value;show('done')}
+function escapeText(t){let n=document.createElement('b');n.textContent=t;return n.innerHTML}
+function show(to){
+ clearTimeout(timer);mode=to;const sc=scenario(),cancel=button('返回','back()'),ok=(t,f)=>button(t,f,'primary'),again=ok('重新选择','back()'),n=count()
+ document.querySelectorAll('nav button').forEach((b,i)=>b.className=i===(to==='running'?1:added.length?2:0)?'on':'')
+ $('bar').innerHTML='<h3>'+(added.length?'时间线 · 字幕':'标题与字幕　/　识别字幕')+'</h3><small><i class="dot" style="background:'+(sc===1?'#ff9858':'')+'"></i>'+(custom?(sc===9?'尚未配置':'工作室已连接'):'比格熊'+(sc===1?'未连接':'已连接'))+'</small>'
+ if(to==='setup')$('bar').innerHTML='<h3>识别字幕</h3><div class="sources">'+button('比格熊','source(false)',custom?'':'on')+button('自配服务','source(true)',custom?'on':'')+'</div>'
+ let p=''
+ if(to==='setup'&&custom&&sc===9)p=msg('还没有配置字幕服务','让智能体连接你指定的服务，配置完成后刷新模型即可。',button('刷新模型','connect()'),ok('复制给智能体','openAgent(true)'))
+ else if(to==='setup'&&[1,2].includes(sc))p=msg(sc===1?'未连接到比格熊':'暂无可用的字幕模型',sc===1?'请打开比格熊，再重新连接。':'请在比格熊中配置能返回字幕时间码的语音识别模型。',button('关闭',"show('idle')"),ok(sc===1?'重新连接':'刷新模型','connect()'))
+ else if(to==='setup')p='<div class="cols"><div><div class="row"><h3>'+(custom?'自配服务':'比格熊')+' · 识别模型</h3>'+button('↻　刷新','connect()','ghost')+'</div>'+(custom?['工作室 · ASR']:models).map((m,i)=>'<button aria-pressed="'+(i===model)+'" class="opt '+(i===model?'active':'')+'" onclick="model='+i+';back()"><b>'+m+'</b><small>'+(custom?'本地 · 已配置':i===0?(sc===3&&!installed?'本地 · 待安装':'本地 · 比格熊默认'):i===1?'本地':'云端 · 需上传')+'</small></button>').join('')+'</div><div class="form"><label for="scope">识别范围</label><select id="scope" onchange="scope=this.selectedIndex;back()">'+opts(scopes,scope)+'</select><label for="lang">语音语言</label><select id="lang" onchange="lang=this.selectedIndex;back()">'+opts(langs,lang)+'</select><label>写入位置</label><b>'+target()+'</b><p>'+(old&&lang===0?'已有字幕保留。本批写入独立字幕层。':'识别完成后自动写入时间线，可一次撤销。')+'</p></div></div>'+actions('A1　现场声　·　'+n+' 个片段　·　'+n*3+' 秒',button('取消',"show('idle')"),ok('确定识别字幕','go()'))
+ else if(to==='loading')p='<div class="focus"><div class="spinner"></div>正在读取识别模型…</div>'
+ else if(to==='install')p=msg('需要安装 Qwen3-ASR','模型与运行组件合计 1.8 GB（示例）。确认后由比格熊下载，安装完成后继续识别。',button('暂不安装','back()'),ok('安装并继续',"show('downloading');timer=setTimeout(()=>{installed=true;run()},1600)"))
+ else if(to==='downloading')p='<div class="focus"><div class="spinner"></div>正在安装 Qwen3-ASR…</div>'+actions('由比格熊管理下载',button('取消','back()'),'')
+ else if(to==='cloud')p=msg('确认使用云端识别','将上传 A1 所选范围内的 '+(attempt?3:n*3)+' 秒音频至所选云端服务。可能按用量计费，实际费用以比格熊显示为准。',cancel,ok('同意上传并识别','run()'))
+ else if(to==='running'){
+ let fail=(!attempt&&[4,5,8].includes(sc)),last=step===(attempt?1:n)+2,t=step===0?'正在提取音频':step===1?'正在准备模型':last?(fail?'正在核对结果':'正在对齐字幕时间码'):'正在识别字幕',done=attempt?n-1:Math.min(n,Math.max(0,step-2))
+ p='<div class="focus"><div class="spinner"></div><h2>'+t+'</h2><span class="time">00:0'+Math.floor(step*1.1)+'</span></div><div class="progress '+(!done||last?'ind':'')+'"><i '+(done&&!last?'style="width:'+done/n*100+'%"':'')+'></i></div><div class="row"><small>'+modelName()+'　·　'+langs[lang]+'　·　A1</small><small>'+(last?'核对中':attempt?'仅重试失败段':'已完成 '+done+' / '+n+' 段')+'</small></div>'+actions('等待期间可停止，本批字幕尚未写入。','',button('停止等待',"show('stopped')"))
+ }
+ else if(to==='partial')p=msg('第 '+n+' 段识别失败','连接中断。已暂存前 '+(n-1)+' 段结果，重试只处理最后一段。',button('放弃本批','back()'),ok('重试失败段','retry()'))
+ else if(to==='stopped')p=msg('已停止等待','本批结果不会写入时间线。识别服务可能仍在处理，云端任务可能继续计费。','',again)
+ else if(to==='error')p=msg(sc===5?'没有识别到人声':sc===7?'时间线已有新编辑':'识别服务中断',sc===5?'请检查音轨和语音语言。':sc===7?'请核对当前序列，重新选择识别范围。':'请检查比格熊的连接后重试。',cancel,ok(sc===7?'重新载入':'重新选择范围','connect()'))
+ else if(to==='done')p='<div class="focus"><div class="check">✓</div><h2>已写入 '+added.length+' 条字幕</h2>'+button('↶　撤销本次写入',"added=[];show('undone')")+'</div><p class="body">'+target()+'　·　'+modelName()+'　·　点击下方字幕块可修改文字</p>'
+ else if(to==='edit')p='<label for="line">第 '+(selected+1)+' 条字幕　</label><input id="line" style="width:65%">'+actions('保留原时间码',button('取消',"show('done')"),ok('保存文字','save()'))
+ else p='<h3>'+(to==='undone'?'已撤销本次写入':'选择带声片段，点击「字幕」开始识别')+'</h3>'
+ $('panel').innerHTML=p;draw()
+}
+function draw(){
+ let tracks='<div class="head">时间码</div><div class="track ticks">'+[0,3,6,9].map(x=>'<span>00:0'+x+'</span>').join('')+'</div>'
+ function row(name,body,cls=''){tracks+='<div class="head">'+name+'</div><div class="track '+cls+'">'+body+'</div>'}
+ if(old)row('中文字幕','<div class="cue" style="flex:none;width:50%">保留的原字幕</div>')
+ row(added.length?target():'字幕',added.length?added.map((w,i)=>'<button class="cue" style="flex:none;width:calc(25% - 2px)" onclick="edit('+i+')">'+escapeText(w)+'</button>').join(''):'<div class="empty">暂无新增字幕</div>')
+ row('V1　画面',clips.map(c=>'<div class="clip">'+c+'.mov</div>').join(''))
+ row('A1　现场声',clips.map((c,i)=>{let path='';for(let k=1;k<220;k+=2){const h=2+Math.abs(Math.sin(k*.041+i)*Math.cos(k*2.79)*Math.sin(k*.09+1))*20;path+='M'+k+' '+(24-h)+'v'+2*h}return '<div class="'+(i<count()?'sel':'')+'"><svg viewBox="0 0 220 48" preserveAspectRatio="none"><path d="'+path+'" stroke="#86cbba" stroke-width="1.3"/></svg></div>'}).join(''),'audio')
+ $('timeline').innerHTML='<div class="tools"><b>时间线 01</b><span class="muted">│</span><button '+(!['idle','undone'].includes(mode)?'disabled':'')+' onclick="back()">字幕</button><span class="grow"></span><span class="time">00:00:00:21</span><small>25 fps</small></div><div class="tracks">'+tracks+'</div>'
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('handoff').open){if(mode==='running')show('stopped');else if(mode==='edit')show('done');else if(mode==='setup')show('idle');else if(!added.length)back()}})
+reset('setup')
+if(location.hash==='#overview'){
+ document.body.classList.add('board');let html=document.querySelector('header').outerHTML
+ for(let [i,t] of ['选择比格熊模型和识别范围','确认后立即显示进度','完成后自动写入字幕轨'].entries()){
+ if(i===1){step=4;show('running')}if(i===2)complete()
+ html+='<section class="shell"><div class="bar"><h3><b>0'+(i+1)+'</b>'+t+'</h3><small>'+(i===0?'<span style="color:#ff9858">比格熊</span>　│　自配服务':i===1?'所选整轨 · 12 秒':'可撤销')+'</small></div>'+$('panel').outerHTML+(i===2?$('timeline').outerHTML:'')+'</section>'
+ }$('board').innerHTML=html
+}
+</script></html>

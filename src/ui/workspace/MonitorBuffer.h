@@ -33,6 +33,7 @@ class MonitorBuffer {
     std::shared_ptr<State> state_;
     std::filesystem::path file_;
     manduo::Rational rate_{};
+    int resolution_=0;
 
     static void cancel(State& s) {
         std::lock_guard lock(s.mutex);
@@ -45,8 +46,9 @@ class MonitorBuffer {
 public:
     MonitorBuffer(bool composite=false):composite_(composite),state_(std::make_shared<State>(composite)) {}
     ~MonitorBuffer() { cancel(*state_); }
-    void select(const std::filesystem::path& file,manduo::Rational rate) {
-        if (file_==file && rate_==rate) return;
+    void select(const std::filesystem::path& file,manduo::Rational rate,int resolution=0) {
+        if (file_==file && rate_==rate && resolution_==resolution) return;
+        resolution_=resolution;
         cancel(*state_);
         // Closing a warm decoder or a large AVC history must not serialize
         // the next selection behind the old decoder's GPU teardown.
@@ -147,7 +149,7 @@ public:
         if (n==s.failed || (s.readyThrough==end && n>=end-s.pictures.lead() && !s.pictures.lookup(n).isNull())) return;
         s.readyThrough=-1;
         s.running=true;
-        (void)QtConcurrent::run([state=state_,end,fetch=std::move(fetch)] {
+        (void)QtConcurrent::run([state=state_,end,resolution=resolution_,fetch=std::move(fetch)] {
             auto& s=*state;
             try {
                 auto owner=std::move(s.warm);
@@ -191,7 +193,7 @@ public:
                         continue;
                     }
                     guard.unlock();
-                    auto image=fetch(reader,next,0,obsolete);
+                    auto image=fetch(reader,next,resolution,obsolete);
                     auto thumb=image.isNull() ? image :
                         image.scaled(384,384,Qt::KeepAspectRatio,Qt::FastTransformation);
                     guard.lock();

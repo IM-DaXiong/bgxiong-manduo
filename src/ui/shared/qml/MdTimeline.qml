@@ -11,6 +11,8 @@ Rectangle {
     border.width: backend.agentRunActive && backend.agentWatching ? 2 : 0
     border.color: backend.displaySkin.accentFill
 
+    // Convert the selection once per notification, not once per visible clip and drag event.
+    readonly property var selectedClipIds: new Set(Array.from(backend.selectedClips))
     readonly property string selectedLink: {
         if (!backend.selectedClipId) return ""
         return JSON.parse(backend.selectedClipJson || "{}").linkGroupId || ""
@@ -1116,6 +1118,7 @@ Rectangle {
     readonly property real maxScroll: Math.max(200, Math.max(lastFrame,layerExtent) + Math.ceil(frameRate * 2)) * pixelsPerFrame
 
     function reload() {
+        if (marquee.owner && (marquee.path !== backend.projectPath || marquee.revision !== backend.revision)) marquee.cancel()
         // Keep the pressed delegate alive if an earlier writer finishes mid-drag.
         if (clipCaptured && sequenceProject === backend.projectPath) { reloadDeferred=true; return }
         reloadDeferred=false
@@ -2323,6 +2326,81 @@ Rectangle {
     }
 
 
+    // Delay selection until release. The same gesture works over a gap or
+    // the top of a clip, including on a completely filled track.
+    component MarqueeArea: MouseArea {
+        id: area
+        property string clipId: ""
+        property bool grabbing: false
+        readonly property bool nearPlayhead: !clipId &&
+            Math.abs(mapToItem(body, mouseX, mouseY).x - root.xOf(backend.playhead)) <= 5
+        hoverEnabled: true
+        preventStealing: true
+        cursorShape: grabbing ? Qt.ClosedHandCursor : nearPlayhead ? Qt.OpenHandCursor
+                     : clipId || marquee.visible ? Qt.CrossCursor : Qt.ArrowCursor
+        function seek(mouse, dragging) {
+            backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x), dragging)
+        }
+        onPressed: function(mouse) {
+            if (root.pendingClipEdit || root.assetGesture || root.clipCaptured) {
+                mouse.accepted = false
+                return
+            }
+            root.forceActiveFocus()
+            // A press can arrive without a hover move. Hit-test the event,
+            // not the previous cursor position (initially at timeline zero).
+            const pos = mapToItem(body, mouse.x, mouse.y)
+            grabbing = !clipId && Math.abs(pos.x - root.xOf(backend.playhead)) <= 5
+            if (grabbing) {
+                backend.activateMonitor("program")
+                seek(mouse, true)
+                return
+            }
+            marquee.start = pos
+            marquee.owner = area
+            marquee.additive = !!(mouse.modifiers & Qt.ControlModifier)
+            marquee.revision = backend.revision
+            marquee.path = backend.projectPath
+            releaseCapture.stop()
+            root.heldPage = root.viewportPage
+            root.clipCaptured = true
+        }
+        onPositionChanged: function(mouse) {
+            if (!pressed) return
+            if (grabbing) seek(mouse, true)
+            else if (marquee.owner === area) marquee.updateBox(mapToItem(body, mouse.x, mouse.y))
+        }
+        onReleased: function(mouse) {
+            if (grabbing) {
+                grabbing = false
+                seek(mouse, false)
+                return
+            }
+            if (marquee.owner !== area) return
+            marquee.updateBox(mapToItem(body, mouse.x, mouse.y))
+            const box = marquee.box
+            const valid = marquee.revision === backend.revision && marquee.path === backend.projectPath
+            marquee.cancel()
+            if (!valid) return
+            backend.activateMonitor("program")
+            if (box) {
+                if (!box.tracks.length) return
+                root.gainRange = null
+                backend.selectRange(box.tracks, box.begin, box.end, box.additive, true)
+            } else if (clipId) {
+                backend.chooseClip(clipId, !!(mouse.modifiers & Qt.ControlModifier), !!(mouse.modifiers & Qt.ShiftModifier))
+            } else {
+                backend.selectClip("")
+                seek(mouse, false)
+            }
+        }
+        onCanceled: {
+            if (marquee.owner === area) marquee.cancel()
+            if (grabbing) backend.scrubMonitor(true, backend.playhead)
+            grabbing = false
+        }
+    }
+
     component TrackPane: Flickable {
         id: pane
         required property var tracks
@@ -2379,6 +2457,20 @@ Rectangle {
             }
             return ids
         }
+        function intersectingTracks(top, bottom) {
+            if (!visible) return []
+            const first = Math.max(0, mapFromItem(body, 0, top).y)
+            const last = Math.min(height, mapFromItem(body, 0, bottom).y)
+            if (last < first) return []
+            const ids = []
+            for (const row of rows.children) {
+                if (!row.modelData) continue
+                const y = row.mapToItem(pane, 0, 0).y
+                if (first < y + row.mediaHeight && last >= y && y < height && y + row.mediaHeight > 0)
+                    ids.push(row.modelData.trackId)
+            }
+            return ids
+        }
         function rowAt(bodyY, selecting) {
             const position = mapFromItem(body, 0, bodyY)
             if (!selecting && (position.y < 0 || position.y >= height)) return null
@@ -2428,63 +2520,7 @@ Rectangle {
                         width: Math.max(0, trackRow.width - x)
                         height: trackRow.mediaHeight
                         clip: true
-                        MouseArea {
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            property bool grabbing: false
-                            property point start
-                            property bool boxed: false
-                            preventStealing: true
-                            readonly property bool nearPlayhead: Math.abs(
-                                mapToItem(body, mouseX, mouseY).x - root.xOf(backend.playhead)) <= 5
-                            cursorShape: grabbing ? Qt.ClosedHandCursor : (nearPlayhead ? Qt.OpenHandCursor : Qt.ArrowCursor)
-                            function seek(mouse, dragging) {
-                                backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x), dragging)
-                            }
-                            onPressed: function(mouse) {
-                                boxed = false
-                                start = mapToItem(body,mouse.x,mouse.y)
-                                grabbing = nearPlayhead
-                                if (grabbing) { backend.activateMonitor("program"); seek(mouse, true) }
-                            }
-                            onPositionChanged: function(mouse) {
-                                if (!pressed) return
-                                if (grabbing) { seek(mouse,true); return }
-                                const p = mapToItem(body,mouse.x,mouse.y)
-                                if (!boxed && Math.abs(start.x-p.x)+Math.abs(start.y-p.y)<5) return
-                                boxed = true
-                                marquee.x = Math.min(start.x,p.x)
-                                marquee.y = Math.min(start.y,p.y)
-                                marquee.width = Math.abs(start.x-p.x)
-                                marquee.height = Math.abs(start.y-p.y)
-                                marquee.visible = true
-                            }
-                            onReleased: function(mouse) {
-                                if (boxed) {
-                                    marquee.visible = false
-                                    const ids = []
-                                    const bottom = Math.min(body.height,marquee.y+marquee.height)
-                                    for (let y=Math.max(0,marquee.y);y<=bottom;y+=2) {
-                                        const row = root.rowAt(y)
-                                        if (row && !ids.includes(row.modelData.trackId)) ids.push(row.modelData.trackId)
-                                    }
-                                    if (ids.length) backend.selectRange(ids,root.frameAt(marquee.x),root.frameAt(marquee.x+marquee.width)+1,!!(mouse.modifiers & Qt.ControlModifier))
-                                }
-                                if (grabbing) seek(mouse, false)
-                                grabbing = false
-                            }
-                            onCanceled: {
-                                marquee.visible=false
-                                if (grabbing) backend.scrubMonitor(true, backend.playhead)
-                                grabbing = false
-                            }
-                            onClicked: function(mouse) {
-                                if (boxed) return
-                                backend.selectClip("")
-                                backend.activateMonitor("program")
-                                seek(mouse, false)
-                            }
-                        }
+                        MarqueeArea { anchors.fill: parent }
                         Item {
                             x: -root.scrollX
                             width: parent.width + root.scrollX
@@ -2602,14 +2638,14 @@ Rectangle {
                                     ctx.clearRect(0,0,width,height)
                                     if (!visible) return
                                     const loaded = new Set(visibleClips.items.map(c => c.clipId))
-                                    const selected = backend.selectedClips
+                                    const selected = root.selectedClipIds
                                     const base = pane.video ? backend.displaySkin.clipVideo : backend.displaySkin.clipAudio
                                     for (const c of root.viewportClips(trackRow.modelData.clips,true)) {
                                         if (loaded.has(c.clipId)) continue
                                         const start = c.timeline.begin * scaleX - x
                                         const end = c.timeline.end * scaleX - x
                                         if (end < 0 || start > width) continue
-                                        ctx.fillStyle = root.labelSwatch(c.clipId) || (selected.includes(c.clipId) ? backend.displaySkin.clipSelected : base)
+                                        ctx.fillStyle = root.labelSwatch(c.clipId) || (selected.has(c.clipId) ? backend.displaySkin.clipSelected : base)
                                         ctx.fillRect(start,3,Math.max(1,end-start-1),height-6)
                                     }
                                 }
@@ -2644,7 +2680,13 @@ Rectangle {
                                     y: 3
                                     width: Math.max(8, (duration + (draft ? draft.delta : 0)) * root.pixelsPerFrame)
                                     height: trackRow.mediaHeight - 6
-                                    readonly property bool selected: backend.selectedClips.includes(clipRect.clipData.clipId) || backend.selectedClipId === clipRect.clipData.clipId
+                                    readonly property bool selected: {
+                                        const box = marquee.box
+                                        if (box && !trackRow.modelData.locked && box.tracks.includes(trackRow.modelData.trackId) &&
+                                            clipData.timeline.end > box.begin && clipData.timeline.begin < box.end) return true
+                                        return (!box || box.additive) && (root.selectedClipIds.has(clipData.clipId) ||
+                                                                         backend.selectedClipId === clipData.clipId)
+                                    }
                                     readonly property bool audioClip: trackRow.modelData.kind === "audio"
                                     readonly property string labelSwatch: root.labelSwatch(clipData.clipId)
                                     readonly property string labelText: root.labelTextColor(clipData.clipId)
@@ -2847,7 +2889,7 @@ Rectangle {
                                     }
                                     Rectangle {
                                         objectName: "selectionOutline"
-                                        visible: clipRect.selected || (!!root.selectedLink && clipRect.clipData.linkGroupId===root.selectedLink)
+                                        visible: clipRect.selected || (!marquee.box && !!root.selectedLink && clipRect.clipData.linkGroupId===root.selectedLink)
                                         anchors.fill: parent
                                         z: 8
                                         color: "transparent"
@@ -2885,6 +2927,14 @@ Rectangle {
                                         anchors.rightMargin: 6
                                         gestureClip: clipRect.clipData
                                         originRow: trackRow
+                                    }
+                                    MarqueeArea {
+                                        clipId: clipRect.clipData.clipId
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.leftMargin: 6
+                                        anchors.rightMargin: 6
+                                        height: Math.min(7, parent.height * 0.3)
                                     }
                                     ClipDragArea {
                                         width: 6
@@ -2978,7 +3028,7 @@ Rectangle {
                                             required property int index
                                             objectName:index?"fadeOutGrip":"fadeInGrip"
                                             readonly property var dataAudio:clipRect.clipData.audio
-                                            readonly property int stored:index ? dataAudio.fadeOutFrames : dataAudio.fadeInFrames
+                                            readonly property int stored: (index ? dataAudio.fadeOutFrames : dataAudio.fadeInFrames) ?? 0
                                             property int proposed:0
                                             readonly property real delta:(grip.pressed?proposed:stored)*root.pixelsPerFrame
                                             width:10;height:10;radius:5
@@ -3234,6 +3284,8 @@ Rectangle {
                                 }
                                 MenuItem { text: "片段混音"; enabled: !!backend.selectedClipId; onTriggered: mix.load(JSON.parse(backend.selectedClipJson),false) }
                                 MenuItem { text: "全选   "+root.actionKeys["edit.selectAll"]; onTriggered: backend.invokeAction("edit.selectAll") }
+                                MenuItem { text: "向后全选   "+root.actionKeys["edit.selectForward"]; onTriggered: backend.invokeAction("edit.selectForward") }
+                                MenuItem { text: "向前全选   "+root.actionKeys["edit.selectBackward"]; onTriggered: backend.invokeAction("edit.selectBackward") }
                                 MenuItem { text: "复制   "+root.actionKeys["edit.copy"]; onTriggered: backend.invokeAction("edit.copy") }
                                 MenuItem { text: "剪切   "+root.actionKeys["edit.cut"]; onTriggered: backend.invokeAction("edit.cut") }
                                 MenuItem { text: "粘贴到播放头   "+root.actionKeys["edit.paste"]; onTriggered: backend.pasteImage(true, root.pasteTrack) }
@@ -3393,7 +3445,39 @@ Rectangle {
             }
             Rectangle {
                 id: marquee
-                visible: false
+                objectName: "timelineMarquee"
+                property Item owner: null
+                property point start
+                property var box: null
+                property int revision
+                property string path
+                property bool additive
+                function updateBox(p) {
+                    if (!box && Math.abs(start.x - p.x) + Math.abs(start.y - p.y) < 5) return
+                    x = Math.min(start.x, p.x)
+                    y = Math.min(start.y, p.y)
+                    width = Math.max(1, Math.abs(start.x - p.x))
+                    height = Math.max(1, Math.abs(start.y - p.y))
+                    const bottom = Math.max(start.y, p.y)
+                    const tracks = videoPane.intersectingTracks(y, bottom).concat(audioPane.intersectingTracks(y, bottom))
+                    const begin = Math.max(0, Math.floor((x - root.nameWidth + root.scrollX) / root.pixelsPerFrame))
+                    const end = Math.max(begin + 1, Math.ceil((Math.max(start.x, p.x) - root.nameWidth + root.scrollX) / root.pixelsPerFrame))
+                    box = { tracks, begin, end, additive: marquee.additive }
+                }
+                function cancel() {
+                    owner = null
+                    box = null
+                    if (root.reloadDeferred) releaseCapture.restart()
+                    else root.clipCaptured = false
+                }
+                Shortcut { sequence: "Esc"; enabled: !!marquee.owner; onActivated: marquee.cancel() }
+                Connections {
+                    target: root.Window.window
+                    function onActiveChanged() {
+                        if (marquee.owner && !root.Window.window.active) marquee.cancel()
+                    }
+                }
+                visible: !!box
                 z: 200
                 color: backend.displaySkin.accentFill
                 opacity: 0.32

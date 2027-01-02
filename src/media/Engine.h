@@ -147,7 +147,7 @@ public:
     void startPreview(int first,int end,int maxDimension);
     void stopPreview();
     bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {},
-                    bool liveClipGains = false, int monitorStart = -1);
+                    bool liveClipGains = false, int monitorStart = -1, bool preview = false);
     bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
     bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                      int maxDimension = 0);

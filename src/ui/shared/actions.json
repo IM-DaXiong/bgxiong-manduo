@@ -140,6 +140,18 @@
       "command": "selection.selectAll"
     },
     {
+      "id": "edit.selectForward",
+      "label": "向后全选",
+      "sequences": ["Alt+Y"],
+      "command": "selection.selectForward"
+    },
+    {
+      "id": "edit.selectBackward",
+      "label": "向前全选",
+      "sequences": ["Alt+Shift+Y"],
+      "command": "selection.selectBackward"
+    },
+    {
       "id": "edit.copy",
       "label": "复制",
       "sequences": ["Ctrl+C"],

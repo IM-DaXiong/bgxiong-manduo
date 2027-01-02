@@ -711,13 +711,16 @@ ApplicationWindow {
             objectName: "shortcut."+modelData.id
             context: Qt.ApplicationShortcut
             readonly property bool deletion: modelData.id==="edit.delete" || modelData.id==="edit.rippleDelete"
-            enabled: (!deletion || (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
+            readonly property bool directional: modelData.id==="edit.selectForward" || modelData.id==="edit.selectBackward"
+            enabled: (!directional || (!root.Overlay.overlay.visible && !timelineSurface.clipCaptured &&
+                     !timelineSurface.pendingClipEdit && !assetBin.draggingAsset && !sourceView.draggingSource)) &&
+                     (!deletion || (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset)) &&
                      (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
                      !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !soundRoutes.visible && !mixer.visible && !sequencesDialog.visible && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
-            autoRepeat: !ripple && !deletion && modelData.id !== "edit.paste"
+            autoRepeat: !ripple && !deletion && !directional && modelData.id !== "edit.paste"
             sequences: root.actionBindings[modelData.id] || []
             onActivated: {
                 if (modelData.id !== "edit.paste" || !root.pasteArea) {

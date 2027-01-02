@@ -1887,7 +1887,7 @@ Engine::~Engine() {
 }
 
 bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesystem::path>& extraAudio,
-                        bool liveClipGains, int monitorStart) {
+                        bool liveClipGains, int monitorStart, bool preview) {
     if (!original.nested.empty()) {error_="复合片段需要先从原工程冻结，请重新导出";return false;}
     if (!ok_) return false;
     stopPreview();
@@ -2092,7 +2092,10 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             // defer the one avformat open to the actual listening producer.
             auto suffix=it->second.path.extension().u8string();
             for (auto& c:suffix) if (c>=u8'A' && c<=u8'Z') c+=u8'a'-u8'A';
-            const bool deferredAudio=monitoring && playsSound && track.kind==TrackKind::Audio &&
+            // Program previews retain the full picture graph. Reuse the stream
+            // probe for PCM cuts too, without reopening one WAV per fragment.
+            const bool deferredAudio=(monitoring || (preview && suffix==u8".wav")) &&
+                playsSound && track.kind==TrackKind::Audio &&
                 (!clip.speed || clip.speed->keys.empty()) &&
                 (suffix==u8".mp4" || suffix==u8".wav");
             const auto input=deferredAudio ? "avformat-novalidate:"+resource : resource;

@@ -448,9 +448,25 @@ int main() {
             CHECK(!ripple.operations.empty() && reopened.preview(ripple).ok && reopened.currentRevision()==2);
             const auto edited=reopened.commit(ripple);
             CHECK(edited.ok);
+            auto historyBase=[&] {
+                auto first=project::prepare(reopened.raw(),"SELECT MIN(id) FROM history_stack WHERE kind='undo'");
+                project::check(sqlite3_step(first.get()),reopened.raw(),"read history base");
+                return sqlite3_column_int64(first.get(),0);
+            };
+            const auto firstHistoryId=historyBase();
             const auto undone=reopened.undo(edited.undoToken,"undo-join");
             CHECK(undone.ok && reopened.loadSequence("seq-1").videoTracks==loaded.videoTracks);
-            CHECK(reopened.redo(undone.undoToken,"redo-join").ok);
+            CHECK(historyBase()==firstHistoryId);
+            CHECK(project::ProjectStore::open(dir).redo(undone.undoToken,"redo-join").ok);
+            CHECK(historyBase()==firstHistoryId);
+            // Reopen between stack transfers. Both inverse entries must survive.
+            CHECK(reopened.undo({},"undo-join-again").ok);
+            CHECK(project::ProjectStore::open(dir).undo({},"undo-split").ok);
+            CHECK(!findClip(reopened.loadSequence("seq-1"),"clip-7b"));
+            CHECK(project::ProjectStore::open(dir).redo({},"redo-split").ok);
+            CHECK(reopened.loadSequence("seq-1").videoTracks==loaded.videoTracks);
+            CHECK(reopened.redo({},"redo-join-again").ok);
+            CHECK(historyBase()==firstHistoryId);
             auto restored=project::ProjectStore::open(dir).loadSequence("seq-1");
             CHECK(restored.videoTracks==applyBatch(loaded,ripple.operations).sequence.videoTracks);
             CHECK(findClip(restored,"clip-7b")->timeline.begin==220);

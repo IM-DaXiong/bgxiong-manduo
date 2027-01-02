@@ -745,6 +745,20 @@ void Backend::rebuildEngine(bool deferProgram,bool proxyOnly,bool visibilityOnly
     }
     ranges.resize(merged);
     programBuildPending_ = true;
+    // The async monitor already reads just the current picture window and
+    // prepares its own audio. Leave the full graph pending for synchronous
+    // consumers (e.g. an explicit frame grab), even across rapid undo/redo.
+    if (workspaceWindow_ && !preparingTrailer_ && asyncMonitor(true) && !ranges.empty() && !keepClock) {
+        if (!deferProgram) {
+            updateSourceLength();
+            if (asyncMonitor(false)) requestPicture(false,false);
+            else pullSourceFrame();
+            emit framesChanged();
+        }
+        requestPicture(true,false);
+        if (resumeRate) { shuttleRate_=resumeRate; applyShuttleTimer(); }
+        return;
+    }
     if (deferProgram) {
         if (!scrubGraph_->pictureRangeAt(playhead_) && !programBlank_) {
             publishMonitorFrame(true, blankProgramFrame());
@@ -808,7 +822,7 @@ void Backend::ensureProgramGraph() {
     programBuildPending_ = false;
     media_->setMediaInputs(scrubGraph_->paths);
     media_->setMinFrames(scrubGraph_->length);
-    programGraphReady_ = media_->buildGraph(scrubGraph_->sequence);
+    programGraphReady_ = media_->buildGraph(scrubGraph_->sequence,{},false,-1,true);
 }
 
 void Backend::buildPendingProgram() {
@@ -824,6 +838,7 @@ void Backend::buildPendingProgram() {
     const auto source = sourceMedia_;
     const auto sourcePosition = sourcePlayhead_;
     const auto sourceUrl = sourceUrl_;
+    const int limit=previewLimit_;
     programBuildRunning_ = true;
     auto* watcher = new QFutureWatcher<std::shared_ptr<Prepared>>(this);
     connect(watcher, &QFutureWatcher<std::shared_ptr<Prepared>>::finished, this, [=, this] {
@@ -834,7 +849,7 @@ void Backend::buildPendingProgram() {
             programBuildPending_ = false;
             if (prepared->engine && prepared->engine->ok()) media_ = std::move(prepared->engine);
             programGraphReady_ = prepared->ready;
-            if (playhead_ == frame) {
+            if (playhead_ == frame && limit==previewLimit_) {
                 const bool blank = !graph->pictureRangeAt(frame);
                 publishMonitorFrame(true, blank ? blankProgramFrame() : prepared->frame);
                 programBlank_ = blank;
@@ -847,17 +862,17 @@ void Backend::buildPendingProgram() {
         }
         buildPendingProgram();
     });
-    watcher->setFuture(QtConcurrent::run([graph, frame, source, sourcePosition, rate=sourceRate_] {
+    watcher->setFuture(QtConcurrent::run([graph, frame, source, sourcePosition, limit, rate=sourceRate_] {
         auto prepared = std::make_shared<Prepared>();
         try {
             prepared->engine = std::make_unique<manduo::media::Engine>();
             prepared->engine->setMediaInputs(graph->paths);
             prepared->engine->setMinFrames(graph->length);
-            prepared->ready = prepared->engine->buildGraph(graph->sequence);
+            prepared->ready = prepared->engine->buildGraph(graph->sequence,{},false,-1,true);
             int width = 0, height = 0;
             std::vector<uint8_t> rgb;
             if (prepared->ready && graph->pictureRangeAt(frame)
-                && prepared->engine->getFrameRgb(frame, width, height, rgb))
+                && prepared->engine->getFrameRgb(frame, width, height, rgb,limit))
                 prepared->frame = rgbToImage(width, height, rgb);
             if (!source.empty() && prepared->engine->getMediaFrameRgb(source, sourcePosition, width, height, rgb, 0, 0, rate))
                 prepared->sourceFrame = rgbToImage(width, height, rgb);
@@ -894,31 +909,10 @@ QImage Backend::blankProgramFrame() {
     return {};
 }
 
-void Backend::pullFrames(bool playback) {
 #ifdef MANDUO_HAS_MEDIA
-    ++scrubContext_;
-    pendingProgramScrub_ = pendingSourceScrub_ = false;
-    if (scrubGraph_) for (auto& epoch:scrubGraph_->generation) ++epoch;
-    try {
-    if (!media_ || !media_->ok()) {
-        framesReady_ = false;
-        emit framesChanged();
-        return;
-    }
-    ensureProgramGraph();
-    int w = 0, h = 0;
+void Backend::pullSourceFrame() {
+    int w=0,h=0;
     std::vector<uint8_t> rgb;
-    // During transport only the active monitor advances. Reopening the stationary
-    // source (especially a waveform on disk) here can block the device clock.
-    if (!playback || activeMonitor_ == "program") {
-    const bool blank = scrubGraph_ && !scrubGraph_->pictureRangeAt(playhead_);
-    programFrame_ = blank ? blankProgramFrame() : QImage{};
-    programBlank_ = blank;
-    if (!blank && programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb, playback ? 960 : 0))
-        programFrame_ = rgbToImage(w, h, rgb);
-    publishMonitorFrame(true, programFrame_);
-    }
-    if (!playback || (activeMonitor_ == "source" && selectedMediaKind()!="audio")) {
     if (selectedMediaKind()=="audio") {
         if (audioDemand_!=selectedAssetId_) {
             requestThumb(audioDemand_,false);
@@ -945,6 +939,35 @@ void Backend::pullFrames(bool playback) {
     }
     if (sourceFrame_.isNull()) sourceFrame_ = blankProgramFrame();
     publishMonitorFrame(false, sourceFrame_);
+}
+#endif
+
+void Backend::pullFrames(bool playback,bool fullResolution) {
+#ifdef MANDUO_HAS_MEDIA
+    ++scrubContext_;
+    pendingProgramScrub_ = pendingSourceScrub_ = false;
+    if (scrubGraph_) for (auto& epoch:scrubGraph_->generation) ++epoch;
+    try {
+    if (!media_ || !media_->ok()) {
+        framesReady_ = false;
+        emit framesChanged();
+        return;
+    }
+    ensureProgramGraph();
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgb;
+    // During transport only the active monitor advances. Reopening the stationary
+    // source (especially a waveform on disk) here can block the device clock.
+    if (!playback || activeMonitor_ == "program") {
+    const bool blank = scrubGraph_ && !scrubGraph_->pictureRangeAt(playhead_);
+    programFrame_ = blank ? blankProgramFrame() : QImage{};
+    programBlank_ = blank;
+    if (!blank && programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb, playback ? 960 : (fullResolution ? 0 : previewLimit_)))
+        programFrame_ = rgbToImage(w, h, rgb);
+    publishMonitorFrame(true, programFrame_);
+    }
+    if (!playback || (activeMonitor_ == "source" && selectedMediaKind()!="audio")) {
+        pullSourceFrame();
     }
     framesReady_ = !programFrame_.isNull();
     emit framesChanged();
@@ -961,7 +984,7 @@ void Backend::pullFrames(bool playback) {
 bool Backend::grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm) {
 #ifdef MANDUO_HAS_MEDIA
     setPlayhead(frame);
-    pullFrames();
+    pullFrames(false,true);
     const bool okP = writePpm(programPpm, programFrame_);
     const bool okS = writePpm(sourcePpm, sourceFrame_);
     return okP && okS && framesReady_;
@@ -1673,7 +1696,7 @@ void Backend::applyShuttleTimer() {
             refresh(tr("预览缓存或原片已变化，请重新生成"));
         }
         playingPreview_=program ? previewPath_ : QString{};
-        if (program) scrubGraph_->buffer[true].select(manduo::pathFromUtf8(playingPreview_.toStdString()),scrubGraph_->sequence.frameRate);
+        if (program) scrubGraph_->buffer[true].select(manduo::pathFromUtf8(playingPreview_.toStdString()),scrubGraph_->sequence.frameRate,previewLimit_);
         else selectMonitorBuffer(false);
         primeMonitor(program,pos,true);
     }
@@ -2057,7 +2080,7 @@ void Backend::selectMonitorBuffer(bool program) {
     auto& buffer=scrubGraph_->buffer[program];
     if (program) {
         const auto& path=playing_ ? playingPreview_ : previewPath_;
-        buffer.select(manduo::pathFromUtf8(path.toStdString()),scrubGraph_->sequence.frameRate);
+        buffer.select(manduo::pathFromUtf8(path.toStdString()),scrubGraph_->sequence.frameRate,previewLimit_);
     } else {
         buffer.select(proxyFile_.isEmpty() ? sourceMedia_ :
             manduo::pathFromUtf8(proxyFile_.toStdString()),sourceRate_);
@@ -2168,7 +2191,8 @@ void Backend::renderPendingScrub() {
     const auto epoch = scrubGraph_->generation[program].load();
     const bool draft=draftPicture_[program];
     const bool native=playing_ && shuttleRate_==1 && asyncMonitor(program);
-    const int previewLimit = draft && !native && (program || largeCfr_) ? 960 : 0;
+    const int previewLimit = draft && !native && (program || largeCfr_) ? 960 :
+                             (program ? previewLimit_ : 0);
     const auto cache=program ? (draft ? (playing_?playingPreview_:previewPath_) : QString{}) : proxyFile_;
     const int count=program?programLength_:sourceLength_;
     scrubInFlight_ = true;
@@ -2293,16 +2317,17 @@ void Backend::chooseClip(const QString& id,bool toggle,bool extend) {
     emit selectionChanged();
 }
 
-void Backend::selectRange(const QStringList& tracks,int begin,int end,bool additive) {
+void Backend::selectRange(const QStringList& tracks,int begin,int end,bool additive,bool unlockedOnly) {
     if (!session_) return;
-    auto& store=session_->store();
-    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto& seq=viewSequence();
     if (!additive) selectedClips_.clear();
+    const QSet<QString> previous(selectedClips_.cbegin(),selectedClips_.cend());
     for (const auto* rows:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*rows) {
+        if (begin>=end || (unlockedOnly && t.locked)) continue;
         if (!tracks.empty() && !tracks.contains(QString::fromStdString(t.trackId))) continue;
         for (const auto& c:t.clips) if (c.timeline.end>begin && c.timeline.begin<end) {
             const auto key=QString::fromStdString(c.clipId);
-            if (!selectedClips_.contains(key)) selectedClips_<<key;
+            if (!previous.contains(key)) selectedClips_<<key;
         }
     }
     selectedClipId_=selectedClips_.value(0);
@@ -2316,6 +2341,11 @@ bool Backend::pasteToTrack(const QString& id,bool push) {
 bool Backend::selectionEdit(const QString& action,int begin,const QString& track) {
     if (!session_) return false;
     if (action=="selectAll") {selectRange({},0,INT_MAX,false);return true;}
+    if (action=="selectForward" || action=="selectBackward") {
+        const bool forward=action=="selectForward";
+        selectRange({},forward?playhead_:0,forward?INT_MAX:playhead_,false,true);
+        return true;
+    }
     auto& store=session_->store();
     const auto seq=store.loadSequence(store.sequenceIds().front());
     const bool paste=action=="paste" || action=="pastePush", move=action=="move";
@@ -2479,6 +2509,19 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     return true;
 }
 
+void Backend::setPreviewLimit(int limit) {
+    if (limit==previewLimit_ || (limit!=0 && limit!=2560 && limit!=1920 && limit!=1280)) return;
+    previewLimit_=limit;
+    emit previewLimitChanged();
+#ifdef MANDUO_HAS_MEDIA
+    if (!scrubGraph_) return;
+    ++scrubGraph_->generation[true];
+    selectMonitorBuffer(true);
+    if (!scrubGraph_->pictureRangeAt(playhead_)) programBlank_=false;
+    requestPicture(true,playing_ && activeMonitor_=="program");
+#endif
+}
+
 void Backend::resetPreviewCache() {
 #ifdef MANDUO_HAS_MEDIA
     if (!previewTask_ && previewPath_.isEmpty()) return;
@@ -2490,7 +2533,7 @@ void Backend::resetPreviewCache() {
     previewRevision_=-1;
     if (scrubGraph_) {
         ++scrubGraph_->generation[true];
-        scrubGraph_->buffer[true].select({},scrubGraph_->sequence.frameRate);
+        scrubGraph_->buffer[true].select({},scrubGraph_->sequence.frameRate,previewLimit_);
     }
     emit previewCacheChanged();
 #endif
@@ -3227,7 +3270,7 @@ bool Backend::deleteSelected() {
     const auto id = target->clipId;
     std::vector<manduo::Command> ops;
     for (const auto& c : linkGroupCopies(seq, *target)) ops.emplace_back(manduo::DeleteClip{c.clipId});
-    const bool ok = commitOps(std::move(ops), tr("已删除片段"));
+    const bool ok = commitOps(std::move(ops), tr("已删除片段"), &seq);
     if (ok && selectedClipId_.toStdString() == id) {
         selectedClips_.clear();
         selectedClipId_.clear();
@@ -4520,7 +4563,11 @@ QVariant Backend::layoutValue(const QString& key, const QVariant& fallback) cons
     if (key=="rippleTrim" && rippleTrimMode_) return *rippleTrimMode_;
     auto settings = appSettings();
     const auto value=settings.value(QStringLiteral("layout/") + key, fallback);
-    if (key=="rippleTrim") rippleTrimMode_=value.toBool();
+    if (key=="rippleTrim") {
+        // Windows can persist false as a nonempty string, which is truthy in QML.
+        rippleTrimMode_=value.toBool();
+        return *rippleTrimMode_;
+    }
     return value;
 }
 

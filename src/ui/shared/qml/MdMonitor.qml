@@ -316,7 +316,7 @@ Item {
                     clip: true
                     property string lastSelection
                     readonly property var selectedVideo: root.targetClip
-                    readonly property var size: { void backend.projectPath; return backend.sequenceSize() }
+                    readonly property var size: { void backend.projectPath; void backend.revision; return backend.sequenceSize() }
                     readonly property real w: frame.width
                     readonly property real h: frame.height
                     visible: root.program && root.transformMode && !backend.playing && w>0 && h>0 &&
@@ -561,11 +561,60 @@ Item {
                              Math.abs(viewer.panX)>.01 || Math.abs(viewer.panY)>.01)
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.top: parent.top
-                    anchors.topMargin: 4
+                    anchors.topMargin: resolution.visible && resolution.x < (viewer.width+width)/2+6
+                                       ? programCache.y+programCache.height+4 : 4
                     pixelSize: 11
                     text: Math.round(viewer.zoom*100)+"%"
                     tooltipText: root.english ? "Fit to viewer" : "适应窗口"
                     onClicked: viewer.resetView()
+                }
+                MdButton {
+                    id: resolution
+                    objectName: root.program ? "programPreviewResolution" : ""
+                    visible: programCache.visible
+                    anchors.right: programCache.left
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: programCache.verticalCenter
+                    height: programCache.height
+                    width: Math.min(implicitWidth, Math.max(0,programCache.x-10))
+                    pixelSize: programCache.pixelSize
+                    readonly property int limit: root.program ? backend.previewLimit : 0
+                    readonly property int longEdge: Math.max(box.size.width,box.size.height)
+                    readonly property bool is4K: (longEdge===3840 || longEdge===4096) &&
+                                                 Math.min(box.size.width,box.size.height)===2160
+                    function dimensions(cap) {
+                        const scale=cap>0 && longEdge>cap ? cap/longEdge : 1
+                        return Math.round(box.size.width*scale)+"×"+Math.round(box.size.height*scale)
+                    }
+                    function label(cap) {
+                        if (cap===0) return (root.english?"Original":"原始")+(is4K?" 4K":"")
+                        return cap===2560 ? "2K" : cap===1920 ? "1080p" : "720p"
+                    }
+                    // A cap above the project size must never suggest an upscale.
+                    readonly property string summary: limit>0 && limit<=longEdge ? label(limit)
+                        : is4K ? "4K" : dimensions(0)
+                    text: summary+" ▾"
+                    tooltipText: (root.english?"Preview resolution · ":"预览分辨率 · ")+
+                                 label(limit)+" · "+dimensions(limit)+
+                                 (root.english?"\nPreview only. Export is unchanged.":"\n仅调整节目预览，不影响导出。")
+                    onClicked: resolutionMenu.popup(resolution,Qt.point(width-resolutionMenu.width,height+4))
+                    component ResolutionChoice: MenuItem {
+                        required property int cap
+                        objectName: root.program ? "programPreviewResolution."+cap : ""
+                        text: (resolution.limit===cap ? "✓  " : "    ")+resolution.label(cap)+
+                              (cap>0 && cap>resolution.longEdge ? (root.english?" max":" 上限") : "")+
+                              "    "+resolution.dimensions(cap)
+                        onTriggered: backend.previewLimit=cap
+                    }
+                    MdMenu {
+                        id: resolutionMenu
+                        objectName: root.program ? "programPreviewResolutionMenu" : ""
+                        width: 244
+                        ResolutionChoice { cap: 0 }
+                        ResolutionChoice { cap: 2560 }
+                        ResolutionChoice { cap: 1920 }
+                        ResolutionChoice { cap: 1280 }
+                    }
                 }
                 MdButton {
                     id: programCache
@@ -576,9 +625,11 @@ Item {
                     readonly property string status: backend.previewCacheState
                     readonly property bool busy: status.endsWith("%")
                     readonly property bool activeCache: status==="active" || status==="ready"
-                    text: busy ? (root.english?"Caching ":"缓存 ")+status :
+                    readonly property string cacheLabel: busy ? (root.english?"Caching ":"缓存 ")+status :
                           status==="ready" ? (root.english?"Cache ready":"缓存已就绪") :
                           activeCache ? (root.english?"Cached":"缓存已启用") : (root.english?"Preview cache":"预览缓存")
+                    text: viewer.width>=240 ? cacheLabel : busy ? status : (root.english?"Cache":"缓存")
+                    tooltipText: cacheLabel
                     onClicked: cacheMenu.popup()
                     MdMenu {
                         id: cacheMenu

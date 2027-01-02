@@ -264,6 +264,8 @@ static int runActionSelfTest(Backend& backend) {
         {"edit.timeline.range", "Alt+Z"},
         {"project.saveCanvas", "Ctrl+S"},
         {"edit.delete", "Backspace"},
+        {"edit.selectForward", "Alt+Y"},
+        {"edit.selectBackward", "Alt+Shift+Y"},
         {"edit.rippleDelete", "Shift+Backspace"},
     };
     bool ok = true;
@@ -3412,6 +3414,15 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     QTemporaryDir timelineSettings;
+    if (arguments.contains("--self-test-ripple-delete") || arguments.contains("--self-test-timeline-selection") ||
+        arguments.contains("--self-test-preview-resolution")) {
+        if (!timelineSettings.isValid()) return 2;
+        const auto path=timelineSettings.filePath("settings.ini");
+        // Simulate a fresh process reading the string stored by Windows.
+        QSettings(path,QSettings::IniFormat).setValue("layout/rippleTrim",
+            arguments.contains("--ripple-on") ? QStringLiteral("true") : QStringLiteral("false"));
+        backend.setSettingsFileForTest(path);
+    }
     if (selfTestTimeline) {
         if (!timelineSettings.isValid()) return 2;
         backend.setSettingsFileForTest(timelineSettings.filePath("settings.ini"));
@@ -4311,6 +4322,8 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 #include "ClipLabelsSelfTest.inc"
+#include "PreviewResolutionSelfTest.inc"
+#include "TimelineSelectionSelfTest.inc"
 #include "RippleDeleteSelfTest.inc"
 #include "SilenceEditSelfTest.inc"
     if (arguments.contains("--self-test-panels")) {

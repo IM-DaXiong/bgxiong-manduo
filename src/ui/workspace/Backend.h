@@ -77,6 +77,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY timelineMetadataChanged)
     Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
     Q_PROPERTY(int proxyProgress READ proxyProgress NOTIFY proxyChanged)
+    Q_PROPERTY(int previewLimit READ previewLimit WRITE setPreviewLimit NOTIFY previewLimitChanged)
     Q_PROPERTY(QString previewCacheState READ previewCacheState NOTIFY previewCacheChanged)
     Q_PROPERTY(QVariantList proxyJobs READ proxyJobs NOTIFY proxyChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
@@ -146,6 +147,8 @@ public:
     Q_INVOKABLE void cancelProcessing() { if (processing_) processing_->store(true); }
     Q_INVOKABLE void proxyAction(const QString& action);
     Q_INVOKABLE void previewCacheAction(const QString& action);
+    int previewLimit() const { return previewLimit_; }
+    void setPreviewLimit(int limit);
     QString previewCacheState() const;
     Q_INVOKABLE void enqueueLightProxies(const QStringList& ids);
     Q_INVOKABLE void enqueueProxies(const QStringList& ids);
@@ -263,7 +266,7 @@ public:
         if (selectedClips_.contains(id)) { selectedClipId_=id; emit selectionChanged(); }
     }
     Q_INVOKABLE void chooseClip(const QString& id,bool toggle,bool extend);
-    Q_INVOKABLE void selectRange(const QStringList& tracks,int begin,int end,bool additive);
+    Q_INVOKABLE void selectRange(const QStringList& tracks,int begin,int end,bool additive,bool unlockedOnly=false);
     Q_INVOKABLE void selectClip(const QString& clipId);
     Q_INVOKABLE void selectAsset(const QString& assetVersionId);
     Q_INVOKABLE bool setMarkIn();
@@ -538,6 +541,7 @@ signals:
     void exportChanged();
     void deliveryCodecsReady(QStringList codecs);
     void proxyChanged();
+    void previewLimitChanged();
     void previewCacheChanged();
     void showProxyQueue();
     void activeMonitorChanged();
@@ -587,6 +591,7 @@ signals:
 private:
     friend class AgentWorkspace;
     QPointer<QQuickWindow> workspaceWindow_;
+    int previewLimit_=0;
     bool preparingTrailer_=false;
     bool shotAnalysisBusy_{};
     std::shared_ptr<std::atomic_bool> importCancel_;
@@ -609,7 +614,8 @@ private:
     void refresh(const QString& status);
     QTimer visibilityTimer_;
     void rebuildEngine(bool deferProgram = false, bool proxyOnly = false, bool visibilityOnly = false);
-    void pullFrames(bool playback = false);
+    void pullFrames(bool playback = false, bool fullResolution = false);
+    void pullSourceFrame();
     QImage blankProgramFrame();
     int monitorIndex_[2]{-1,-1};
     void publishMonitorFrame(bool program, QImage frame, int index=-1);

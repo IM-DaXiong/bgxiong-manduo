@@ -234,6 +234,21 @@ void ensureHistory(sqlite3* db) {
           db, "history_stack schema");
 }
 
+// Undo and redo already hold the write transaction and just read both stacks.
+// Only their tops move. Keep every older snapshot and its ordering intact.
+static void transferHistory(sqlite3* db, bool undoing, const UndoState& inverse) {
+    auto pop=prepare(db,"DELETE FROM history_stack WHERE id=(SELECT MAX(id) FROM history_stack WHERE kind=?)");
+    bindText(pop.get(),1,undoing?"undo":"redo");
+    check(sqlite3_step(pop.get()),db,"pop history");
+    if (sqlite3_changes(db)!=1) throw std::runtime_error("missing history entry");
+    auto push=prepare(db,"INSERT INTO history_stack(kind,revision,snapshot_json,request_id) VALUES(?,?,?,?)");
+    bindText(push.get(),1,undoing?"redo":"undo");
+    bindInt64(push.get(),2,inverse.revision);
+    bindText(push.get(),3,inverse.snapshotJson);
+    bindText(push.get(),4,inverse.requestId);
+    check(sqlite3_step(push.get()),db,"insert history");
+}
+
 void persistHistory(sqlite3* db, const HistoryStack& undo, const HistoryStack& redo) {
     ensureHistory(db);
     check(sqlite3_exec(db, "DELETE FROM history_stack;", nullptr, nullptr, nullptr), db, "clear history_stack");
@@ -1034,6 +1049,9 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
 
 std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before,const Sequence& after, const SoundInsertion* sound) const {
     std::unordered_map<Id, const Clip*> originals;
+    // A ripple can shift hundreds of cuts of the same recording. Resolve
+    // each version once per validation, never across edits or projects.
+    std::unordered_map<Id, std::optional<AssetVersionRecord>> assets;
     for (const auto* tracks : {&before.videoTracks, &before.audioTracks})
         for (const auto& track : *tracks) for (const auto& clip : track.clips)
             originals.emplace(clip.clipId, &clip);
@@ -1042,8 +1060,10 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
             const auto it = originals.find(clip.clipId);
             const auto* old = it == originals.end() ? nullptr : it->second;
             if (old && *old==clip && before.frameRate==after.frameRate) continue;
-            const auto asset = sound && sound->asset.assetVersionId == clip.assetVersionId
+            auto [entry, fresh] = assets.try_emplace(clip.assetVersionId);
+            if (fresh) entry->second = sound && sound->asset.assetVersionId == clip.assetVersionId
                 ? std::optional<AssetVersionRecord>{sound->asset} : getAssetUnlocked(clip.assetVersionId);
+            const auto& asset = entry->second;
             if (!asset || !asset->kind) continue;
             const bool audio=track.kind==TrackKind::Audio;
             if ((asset->kind==MediaKind::Audio && !audio) ||
@@ -1726,7 +1746,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     auto remaining = undo_;
     pending.push_back(std::make_shared<const UndoState>(UndoState{current, liveSnap.dump(), requestId}));
     remaining.pop_back();
-    persistHistory(db_.get(), remaining, pending);
+    transferHistory(db_.get(),true,*pending.back());
     applyAliasExtrasLocked(db_.get(), before);
     application::noteMotionHistory(db_.get(), state.revision + 1, restored.revision, true);
     application::recordMotionChanges(db_.get(),projectId_,live,restored,restored.revision,requestId,"undo");
@@ -1802,7 +1822,7 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     auto remaining = redo_;
     pending.push_back(std::make_shared<const UndoState>(UndoState{current, liveSnap.dump(), requestId}));
     remaining.pop_back();
-    persistHistory(db_.get(), pending, remaining);
+    transferHistory(db_.get(),false,*pending.back());
     applyAliasExtrasLocked(db_.get(), snap);
     application::noteMotionHistory(db_.get(), top.revision + 1, restored.revision, false);
     application::recordMotionChanges(db_.get(),projectId_,live,restored,restored.revision,requestId,"redo");

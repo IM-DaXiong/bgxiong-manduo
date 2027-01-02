@@ -381,7 +381,7 @@ struct MonitorReader::Reader {
         if (f->format!=AV_PIX_FMT_NV12 && f->format!=AV_PIX_FMT_P010LE &&
             (!stream || f->format!=stream->codecpar->format)) return {};
         QSize size(f->width,f->height);
-        if (limit>0) size.scale(limit,limit,Qt::KeepAspectRatio);
+        if (limit>0 && std::max(f->width,f->height)>limit) size.scale(limit,limit,Qt::KeepAspectRatio);
         // YUVJ420P has the same planes as YUV420P. Supply range separately
         // so swscale can reuse the context for full-range camera footage.
         const auto format=f->format==AV_PIX_FMT_YUVJ420P?AV_PIX_FMT_YUV420P:AVPixelFormat(f->format);

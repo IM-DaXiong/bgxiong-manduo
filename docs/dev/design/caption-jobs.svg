@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="664" viewBox="0 0 1180 664" role="img" aria-labelledby="name">
+<title id="name">A5　字幕识别任务归属与写入边界</title>
+<defs><marker id="end" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0L7 4L0 8Z" fill="#7289a9"/></marker></defs>
+<rect width="100%" height="100%" fill="#101621"/>
+<g font-family="Microsoft YaHei UI,Microsoft YaHei,sans-serif" fill="#edf3ff">
+<text x="34" y="42" font-size="24" font-weight="700" fill="#f2f6ff">字幕识别任务归属与写入边界</text>
+<text x="862" y="40" font-size="15" font-weight="400" fill="#b6c6da">A5   /   R3   ·   2027-01-02   ·   设计稿</text>
+<text x="34" y="78" font-size="15" font-weight="400" fill="#b6c6da">蓝色为本次调整，绿色为复用能力。橙色分支必须阻止本批写入，关闭窗口不走这条分支。</text>
+<rect x="34" y="109" width="310" height="98" rx="9" fill="#1b2434" stroke="#6996ef"/>
+<text x="51" y="136" font-size="17" font-weight="700" fill="#6996ef">字幕管理  /  语音识别字幕</text>
+<text x="51" y="164" font-size="15" font-weight="400" fill="#b6c6da">同一视图，停靠和浮窗可切换</text>
+<text x="51" y="188" font-size="15" font-weight="400" fill="#b6c6da">关窗只隐藏，重开按任务 ID 读取</text>
+<rect x="433" y="109" width="310" height="98" rx="9" fill="#1b2434" stroke="#6996ef"/>
+<text x="450" y="136" font-size="17" font-weight="700" fill="#6996ef">工作区 Backend · 唯一任务记录</text>
+<text x="450" y="164" font-size="15" font-weight="400" fill="#b6c6da">会话、序列、修订、请求快照、令牌</text>
+<text x="450" y="188" font-size="15" font-weight="400" fill="#b6c6da">阶段、耗时、停止资格、最近结果</text>
+<rect x="832" y="109" width="314" height="98" rx="9" fill="#1b2434" stroke="#6996ef"/>
+<text x="849" y="136" font-size="17" font-weight="700" fill="#6996ef">右上角「任务」</text>
+<text x="849" y="164" font-size="15" font-weight="400" fill="#b6c6da">始终可查看进度、停止或回看结果</text>
+<text x="849" y="188" font-size="15" font-weight="400" fill="#b6c6da">不占据节目监视器，不依赖管理窗</text>
+<path d="M344 158H431" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<path d="M832 158H745" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="356" y="144" font-size="14" font-weight="400" fill="#b6c6da">提交</text>
+<text x="769" y="144" font-size="14" font-weight="400" fill="#b6c6da">停止</text>
+<path d="M433 188H346" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<path d="M743 188H830" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="364" y="181" font-size="13" font-weight="400" fill="#b6c6da">订阅</text>
+<text x="772" y="181" font-size="13" font-weight="400" fill="#b6c6da">订阅</text>
+<path d="M498 207V235H187V264" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="236" y="229" font-size="14" font-weight="400" fill="#b6c6da">受理后冻结请求，后台执行</text>
+<path d="M674 207V235H989V264" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="759" y="229" font-size="14" font-weight="400" fill="#b6c6da">主动停止优先撤销写入资格</text>
+<rect x="34" y="266" width="310" height="98" rx="9" fill="#1b2434" stroke="#79d2b3"/>
+<text x="51" y="293" font-size="17" font-weight="700" fill="#79d2b3">混音与识别 · 现有执行链</text>
+<text x="51" y="321" font-size="15" font-weight="400" fill="#b6c6da">节目声音 → 临时 WAV → 所选服务</text>
+<text x="51" y="345" font-size="15" font-weight="400" fill="#b6c6da">按窗收集真实回执，临时文件按批清理</text>
+<rect x="433" y="266" width="310" height="98" rx="9" fill="#1b2434" stroke="#6996ef"/>
+<text x="450" y="293" font-size="17" font-weight="700" fill="#6996ef">校验与提交互斥</text>
+<text x="450" y="321" font-size="15" font-weight="400" fill="#b6c6da">令牌匹配、修订有效、结果完整</text>
+<text x="450" y="345" font-size="15" font-weight="400" fill="#b6c6da">确认无停止请求后进入不可取消写入</text>
+<rect x="832" y="266" width="314" height="98" rx="9" fill="#1b2434" stroke="#f7b689"/>
+<text x="849" y="293" font-size="17" font-weight="700" fill="#f7b689">服务端停止与本地拒写</text>
+<text x="849" y="321" font-size="15" font-weight="400" fill="#b6c6da">按同会话批次发控制并核对终态</text>
+<text x="849" y="345" font-size="15" font-weight="400" fill="#b6c6da">无确认只报停止等待，提示可能计费</text>
+<path d="M344 315H431" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="370" y="304" font-size="14" font-weight="400" fill="#b6c6da">回执</text>
+<path d="M588 364V432" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="601" y="403" font-size="14" font-weight="400" fill="#b6c6da">全部通过</text>
+<path d="M495 364V403H189V432" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="235" y="395" font-size="14" font-weight="400" fill="#b6c6da">已知失败或结果未知</text>
+<path d="M689 364V403H872V432" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<text x="730" y="395" font-size="14" font-weight="400" fill="#b6c6da">失效或过期</text>
+<path d="M995 364V432" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<rect x="34" y="434" width="310" height="98" rx="9" fill="#1b2434" stroke="#f7b689"/>
+<text x="51" y="461" font-size="17" font-weight="700" fill="#f7b689">失败 · 不写入</text>
+<text x="51" y="489" font-size="15" font-weight="400" fill="#b6c6da">明确可重试时只重试失败窗</text>
+<text x="51" y="513" font-size="15" font-weight="400" fill="#b6c6da">未知立即停发，不自动重试</text>
+<rect x="433" y="434" width="310" height="98" rx="9" fill="#1b2434" stroke="#79d2b3"/>
+<text x="450" y="461" font-size="17" font-weight="700" fill="#79d2b3">SetCaptions · 一笔事务</text>
+<text x="450" y="489" font-size="15" font-weight="400" fill="#b6c6da">写入成功才能报告新增条数</text>
+<text x="450" y="513" font-size="15" font-weight="400" fill="#b6c6da">后台只更新轨道与任务，不抢焦点</text>
+<rect x="832" y="434" width="314" height="98" rx="9" fill="#1b2434" stroke="#f7b689"/>
+<text x="849" y="461" font-size="17" font-weight="700" fill="#f7b689">停止或过期 · 不写入</text>
+<text x="849" y="489" font-size="15" font-weight="400" fill="#b6c6da">丢弃迟到结果，清理本批暂存</text>
+<text x="849" y="513" font-size="15" font-weight="400" fill="#b6c6da">保留明确原因，其他任务不受影响</text>
+<path d="M189 532v52" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<path d="M588 532v52" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<path d="M989 532v52" fill="none" stroke="#7289a9" stroke-width="1.8" marker-end="url(#end)"/>
+<rect x="34" y="587" width="1112" height="48" rx="7" fill="#213450"/>
+<text x="60" y="617" font-size="16" font-weight="700" fill="#daeaff">工作区发布一次终态　→　右侧最近任务与字幕页同步更新。工程切换后旧回执不能改动新任务或新工程。</text>
+</g></svg>

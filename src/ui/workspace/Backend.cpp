@@ -745,6 +745,11 @@ void Backend::rebuildEngine(bool deferProgram,bool proxyOnly,bool visibilityOnly
     }
     ranges.resize(merged);
     programBuildPending_ = true;
+    // Composite only the drop point. Transport can request the full graph.
+    if (deferProgram && droppingImage()) {
+        requestPicture(true,false);
+        return;
+    }
     // The async monitor already reads just the current picture window and
     // prepares its own audio. Leave the full graph pending for synchronous
     // consumers (e.g. an explicit frame grab), even across rapid undo/redo.
@@ -2338,7 +2343,7 @@ bool Backend::pasteToTrack(const QString& id,bool push) {
     return selectionEdit(push?"pastePush":"paste",0,id);
 }
 
-bool Backend::selectionEdit(const QString& action,int begin,const QString& track) {
+bool Backend::selectionEdit(const QString& action,int begin,const QString& track,const QString& grabbed) {
     if (!session_) return false;
     if (action=="selectAll") {selectRange({},0,INT_MAX,false);return true;}
     if (action=="selectForward" || action=="selectBackward") {
@@ -2349,11 +2354,13 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     auto& store=session_->store();
     const auto seq=store.loadSequence(store.sequenceIds().front());
     const bool paste=action=="paste" || action=="pastePush", move=action=="move";
+    const bool dragCopy=action=="duplicate" && !grabbed.isEmpty();
     std::vector<manduo::Clip> clips;
     std::unordered_set<std::string> chosen,groups,links;
     if (paste) clips=clipboard_;
     else {
-        for (const auto& key:selectedClips_)
+        if (dragCopy) chosen.insert(grabbed.toStdString());
+        else for (const auto& key:selectedClips_)
             if (const auto* c=manduo::findClip(seq,key.toStdString())) chosen.insert(c->clipId);
         bool changed=true;
         while (changed) {
@@ -2412,9 +2419,10 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     if (paste || move || action=="duplicate") {
         int64_t first=INT64_MAX,last=0;
         for (const auto& c:clips) {first=std::min(first,c.timeline.begin);last=std::max(last,c.timeline.end);}
-        const auto* anchor=manduo::findClip(seq,selectedClipId_.toStdString());
-        if (move && !anchor) return false;
-        const auto shift=move ? begin-anchor->timeline.begin : (paste ? playhead_:last)-first;
+        const auto* anchor=manduo::findClip(seq,(dragCopy ? grabbed : selectedClipId_).toStdString());
+        if ((move || dragCopy) && !anchor) return false;
+        if (dragCopy && (!gestureCheck_ || track.isEmpty())) return false;
+        const auto shift=(move || dragCopy) ? begin-anchor->timeline.begin : (paste ? playhead_:last)-first;
         if (first+shift<0 || last+shift>INT_MAX) {refresh(QStringLiteral("移动超出时间线范围"));return false;}
         if (paste && !track.isEmpty()) {
             const auto* dest=findTrack(seq,track.toStdString());
@@ -2452,6 +2460,13 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
             pushed=std::move(result.sequence);
         }
         for (auto c:clips) {
+            if ((move || dragCopy) && !track.isEmpty()) {
+                const auto* source=findTrack(seq,c.trackId);
+                const auto* dest=c.trackId==anchor->trackId ? findTrack(seq,track.toStdString()) : source;
+                if (!source || !dest || dest->kind!=source->kind) return false;
+                if (dragCopy && (source->locked || dest->locked)) return false;
+                c.trackId=dest->trackId;
+            }
             if (!move) {
                 c.clipId=clipKeys.at(c.clipId);
                 auto& fx=c.transform.transition;
@@ -2463,10 +2478,6 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
                 }
                 if (c.groupId) c.groupId=groupKeys.try_emplace(*c.groupId,c.clipId+"-g").first->second;
                 if (c.linkGroupId) c.linkGroupId=linkKeys.try_emplace(*c.linkGroupId,c.clipId+"-l").first->second;
-            } else if (!track.isEmpty() && c.trackId==anchor->trackId) {
-                const auto* dest=findTrack(seq,track.toStdString());
-                if (!dest || dest->kind!=findTrack(seq,c.trackId)->kind) return false;
-                c.trackId=dest->trackId;
             }
             c.timeline.begin+=shift;
             c.timeline.end+=shift;
@@ -2499,8 +2510,8 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
         }
     }
     if (ops.empty()) return false;
-    pause();
-    if (!commitOps(std::move(ops),action,&seq)) return false;
+    if (!gestureCheck_ || !gestureCheck_->preview) pause();
+    if (!commitOps(std::move(ops),dragCopy ? tr("复制片段") : action,&seq)) return false;
     if (gestureCheck_ && gestureCheck_->preview) return true;
     if (action=="cut") remember();
     selectedClips_=next;
@@ -2814,9 +2825,14 @@ void Backend::selectAsset(const QString& assetVersionId) {
     if (session_) {
         if (auto rec = session_->store().getAsset(assetVersionId.toStdString()); rec && rec->originalPath)
             sourceMedia_ = manduo::pathFromUtf8(*rec->originalPath);
-        prepareSourceWindow();
+        const bool imageDrop=droppingImage();
+        if (!imageDrop) prepareSourceWindow();
         updateSourceLength();
-        if (asyncMonitor(false)) {
+        if (imageDrop && scrubGraph_) {
+            publishMonitorFrame(false,{});
+            emit framesChanged();
+            requestPicture(false,false);
+        } else if (asyncMonitor(false)) {
             if (!sameSelection || previousMedia!=sourceMedia_) {
                 publishMonitorFrame(false,{});
                 emit framesChanged();
@@ -2954,8 +2970,17 @@ void Backend::updateSourceLength() {
     if (session_ && media_ && !sourceMedia_.empty()) {
         auto& store = session_->store();
         auto rec = store.getAsset(selectedAssetId_.toStdString());
-        auto indexed=manduo::media::MonitorReader::indexedTiming(sourceMedia_);
-        const auto info = indexed ? *indexed : media_->probeMedia(sourceMedia_);
+        manduo::media::SourceInfo info;
+        if (rec && rec->kind==manduo::project::MediaKind::Image && scrubGraph_ && droppingImage()) {
+            // Imported stills already have a size and use the project clock.
+            info.still=true;
+            info.fps=scrubGraph_->sequence.frameRate;
+            info.width=rec->width.value_or(0);
+            info.height=rec->height.value_or(0);
+        } else {
+            auto indexed=manduo::media::MonitorReader::indexedTiming(sourceMedia_);
+            info = indexed ? *indexed : media_->probeMedia(sourceMedia_);
+        }
         sourceRate_ = info.fps;
         const auto hash=rec && rec->sha256?QString::fromStdString(*rec->sha256):QString{};
         auto request=proxyRequest(selectedAssetId_);
@@ -3212,6 +3237,12 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
             qWarning()<<"metadata-ms"<<label<<dbMs<<traceTimer.elapsed();
         return true;
     }
+    // Bind the worker to the committed drop frame. A subsequent setPlayhead()
+    // would synchronously build the entire sequence again on HD projects.
+    if (result.ok && droppingImage()) {
+        playhead_=gestureCheck_->imageDropFrame;
+        emit playheadChanged();
+    }
     if (result.ok && finishingTimelineGesture && !liveGain) rebuildEngine(true);
     const auto engineMs=traceTimer.restart();
     if (result.ok) refresh(label);
@@ -3329,7 +3360,11 @@ QVariantMap Backend::finishTimelineGesture(const QVariantMap& draft, int expecte
         result.insert("conflict",true);
         return result;
     }
-    const GestureCheck check{expected,preview};
+    GestureCheck check{expected,preview};
+    if (edge=="asset" && draft.value("token").toString().isEmpty() && !asset.isEmpty()) {
+        const auto record=session_->store().getAsset(asset.toStdString());
+        if (record && record->kind==manduo::project::MediaKind::Image) check.imageDropFrame=begin;
+    }
     QScopedValueRollback<const GestureCheck*> guard(gestureCheck_, &check);
     bool ok=false;
     if (same && (edge=="in" || edge=="out")) {
@@ -3337,6 +3372,8 @@ QVariantMap Backend::finishTimelineGesture(const QVariantMap& draft, int expecte
             const int delta=edge=="in"?begin-int(clip->timeline.begin):end-int(clip->timeline.end);
             ok=precisionEdit("ripple",delta,false,edge=="in"?"start":"end",id);
         } else ok=trimSelected(begin,end,id,expected,projectPath());
+    } else if (same && edge=="copy") {
+        ok=selectionEdit("duplicate",begin,track,id);
     } else if (same && edge=="move" && selectedClipId_==id &&
                draft.value("selection").toStringList()==selectedClips_) {
         bool complete=true;
@@ -3818,7 +3855,7 @@ bool Backend::placeDrop(const manduo::Sequence& seq,const QString& track,const Q
     const bool preview=gestureCheck_ && gestureCheck_->preview;
     if (!preview) pause();
     if (!commitOps(std::move(ops),tr("拖入素材"),&seq)) return false;
-    if (!preview) setPlayhead(int(range.begin));
+    if (!preview && !droppingImage()) setPlayhead(int(range.begin));
     return true;
 }
 
@@ -4734,6 +4771,7 @@ bool Backend::invokeAction(const QString& actionId) {
             break;
         }
     }
+    if (command == "fitProgramView") { emit fitProgramViewRequested(); return true; }
     if (command == "togglePlay") { togglePlay(); return true; }
     if (command == "pressJ") { pressJ(); return true; }
     if (command == "pressK") { pressK(); return true; }
@@ -5192,14 +5230,15 @@ QStringList urlsToPaths(const QVariant& urls) {
 
 bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId, const QString& paired) {
     if (!session_) return false;
-    if (!assetId.isEmpty() && assetId != selectedAssetId_) selectAsset(assetId);
+    const bool imageDrop=droppingImage();
+    if (!imageDrop && !assetId.isEmpty() && assetId != selectedAssetId_) selectAsset(assetId);
     auto& store = session_->store();
     if (store.sequenceIds().empty()) {
         refresh(tr("请先选择序列"));
         return false;
     }
     auto seq = store.loadSequence(store.sequenceIds().front());
-    std::string id = selectedAssetId_.toStdString();
+    std::string id = (imageDrop ? assetId : selectedAssetId_).toStdString();
     if (id.empty()) {
         refresh(tr("请先选择素材"));
         return false;
@@ -5222,9 +5261,12 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
         refresh(tr("请检查目标轨道和落点"));
         return false;
     }
-    return placeDrop(seq,QString::fromStdString(dest->trackId),paired,id,{atFrame,atFrame+dur},
+    const bool ok=placeDrop(seq,QString::fromStdString(dest->trackId),paired,id,{atFrame,atFrame+dur},
                      sourceFromFrames(0,seq.frameRate),sourceFromFrames(dur,seq.frameRate),
                      preferAudio,!preferAudio && linkAudio);
+    if (ok && imageDrop && !gestureCheck_->preview && (selectedAssetId_!=assetId || sourceFrame_.isNull()))
+        selectAsset(assetId);
+    return ok;
 }
 
 

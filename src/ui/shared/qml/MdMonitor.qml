@@ -125,6 +125,9 @@ Item {
     }
     Connections {
         target: backend
+        function onFitProgramViewRequested() {
+            if (root.program && !box.gesture) viewer.resetView()
+        }
         function onSelectionChanged() {
             if (root.transformMode && backend.selectedClipId!==box.lastSelection) {
                 box.lastSelection=backend.selectedClipId
@@ -565,8 +568,9 @@ Item {
                                        ? programCache.y+programCache.height+4 : 4
                     pixelSize: 11
                     text: Math.round(viewer.zoom*100)+"%"
-                    tooltipText: root.english ? "Fit to viewer" : "适应窗口"
-                    onClicked: viewer.resetView()
+                    readonly property string binding: root.reviewWindow?.actionBindings?.["preview.fit"]?.join(" / ") || ""
+                    tooltipText: (root.english ? "Fit to viewer" : "适应窗口") + (binding ? "  " + binding : "")
+                    onClicked: backend.invokeAction("preview.fit")
                 }
                 MdButton {
                     id: resolution

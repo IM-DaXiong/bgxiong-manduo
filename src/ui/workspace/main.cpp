@@ -3414,7 +3414,8 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     QTemporaryDir timelineSettings;
-    if (arguments.contains("--self-test-ripple-delete") || arguments.contains("--self-test-timeline-selection") ||
+    if (arguments.contains("--self-test-image-drop") || arguments.contains("--self-test-alt-copy") ||
+        arguments.contains("--self-test-ripple-delete") || arguments.contains("--self-test-timeline-selection") ||
         arguments.contains("--self-test-preview-resolution")) {
         if (!timelineSettings.isValid()) return 2;
         const auto path=timelineSettings.filePath("settings.ini");
@@ -4324,6 +4325,8 @@ int main(int argc, char* argv[]) {
 #include "ClipLabelsSelfTest.inc"
 #include "PreviewResolutionSelfTest.inc"
 #include "TimelineSelectionSelfTest.inc"
+#include "ImageDropSelfTest.inc"
+#include "AltCopySelfTest.inc"
 #include "RippleDeleteSelfTest.inc"
 #include "SilenceEditSelfTest.inc"
     if (arguments.contains("--self-test-panels")) {

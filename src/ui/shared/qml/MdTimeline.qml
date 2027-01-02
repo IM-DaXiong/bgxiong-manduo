@@ -1402,18 +1402,19 @@ Rectangle {
         showPartner(audio,frame,length)
         return allowed ? {frame:frame,trackId:row.modelData.trackId,partner:audio} : null
     }
-    function showPartner(id,begin,length,fillColor,inkColor) {
-        const second=id ? audioPane.trackItem(id) : null
+    function showPartner(id,begin,length,fillColor,inkColor,video = false) {
+        const pane = video ? videoPane : audioPane
+        const second=id ? pane.trackItem(id) : null
         audioGhost.shown=!!second
         if (!second) return
-        const top=second.mapToItem(audioPane,0,0).y
-        if (top<0 || top+second.mediaHeight>audioPane.height)
-            audioPane.panTo(audioPane.contentY+top)
+        const top=second.mapToItem(pane,0,0).y
+        if (top<0 || top+second.mediaHeight>pane.height)
+            pane.panTo(pane.contentY+top)
         audioGhost.x=root.xOf(begin)
         audioGhost.width=Math.max(4,length*pixelsPerFrame)
         audioGhost.y=second.mapToItem(body,0,0).y
         audioGhost.height=second.mediaHeight-2
-        audioGhost.color=fillColor || backend.displaySkin.clipAudio
+        audioGhost.color=fillColor || (video ? backend.displaySkin.clipVideo : backend.displaySkin.clipAudio)
         audioGhost.textColor=inkColor || backend.displaySkin.text
     }
     function previewAssetDrag(scenePosition, alias, duration, info) {
@@ -1461,6 +1462,33 @@ Rectangle {
         root.cancelAssetDrag()
     }
 
+    // Copy keeps every original in place, including the grabbed clip and
+    // linked sound. Capture group membership once, outside the motion loop.
+    function copyMembers(ids) {
+        const selected = new Set(ids), seen = new Set(), groups = new Set(), linked = new Set()
+        const members = []
+        let changed = true
+        while (changed) {
+            changed = false
+            for (const track of allTracks) for (const clip of track.clips || []) {
+                if (seen.has(clip.clipId)) continue
+                if (!selected.has(clip.clipId) && !groups.has(clip.groupId) && !linked.has(clip.linkGroupId)) continue
+                seen.add(clip.clipId)
+                if (clip.groupId && !groups.has(clip.groupId)) { groups.add(clip.groupId); changed = true }
+                if (clip.linkGroupId && !linked.has(clip.linkGroupId)) { linked.add(clip.linkGroupId); changed = true }
+                members.push({track,clip})
+            }
+        }
+        return members
+    }
+    function copyFits(members, anchor, track, delta) {
+        return !!members && members.length > 0 && members.every(m => {
+            const dest = m.track.trackId === anchor.trackId ? track : m.track
+            const span = m.clip.timeline
+            return !m.track.locked && span.begin + delta >= 0 && span.end + delta <= 2147483647 &&
+                !overlaps(dest, span.begin + delta, span.end + delta, null)
+        })
+    }
     function previewClip(control, mouse, edge) {
         const point = control.mapToItem(body, mouse.x, mouse.y)
         // A ripple head edit changes the source in-point, not the timeline
@@ -1480,7 +1508,11 @@ Rectangle {
         const track = row ? row.modelData : null
         let allowed = (rippleHead || point.x >= nameWidth) && !!track && !track.locked && track.kind === origin.modelData.kind
         snapGuideFrame = -1
-        if (allowed && !(mouse.modifiers & Qt.AltModifier)) {
+        const copying = edge === "move" && control.copyIntent
+        if (copying) {
+            allowed = allowed && point.x < body.width && clip.timeline.begin + delta >= 0 &&
+                copyFits(control.copyDraft, clip, track, delta)
+        } else if (allowed && !(mouse.modifiers & Qt.AltModifier)) {
             const positions = edge === "move" ? [begin, end] : [edge === "in" ? begin : end]
             const adjustment = snapOffset(positions, clip, delta =>
                 canSnapClip(track, clip, begin + (edge === "out" ? 0 : delta),
@@ -1488,9 +1520,10 @@ Rectangle {
             if (edge !== "out") begin += adjustment
             if (edge !== "in") end += adjustment
         }
-        if (allowed && (edge !== "move" || backend.selectedClips.length<=1))
+        if (!copying && allowed && (edge !== "move" || backend.selectedClips.length<=1))
             allowed=canSnapClip(track,clip,begin,end,edge)
-        let label = control.dragLabel
+        let label = copying ? (allowed ? (english ? "+ Copy  " : "+ 复制  ") + control.dragLabel
+                                       : (english ? "Cannot copy here" : "无法复制到这里")) : control.dragLabel
         if (edge !== "move") {
             const inSource = begin >= (rippleHead ? control.trimBounds.rippleBegin : control.trimBounds.begin) && end <= control.trimBounds.end
             allowed = allowed && inSource
@@ -1509,12 +1542,12 @@ Rectangle {
         }
         showGhost(row, rippleHead ? clip.timeline.begin : begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed,
                   root.labelSwatch(clip.clipId), root.labelTextColor(clip.clipId))
-        const partner=allowed && edge==="move" && track.kind==="video" && clip.linkGroupId
-            ? (links.get(clip.linkGroupId)||[]).find(entry=>entry.track.kind==="audio") : null
+        const partner=allowed && edge==="move" && (copying || track.kind==="video") && clip.linkGroupId
+            ? (links.get(clip.linkGroupId)||[]).find(entry=>entry.track.kind!==track.kind) : null
         if (partner) {
             const span=partner.clip.timeline
             showPartner(partner.track.trackId,span.begin+begin-clip.timeline.begin,span.end-span.begin,
-                        root.labelSwatch(partner.clip.clipId), root.labelTextColor(partner.clip.clipId))
+                        root.labelSwatch(partner.clip.clipId), root.labelTextColor(partner.clip.clipId), partner.track.kind==="video")
         } else audioGhost.shown=false
         return {begin: begin, end: end, track: track, allowed: allowed}
     }
@@ -2076,6 +2109,7 @@ Rectangle {
         property bool groupCandidate: false
         property bool slidingGroup: false
         property bool copyIntent: false
+        property var copyDraft: null
         property real gainStartY: 0
         property bool adjustingGain: false
         onAdjustingGainChanged: root.activeGainLine = adjustingGain && !gainSegment ? gainLine : null
@@ -2100,13 +2134,14 @@ Rectangle {
                 else backend.previewTimelineGain(pressClipId, gainLine.stored)
             }
             adjustingGain=false
+            copyDraft=null
             backend.endTimelineGesture()
             root.clipCaptured=false
             canceledDrag=true
             updated=false
             root.cancelAssetDrag()
         }
-        Shortcut {sequence:"Esc";enabled:gesture.pressed && gesture.hasMoved;onActivated:gesture.abortMove()}
+        Shortcut {sequences:["Esc","Alt+Esc"];enabled:gesture.pressed && gesture.hasMoved;onActivated:gesture.abortMove()}
         FrameAnimation {
             running:gesture.pressed && gesture.updated
             onTriggered:{
@@ -2139,6 +2174,8 @@ Rectangle {
                        ? (gainLine.dropError || gainSegment.blocked ? Qt.ForbiddenCursor :
                           copyIntent ? Qt.DragCopyCursor : Qt.DragMoveCursor)
                      : adjustingGain && slidingGroup ? Qt.SizeHorCursor
+                     : pressed && copyIntent && hasMoved && !canceledDrag
+                       ? (dragGhost.allowed ? Qt.DragCopyCursor : Qt.ForbiddenCursor)
                      : overGroup ? Qt.SizeAllCursor
                      : (selectingWave || (!pressed && waveZone)) ? Qt.CrossCursor
                      : (adjustingGain || (!pressed && nearGain)) ? Qt.SizeVerCursor
@@ -2194,11 +2231,16 @@ Rectangle {
             pressFrame = root.frameAt(pressPoint.x)
             hasMoved = false
             dragLabel = backend.assetDisplayName(gestureClip.assetVersionId)
-            if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier) || !backend.selectedClips.includes(gestureClip.clipId))
-                backend.chooseClip(gestureClip.clipId, !!(mouse.modifiers & Qt.ControlModifier), !!(mouse.modifiers & Qt.ShiftModifier))
-            else if (backend.selectedClipId !== gestureClip.clipId)
-                backend.focusSelectedClip(gestureClip.clipId)
+            // Selecting an audio clip can change toolbar height and move
+            // the track under the pointer. Select the copy only on success.
+            if (!copyIntent || edge !== "move" || groupCandidate) {
+                if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier) || !backend.selectedClips.includes(gestureClip.clipId))
+                    backend.chooseClip(gestureClip.clipId, !!(mouse.modifiers & Qt.ControlModifier), !!(mouse.modifiers & Qt.ShiftModifier))
+                else if (backend.selectedClipId !== gestureClip.clipId)
+                    backend.focusSelectedClip(gestureClip.clipId)
+            }
             pressSelection=Array.from(backend.selectedClips)
+            copyDraft=null
             if ((!gainCandidate && !waveCandidate) || !backend.playing) backend.activateMonitor("program")
         }
         onPositionChanged: function(mouse) {
@@ -2257,6 +2299,8 @@ Rectangle {
                 ? Math.abs(point.x - pressPoint.x) >= 4 || Math.abs(point.y - pressPoint.y) >= 4
                 : (root.rippleTrim && edge==="in" ? Math.abs(point.x-pressPoint.x)>=root.pixelsPerFrame/2
                                                   : root.frameAt(point.x) !== pressFrame))
+            if (hasMoved && copyIntent && edge==="move" && !copyDraft)
+                copyDraft=root.copyMembers([pressClipId])
             dragPoint=point
             dragModifiers=mouse.modifiers
             if (hasMoved && !canceledDrag) updated=true
@@ -2304,6 +2348,7 @@ Rectangle {
                 return
             }
             const target = root.previewClip(gesture, mouse, edge)
+            copyDraft=null
             if (!target.allowed || (target.begin === gestureClip.timeline.begin
                     && target.end === gestureClip.timeline.end && target.track.trackId === gestureClip.trackId)) {
                 backend.endTimelineGesture()
@@ -2314,7 +2359,8 @@ Rectangle {
             root.pendingClipEdit = {clipId: gestureClip.clipId, begin: target.begin, end: target.end,
                 originTrack:gestureClip.trackId, originBegin:gestureClip.timeline.begin, originEnd:gestureClip.timeline.end,
                 asset:gestureClip.assetVersionId, selection:pressSelection, ripple:root.rippleTrim,
-                trackId: target.track.trackId, edge: edge, projectId: ownerId, path:ownerPath, revision:pressRevision}
+                trackId: target.track.trackId, edge: edge==="move" && copyIntent ? "copy" : edge,
+                projectId: ownerId, path:ownerPath, revision:pressRevision}
         }
         onCanceled: abortMove()
         Connections {

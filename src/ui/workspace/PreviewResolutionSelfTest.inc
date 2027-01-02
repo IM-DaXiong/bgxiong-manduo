@@ -40,9 +40,75 @@ if (arguments.contains("--self-test-preview-resolution")) {
         return ok && backend.sequenceJson()==seq && backend.revision()==revision;
     };
     if (!sized(3840)) return 975;
+    if (!wait([&]{return hit("programNavigation") && win->isActive();})) return 982;
+    auto* view=hit("programViewport");
+    auto* canvas=hit("programCanvas");
+    if (!view || !canvas) return 983;
+    auto wheel=[&](int steps) {
+        const auto pos=view->mapToScene({view->width()*.65,view->height()*.4});
+        QWheelEvent event(pos,win->mapToGlobal(pos),{},QPoint(0,120*steps),
+                          Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QCoreApplication::sendEvent(win,&event);
+    };
+    auto pan=[&] {
+        auto p=view->mapToScene(view->boundingRect().center());
+        const auto before=view->property("panX").toReal();
+        for (auto type:{QEvent::MouseButtonPress,QEvent::MouseMove,QEvent::MouseButtonRelease}) {
+            if (type==QEvent::MouseMove) p+=QPointF(48,25);
+            QMouseEvent event(type,p,p,win->mapToGlobal(p),type==QEvent::MouseMove?Qt::NoButton:Qt::MiddleButton,
+                type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::MiddleButton,Qt::NoModifier);
+            QCoreApplication::sendEvent(win,&event);
+        }
+        return std::abs(view->property("panX").toReal()-before-48)<.01;
+    };
+    auto keyZ=[&](Qt::KeyboardModifiers mods=Qt::NoModifier) {
+        for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+            QKeyEvent key(type,Qt::Key_Z,mods);
+            QCoreApplication::sendEvent(win,&key);
+        }
+    };
+    auto fits=[&] {
+        keyZ();
+        return view->property("zoom").toReal()==1 && !view->property("panX").toReal() &&
+            !view->property("panY").toReal() && !hit("resetProgramView") &&
+            std::abs(canvas->x()*2+canvas->width()-view->width())<.01 &&
+            std::abs(canvas->y()*2+canvas->height()-view->height())<.01 &&
+            std::abs(canvas->width()-std::min(view->width(),view->height()*16/9))<.01 &&
+            backend.sequenceJson()==seq && backend.revision()==revision;
+    };
+    const auto head=backend.playhead();
+    wheel(3);
+    const auto zoom=view->property("zoom").toReal();
+    if (zoom<=1 || !hit("resetProgramView")) return 984;
+    for (auto mod:{Qt::ShiftModifier,Qt::AltModifier}) {
+        keyZ(mod);
+        if (view->property("zoom").toReal()!=zoom) return 985;
+    }
+    QVector<QQuickItem*> clocks;
+    collectNamed(hit("programMonitor"),"monitorClock",clocks);
+    auto* clock=clocks.value(0);
+    if (!clock) return 986;
+    clock->forceActiveFocus();
+    keyZ();
+    if (win->property("shortcutOk").toBool() || view->property("zoom").toReal()!=zoom) return 987;
+    view->forceActiveFocus();
+    if (!fits()) return 988;
+    wheel(-3);
+    if (view->property("zoom").toReal()>=1 || !fits()) return 989;
+    if (!pan() || !fits()) return 990;
+    wheel(2);
+    if (!pan() || !fits() || backend.playhead()!=head || backend.previewLimit()!=0) return 991;
+    qInfo()<<"program fit: zoom in/out, pan, combined, modified Z and text focus passed";
     for (int cap:{2560,1920,1280,0}) {
-        if (!click("programPreviewResolution") || !click("programPreviewResolution."+QString::number(cap)) ||
+        if (cap==2560) wheel(2);
+        if (!click("programPreviewResolution")) return 976;
+        if (cap==2560) {
+            keyZ();
+            if (view->property("zoom").toReal()<=1) return 992;
+        }
+        if (!click("programPreviewResolution."+QString::number(cap)) ||
             backend.previewLimit()!=cap || !sized(cap?cap:3840)) return 976;
+        if (cap==2560 && (!fits() || backend.previewLimit()!=cap)) return 993;
     }
     backend.setPreviewLimit(1280);
     backend.setPreviewLimit(2560);

@@ -545,6 +545,7 @@ signals:
     void previewCacheChanged();
     void showProxyQueue();
     void activeMonitorChanged();
+    void fitProgramViewRequested();
     void timelineCommand(const QString& command);
     void selectionChanged();
     void silenceAnalyzed(int cuts,int frames,QString message);
@@ -662,8 +663,9 @@ private:
     QVariantMap editGainMarquee(const manduo::Sequence& seq, const QVariantList& selection,
                                 const manduo::Id& grabbed, int64_t inner, double at, double change,
                                 const manduo::Id& target, MarqueeEdit edit, bool preview);
-    struct GestureCheck { int expected; bool preview; };
+    struct GestureCheck { int expected; bool preview; int imageDropFrame = -1; };
     const GestureCheck* gestureCheck_ = nullptr;
+    bool droppingImage() const { return gestureCheck_ && gestureCheck_->imageDropFrame>=0; }
     struct SilenceJob;
     std::shared_ptr<SilenceJob> silenceJob_;
     bool silenceCurrent() const;
@@ -783,7 +785,7 @@ private:
     int markOut_{0};
     int shuttleRate_{0};
     QString activeMonitor_{"program"};
-    bool selectionEdit(const QString& action,int begin=0,const QString& track={});
+    bool selectionEdit(const QString& action,int begin=0,const QString& track={},const QString& grabbed={});
     QStringList selectedClips_;
     struct SequenceView { QString id; int frame,inPoint,outPoint,loop; };
     QList<SequenceView> sequenceParents_;

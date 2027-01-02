@@ -300,6 +300,12 @@
       "command": "slideForward"
     },
     {
+      "id": "preview.fit",
+      "label": "节目画面适应窗口",
+      "sequences": ["Z"],
+      "command": "fitProgramView"
+    },
+    {
       "id": "preview.audition",
       "label": "扬声器试听",
       "sequences": [

@@ -62,6 +62,8 @@ Manduo 使用独立工程文件 `project.manduo`，请为新工程选择新目�
 
 Windows 开发版发布和安装版安装时，会先探测当前批次的工具，再将接入说明和 `mcp.json` 登记到 `%LOCALAPPDATA%\BGXiong\Manduo\mcp-connect`。在剪辑台使用「复制给智能体」，或按[接入说明](src/agent/接入说明.md)读取本机登记。连接后执行 `python tests/acceptance/mcp_connection.py` 核验服务身份、工具清单和说明资源。
 
+人工剪辑后，在源码目录运行 `python scripts/map_timeline.py dump.json --track A1 --asset voice --points words.json`，从完整的 `manduo_dump_sequence` 结果批量定位口播词。轨号与素材版本按实际项目填写。见[输入格式、合组和剪点核对](docs/dev/plans/20270102-PLAN-剪后口播定位与碎片合组.md#智能体调用)。
+
 ## 安装与分发
 
 新产品使用 `%LOCALAPPDATA%\Programs\BGXiong\Manduo`，旧工具和历史工程独立保留。开发人员在修改 [分发配置](contracts/manduo-distribution.json) 后运行 `python scripts/sync-distribution.py` 生成主程序和发布器副本，跨仓交付前执行 `python scripts/sync-distribution.py --check`。构建与验签流程见[更名与安装计划](docs/dev/plans/20261226-PLAN-Manduo更名与新工具安装.md)。

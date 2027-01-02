@@ -127,6 +127,8 @@ struct SetMarker { int64_t frame; std::string name; Id id; std::string binding{"
 struct SetCaptions { std::vector<Cue> cues; };
 struct SetAdjustments { std::vector<Adjustment> adjustments; };
 
+struct SetClipColor { Id clipId; std::string labelColor; };
+
 struct SetClipMembership {
     Id clipId;
     std::optional<Id> groupId, linkGroupId;
@@ -142,7 +144,7 @@ struct EditTrack {
 
 using Command = std::variant<EditTrack,SetCaptions,SetMarker,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetSpeedCurve, SetTrackLock, SetTrackMute, SetTrackGain,
-                             AddTrack, UnlinkClip, SetMasterGain, SetAdjustments>;
+                             AddTrack, UnlinkClip, SetMasterGain, SetAdjustments, SetClipColor>;
 
 struct EditBatch {
     Id projectId;

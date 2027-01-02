@@ -272,7 +272,12 @@ ApplicationWindow {
         }
     }
     MdMotionProject { id: motion; anchors.centerIn: parent; width: Math.min(root.width-32,700) }
-    MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
+    MdCaptions {
+        id: subtitles
+        anchors.centerIn: parent
+        width: Math.min(root.width - 32, populated ? 1000 : 464)
+        height: Math.min(root.height - 32, populated ? 608 : 338)
+    }
     MdDialog {
         id: syncDialog
         objectName: "firstSyncDialog"

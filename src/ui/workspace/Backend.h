@@ -67,11 +67,14 @@ class Backend : public QObject {
     Q_PROPERTY(QString projectName READ projectName NOTIFY projectChanged)
     Q_PROPERTY(QString canvasName READ canvasName NOTIFY projectChanged)
     Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY projectChanged)
-    Q_PROPERTY(int revision READ revision NOTIFY projectChanged)
+    Q_PROPERTY(int revision READ revision NOTIFY timelineMetadataChanged)
+    Q_PROPERTY(QVariantList timelineMarkers READ timelineMarkers NOTIFY timelineMetadataChanged)
+    Q_PROPERTY(QVariantMap timelineTrackFlags READ timelineTrackFlags NOTIFY timelineTrackFlagsChanged)
+    Q_PROPERTY(QVariantMap timelineColors READ timelineColors NOTIFY timelineColorsChanged)
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
     Q_PROPERTY(bool exporting READ exporting NOTIFY exportChanged)
     Q_PROPERTY(QVariantList exportJobs READ exportJobs NOTIFY exportChanged)
-    Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY timelineMetadataChanged)
     Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
     Q_PROPERTY(int proxyProgress READ proxyProgress NOTIFY proxyChanged)
     Q_PROPERTY(QString previewCacheState READ previewCacheState NOTIFY previewCacheChanged)
@@ -244,6 +247,10 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void step(int frames);
     Q_INVOKABLE void setPlayhead(int frame);
+    QVariantList timelineMarkers() const;
+    QVariantMap timelineColors() const;
+    Q_INVOKABLE bool quickMarker();
+    Q_INVOKABLE bool setSelectionColor(const QString& labelColor);
     Q_INVOKABLE bool setMarker(int frame,const QString& name,const QString& binding="timeline",const QString& clipId={});
     Q_INVOKABLE void setSourcePlayhead(int frame);
     Q_INVOKABLE void scrubMonitor(bool program, int frame, bool dragging = false);
@@ -402,7 +409,7 @@ public:
     Q_INVOKABLE bool exportProjectFile(const QString& path);
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool previewClipGain(double gainDb);
-    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height, bool defer=false, int offset=0, int fullWidth=0);
+    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height, bool defer=false, int offset=0, int fullWidth=0, double pixelsPerFrame=0);
     Q_INVOKABLE bool setVisual(const QString& json,bool preview=false,bool monitorGesture=false);
     Q_INVOKABLE int prepareTransformPreview(bool active,int viewportPixels=0);
     QImage transformLayer(const QString& name) const;
@@ -439,6 +446,8 @@ public:
     Q_INVOKABLE void cancelMixerEdit();
     QVariantMap mixLevels() const {return mixLevels_;}
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
+    QVariantMap timelineTrackFlags() const;
+    Q_INVOKABLE bool setTrackFlags(const QStringList& trackIds, const QString& field, bool value, int expectedRevision);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
     Q_INVOKABLE bool setTrackMuted(const QString& trackId, bool muted);
@@ -510,6 +519,9 @@ signals:
     void transformPreviewInvalidated();
     void transformPreviewReady(int token,bool hasAbove);
     void projectChanged();
+    void timelineMetadataChanged();
+    void timelineColorsChanged();
+    void timelineTrackFlagsChanged();
     void playingChanged();
     void playbackStarted();
     void recoveryChanged();
@@ -593,7 +605,8 @@ private:
     std::shared_ptr<QLockFile> libraryLease_;
     void activateProject(std::shared_ptr<manduo::application::Session> next, std::shared_ptr<QLockFile> lease = {});
     void refresh(const QString& status);
-    void rebuildEngine(bool deferProgram = false, bool proxyOnly = false);
+    QTimer visibilityTimer_;
+    void rebuildEngine(bool deferProgram = false, bool proxyOnly = false, bool visibilityOnly = false);
     void pullFrames(bool playback = false);
     QImage blankProgramFrame();
     int monitorIndex_[2]{-1,-1};

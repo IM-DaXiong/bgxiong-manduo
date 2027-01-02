@@ -48,6 +48,28 @@ static InsertClip insert(const Id& clip, const Id& track, int64_t b, int64_t e) 
 
 int main() {
     try {
+        {
+            auto seeded=applyBatch(demoSequence(),{insert("voice","A1",0,24),insert("image","V1",0,24)});
+            CHECK(seeded.ok);
+            auto original=sequenceFromJson(toJson(seeded.sequence));
+            CHECK(findClip(original,"voice")->labelColor.empty());
+            CHECK(!toJson(*findClip(original,"voice")).contains("labelColor"));
+            for (const auto* color:{"red","orange","yellow","green","teal","blue","purple","pink"}) {
+                const auto encoded=commandToJson(SetClipColor{"voice",color});
+                CHECK(encoded.at("op")=="setClipColor" && encoded.at("labelColor")==color);
+                auto colored=applyBatch(original,{commandFromJson(encoded),SetClipColor{"image",color}});
+                CHECK(colored.ok);
+                auto snapshot=sequenceFromJson(toJson(colored.sequence));
+                CHECK(findClip(snapshot,"voice")->labelColor==color && findClip(snapshot,"image")->labelColor==color);
+                auto cleared=applyBatch(snapshot,{SetClipColor{"voice",""},SetClipColor{"image",""}});
+                CHECK(cleared.ok && cleared.sequence.audioTracks==original.audioTracks &&
+                      cleared.sequence.videoTracks==original.videoTracks);
+            }
+            CHECK(!applyBatch(original,{SetClipColor{"voice","#123456"}}).ok);
+            CHECK(!applyBatch(original,{SetClipColor{"missing","blue"}}).ok);
+            original.audioTracks[0].locked=true;
+            CHECK(!applyBatch(original,{SetClipColor{"voice","green"}}).ok);
+        }
         CHECK(ticksToProjectFrame(2500, {1, 24000}, {24, 1}) == 3);
         CHECK(ticksToProjectFrame(3750, {1, 90000}, {24, 1}) == 1);
         auto seq = demoSequence();
@@ -407,7 +429,7 @@ int main() {
             EditBatch splitBatch = eb;
             splitBatch.requestId = "roughcut-07-split";
             splitBatch.expectedRevision = 1;
-            splitBatch.operations = {SplitClip{"clip-7", 240, "clip-7b"}};
+            splitBatch.operations = {SetClipColor{"clip-7","purple"},SplitClip{"clip-7", 240, "clip-7b"}};
             const auto splitCommit = store.commit(splitBatch);
             CHECK(splitCommit.ok);
             CHECK(splitCommit.newRevision == 2);
@@ -416,6 +438,7 @@ int main() {
             const auto* l = findClip(loaded, "clip-7");
             const auto* rgt = findClip(loaded, "clip-7b");
             CHECK(l && rgt);
+            CHECK(l->labelColor=="purple" && rgt->labelColor=="purple");
             CHECK((l->timeline == HalfOpenRange{192, 240}));
             CHECK((rgt->timeline == HalfOpenRange{240, 288}));
             auto ripple=splitBatch;
@@ -431,6 +454,17 @@ int main() {
             auto restored=project::ProjectStore::open(dir).loadSequence("seq-1");
             CHECK(restored.videoTracks==applyBatch(loaded,ripple.operations).sequence.videoTracks);
             CHECK(findClip(restored,"clip-7b")->timeline.begin==220);
+            EditBatch clear=eb;
+            clear.requestId="clear-clip-color";
+            clear.expectedRevision=restored.revision;
+            clear.operations={SetClipColor{"clip-7b",""}};
+            auto cleared=reopened.commit(clear);
+            CHECK(cleared.ok);
+            auto readback=project::ProjectStore::open(dir).loadSequence("seq-1");
+            CHECK(findClip(readback,"clip-7b")->labelColor.empty());
+            CHECK(reopened.undo(cleared.undoToken,"restore-color").ok);
+            auto recovered=reopened.loadSequence("seq-1");
+            CHECK(findClip(recovered,"clip-7b")->labelColor=="purple");
         }
         std::filesystem::remove_all(dir, ec);
 

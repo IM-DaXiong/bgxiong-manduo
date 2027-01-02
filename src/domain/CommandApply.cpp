@@ -1021,6 +1021,19 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
                 o.ok=true;
                 return o;
             }
+            else if constexpr (std::is_same_v<T, SetClipColor>) {
+                ApplyOutcome o;
+                Track* track=nullptr;
+                auto* clip=requireClip(sequence,cmd.clipId,o.error,index,&track);
+                if (!clip || !ensureUnlocked(*track,o.error,index)) return fail(std::move(sequence),o.error);
+                if (!isClipLabelColor(cmd.labelColor))
+                    return fail(std::move(sequence),{index,"invalid_clip_color","Unknown clip label color"});
+                clip->labelColor=cmd.labelColor;
+                pushChange(o,"setClipColor",clip->clipId,clip->timeline,clip->timeline,track->trackId);
+                o.sequence=std::move(sequence);
+                o.ok=true;
+                return o;
+            }
             else if constexpr (std::is_same_v<T, SetClipMembership>) {
                 ApplyOutcome o;
                 Track* track=nullptr;

@@ -16,6 +16,16 @@ Rectangle {
         return JSON.parse(backend.selectedClipJson || "{}").linkGroupId || ""
     }
     property bool english: false
+    // Label colors are persistent clip metadata, independent of selection and theme.
+    readonly property var clipPalette: ({
+        red:"#f56461", orange:"#ff9945", yellow:"#f5d24a", green:"#6acb62",
+        teal:"#39c9ba", blue:"#5599fa", purple:"#ad80ee", pink:"#fa87bd"
+    })
+    readonly property var clipLabels: backend.timelineColors
+    function labelSwatch(clipId) {
+        const key = root.clipLabels[clipId]
+        return typeof key === "string" && root.clipPalette[key] || ""
+    }
     MdMenu {
         id: clipMenu
         objectName: "clipDeleteMenu"
@@ -26,6 +36,31 @@ Rectangle {
             project === backend.projectPath && revision === backend.revision
         Action { text: qsTr("删除"); enabled: clipMenu.valid; onTriggered: backend.deleteSelected() }
         Action { text: qsTr("波纹删除"); enabled: clipMenu.valid; onTriggered: backend.rippleDeleteSelected() }
+        MdMenu {
+            id: colorMenu
+            objectName: "clipColorMenu"
+            title: root.english ? "Clip color" : "片段颜色"
+            enabled: clipMenu.valid
+            swatches: root.clipPalette
+            Instantiator {
+                model: [
+                    ["red", "红色", "Red"], ["orange", "橙色", "Orange"],
+                    ["yellow", "黄色", "Yellow"], ["green", "绿色", "Green"],
+                    ["teal", "青色", "Teal"], ["blue", "蓝色", "Blue"],
+                    ["purple", "紫色", "Purple"], ["pink", "粉色", "Pink"],
+                    ["", "恢复默认", "Reset color"]
+                ]
+                delegate: Action {
+                    required property var modelData
+                    objectName: modelData[0] || "resetColor"
+                    text: modelData[root.english ? 2 : 1]
+                    enabled: clipMenu.valid
+                    onTriggered: if (clipMenu.valid) backend.setSelectionColor(modelData[0])
+                }
+                onObjectAdded: function(i, item) { colorMenu.insertAction(i, item) }
+                onObjectRemoved: function(i, item) { colorMenu.removeAction(item) }
+            }
+        }
     }
     readonly property var actionKeys: {
         const keys={}
@@ -240,11 +275,30 @@ Rectangle {
     property int nameWidth: Math.max(88, Number(backend.layoutValue("trackNameWidth", 132)))
     property bool selectionFollows: Boolean(backend.layoutValue("selectionFollowsPlayhead",false))
     property var excludedTracks: ({})
-    function toggleSelectionTrack(id) {
-        const next = Object.assign({},excludedTracks)
-        next[id] = !next[id]
-        excludedTracks = next
-        syncSelection()
+    readonly property var trackFlags: backend.timelineTrackFlags
+    property var trackBrush: null
+    function commitTrackBrush(brush) {
+        if (!brush || brush.revision !== backend.revision || brush.path !== backend.projectPath ||
+            brush.sequenceId !== seq.sequenceId) return
+        if (brush.field === "excluded") {
+            const next = Object.assign({}, excludedTracks)
+            for (const id of brush.ids) next[id] = brush.value
+            excludedTracks = next
+            syncSelection()
+        } else {
+            backend.setTrackFlags(brush.ids, brush.field, brush.value, brush.revision)
+        }
+    }
+    Connections {
+        target: root.Window.window
+        function onActiveChanged() {
+            if (!root.Window.window.active) root.trackBrush = null
+        }
+    }
+    Shortcut {
+        sequence: "Esc"
+        enabled: !!root.trackBrush
+        onActivated: root.trackBrush = null
     }
     function syncSelection() {
         if (!selectionFollows || backend.activeMonitor !== "program" || clipCaptured ||
@@ -272,6 +326,59 @@ Rectangle {
             backend.selectClip(hit)
     }
     component TrackButton: MdButton {
+        id: trackControl
+        required property string field
+        required property var lane
+        readonly property string laneId: lane.trackId
+        readonly property bool stored: field === "excluded" ? !!root.excludedTracks[laneId]
+            : !!(root.trackFlags[laneId]?.[field] ?? lane[field])
+        readonly property bool staged: root.trackBrush?.field === field && root.trackBrush.ids.includes(laneId)
+            ? root.trackBrush.value : stored
+        primary: field === "excluded" || field === "hidden" ? !staged : staged
+        function newBrush() {
+            return {field, value: !stored, ids: [laneId], path: backend.projectPath,
+                    revision: backend.revision, sequenceId: root.seq.sequenceId}
+        }
+        // Keyboard and accessibility activation still go through the original button.
+        onClicked: if (!root.trackBrush) root.commitTrackBrush(newBrush())
+        MouseArea {
+            id: brushPointer
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton
+            preventStealing: true
+            onPressed: mouse => {
+                root.takeOver()
+                trackControl.forceActiveFocus(Qt.MouseFocusReason)
+                const brush = trackControl.newBrush()
+                brush.order = (brush.field === "excluded" ? videoPane.visibleTrackIds().concat(audioPane.visibleTrackIds())
+                    : brush.field === "hidden" ? videoPane.visibleTrackIds() : audioPane.visibleTrackIds())
+                brush.origin = brush.order.indexOf(trackControl.laneId)
+                if (brush.origin >= 0) root.trackBrush = brush
+            }
+            function paintAt(mx, my) {
+                const brush = root.trackBrush
+                if (!brush || mx < 0 || mx >= width) return false
+                const pos = mapToItem(body, mx, my)
+                const row = root.rowAt(pos.y)
+                if (!row) return false
+                const index = brush.order.indexOf(row.modelData.trackId)
+                if (index < 0) return false
+                if (!brush.ids.includes(row.modelData.trackId)) {
+                    // Include rows skipped by coalesced pointer events. Reversing
+                    // direction only extends the painted interval, never toggles it.
+                    const ids = brush.order.slice(Math.min(index, brush.origin), Math.max(index, brush.origin)+1)
+                    root.trackBrush = Object.assign({}, brush, {ids: Array.from(new Set(brush.ids.concat(ids)))})
+                }
+                return true
+            }
+            onPositionChanged: mouse => { if (pressed) paintAt(mouse.x, mouse.y) }
+            onReleased: mouse => {
+                const brush = paintAt(mouse.x, mouse.y) ? root.trackBrush : null
+                root.trackBrush = null
+                root.commitTrackBrush(brush)
+            }
+            onCanceled: root.trackBrush = null
+        }
         width: 22
         height: Math.min(22,parent.height-3)
         anchors.verticalCenter: parent.verticalCenter
@@ -292,12 +399,12 @@ Rectangle {
         property string mode: "timeline"
         property string ownerId: ""
         function showAt(pos) {
-            const m=(root.seq.markers||[]).find(m=>m.frame===pos)
+            const m=backend.timelineMarkers.find(m=>m.frame===pos)
             mode=m?.binding || "timeline"
             ownerId=m?.clipId || ""
             backend.pause()
             frame=pos
-            markerName.text=(root.seq.markers||[]).find(m=>m.frame===pos)?.name || ("标记 "+pos)
+            markerName.text=m?.name || ("标记 "+pos)
             open()
             markerName.forceActiveFocus()
             markerName.selectAll()
@@ -480,7 +587,7 @@ Rectangle {
                             MenuItem {
                                 required property var modelData
                                 text:modelData.name || modelData.trackId
-                                enabled:!modelData.muted && !modelData.clips.some(c=>c.clipId===duck.music)
+                                enabled:!(root.trackFlags[modelData.trackId]?.muted ?? modelData.muted) && !modelData.clips.some(c=>c.clipId===duck.music)
                                 onTriggered:{duck.speech=modelData.trackId;duck.resetPreview()}
                             }
                         }
@@ -748,18 +855,23 @@ Rectangle {
                     backend.previewRangeEdit(command)
                 return
             }
-            if (command==="timeline.marker") {marker.showAt(backend.playhead);return}
+            if (command==="timeline.marker") {backend.quickMarker();return}
             if (command==="timeline.follow") {
                 root.autoFollow=!root.autoFollow
                 backend.setLayoutValue("autoFollow",root.autoFollow)
-            } else if (command==="timeline.fit" || command==="timeline.range") {
-                let marked=command==="timeline.range" && backend.programOut>backend.programIn
+            } else if (command==="timeline.fit") {
+                root.toggleFit()
+            } else if (command==="timeline.zoomIn" || command==="timeline.zoomOut") {
+                if (!root.clipCaptured && !root.trackBrush && !root.assetGesture && !root.pendingClipEdit)
+                    root.zoomAt(root.pixelsPerFrame * (command==="timeline.zoomIn" ? 1.25 : 0.8), root.zoomAnchorX())
+            } else if (command==="timeline.range") {
+                let marked=backend.programOut>backend.programIn
                 let a=marked?backend.programIn:0, b=marked?backend.programOut:root.lastFrame
                 root.zoomAt((root.width-root.nameWidth-24)/Math.max(1,b-a),root.nameWidth)
                 root.panTo(a*root.pixelsPerFrame-8)
             } else {
                 const forward=command==="timeline.next" || command==="timeline.nextMark"
-                let edges=command.endsWith("Mark") ? (root.seq.markers || []).slice() : root.snapEdges.slice()
+                let edges=command.endsWith("Mark") ? backend.timelineMarkers.slice() : root.snapEdges.slice()
                 if (!forward) edges.reverse()
                 let edge=edges.find(e=>forward?e.frame>backend.playhead:e.frame<backend.playhead)
                 if (!edge) return
@@ -987,10 +1099,20 @@ Rectangle {
         if (sequenceProject !== backend.projectPath && conflict.visible) conflict.close()
         const next = backend.sequenceJson || "{}"
         if (next === sequenceText && sequenceProject === backend.projectPath) return
+        trackBrush = null
+        const incoming = JSON.parse(next)
+        if (sequenceProject !== backend.projectPath || seq.sequenceId !== incoming.sequenceId) {
+            // A temporary overview must not become another sequence's manual zoom.
+            if (fitRestoreScale > 0) {
+                pixelsPerFrame = fitRestoreScale
+                panTo(0)
+            }
+            fitRestoreScale = 0
+        }
         if (sequenceProject !== backend.projectPath) excludedTracks = ({})
         sequenceProject = backend.projectPath
         sequenceText = next
-        seq = JSON.parse(next)
+        seq = incoming
         const heights = {}
         const fallback = Number(backend.layoutValue("trackHeight", 46))
         for (const track of videoTracks.concat(audioTracks))
@@ -1027,7 +1149,29 @@ Rectangle {
         if (x<nameWidth || x>width-Math.min(160,span*.3))
             panTo(backend.playhead*pixelsPerFrame-span*.2)
     }
+    // Zero means the next fit starts a new overview. Never restore the old pan:
+    // the user can point at a different frame while inspecting the whole cut.
+    property real fitRestoreScale: 0
+    readonly property real fitPointerX: fitHover.hovered && fitHover.point.position.x >= nameWidth
+        && fitHover.point.position.x < body.width ? fitHover.point.position.x : -1
+    onPixelsPerFrameChanged: fitRestoreScale = 0
+    function zoomAnchorX() {
+        return fitPointerX >= 0 ? fitPointerX : xOf(backend.playhead)
+    }
+    function toggleFit() {
+        if (clipCaptured || body.width <= nameWidth + 24) return
+        if (fitRestoreScale > 0) {
+            zoomAt(fitRestoreScale, zoomAnchorX())
+            return
+        }
+        const prior = pixelsPerFrame
+        const span = Math.max(1, lastFrame, layerExtent)
+        zoomAt((body.width - nameWidth - 24) / span, nameWidth)
+        panTo(0)
+        fitRestoreScale = prior
+    }
     function zoomAt(next, x) {
+        fitRestoreScale = 0
         takeOver()
         if (!zoomActive) {
             stripScale = pixelsPerFrame
@@ -1046,12 +1190,12 @@ Rectangle {
         onTriggered: {
             root.stripScale = root.pixelsPerFrame
             root.zoomActive = false
-            backend.setLayoutValue("timelineScale", root.pixelsPerFrame)
+            backend.setLayoutValue("timelineScale", root.fitRestoreScale || root.pixelsPerFrame)
         }
     }
     Connections { target: backend; function onProjectChanged() { root.reload() } }
     Component.onCompleted: reload()
-    Component.onDestruction: if (saveZoom.running) backend.setLayoutValue("timelineScale", pixelsPerFrame)
+    Component.onDestruction: if (saveZoom.running) backend.setLayoutValue("timelineScale", fitRestoreScale || pixelsPerFrame)
 
     // Keep one viewport of overscan. Preserve the captured delegate during edge scroll.
     property bool clipCaptured: false
@@ -1121,7 +1265,8 @@ Rectangle {
         return false
     }
     function canSnapClip(track, clip, begin, end, edge) {
-        if (begin < 0 || begin >= end || track.locked ||
+        const rippleHead = rippleTrim && edge === "in"
+        if ((!rippleHead && begin < 0) || begin >= end || track.locked ||
             (edge !== "move" && !rippleTrim && overlaps(track, begin, end, clip))) return false
         const delta = begin - clip.timeline.begin
         if (edge === "in" && clip.sourceStart && clip.sourceStart.timeBase) {
@@ -1132,7 +1277,7 @@ Rectangle {
         return !(links.get(clip.linkGroupId)||[]).some(entry => {
             const otherTrack=entry.track, member=entry.clip
             if (member.clipId === clip.clipId || !sameGroup(clip, member)) return false
-            const linkedBegin = member.timeline.begin + delta
+            const linkedBegin = member.timeline.begin + (rippleHead ? 0 : delta)
             const duration = edge === "move" ? member.timeline.end - member.timeline.begin : end - begin
             return linkedBegin < 0 || otherTrack.locked
                 || (edge !== "move" && !rippleTrim && overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip))
@@ -1254,7 +1399,7 @@ Rectangle {
         dropFeedbackPresented=false
         pendingClipEdit={edge:"asset",asset:assetId,token:info.token||"",begin:target.frame,trackId:target.trackId,
             end:target.frame+Math.max(1,duration||1), path:sequenceProject,
-            paired:target.partner,projectId:info.projectId??backend.projectId,revision:info.revision??seq.revision}
+            paired:target.partner,projectId:info.projectId??backend.projectId,revision:info.revision??backend.revision}
     }
     function cancelAssetDrag() {
         lastAssetPreview=queuedAsset=null
@@ -1286,17 +1431,22 @@ Rectangle {
 
     function previewClip(control, mouse, edge) {
         const point = control.mapToItem(body, mouse.x, mouse.y)
-        const delta = frameAt(point.x) - control.pressFrame
+        // A ripple head edit changes the source in-point, not the timeline
+        // start. A clip at frame zero can still reveal earlier source media.
+        const rippleHead = rippleTrim && edge === "in"
+        const delta = rippleHead ? Math.round((point.x-control.pressPoint.x)/pixelsPerFrame)
+                                 : frameAt(point.x) - control.pressFrame
         const clip = control.gestureClip
         const duration = clip.timeline.end - clip.timeline.begin
         let begin = edge === "out" ? clip.timeline.begin
-            : Math.max(0, Math.min(edge === "in" ? clip.timeline.end - 1 : Infinity, clip.timeline.begin + delta))
+            : Math.max(rippleHead ? control.trimBounds.rippleBegin : 0,
+                       Math.min(edge === "in" ? clip.timeline.end - 1 : Infinity, clip.timeline.begin + delta))
         let end = edge === "in" ? clip.timeline.end
             : edge === "out" ? Math.max(begin + 1, clip.timeline.end + delta) : begin + duration
         const origin = control.originRow
         const row = edge === "move" ? rowAt(point.y) : origin
         const track = row ? row.modelData : null
-        let allowed = point.x >= nameWidth && !!track && !track.locked && track.kind === origin.modelData.kind
+        let allowed = (rippleHead || point.x >= nameWidth) && !!track && !track.locked && track.kind === origin.modelData.kind
         snapGuideFrame = -1
         if (allowed && !(mouse.modifiers & Qt.AltModifier)) {
             const positions = edge === "move" ? [begin, end] : [edge === "in" ? begin : end]
@@ -1310,16 +1460,22 @@ Rectangle {
             allowed=canSnapClip(track,clip,begin,end,edge)
         let label = control.dragLabel
         if (edge !== "move") {
-            const inSource = begin >= control.trimBounds.begin && end <= control.trimBounds.end
+            const inSource = begin >= (rippleHead ? control.trimBounds.rippleBegin : control.trimBounds.begin) && end <= control.trimBounds.end
             allowed = allowed && inSource
             label = allowed ? begin + " – " + end + "   ·   " + (end-begin) + " 帧"
                             : !inSource ? "素材时长不足" : "请检查轨道锁定与相邻片段"
             const shift=rippleTrim ? 0 : begin-clip.timeline.begin
             const change=end-begin-duration
             if (rippleTrim && allowed) label=(change>0?"+":"")+change+" 帧   →   "+(clip.timeline.end+change)
-            trimDraft = allowed ? {clip:clip, shift:shift, duration:end-begin, delta:change} : null
+            // Ripple keeps the left timeline edge in place, but removes the same
+            // amount of source at the head as an ordinary trim.
+            const head = begin - clip.timeline.begin
+            if (!allowed) trimDraft = null
+            else if (!trimDraft || trimDraft.clip !== clip || trimDraft.head !== head ||
+                     trimDraft.shift !== shift || trimDraft.delta !== change)
+                trimDraft = {clip:clip, shift:shift, head:head, duration:end-begin, delta:change}
         }
-        showGhost(row, begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed)
+        showGhost(row, rippleHead ? clip.timeline.begin : begin, Math.max(4, (end - begin) * pixelsPerFrame), label, allowed)
         const partner=allowed && edge==="move" && track.kind==="video" && clip.linkGroupId
             ? (links.get(clip.linkGroupId)||[]).find(entry=>entry.track.kind==="audio") : null
         if (partner) {
@@ -1356,7 +1512,7 @@ Rectangle {
         readonly property var selection: root.gainRange?.spans
             ? root.gainRange.spans[clipId] || null : root.gainRange?.id === clipId ? root.gainRange : null
         readonly property var savedCurve: area.gestureClip.transform?.keys?.length
-            ? backend.timelineGainKeys(clipId, root.seq.revision, "read", -1, 0, 0) : ({})
+            ? backend.timelineGainKeys(clipId, backend.revision, "read", -1, 0, 0) : ({})
         // A waveform range doubles as a group marquee only when it fully
         // contains at least two independent quartets, including both fades.
         readonly property var batch: {
@@ -1430,7 +1586,7 @@ Rectangle {
         }
         function add(px) {
             if (!area.originRow.modelData.locked && !root.pendingClipEdit && !root.assetGesture)
-                backend.timelineGainKeys(clipId, root.seq.revision, "add", -1, px / width * duration, 0)
+                backend.timelineGainKeys(clipId, backend.revision, "add", -1, px / width * duration, 0)
         }
         function segmentAt(px) {
             const frame = px * duration / width
@@ -1778,7 +1934,7 @@ Rectangle {
                     ownerId = backend.projectId
                     ownerPath = backend.projectPath
                     ownerClip = level.clipId
-                    revision = root.seq.revision
+                    revision = backend.revision
                     original = knot
                     frame = knot.frame
                     gain = knot.db
@@ -1997,7 +2153,7 @@ Rectangle {
             root.clipCaptured=true
             ownerId=backend.projectId
             ownerPath=backend.projectPath
-            pressRevision=root.seq.revision
+            pressRevision=backend.revision
             if (edge !== "move") trimBounds=backend.trimBounds(gestureClip.clipId)
             canceledDrag=false
             updated=false
@@ -2065,7 +2221,8 @@ Rectangle {
             }
             hasMoved = hasMoved || (edge==="move"
                 ? Math.abs(point.x - pressPoint.x) >= 4 || Math.abs(point.y - pressPoint.y) >= 4
-                : root.frameAt(point.x) !== pressFrame)
+                : (root.rippleTrim && edge==="in" ? Math.abs(point.x-pressPoint.x)>=root.pixelsPerFrame/2
+                                                  : root.frameAt(point.x) !== pressFrame))
             dragPoint=point
             dragModifiers=mouse.modifiers
             if (hasMoved && !canceledDrag) updated=true
@@ -2181,6 +2338,15 @@ Rectangle {
         function trackItem(id) {
             for (const row of rows.children) if (row.modelData && row.modelData.trackId===id) return row
             return null
+        }
+        function visibleTrackIds() {
+            const ids = []
+            if (visible) for (const row of rows.children) {
+                if (!row.modelData) continue
+                const top = row.mapToItem(pane, 0, 0).y
+                if (top < height && top + row.mediaHeight > 0) ids.push(row.modelData.trackId)
+            }
+            return ids
         }
         function rowAt(bodyY, selecting) {
             const position = mapFromItem(body, 0, bodyY)
@@ -2394,6 +2560,8 @@ Rectangle {
                                 width: body.width-root.nameWidth
                                 height: parent.height
                                 visible: root.zoomActive && (trackRow.modelData.clips || []).length >= 40
+                                readonly property var labels: root.clipLabels
+                                onLabelsChanged: if (visible) requestPaint()
                                 readonly property real scaleX: root.pixelsPerFrame
                                 onScaleXChanged: if (visible) requestPaint()
                                 onXChanged: if (visible) requestPaint()
@@ -2410,7 +2578,7 @@ Rectangle {
                                         const start = c.timeline.begin * scaleX - x
                                         const end = c.timeline.end * scaleX - x
                                         if (end < 0 || start > width) continue
-                                        ctx.fillStyle = selected.includes(c.clipId) ? backend.displaySkin.clipSelected : base
+                                        ctx.fillStyle = root.labelSwatch(c.clipId) || (selected.includes(c.clipId) ? backend.displaySkin.clipSelected : base)
                                         ctx.fillRect(start,3,Math.max(1,end-start-1),height-6)
                                     }
                                 }
@@ -2443,10 +2611,11 @@ Rectangle {
                                         ? root.trimDraft.delta : 0
                                     x: (clipData.timeline.begin + (draft ? draft.shift : rippleShift)) * root.pixelsPerFrame
                                     y: 3
-                                    width: Math.max(8, (draft ? draft.duration : duration) * root.pixelsPerFrame)
+                                    width: Math.max(8, (duration + (draft ? draft.delta : 0)) * root.pixelsPerFrame)
                                     height: trackRow.mediaHeight - 6
                                     readonly property bool selected: backend.selectedClips.includes(clipRect.clipData.clipId) || backend.selectedClipId === clipRect.clipData.clipId
                                     readonly property bool audioClip: trackRow.modelData.kind === "audio"
+                                    readonly property string labelSwatch: root.labelSwatch(clipData.clipId)
                                     color: selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
                                     border.color: backend.displaySkin.clipBorder
                                     border.width: selected ? 1 : 0
@@ -2459,33 +2628,41 @@ Rectangle {
                                     Item {
                                         anchors.fill: parent
                                         anchors.margins: 1
-                                        clip: clipRect.audioClip
+                                        id: previewViewport
+                                        objectName: "previewViewport"
+                                        clip: true
+                                        // Move the original strip behind a changing scissor, never rescale
+                                        // the source to the draft duration. Keep wheel zoom independent.
+                                        readonly property real originX: clipRect.draft ? -clipRect.draft.head * root.pixelsPerFrame : 0
+                                        readonly property real stripWidth: Math.max(6, clipRect.duration * root.pixelsPerFrame - 2)
                                         // Image height follows the square-root display scale of the cached envelope.
                                         readonly property real amplitude: gainOverlay.item ? Math.pow(10, gainOverlay.item.db / 40) : 1
                                         // Page both previews at display density. A waveform column maps to
                                         // one physical pixel inside the two one-pixel clip margins.
                                         readonly property real density: Math.max(1, Screen.devicePixelRatio)
                                         readonly property int fullPixels: Math.max(8, Math.round(
-                                            (clipRect.duration * root.stripScale - (clipRect.audioClip ? 2 : 0)) * density))
+                                            (clipRect.duration * root.stripScale - 2) * density))
+                                        readonly property real sampleScale: root.stripScale * density
+                                        readonly property int sampleHeight: Math.max(16,Math.ceil(height*density/16)*16)
                                         readonly property int pagePixels: 1536
                                         readonly property real previewX: root.zoomActive ?
-                                            clipRect.clipData.timeline.begin * root.stripScale : clipRect.x
+                                            clipRect.clipData.timeline.begin * root.stripScale : clipRect.x + originX
                                         readonly property int firstPage: Math.max(0,
                                             Math.floor((root.previewPage * root.pageSize - previewX) * density / pagePixels)-1)
                                         readonly property int endPage: Math.min(Math.ceil(fullPixels/pagePixels),
                                             Math.ceil(((root.previewPage+1)*root.pageSize + body.width - previewX)*density/pagePixels)+1)
                                         Repeater {
-                                            model: parent ? Math.max(0,parent.endPage-parent.firstPage) : 0
+                                            model: Math.max(0,previewViewport.endPage-previewViewport.firstPage)
                                             delegate: Image {
                                                 id: clipPreview
                                                 required property int index
                                                 objectName: "clipPreview"
-                                                readonly property int offset: (parent.firstPage+index)*parent.pagePixels
-                                                readonly property int pixels: Math.min(parent.pagePixels,parent.fullPixels-offset)
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                x: offset * parent.width / parent.fullPixels
-                                                width: Math.max(0,pixels) * parent.width / parent.fullPixels
-                                                height: parent.height * parent.amplitude
+                                                readonly property int offset: (previewViewport.firstPage+index)*previewViewport.pagePixels
+                                                readonly property int pixels: Math.min(previewViewport.pagePixels,previewViewport.fullPixels-offset)
+                                                anchors.verticalCenter: previewViewport.verticalCenter
+                                                x: previewViewport.originX + offset * previewViewport.stripWidth / previewViewport.fullPixels
+                                                width: Math.max(0,pixels) * previewViewport.stripWidth / previewViewport.fullPixels
+                                                height: previewViewport.height * previewViewport.amplitude
                                                 opacity: clipRect.audioClip && clipRect.clipData.audio.muted ? 0.4 : 1
                                                 fillMode: Image.Stretch
                                                 smooth: !clipRect.audioClip
@@ -2494,22 +2671,22 @@ Rectangle {
                                                 cache: true
                                                 property int refreshStrip: 0
                                                 readonly property bool nearView:
-                                                    parent.previewX + (offset+pixels)/parent.density >= (root.previewPage-1)*root.pageSize &&
-                                                    parent.previewX + offset/parent.density <= (root.previewPage+2)*root.pageSize+body.width
+                                                    previewViewport.previewX + (offset+pixels)/previewViewport.density >= (root.previewPage-1)*root.pageSize &&
+                                                    previewViewport.previewX + offset/previewViewport.density <= (root.previewPage+2)*root.pageSize+body.width
                                                 readonly property string requestedUrl: {
                                                     void refreshStrip
                                                     void clipRect.clipData.sourceStart
                                                     if (pixels<=0 || (!clipRect.audioClip && trackRow.mediaHeight < 26)) return ""
                                                     if (!nearView) return ""
-                                                    const h=Math.max(16,Math.ceil(parent.height*parent.density/16)*16)
-                                                    return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,h,true,offset,parent.fullPixels)
+                                                    return backend.clipPreviewUrl(clipRect.clipData.clipId,pixels,previewViewport.sampleHeight,true,
+                                                                                  offset,previewViewport.fullPixels,previewViewport.sampleScale)
                                                 }
                                                 // Retain a stretched single-page preview only for the same
                                                 // unedited clip while a new resolution is being produced.
                                                 property string lastUrl: ""
                                                 property string lastKey: ""
-                                                readonly property string previewKey: root.sequenceProject + ":" + clipRect.clipData.clipId + ":" + backend.revision
-                                                readonly property bool whole: offset === 0 && pixels === parent.fullPixels
+                                                readonly property string previewKey: root.sequenceProject + ":" + clipRect.clipData.clipId + ":" + root.seq.revision
+                                                readonly property bool whole: offset === 0 && pixels === previewViewport.fullPixels
                                                 onRequestedUrlChanged: if (requestedUrl) {
                                                     lastKey = whole ? previewKey : ""
                                                     lastUrl = requestedUrl
@@ -2523,6 +2700,80 @@ Rectangle {
                                                 }
                                             }
                                         }
+                                        // Decode only newly exposed pages, with stable keys across
+                                        // mouse moves. No extra images are allocated during a crop.
+                                        Loader {
+                                            anchors.fill: parent
+                                            active: !!clipRect.draft && clipRect.draft.delta>0 &&
+                                                    (clipRect.audioClip || trackRow.mediaHeight>=26)
+                                            sourceComponent: Item {
+                                                id: extraPages
+                                                readonly property bool head: !!clipRect.draft && clipRect.draft.head<0
+                                                readonly property int pixels: 384
+                                                readonly property real pageWidth: pixels / previewViewport.density
+                                                readonly property real joinX: previewViewport.previewX + (head ? 0 : previewViewport.stripWidth)
+                                                readonly property real startX: root.previewPage*root.pageSize
+                                                readonly property real endX: startX+root.pageSize+body.width
+                                                readonly property int first: Math.max(0,Math.floor(
+                                                    (head ? joinX-endX : startX-joinX)/pageWidth)-1)
+                                                readonly property int last: Math.min(
+                                                    Math.ceil((clipRect.draft ? clipRect.draft.delta : 0)*root.pixelsPerFrame/pageWidth),
+                                                    Math.ceil((head ? joinX-startX : endX-joinX)/pageWidth)+1)
+                                                Repeater {
+                                                    model: Math.max(0,extraPages.last-extraPages.first)
+                                                    delegate: Image {
+                                                        id: extension
+                                                        required property int index
+                                                        objectName: "trimPreviewExtension"
+                                                        readonly property int page: extraPages.first+index
+                                                        readonly property int offset: extraPages.head ? -(page+1)*extraPages.pixels
+                                                            : previewViewport.fullPixels+page*extraPages.pixels
+                                                        x: previewViewport.originX + (extraPages.head ? -(page+1)*width
+                                                            : previewViewport.stripWidth+page*width)
+                                                        width: extraPages.pageWidth
+                                                        height: previewViewport.height * previewViewport.amplitude
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        opacity: clipRect.audioClip && clipRect.clipData.audio.muted ? 0.4 : 1
+                                                        smooth: !clipRect.audioClip
+                                                        asynchronous: true
+                                                        property int refreshStrip: 0
+                                                        source: {
+                                                            void refreshStrip
+                                                            return backend.clipPreviewUrl(clipRect.clipData.clipId,extraPages.pixels,
+                                                                previewViewport.sampleHeight,true,offset,previewViewport.fullPixels,
+                                                                previewViewport.sampleScale)
+                                                        }
+                                                        Connections {
+                                                            target: backend
+                                                            function onStripReady(id) {
+                                                                if (id===clipRect.clipData.clipId) ++extension.refreshStrip
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Keep the waveform and thumbnails readable under a translucent wash.
+                                    // The solid band remains visible inside the selection outline.
+                                    Rectangle {
+                                        objectName: "clipLabelTint"
+                                        visible: !!clipRect.labelSwatch
+                                        anchors.fill: parent
+                                        anchors.margins: 1
+                                        color: clipRect.labelSwatch || "transparent"
+                                        opacity: clipRect.audioClip ? 0.32 : 0.25
+                                    }
+                                    Rectangle {
+                                        objectName: "clipLabelBand"
+                                        visible: !!clipRect.labelSwatch
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.margins: clipRect.selected ? 4 : 1
+                                        height: Math.min(6, Math.max(3, Math.floor(parent.height / 6)))
+                                        color: clipRect.labelSwatch || "transparent"
+                                        z: 1
                                     }
                                     Rectangle {
                                         anchors.horizontalCenter: parent.horizontalCenter
@@ -2744,9 +2995,9 @@ Rectangle {
                                 objectName: "trackActive." + trackHeader.key
                                 width: 30
                                 text: trackHeader.key
-                                primary: !root.excludedTracks[trackHeader.key]
+                                field: "excluded"
+                                lane: trackHeader.lane
                                 tooltipText: primary ? "已激活跟随选择，点击停用" : "点击激活跟随选择"
-                                onClicked: root.toggleSelectionTrack(trackHeader.key)
                             }
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
@@ -2761,32 +3012,36 @@ Rectangle {
                                 visible: !pane.video
                                 objectName: "trackMute." + trackHeader.key
                                 text: "M"
-                                primary: !!trackHeader.lane.muted
+                                field: "muted"
+                                lane: trackHeader.lane
                                 tooltipText: primary ? "取消静音" : "静音"
-                                onClicked: backend.setTrackMuted(trackHeader.key,!primary)
                             }
                             TrackButton {
                                 visible: !pane.video
                                 objectName: "trackSolo." + trackHeader.key
                                 text: "S"
-                                primary: !!trackHeader.lane.solo
+                                field: "solo"
+                                lane: trackHeader.lane
                                 tooltipText: primary ? "取消独听" : "独听"
-                                onClicked: backend.editTrack(trackHeader.key,"solo",primary?"0":"1")
                             }
                             TrackButton {
                                 visible: pane.video
                                 objectName: "trackVideo." + trackHeader.key
                                 width: 32
                                 text: primary ? "显示" : "隐藏"
-                                primary: !trackHeader.lane.hidden
+                                field: "hidden"
+                                lane: trackHeader.lane
                                 tooltipText: primary ? "关闭此轨画面，也影响导出" : "恢复此轨画面"
-                                onClicked: backend.editTrack(trackHeader.key,"hidden",primary?"1":"0")
                             }
                         }
                         MouseArea {
                             anchors.fill: parent
                             acceptedButtons: Qt.RightButton
-                            onClicked: { root.editingTrack=trackRow.modelData; trackSettings.open() }
+                            onClicked: {
+                                root.editingTrack = Object.assign({}, trackRow.modelData,
+                                    root.trackFlags[trackHeader.key] || {})
+                                trackSettings.open()
+                            }
                         }
                     }
                     Rectangle {
@@ -2823,6 +3078,13 @@ Rectangle {
         }
     }
 
+    component TimelineButton: MdButton {
+        implicitHeight: 28
+        pixelSize: 12
+        leftPadding: 7
+        rightPadding: 7
+    }
+
     Column {
         anchors.fill: parent
         Item {
@@ -2850,24 +3112,18 @@ Rectangle {
                 Row {
                     id: timelineTitle
                     spacing: 4
-                    MdButton {
+                    TimelineButton {
                         text: "全览"
-                        flat: true
-                        pixelSize: 12
                         enabled: root.lastFrame>0
                         onClicked: backend.invokeAction("edit.timeline.fit")
                     }
-                    MdButton {
+                    TimelineButton {
                         text: "字幕"
-                        flat: true
-                        pixelSize: 12
                         enabled: !!backend.projectPath
                         onClicked: root.editCaption(-1)
                     }
-                    MdButton {
+                    TimelineButton {
                         text: "转场"
-                        flat: true
-                        pixelSize: 12
                         enabled: !!backend.selectedClipId
                         tooltipText: "选择前一个片段，在片尾添加转场"
                         onClicked: dissolve.open()
@@ -2893,13 +3149,11 @@ Rectangle {
                         spacing: 4
                         y: editCluster.wrapped ? 0 : (editCluster.height - height) / 2
                         x: editCluster.wrapped ? (editCluster.width - width) / 2 : 0
-                        MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 "+root.actionKeys["edit.undo"]; onClicked: backend.invokeAction("edit.undo") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.redo"; flat: true; text: "重做"; pixelSize: 12; tooltipText: "重做 "+root.actionKeys["edit.redo"]; onClicked: backend.invokeAction("edit.redo") }
+                        TimelineButton { objectName: "mdButton"; actionId: "edit.undo"; text: "撤销"; tooltipText: "撤销 "+root.actionKeys["edit.undo"]; onClicked: backend.invokeAction("edit.undo") }
+                        TimelineButton { objectName: "mdButton"; actionId: "edit.redo"; text: "重做"; tooltipText: "重做 "+root.actionKeys["edit.redo"]; onClicked: backend.invokeAction("edit.redo") }
                         Rectangle { width: 1; height: 18; color: backend.displaySkin.border; anchors.verticalCenter: parent.verticalCenter }
-                        MdButton {
+                        TimelineButton {
                             text: "区间"
-                            pixelSize: 12
-                            flat: true
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
@@ -2918,7 +3172,8 @@ Rectangle {
                                     title: "精剪与导航"
                                     MenuItem { text:"调整声音入点"; onTriggered:soundEdit.show("start") }
                                     MenuItem { text:"调整声音出点"; onTriggered:soundEdit.show("end") }
-                                    MenuItem {text:"编辑标记   "+root.actionKeys["edit.timeline.marker"];onTriggered:marker.showAt(backend.playhead)}
+                                    MenuItem {text:(root.english ? "Add marker   " : "添加标记   ")+root.actionKeys["edit.timeline.marker"];onTriggered:backend.quickMarker()}
+                                    MenuItem {text:root.english ? "Edit marker" : "编辑标记";onTriggered:marker.showAt(backend.playhead)}
                                     MenuItem {text:"上一标记   "+root.actionKeys["edit.timeline.prevMark"];onTriggered:backend.invokeAction("edit.timeline.prevMark")}
                                     MenuItem {text:"下一标记   "+root.actionKeys["edit.timeline.nextMark"];onTriggered:backend.invokeAction("edit.timeline.nextMark")}
                                     MenuItem { text: "滚动修剪 −1   "+root.actionKeys["edit.rollBack"]; onTriggered: backend.invokeAction("edit.rollBack") }
@@ -2952,11 +3207,11 @@ Rectangle {
                                 MenuItem { text: "删除空隙   "+root.actionKeys["edit.closeGap"]; onTriggered: rangeDraft.present("gap","删除空隙") }
                             }
                         }
-                        MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
-                        MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
-                        MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "速度 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
-                        MdButton {
+                        TimelineButton { objectName: "mdButton"; actionId: "edit.split"; text: "分割"; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
+                        TimelineButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; text: "波纹删除"; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
+                        TimelineButton { objectName: "mdButton"; actionId: "edit.unlink"; text: "解绑"; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
+                        TimelineButton { objectName: "timelineAddKeyframeBtn"; text: "速度 ◆"; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
+                        TimelineButton {
                             id: gainKeyButton
                             objectName: "timelineAddGainKey"
                             readonly property var audio: clipProperties.audioOnly ? clipProperties.clip : null
@@ -2964,21 +3219,17 @@ Rectangle {
                             visible: !!audio
                             enabled: !!lane && !lane.locked && !root.clipCaptured && !root.pendingClipEdit &&
                                      backend.playhead >= audio.timeline.begin && backend.playhead < audio.timeline.end
-                            flat: true
                             text: "音量 ◆"
-                            pixelSize: 12
                             tooltipText: "在播放头处添加音量关键帧"
                             onClicked: {
                                 root.takeOver()
-                                backend.timelineGainKeys(audio.clipId, root.seq.revision, "add", -1,
+                                backend.timelineGainKeys(audio.clipId, backend.revision, "add", -1,
                                                          backend.playhead - audio.timeline.begin, 0)
                             }
                         }
-                        MdButton {
+                        TimelineButton {
                             objectName: "timelineClipMix"
                             text: "片段混音"
-                            flat: true
-                            pixelSize: 12
                             visible: !!gainKeyButton.audio
                             enabled: !!gainKeyButton.lane && !gainKeyButton.lane.locked &&
                                      !root.clipCaptured && !root.pendingClipEdit
@@ -2987,11 +3238,9 @@ Rectangle {
                                 if (clip && clip.clipId===backend.selectedClipId) mix.load(clip,false)
                             }
                         }
-                        MdButton {
+                        TimelineButton {
                             objectName: "timelineRemoveSilence"
                             text: "去静音"
-                            flat: true
-                            pixelSize: 12
                             enabled: !!backend.projectPath && !root.clipCaptured && !root.pendingClipEdit
                             tooltipText: "选择一个或多个音频片段，分析静音并同步收拢画面"
                             onClicked: {
@@ -3016,15 +3265,13 @@ Rectangle {
                             height: implicitHeight
                             showDivider: !editCluster.wrapped
                         }
-                        MdButton {
+                        TimelineButton {
                             id: rippleSwitch
                             objectName: "timelineRippleButton"
                             text: checked ? "波纹 开" : "波纹 关"
                             checkable: true
                             checked: root.rippleTrim
                             primary: checked
-                            leftPadding: 7
-                            rightPadding: 7
                             anchors.verticalCenter: parent.verticalCenter
                             tooltipText: checked ? "波纹已开启，拖边和删除会收拢，删除独立音频会同步删除同期画面" :
                                                    "波纹已关闭，普通删除保留空隙"
@@ -3033,13 +3280,11 @@ Rectangle {
                                 backend.setLayoutValue("rippleTrim", checked)
                             }
                         }
-                        MdButton {
+                        TimelineButton {
                             id: followButton
+                            anchors.verticalCenter: parent.verticalCenter
                             objectName: "timelineSelectionFollow"
                             text: "选区跟随播放头"
-                            pixelSize: 12
-                            leftPadding: 7
-                            rightPadding: 7
                             checkable: true
                             checked: root.selectionFollows
                             primary: checked
@@ -3052,6 +3297,7 @@ Rectangle {
                         }
                         MdIconButton {
                             id: snapButton
+                            framed: true
                             objectName: "timelineSnapButton"
                             width: 28
                             height: 28
@@ -3075,9 +3321,9 @@ Rectangle {
                     spacing: 4
                     anchors.right: parent.right
                     y: headWrap.singleRow ? (headWrap.height - height) / 2 : (headWrap.sideHeight - height) / 2 + 4
-                    MdButton { objectName: "mdButton"; actionId: "track.addVideo"; text: "＋ 轨道"; pixelSize: 12; implicitHeight: 24; tooltipText: "添加视频轨"; onClicked: backend.addVideoTrack() }
-                    MdButton { objectName: "mdButton"; actionId: "track.addAudio"; flat: true; text: "＋ 音轨"; pixelSize: 12; implicitHeight: 24; onClicked: backend.addAudioTrack() }
-                    MdButton { flat: true; text: "−"; pixelSize: 12; implicitWidth: 24; implicitHeight: 24; tooltipText: "缩小时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame - 0.15, root.nameWidth) } }
+                    TimelineButton { objectName: "mdButton"; actionId: "track.addVideo"; text: "＋ 轨道"; tooltipText: "添加视频轨"; onClicked: backend.addVideoTrack() }
+                    TimelineButton { objectName: "mdButton"; actionId: "track.addAudio"; text: "＋ 音轨"; onClicked: backend.addAudioTrack() }
+                    TimelineButton { text: "－"; implicitWidth: 28; tooltipText: "缩小时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame - 0.15, root.nameWidth) } }
                     Slider {
                         id: zoom
                         width: 70
@@ -3088,7 +3334,7 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         onMoved: { root.zoomAt(value, root.nameWidth) }
                     }
-                    MdButton { flat: true; text: "＋"; pixelSize: 12; implicitWidth: 24; implicitHeight: 24; tooltipText: "放大时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame + 0.15, root.nameWidth) } }
+                    TimelineButton { text: "＋"; implicitWidth: 28; tooltipText: "放大时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame + 0.15, root.nameWidth) } }
                 }
             }
         }
@@ -3291,7 +3537,7 @@ Rectangle {
                     onCanceled: backend.scrubMonitor(true, backend.playhead)
                 }
                 Repeater {
-                    model: root.seq.markers || []
+                    model: backend.timelineMarkers
                     delegate: Rectangle {
                         required property var modelData
                         x: root.xOf(modelData.frame)-4
@@ -3503,6 +3749,10 @@ Rectangle {
                 }
             }
 
+            HoverHandler {
+                id: fitHover
+                blocking: false
+            }
             component ZoomWheel: WheelHandler {
                 onWheel: function(event) {
                     const horizontal = orientation === Qt.Horizontal

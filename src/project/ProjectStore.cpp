@@ -198,6 +198,9 @@ static void ensureBin(sqlite3* db) {
            track_id TEXT PRIMARY KEY REFERENCES track(track_id) ON DELETE CASCADE,
            name TEXT NOT NULL,hidden INTEGER NOT NULL,solo INTEGER NOT NULL,target INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS clip_label (
+           clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, color TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS clip_group (
            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, group_id TEXT NOT NULL
         );
@@ -746,7 +749,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     auto clips = prepare(db,
                          "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                          "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                         "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id),(SELECT params FROM clip_routing r WHERE r.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                         "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id),(SELECT params FROM clip_routing r WHERE r.clip_id=clip.clip_id),"
+                         "(SELECT color FROM clip_label l WHERE l.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
     while (sqlite3_step(tracks.get()) == SQLITE_ROW) {
         Track t;
         t.trackId = columnText(tracks.get(), 0);
@@ -790,6 +794,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             if (sqlite3_column_type(clips.get(),23)!=SQLITE_NULL)
                 c.audio=audioFromJson(nlohmann::json::parse(columnText(clips.get(),23)));
             if (sqlite3_column_type(clips.get(),19)!=SQLITE_NULL) c.groupId=columnText(clips.get(),19);
+            if (sqlite3_column_type(clips.get(),24)!=SQLITE_NULL) c.labelColor=columnText(clips.get(),24);
             c.enabled = sqlite3_column_int(clips.get(), 17) != 0;
             t.clips.push_back(std::move(c));
         }
@@ -797,6 +802,97 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         else seq.videoTracks.push_back(std::move(t));
     }
     return seq;
+}
+
+static void persistMarkers(sqlite3* db, const Sequence& seq) {
+    auto marks=prepare(db,"INSERT OR REPLACE INTO sequence_markers VALUES(?,?)");
+    bindText(marks.get(),1,seq.sequenceId);
+    bindText(marks.get(),2,nlohmann::json(seq.markers).dump());
+    check(sqlite3_step(marks.get()),db,"save markers");
+}
+
+// Applying a command can also repair stale bindings or transitions. Keep the
+// general writer whenever the actual deltas exceed the metadata-only scope.
+static bool persistMetadataOnly(sqlite3* db, const Sequence& seq, const EditBatch& batch,
+                                const nlohmann::json& detail) {
+    if (batch.operations.empty() || batch.revertTarget || batch.multicamJson ||
+        detail.size()!=batch.operations.size()) return false;
+    const auto& first=batch.operations.front();
+    if (std::holds_alternative<SetTrackMute>(first) || std::holds_alternative<EditTrack>(first)) {
+        std::unordered_set<Id> touched;
+        for (size_t i=0;i<batch.operations.size();++i) {
+            const auto& op=batch.operations[i];
+            const auto* mute=std::get_if<SetTrackMute>(&op);
+            const auto* edit=std::get_if<EditTrack>(&op);
+            if (!mute && (!edit || (edit->action!="hidden" && edit->action!="solo"))) return false;
+            const auto& id=mute ? mute->trackId : edit->trackId;
+            if (!findTrack(seq,id)) return false;
+            touched.insert(id);
+            for (const auto& change:detail.at(i).at("delta")) {
+                if (change.at("key")!="track/"+id) return false;
+                auto expected=change.at("before");
+                if (mute) expected["muted"]=mute->muted;
+                else expected[edit->action]=edit->value=="1";
+                if (expected!=change.at("after")) return false;
+            }
+        }
+        requireCompatibleAudioLayout(db);
+        auto mute=prepare(db,"UPDATE track SET muted=? WHERE track_id=? AND sequence_id=?");
+        // Older projects can lack the optional track_state row.
+        auto state=prepare(db,"INSERT INTO track_state(track_id,name,hidden,solo,target) VALUES(?,?,?,?,?) "
+                              "ON CONFLICT(track_id) DO UPDATE SET hidden=excluded.hidden,solo=excluded.solo");
+        for (const auto& id:touched) {
+            const auto& t=*findTrack(seq,id);
+            sqlite3_reset(mute.get());
+            bindInt64(mute.get(),1,t.muted);
+            bindText(mute.get(),2,id);
+            bindText(mute.get(),3,seq.sequenceId);
+            check(sqlite3_step(mute.get()),db,"update track mute");
+            sqlite3_reset(state.get());
+            bindText(state.get(),1,id);
+            bindText(state.get(),2,t.name);
+            bindInt64(state.get(),3,t.hidden);
+            bindInt64(state.get(),4,t.solo);
+            bindInt64(state.get(),5,t.target);
+            check(sqlite3_step(state.get()),db,"update track state");
+        }
+        return true;
+    }
+    const bool markers=std::holds_alternative<SetMarker>(first);
+    for (size_t i=0;i<batch.operations.size();++i) {
+        const auto& op=batch.operations[i];
+        const auto* color=std::get_if<SetClipColor>(&op);
+        if (markers ? !std::holds_alternative<SetMarker>(op) : !color) return false;
+        for (const auto& change:detail.at(i).at("delta")) {
+            const auto& key=change.at("key").get_ref<const std::string&>();
+            if (markers) {
+                if (!key.starts_with("marker/")) return false;
+            } else {
+                if (key!="clip/"+color->clipId) return false;
+                auto expected=change.at("before");
+                if (color->labelColor.empty()) expected.erase("labelColor");
+                else expected["labelColor"]=color->labelColor;
+                if (expected!=change.at("after")) return false;
+            }
+        }
+    }
+    requireCompatibleAudioLayout(db);
+    if (markers) {
+        persistMarkers(db,seq);
+    } else {
+        auto clear=prepare(db,"DELETE FROM clip_label WHERE clip_id=?");
+        auto set=prepare(db,"INSERT INTO clip_label(clip_id,color) VALUES(?,?) "
+                            "ON CONFLICT(clip_id) DO UPDATE SET color=excluded.color");
+        for (const auto& op:batch.operations) {
+            const auto& color=std::get<SetClipColor>(op);
+            auto* stmt=color.labelColor.empty()?clear.get():set.get();
+            sqlite3_reset(stmt);
+            bindText(stmt,1,color.clipId);
+            if (!color.labelColor.empty()) bindText(stmt,2,color.labelColor);
+            check(sqlite3_step(stmt),db,"update clip label");
+        }
+    }
+    return true;
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
@@ -821,10 +917,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     sqlite3_bind_double(mix.get(),2,seq.masterGainDb);
     bindText(mix.get(),3,nlohmann::json(seq.adjustments).dump());
     check(sqlite3_step(mix.get()),db,"save mix and adjustment layers");
-    auto marks=prepare(db,"INSERT OR REPLACE INTO sequence_markers VALUES(?,?)");
-    bindText(marks.get(),1,seq.sequenceId);
-    bindText(marks.get(),2,nlohmann::json(seq.markers).dump());
-    check(sqlite3_step(marks.get()),db,"save markers");
+    persistMarkers(db,seq);
     auto captions=prepare(db,"INSERT OR REPLACE INTO sequence_captions VALUES(?,?)");
     bindText(captions.get(),1,seq.sequenceId);
     bindText(captions.get(),2,nlohmann::json(seq.captions).dump());
@@ -850,6 +943,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
         check(sqlite3_step(stmt.get()),db,"pan");
     };
     auto trackState=prepare(db,"INSERT INTO track_state(track_id,name,hidden,solo,target) VALUES(?,?,?,?,?)");
+    auto label=prepare(db,"INSERT INTO clip_label(clip_id,color) VALUES(?,?)");
     auto group=prepare(db,"INSERT INTO clip_group(clip_id,group_id) VALUES(?,?)");
     auto writeTrack = [&](const Track& t) {
         sqlite3_reset(insTrack.get());
@@ -912,6 +1006,13 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
                 bindText(sp.get(),1,c.clipId);
                 bindText(sp.get(),2,nlohmann::json(*c.speed).dump());
                 check(sqlite3_step(sp.get()),db,"save speed curve");
+            }
+            if (!c.labelColor.empty()) {
+                if (!isClipLabelColor(c.labelColor)) throw std::invalid_argument("invalid_clip_color");
+                sqlite3_reset(label.get());
+                bindText(label.get(),1,c.clipId);
+                bindText(label.get(),2,c.labelColor);
+                check(sqlite3_step(label.get()),db,"insert clip label");
             }
             if (c.groupId) {
                 sqlite3_reset(group.get());
@@ -1175,7 +1276,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         return result;
     }
     nlohmann::json detail=nlohmann::json::array();
-    const auto applied = application::applyForStore(db_.get(),before,batch,&detail);
+    auto applied = application::applyForStore(db_.get(),before,batch,&detail);
     if (!applied.ok) {
         result.error = applied.error;
         return result;
@@ -1277,9 +1378,10 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         upsertAssetUnlocked(db_.get(),sound->asset);
     }
     auto next = before.revision + 1;
-    auto seq = applied.sequence;
+    auto& seq = applied.sequence;
     seq.revision = next;
-    persistSequence(db_.get(), seq);
+    const bool metadataOnly=!sound && persistMetadataOnly(db_.get(),seq,batch,detail);
+    if (!metadataOnly) persistSequence(db_.get(), seq);
     auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
     bindInt64(rev.get(), 1, next);
     bindText(rev.get(), 2, nowIso());
@@ -1365,7 +1467,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         check(sqlite3_step(cursor.get()), db_.get(), "update event cursor");
     }
     // §5.2: Record clip_intent_ref for newly added or version-swapped clips in this commit transaction.
-    {
+    if (!metadataOnly) {
         std::unordered_map<Id, Id> prevAssetByClip;
         for (const auto* tracks : {&before.videoTracks, &before.audioTracks})
             for (const auto& tr : *tracks)
@@ -1397,7 +1499,8 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
     stageUndo(pending, before.revision, before, batch.requestId);
     appendHistory(db_.get(), pending);
     application::recordEditDetail(db_.get(),batch,next,detail);
-    application::recordMotionChanges(db_.get(),projectId_,before,seq,next,batch.requestId,"commit");
+    if (!metadataOnly)
+        application::recordMotionChanges(db_.get(),projectId_,before,seq,next,batch.requestId,"commit");
     if (const char* crash = std::getenv("MANDUO_TEST_CRASH")) {
         // Acceptance hook: abort without running Transaction::commit so WAL recovery
         // must restore the complete pre-transaction revision.
@@ -1417,11 +1520,52 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
     return result;
 }
 
+// History must stay independently readable by undo, redo and motion retention.
+// Build track headers without their children, then populate each clip once.
+// The Transform codec already treats {} as the complete default, matching
+// clip_visual's sparse storage. Edited visual state keeps the normal codec.
+static nlohmann::json historySnapshot(const Sequence& seq) {
+    Sequence headers=seq;
+    for (auto* tracks:{&headers.videoTracks,&headers.audioTracks})
+        for (auto& track:*tracks) track.clips.clear();
+    auto snap=toJson(headers);
+    const Transform defaultTransform{};
+    auto append=[&](const auto& tracks,auto& rows) {
+        for (size_t i=0;i<tracks.size();++i) {
+            auto& clips=rows.at(i).at("clips");
+            for (const Clip& c:tracks[i].clips) {
+                if (c.transform!=defaultTransform || c.speed) {
+                    clips.push_back(toJson(c));
+                    continue;
+                }
+                nlohmann::json entry=nlohmann::json::object();
+                entry["clipId"]=c.clipId;
+                entry["trackId"]=c.trackId;
+                entry["assetVersionId"]=c.assetVersionId;
+                entry["timeline"]=toJson(c.timeline);
+                entry["sourceStart"]=toJson(c.sourceStart);
+                entry["sourceEnd"]=toJson(c.sourceEnd);
+                entry["audio"]=toJson(c.audio);
+                entry["transform"]=nlohmann::json::object();
+                entry["enabled"]=c.enabled;
+                if (c.pictureOnly) entry["pictureOnly"]=true;
+                if (c.groupId) entry["groupId"]=*c.groupId;
+                if (c.linkGroupId) entry["linkGroupId"]=*c.linkGroupId;
+                if (!c.labelColor.empty()) entry["labelColor"]=c.labelColor;
+                clips.push_back(std::move(entry));
+            }
+        }
+    };
+    append(seq.videoTracks,snap.at("videoTracks"));
+    append(seq.audioTracks,snap.at("audioTracks"));
+    return snap;
+}
+
 void ProjectStore::stageUndo(HistoryStack& pending, int64_t revisionBefore, const Sequence& before, const Id& requestId,
                                  const nlohmann::json& extras) {
     UndoState state;
     state.revision = revisionBefore;
-    auto snap = toJson(before);
+    auto snap = historySnapshot(before);
     if (!extras.is_null() && !extras.empty()) snap["_extras"] = extras;
     state.snapshotJson = snap.dump();
     state.requestId = requestId;

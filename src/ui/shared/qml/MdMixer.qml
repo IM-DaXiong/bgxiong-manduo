@@ -130,14 +130,14 @@ MdDialog {
         MdButton {
             text:"静音";pixelSize:12
             opacity:strip.master?0:1;enabled:!strip.master
-            primary:!!strip.row.muted
-            onClicked:mixer.edit(strip.key,"mute",strip.row.muted?0:1,backend.revision,true)
+            primary:!!(backend.timelineTrackFlags[strip.key]?.muted ?? strip.row.muted)
+            onClicked:mixer.edit(strip.key,"mute",primary?0:1,backend.revision,true)
         }
         MdButton {
             text:"独听";pixelSize:12
             opacity:strip.master?0:1;enabled:!strip.master
-            primary:!!strip.row.solo
-            onClicked:mixer.edit(strip.key,"solo",strip.row.solo?0:1,backend.revision,true)
+            primary:!!(backend.timelineTrackFlags[strip.key]?.solo ?? strip.row.solo)
+            onClicked:mixer.edit(strip.key,"solo",primary?0:1,backend.revision,true)
         }
         ColumnLayout {
             Layout.fillWidth:true

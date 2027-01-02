@@ -3,6 +3,7 @@ import QtQuick.Controls
 
 Menu {
     id: root
+    property var swatches: null
     padding: 6
     overlap: 1
     background: Rectangle {
@@ -15,6 +16,7 @@ Menu {
     }
     delegate: MenuItem {
         id: menuItem
+        readonly property string swatch: root.swatches && action ? root.swatches[action.objectName] || "" : ""
         implicitHeight: 32
         implicitWidth: 160
         padding: 0
@@ -26,7 +28,16 @@ Menu {
             opacity: menuItem.enabled ? 1.0 : 0.55
             font.pixelSize: 14
             verticalAlignment: Text.AlignVCenter
-            leftPadding: 12
+            leftPadding: root.swatches ? 36 : 12
+            Rectangle {
+                visible: !!menuItem.swatch
+                x: 12
+                anchors.verticalCenter: parent.verticalCenter
+                width: 14
+                height: 14
+                radius: 3
+                color: menuItem.swatch || "transparent"
+            }
             rightPadding: 12
         }
         background: Rectangle {

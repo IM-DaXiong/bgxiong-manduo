@@ -49,6 +49,48 @@ J difference(const J& before,const J& after) {
 // Store only changed clips. Serializing every unchanged transform for every
 // insert becomes prohibitive on a long sequence.
 J operationDelta(const Sequence& before,const Sequence& after) {
+    // Labels, markers and track switches preserve clip order. Compare aligned
+    // positions without cloning every clip twice or building a tree of IDs.
+    // Check all resulting clips: a command may also fix a stale transition.
+    if (before.captions==after.captions && before.masterGainDb==after.masterGainDb &&
+        before.adjustments==after.adjustments && before.nested==after.nested) {
+        J left=J::object(),right=J::object(),delta=J::array();
+        auto diffTracks=[&](const auto& a,const auto& b) {
+            if (a.size()!=b.size()) return false;
+            for (size_t i=0;i<a.size();++i) {
+                const auto& x=a[i];
+                const auto& y=b[i];
+                if (x.trackId!=y.trackId || x.clips.size()!=y.clips.size()) return false;
+                if (x.name!=y.name || x.index!=y.index || x.kind!=y.kind || x.locked!=y.locked ||
+                    x.muted!=y.muted || x.pan!=y.pan || x.gainDb!=y.gainDb || x.solo!=y.solo ||
+                    x.target!=y.target || x.hidden!=y.hidden) {
+                    auto header=[](Track track) {
+                        track.clips.clear();
+                        auto value=toJson(track);
+                        value.erase("clips");
+                        return value;
+                    };
+                    left["track/"+x.trackId]=header(x);
+                    right["track/"+y.trackId]=header(y);
+                }
+                for (size_t j=0;j<x.clips.size();++j) {
+                    const auto& old=x.clips[j];
+                    const auto& now=y.clips[j];
+                    if (old.clipId!=now.clipId) return false;
+                    if (old!=now)
+                        delta.push_back({{"key","clip/"+old.clipId},{"before",toJson(old)},{"after",toJson(now)}});
+                }
+            }
+            return true;
+        };
+        if (diffTracks(before.videoTracks,after.videoTracks) && diffTracks(before.audioTracks,after.audioTracks)) {
+            for (const auto& m:before.markers) left["marker/"+std::to_string(m.frame)]=m;
+            for (const auto& m:after.markers) right["marker/"+std::to_string(m.frame)]=m;
+            auto result=difference(left,right);
+            for (auto& item:delta) result.push_back(std::move(item));
+            return result;
+        }
+    }
     std::map<Id,const Clip*> old;
     auto metadata=[](const Sequence& seq) {
         Sequence copy=seq;

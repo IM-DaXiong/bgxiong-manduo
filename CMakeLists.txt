@@ -66,6 +66,8 @@ endif()
 
 # Existing MCP stdio component. Additional write tools are compiled when the application layer is linked.
 add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
+  src/application/TimelineMap.cpp
+  src/application/CardReplacement.cpp
   src/application/ProgramExpr.cpp
   src/application/ProgramRunner.cpp
   src/application/PythonSession.cpp

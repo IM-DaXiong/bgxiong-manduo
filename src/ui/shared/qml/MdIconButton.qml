@@ -6,6 +6,7 @@ AbstractButton {
     property string kind: "copyAgent"
     property string actionId: ""
     property bool primary: false
+    property bool framed: false
     property string tooltipText: ""
 
     implicitWidth: 32
@@ -24,11 +25,11 @@ AbstractButton {
 
     background: Rectangle {
         radius: 5
-        border.width: root.visualFocus ? 1 : 0
-        border.color: backend.displaySkin.accent
+        border.width: root.visualFocus || (root.framed && !root.primary) ? 1 : 0
+        border.color: root.visualFocus ? backend.displaySkin.accent : backend.displaySkin.buttonBorder
         color: root.primary
                ? (root.down || root.hovered ? backend.displaySkin.accentHover : backend.displaySkin.accentFill)
-               : (root.down || root.hovered ? backend.displaySkin.buttonHover : "transparent")
+               : (root.down || root.hovered ? backend.displaySkin.buttonHover : (root.framed ? backend.displaySkin.button : "transparent"))
     }
 
     contentItem: Item {

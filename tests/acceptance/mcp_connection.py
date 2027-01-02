@@ -13,6 +13,7 @@ REQUIRED_EDIT_TOOLS = (
     "manduo_preview_edit",
     "manduo_commit_edit",
     "manduo_dump_sequence",
+    "manduo_find_marked_clips", "manduo_map_timeline", "manduo_plan_card_replacement", "manduo_verify_card_replacement",
 )
 REQUIRED_ROUGHCUT_TOOLS = (
     "manduo_import_canvas",
@@ -43,7 +44,7 @@ def run_register_self_test() -> None:
                       "manduo_save_as", "manduo_capabilities", "manduo_list_analysis",
                       "manduo_detect_cuts", "manduo_apply_cuts"]
         elif mode == "full":
-            tools += ["manduo_import_canvas", "manduo_run_start", "manduo_run_status",
+            tools += ["manduo_find_marked_clips", "manduo_map_timeline", "manduo_plan_card_replacement", "manduo_verify_card_replacement", "manduo_import_canvas", "manduo_run_start", "manduo_run_status",
                       "manduo_run_observe", "manduo_run_stop", "manduo_run_finish"]
         elif mode == "sleep":
             import time

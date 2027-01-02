@@ -229,13 +229,13 @@ Item {
             Text { text: "缩放"; color: backend.displaySkin.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
             Slider {
                 id: scaleSl
-                width: 56; implicitWidth: 56; implicitHeight: 22; from: 10; to: 300; stepSize: 1
+                width: 56; implicitWidth: 56; implicitHeight: 28; from: 10; to: 300; stepSize: 1
                 value: root.scalePct()
                 onMoved: if (pressed) root.applyLive(value, rotSl.value, xBox.value, yBox.value, false)
                 onPressedChanged: if (!pressed) root.applyLive(value, rotSl.value, xBox.value, yBox.value, true)
             }
             Rectangle {
-                width: 54; height: 22; radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
+                width: 54; height: 28; radius: 5; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
                 Row {
                     anchors.centerIn: parent; spacing: 1
                     TextInput {
@@ -256,13 +256,13 @@ Item {
             Text { text: "旋转"; color: backend.displaySkin.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
             Slider {
                 id: rotSl
-                width: 56; implicitWidth: 56; implicitHeight: 22; from: -360; to: 360; stepSize: 1
+                width: 56; implicitWidth: 56; implicitHeight: 28; from: -360; to: 360; stepSize: 1
                 value: root.rotDeg()
                 onMoved: if (pressed) root.applyLive(scaleSl.value, value, xBox.value, yBox.value, false)
                 onPressedChanged: if (!pressed) root.applyLive(scaleSl.value, value, xBox.value, yBox.value, true)
             }
             Rectangle {
-                width: 54; height: 22; radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
+                width: 54; height: 28; radius: 5; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
                 Row {
                     anchors.centerIn: parent; spacing: 1
                     TextInput {
@@ -282,7 +282,7 @@ Item {
             spacing: 5
             Text { text: "X"; color: backend.displaySkin.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
             Rectangle {
-                width: 54; height: 22; radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
+                width: 54; height: 28; radius: 5; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
                 Row {
                     anchors.centerIn: parent; spacing: 1
                     TextInput {
@@ -303,7 +303,7 @@ Item {
             spacing: 5
             Text { text: "Y"; color: backend.displaySkin.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
             Rectangle {
-                width: 54; height: 22; radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
+                width: 54; height: 28; radius: 5; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
                 Row {
                     anchors.centerIn: parent; spacing: 1
                     TextInput {
@@ -325,13 +325,13 @@ Item {
             Text { text: "音量"; color: backend.displaySkin.text; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
             Slider {
                 id: gainSl
-                width: 56; implicitWidth: 56; implicitHeight: 22; from: 0; to: Math.max(100, root.gainPct()); stepSize: 1
+                width: 56; implicitWidth: 56; implicitHeight: 28; from: 0; to: Math.max(100, root.gainPct()); stepSize: 1
                 value: root.gainPct()
                 onMoved: if (pressed) backend.previewClipGain(root.dbFromPct(value))
                 onPressedChanged: if (!pressed) backend.setClipGain(root.dbFromPct(value))
             }
             Rectangle {
-                width: 54; height: 22; radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
+                width: 54; height: 28; radius: 5; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border
                 Row {
                     anchors.centerIn: parent; spacing: 1
                     TextInput {
@@ -354,7 +354,7 @@ Item {
             objectName: "resetProps"
             text: "复位"
             pixelSize: 12
-            implicitHeight: 24
+            implicitHeight: 28
             implicitWidth: 56
             onClicked: {
                 if (root.audioOnly) {

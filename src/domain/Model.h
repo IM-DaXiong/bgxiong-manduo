@@ -152,6 +152,11 @@ struct AudioParams {
     friend bool operator==(const AudioParams&, const AudioParams&) = default;
 };
 
+inline bool isClipLabelColor(const std::string& value) {
+    return value.empty() || value=="red" || value=="orange" || value=="yellow" ||
+           value=="green" || value=="teal" || value=="blue" || value=="purple" || value=="pink";
+}
+
 struct Clip {
     Id clipId;
     Id assetVersionId;
@@ -166,6 +171,7 @@ struct Clip {
     bool pictureOnly{false};
     std::optional<Id> groupId;
     std::optional<SpeedCurve> speed;
+    std::string labelColor;  // Timeline metadata only. Empty uses the track default.
     friend bool operator==(const Clip&, const Clip&) = default;
 };
 

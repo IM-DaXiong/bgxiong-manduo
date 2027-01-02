@@ -123,7 +123,11 @@ $baseEdit = @(
     'manduo_import_asset',
     'manduo_preview_edit',
     'manduo_commit_edit',
-    'manduo_dump_sequence'
+    'manduo_dump_sequence',
+    'manduo_find_marked_clips',
+    'manduo_map_timeline',
+    'manduo_plan_card_replacement',
+    'manduo_verify_card_replacement'
 )
 $roughCut = @(
     'manduo_import_canvas',

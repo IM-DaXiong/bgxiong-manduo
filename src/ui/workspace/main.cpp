@@ -13,6 +13,7 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QGuiApplication>
+#include <QFontDatabase>
 #include <QStandardPaths>
 #include <QSaveFile>
 #include <QJsonArray>
@@ -2443,6 +2444,14 @@ int main(int argc, char* argv[]) {
         QStandardPaths::setTestModeEnabled(true);
     const bool prepareTrailer=arguments.contains("--prepare-trailer");
     if (prepareTrailer && arguments.size()!=2) return 2;
+    std::unique_ptr<QTemporaryDir> clipLabelFixture;
+    if (arguments.contains("--self-test-clip-labels")) {
+        clipLabelFixture=std::make_unique<QTemporaryDir>();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        if (QGuiApplication::platformName()=="offscreen")
+            QFontDatabase::addApplicationFallbackFontFamily(QChar::Script_Han,QStringLiteral("Microsoft YaHei UI"));
+#endif
+    }
     Backend backend(nullptr,prepareTrailer);
     if (arguments.contains("--self-test-project-library")) return runProjectLibraryTest(backend,arguments.last());
     if (!testRoot.isEmpty()) backend.setSettingsFileForTest(QDir(testRoot).filePath("test.ini"));
@@ -4300,6 +4309,7 @@ int main(int argc, char* argv[]) {
             {"p50",times[49]},{"p95",times[94]},{"pageSwitches",8}}).toJson(QJsonDocument::Compact));
         return 0;
     }
+#include "ClipLabelsSelfTest.inc"
 #include "RippleDeleteSelfTest.inc"
 #include "SilenceEditSelfTest.inc"
     if (arguments.contains("--self-test-panels")) {

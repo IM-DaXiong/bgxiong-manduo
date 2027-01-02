@@ -1,3 +1,5 @@
+#include "application/TimelineMap.h"
+#include "application/CardReplacement.h"
 #include "application/ProgramRunner.h"
 #include "application/PythonSession.h"
 #include "application/ProgramJournal.h"
@@ -112,6 +114,8 @@ constexpr auto motionInstructions =
     "先查 motion.project.get 或已有方案，再预演，不默认收费或重复选片。"
     "使用本机 manduo_import_motion_card 导入图卡，预演后再提交，motion.storage.reconcile 核对保护。"
 #endif
+    "按颜色找片段或查看 M 标记用 manduo_find_marked_clips。"
+    "剪后重排用 manduo_map_timeline 定位，manduo_plan_card_replacement 规划，提交后 manduo_verify_card_replacement 验收。"
     "未连接 Creator 时可以继续独立剪辑。";
 
 Json motionCapabilities() {
@@ -121,7 +125,8 @@ Json motionCapabilities() {
     info["projectTool"] = "manduo_motion_project";
     info["importTool"] = "manduo_import_motion_card";
     info["inputProfile"] = "transparent-png-sequence";
-    info["editTools"] = {"manduo_preview_edit", "manduo_commit_edit", "manduo_dump_sequence", "manduo_undo"};
+    info["editTools"] = {"manduo_find_marked_clips", "manduo_map_timeline", "manduo_plan_card_replacement", "manduo_verify_card_replacement",
+                         "manduo_preview_edit", "manduo_commit_edit", "manduo_dump_sequence", "manduo_undo"};
 #endif
     return info;
 }
@@ -187,6 +192,7 @@ bool toolVisibleInProfile(const std::string& name, manduo::application::ToolProf
         "manduo_analyze_source_audio", "manduo_asr_models", "manduo_transcribe_source",
         "manduo_list_skills", "manduo_get_skill",
         "manduo_create_project", "manduo_open_project", "manduo_import_assets",
+        "manduo_find_marked_clips", "manduo_map_timeline", "manduo_plan_card_replacement", "manduo_verify_card_replacement",
         "manduo_plan_decisions", "manduo_preview_edit", "manduo_commit_edit",
         "manduo_attach_music", "manduo_patch_captions",
         "manduo_review_program_frames", "manduo_export_job",
@@ -834,6 +840,31 @@ constexpr auto toolReferenceUri = "manduo://docs/tools.json";
 manduo::program::Catalog buildCatalog(ServerState& state);
 #include "application/NativeActions.inc"
 
+// Window identity is checked both before planning and after a successful native
+// readback. A late UI acknowledgement must never cause a second edit.
+Json cardWindow(const Session& session, const std::string& wid, const std::string& sid,
+                int64_t revision) {
+    Json result{{"workspaceId",wid},{"projectId",session.projectId()},{"sequenceId",sid}};
+#ifdef MANDUO_CAPTIONS
+    ensureGui();
+    const auto view=manduo::workspace::call(QString::fromStdString(wid), {{"action","status"}}, 1500);
+    if (!view.value("ok",false)) result["state"]="unavailable";
+    else if (view.value("projectId","")!=session.projectId() || view.value("sequenceId","")!=sid ||
+             QDir(QString::fromStdString(view.value("path","")))!=
+                 QDir(QString::fromStdString(manduo::pathToUtf8(session.root()))))
+        result["state"]="targetChanged";
+    else {
+        const auto shown=view.value("displayedRevision",int64_t{-1});
+        result["displayedRevision"]=shown;
+        result["state"]=view.value("revision",int64_t{-1})!=revision || shown>revision ?
+            "revisionChanged" : (shown==revision ? "displayed" : "pending");
+    }
+#else
+    result["state"]="unavailable";
+#endif
+    return result;
+}
+
 std::string catalogScope(const ServerState& state) {
     Json scope=Json::array({manduo::application::toolProfileName(state.profile),state.allowedDirs,state.workspaceId});
     if(!state.commandProject.empty()) {
@@ -1164,6 +1195,97 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
             result = manduo::application::lookupEditReceipt(store, arguments.at("requestId").get<std::string>());
             return result;
         });
+    auto timelineRead=[&state](const Json& args, auto fn) {
+        auto session=requireSession(state);
+        auto& store=session->store();
+        const auto requested=args.value("sequenceId",session->boundSequenceId().value_or(""));
+        if (session->boundSequenceId() && requested!=*session->boundSequenceId())
+            throw std::runtime_error("managed_write_refused");
+        return fn(*session, store.loadSequence(store.resolveSequence(requested)));
+    };
+    bind("manduo_find_marked_clips",
+         "List colored audio and video clips in timeline order with exact frame ranges. Filter by labelColor and/or trackId. Includes M markers separately. Never infer just one match.",
+         Json::parse(R"({"type":"object","properties":{"sequenceId":{"type":"string"},"trackId":{"type":"string","minLength":1},"labelColor":{"type":"string","enum":["red","orange","yellow","green","teal","blue","purple","pink"]},"includeMarkers":{"type":"boolean","default":true}},"additionalProperties":false})"),
+         Effect::Read, [timelineRead](const Json& args, auto&&...) {
+             return timelineRead(args,[&](auto&,const auto& seq) -> Json {
+                 const auto trackId=args.value("trackId","");
+                 const auto color=args.value("labelColor","");
+                 if (!trackId.empty() && !manduo::findTrack(seq,trackId))
+                     return {{"ok",false},{"code","TRACK_NOT_FOUND"}};
+                 Json hits=Json::array();
+                 for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) {
+                     for (const auto& track:*tracks) {
+                         if (!trackId.empty() && track.trackId!=trackId) continue;
+                         for (const auto& c:track.clips) {
+                             if (c.labelColor.empty() || (!color.empty() && c.labelColor!=color)) continue;
+                             hits.push_back({{"trackId",track.trackId},{"clipId",c.clipId},
+                                 {"kind",track.kind==manduo::TrackKind::Audio?"audio":"video"},
+                                 {"labelColor",c.labelColor},{"assetVersionId",c.assetVersionId},
+                                 {"begin",c.timeline.begin},{"end",c.timeline.end},{"enabled",c.enabled},
+                                 {"locked",track.locked},{"hidden",track.hidden},{"muted",track.muted}});
+                         }
+                     }
+                 }
+                 std::stable_sort(hits.begin(),hits.end(),[](const Json& a,const Json& b) {
+                     return a.at("begin")<b.at("begin");
+                 });
+                 Json result{{"ok",true},{"sequenceId",seq.sequenceId},{"revision",seq.revision},
+                             {"frameRate",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
+                             {"clipCount",hits.size()},{"clips",std::move(hits)}};
+                 if (args.value("includeMarkers",true)) result["markers"]=seq.markers;
+                 return result;
+             });
+         });
+    bind("manduo_map_timeline",
+         "Map source seconds through manual edits to all surviving timeline frames. Groups never bridge removed time for interpolation. Use includeGroups=false for compact word lookup.",
+         manduo::application::timelineMapSchema(), Effect::Read,
+         [timelineRead](const Json& args, auto&&...) {
+             return timelineRead(args,[&](auto&,const auto& seq) {
+                 return manduo::application::mapTimeline(seq,args);
+             });
+         });
+    bind("manduo_plan_card_replacement",
+         "Plan an atomic picture-only replacement. Provide explicit old clip IDs and ordered gap-free cards using imported media. Pass planRef to preview_edit within the session; keep guard for verify_card_replacement.",
+         manduo::application::cardPlanSchema(), Effect::Read,
+         [timelineRead,&state](const Json& args, auto&&...) {
+             return timelineRead(args,[&](auto& session,const auto& seq) -> Json {
+                 auto result=manduo::application::planCardReplacement(session.store(),seq,args);
+                 const auto wid=args.value("workspaceId","");
+                 if (result.value("ok",false) && !wid.empty()) {
+                     auto window=cardWindow(session,wid,args.at("sequenceId"),seq.revision);
+                     if (window.at("state")!="displayed")
+                         return {{"ok",false},{"code","workspace_not_ready"},{"workspace",window}};
+                     result["workspace"]={{"workspaceId",wid},{"projectId",session.projectId()},
+                                          {"sequenceId",args.at("sequenceId")}};
+                 }
+                 if (result.value("ok",false)) {
+                     const auto instance=manduo::pathToUtf8(session.root())+"|"+session.projectId();
+                     const auto& batch=result.at("batch");
+                     const auto ref="card_"+manduo::project::sha256Bytes(instance+"|"+batch.dump()).substr(0,32);
+                     state.plans[ref]={instance,seq.sequenceId,seq.revision,batch};
+                     result["planRef"]=ref;
+                     if (!args.value("includeBatch",true)) result.erase("batch");
+                 }
+                 return result;
+             });
+         });
+    bind("manduo_verify_card_replacement",
+         "Verify a planned edit against saved timeline and optional original window. If saved=true and display pending, repeat verification only; never repeat the commit.",
+         manduo::application::cardVerifySchema(), Effect::Read,
+         [timelineRead](const Json& args, auto&&...) {
+             return timelineRead(args,[&](auto& session,const auto& seq) {
+                 auto result=manduo::application::verifyCardReplacement(session.store(),seq,args);
+                 if (!result.value("ok",false)) return result;
+                 result["saved"]=true;
+                 const auto wid=args.at("guard").value("workspaceId","");
+                 if (!wid.empty()) {
+                     auto window=cardWindow(session,wid,args.at("sequenceId"),seq.revision);
+                     result["verified"]=window.at("state")=="displayed";
+                     result["workspace"]=window;
+                 }
+                 return result;
+             });
+         });
     bind("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
             {{"type", "object"},
              {"properties",
@@ -1219,7 +1341,8 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                                        {"assetVersionId", c.assetVersionId},
                                        {"start", c.timeline.begin},
                                        {"end", c.timeline.end}};
-                            if (!c.enabled) cj["enabled"] = false;
+                            if (!c.labelColor.empty()) cj["labelColor"]=c.labelColor;
+                        if (!c.enabled) cj["enabled"] = false;
                             if (c.speed.has_value()) cj["hasSpeedCurve"] = true;
                             clips.push_back(std::move(cj));
                         }

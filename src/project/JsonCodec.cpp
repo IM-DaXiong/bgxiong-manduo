@@ -48,6 +48,8 @@ Sequence sequenceFromJson(const nlohmann::json& document)
                 clip.sourceEnd = sourceTimeFromJson(item.at("sourceEnd"));
                 clip.transform = image.template get<Transform>();
                 clip.audio = audioFromJson(audio);
+                clip.labelColor=item.value("labelColor",std::string{});
+                if (!isClipLabelColor(clip.labelColor)) throw std::invalid_argument("invalid_clip_color");
                 if (item.contains("groupId")) clip.groupId=item.at("groupId").template get<Id>();
                 clip.pictureOnly = item.value("pictureOnly", false);
                 clip.enabled = item.at("enabled");
@@ -83,6 +85,8 @@ Command commandFromJson(const nlohmann::json& j) {
     if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>(),j.value("id",""),j.value("binding","timeline"),j.value("clipId","")};
     if (op=="setCaptions") return SetCaptions{j.at("cues").get<std::vector<Cue>>()};
     if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
+    if (op=="setClipColor")
+        return SetClipColor{j.at("clipId").get<Id>(),j.at("labelColor").get<std::string>()};
     if (op=="setClipMembership")
         return SetClipMembership{j.at("clipId").get<Id>(),optId(j,"groupId"),optId(j,"linkGroupId"),
                                  j.at("pictureOnly").get<bool>(),j.at("enabled").get<bool>()};
@@ -180,6 +184,8 @@ nlohmann::json commandToJson(const Command& command) {
             else if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
             else if constexpr (std::is_same_v<T, EditTrack>) {
                 return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};
+            } else if constexpr (std::is_same_v<T, SetClipColor>) {
+                return {{"op","setClipColor"},{"clipId",cmd.clipId},{"labelColor",cmd.labelColor}};
             } else if constexpr (std::is_same_v<T, SetClipMembership>) {
                 nlohmann::json j={{"op","setClipMembership"},{"clipId",cmd.clipId},
                                   {"pictureOnly",cmd.pictureOnly},{"enabled",cmd.enabled}};

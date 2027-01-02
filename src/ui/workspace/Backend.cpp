@@ -183,7 +183,14 @@ Backend::~Backend() {
 
 Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparingTrailer_(prepareTrailer) {
     connect(this,&Backend::selectionChanged,this,&Backend::checkSilenceContext);
-    connect(this,&Backend::projectChanged,this,&Backend::checkSilenceContext);
+    connect(this,&Backend::projectChanged,this,&Backend::timelineMetadataChanged);
+    connect(this,&Backend::projectChanged,this,&Backend::timelineColorsChanged);
+    connect(this,&Backend::projectChanged,this,&Backend::timelineTrackFlagsChanged);
+    visibilityTimer_.setSingleShot(true);
+    connect(&visibilityTimer_,&QTimer::timeout,this,[this]{
+        if (session_) rebuildEngine(true,false,true);
+    });
+    connect(this,&Backend::timelineMetadataChanged,this,&Backend::checkSilenceContext);
     stripPool_.setMaxThreadCount(1);
     waveformPool_.setMaxThreadCount(1);
 #ifdef MANDUO_HAS_MEDIA
@@ -200,7 +207,7 @@ Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparin
     connect(&voiceTimer_,&QTimer::timeout,this,&Backend::voiceTick);
     agentPoll_.setInterval(200);
     if (!preparingTrailer_) new AgentWorkspace(*this);
-    connect(this,&Backend::projectChanged,this,[this]{
+    connect(this,&Backend::timelineMetadataChanged,this,[this]{
         if (session_) agentMonitor_.markDisplayed(revision());
     });
     connect(&agentPoll_, &QTimer::timeout, this, [this]() { agentMonitor_.poll(); });
@@ -595,8 +602,17 @@ struct Backend::ScrubGraph {
 };
 #endif
 
-void Backend::rebuildEngine(bool deferProgram,bool proxyOnly) {
-    if (playing_) pause();
+void Backend::rebuildEngine(bool deferProgram,bool proxyOnly,bool visibilityOnly) {
+    visibilityTimer_.stop();
+    bool keepClock=false;
+#ifdef MANDUO_HAS_MEDIA
+    // A visibility change leaves the listener's audio graph and clock intact.
+    // Only swap the immutable picture graph once rapid toggles have settled.
+    keepClock=visibilityOnly && playing_ && !audioPreparation_ && asyncMonitor(true)
+              && scrubGraph_ && std::max(scrubGraph_->sequence.width,scrubGraph_->sequence.height)>=3840;
+#endif
+    const int resumeRate=visibilityOnly && playing_ && !keepClock ? shuttleRate_ : 0;
+    if (playing_ && !keepClock) pause();
 #ifdef MANDUO_HAS_MEDIA
     try {
     if (!proxyOnly) resetPreviewCache();
@@ -604,7 +620,7 @@ void Backend::rebuildEngine(bool deferProgram,bool proxyOnly) {
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
     if (scrubGraph_) for (auto& epoch:scrubGraph_->generation) ++epoch;
-    discardAudioPreparation();
+    if (!keepClock) discardAudioPreparation();
     scrubGraph_.reset();
     // A proxy can change without an edit, selection or playhead change.
     if (transformWanted_) emit transformPreviewInvalidated();
@@ -733,6 +749,8 @@ void Backend::rebuildEngine(bool deferProgram,bool proxyOnly) {
             emit framesChanged();
         }
         buildPendingProgram();
+        if (keepClock && activeMonitor_=="program") requestPicture(true,true);
+        if (resumeRate) { shuttleRate_=resumeRate; applyShuttleTimer(); }
         return;
     }
     // Race the two visible monitor heads with the required graph build.
@@ -1024,6 +1042,32 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     resetPreviewCache();
     proxyQueue_.close();
     session_ = std::move(next);
+    // SQLite's default 1000-page autocheckpoint otherwise performs the WAL
+    // sync on the input thread, including during a rapid series of M presses.
+    // Keep transactions synchronous. Only copy *committed* pages in the
+    // background, on an independent connection, never using a dangling session.
+    sqlite3_wal_hook(session_->store().raw(),[](void*,sqlite3* db,const char* schema,int pages) noexcept {
+        if (pages<1000 || std::string_view(schema)!="main") return SQLITE_OK;
+        try {
+            static QThreadPool pool;
+            static const bool configured=[] {pool.setMaxThreadCount(1);return true;}();
+            (void)configured;
+            const std::string path=sqlite3_db_filename(db,"main");
+            if (!path.empty() && pool.tryStart([path] {
+                sqlite3* raw=nullptr;
+                const int rc=sqlite3_open_v2(path.c_str(),&raw,SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOMUTEX,nullptr);
+                manduo::project::DbPtr local(raw);
+                if (rc!=SQLITE_OK) return;
+                // Open the schema before asking SQLite to discover its WAL.
+                if (sqlite3_exec(raw,"PRAGMA schema_version",nullptr,nullptr,nullptr)!=SQLITE_OK)return;
+                const auto code=sqlite3_wal_checkpoint_v2(raw,"main",SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
+                if (code!=SQLITE_OK && code!=SQLITE_BUSY) qWarning()<<"timeline checkpoint"<<code;
+            })) return SQLITE_OK;
+            if (pages<4096) return SQLITE_OK; // busy worker, retry on the next commit
+        } catch (...) { /* A committed edit must never be reported as failed. */ }
+        sqlite3_wal_checkpoint_v2(db,schema,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
+        return SQLITE_OK;
+    },nullptr);
     libraryLease_ = std::move(lease);
     lastRecoveryRevision_=-1;
     lastRecoveryEdits_=-1;
@@ -1849,8 +1893,66 @@ void Backend::step(int frames) {
     pullFrames();
 }
 
+QVariantList Backend::timelineMarkers() const {
+    QVariantList markers;
+    if (!session_ || session_->store().sequenceIds().empty()) return markers;
+    for (const auto& m:viewSequence().markers) {
+        markers.append(QVariantMap{{"frame",int(m.frame)},{"name",QString::fromStdString(m.name)},
+                                   {"binding",QString::fromStdString(m.binding)},{"id",QString::fromStdString(m.id)},
+                                   {"clipId",QString::fromStdString(m.clipId)}});
+    }
+    return markers;
+}
+
+QVariantMap Backend::timelineColors() const {
+    QVariantMap colors;
+    if (!session_ || session_->store().sequenceIds().empty()) return colors;
+    const auto& seq=viewSequence();
+    for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks})
+        for (const auto& track:*tracks) for (const auto& c:track.clips)
+            if (!c.labelColor.empty())
+                colors.insert(QString::fromStdString(c.clipId),QString::fromStdString(c.labelColor));
+    return colors;
+}
+
+bool Backend::quickMarker() {
+    if (!session_ || session_->store().sequenceIds().empty()) return false;
+    const int frame=playhead_;
+    const auto& seq=viewSequence();
+    for (const auto& marker:seq.markers)
+        if (marker.frame==frame) return true;
+    return commitOps({manduo::SetMarker{frame,tr("标记 %1").arg(frame).toStdString(),{},"timeline",{}}},
+                     tr("已添加标记"),&seq);
+}
+
 bool Backend::setMarker(int frame,const QString& name,const QString& binding,const QString& clipId) {
-    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString(),{},binding.toStdString(),clipId.toStdString()}},tr("已设置标记"));
+    if (!session_ || session_->store().sequenceIds().empty()) return false;
+    return commitOps({manduo::SetMarker{frame,name.trimmed().toStdString(),{},binding.toStdString(),clipId.toStdString()}},
+                     name.trimmed().isEmpty()?tr("已移除标记"):tr("已设置标记"),&viewSequence());
+}
+
+bool Backend::setSelectionColor(const QString& labelColor) {
+    if (!session_ || session_->store().sequenceIds().empty()) return false;
+    const auto color=labelColor.toStdString();
+    if (!manduo::isClipLabelColor(color)) return false;
+    const auto& seq=viewSequence();
+    auto selected=selectedClips_;
+    if (selected.isEmpty() && !selectedClipId_.isEmpty()) selected.append(selectedClipId_);
+    if (selected.isEmpty()) return false;
+    std::vector<manduo::Command> ops;
+    for (const auto& key:selected) {
+        const auto it=stripClips_.find(key.toStdString());
+        if (it==stripClips_.end()) return false;
+        const auto& clip=*it->second;
+        if (manduo::findTrack(seq,clip.trackId)->locked) {
+            status_=tr("选区含锁定轨道，请解锁后再标色");
+            emit timelineMetadataChanged();
+            return false;
+        }
+        if (clip.labelColor!=color) ops.emplace_back(manduo::SetClipColor{clip.clipId,color});
+    }
+    if (ops.empty()) return true;
+    return commitOps(std::move(ops),color.empty()?tr("已恢复片段默认颜色"):tr("已设置片段颜色"),&seq);
 }
 
 void Backend::setPlayhead(int frame) {
@@ -2269,6 +2371,7 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
             if (action=="ungroup") c.groupId.reset();
             if (action=="relink") {c.linkGroupId=newClipId("link");c.pictureOnly=false;}
             ops.emplace_back(manduo::SetClipMembership{c.clipId,c.groupId,c.linkGroupId,c.pictureOnly,c.enabled});
+            if (!c.labelColor.empty()) ops.emplace_back(manduo::SetClipColor{c.clipId,c.labelColor});
             next<<QString::fromStdString(c.clipId);
         }
     }
@@ -2337,6 +2440,7 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
             if (c.transform!=manduo::Transform{}) ops.emplace_back(manduo::SetTransform{c.clipId,c.transform});
             if (c.audio!=manduo::AudioParams{}) ops.emplace_back(manduo::SetAudioParams{c.clipId,c.audio});
             ops.emplace_back(manduo::SetClipMembership{c.clipId,c.groupId,c.linkGroupId,c.pictureOnly,c.enabled});
+            if (!c.labelColor.empty()) ops.emplace_back(manduo::SetClipColor{c.clipId,c.labelColor});
             next<<QString::fromStdString(c.clipId);
         }
         const auto& dest=pushed ? *pushed : seq;
@@ -2991,6 +3095,61 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
         return false;
     }
     const auto dbMs=traceTimer.restart();
+    // Marker and label edits do not change a single video frame or audio sample.
+    // Preserve the playing graph, timeline delegates, waveforms and thumbnail cache.
+    const bool markerOnly=batch.operations.size()==1 && std::holds_alternative<manduo::SetMarker>(batch.operations.front());
+    const bool colorsOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
+        [](const auto& op){return std::holds_alternative<manduo::SetClipColor>(op);});
+    const bool flagsOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
+        [](const auto& op){
+            if (const auto* edit=std::get_if<manduo::EditTrack>(&op))
+                return edit->action=="solo" || edit->action=="hidden";
+            return std::holds_alternative<manduo::SetTrackMute>(op);
+        });
+    if (result.ok && (markerOnly || colorsOnly || flagsOnly) && finishingTimelineGesture==&stripSequence_) {
+        bool visibility=false;
+        if (flagsOnly) {
+            // Patch scalar flags only after the revision-checked transaction.
+            // No clips move, so the cached clip pointers stay valid.
+            for (const auto& op:batch.operations) {
+                if (const auto* mute=std::get_if<manduo::SetTrackMute>(&op))
+                    manduo::findTrack(stripSequence_,mute->trackId)->muted=mute->muted;
+                else {
+                    const auto& edit=std::get<manduo::EditTrack>(op);
+                    auto* track=manduo::findTrack(stripSequence_,edit.trackId);
+                    if (edit.action=="solo") track->solo=edit.value=="1";
+                    else { track->hidden=edit.value=="1"; visibility=true; }
+                }
+            }
+            stripRevision_=stripSequence_.revision=result.newRevision;
+            viewJson_.clear();
+        }
+        if (markerOnly) {
+            // Apply the same ID and binding rules as the store, without reparsing the project.
+            auto applied=manduo::applyCommand(stripSequence_,batch.operations.front(),0);
+            if (applied.ok) {
+                stripSequence_.markers=std::move(applied.sequence.markers);
+                stripRevision_=stripSequence_.revision=result.newRevision;
+                viewJson_.clear();
+            }
+        }
+        // Populate the per-clip lookup even if no QML view is attached.
+        (void)viewSequence();
+        status_=label;
+        if (colorsOnly) emit timelineColorsChanged();
+        if (flagsOnly) {
+            emit timelineTrackFlagsChanged();
+#ifdef MANDUO_HAS_MEDIA
+            resetPreviewCache();
+            if (visibility) visibilityTimer_.start(60);
+            else cancelMixerEdit();
+#endif
+        }
+        emit timelineMetadataChanged();
+        if (qEnvironmentVariableIsSet("MANDUO_PROFILE_GESTURE"))
+            qWarning()<<"metadata-ms"<<label<<dbMs<<traceTimer.elapsed();
+        return true;
+    }
     if (result.ok && finishingTimelineGesture && !liveGain) rebuildEngine(true);
     const auto engineMs=traceTimer.restart();
     if (result.ok) refresh(label);
@@ -3146,17 +3305,18 @@ QVariantMap Backend::trimBounds(const QString& clipId) const {
     const auto& seq = viewSequence();
     const auto* target = manduo::findClip(seq, clipId.toStdString());
     if (!target) return {};
-    int64_t begin = 0, end = INT32_MAX;
+    int64_t begin = 0, end = INT32_MAX, rippleBegin = -INT32_MAX;
     for (const auto& c : linkGroupCopies(seq, *target)) {
         const auto asset = session_->store().getAsset(c.assetVersionId);
         if (!asset || !asset->kind || *asset->kind == manduo::project::MediaKind::Image ||
             (c.speed && !c.speed->keys.empty())) continue; // final validation uses the speed map
         const auto start = manduo::ticksToProjectFrame(c.sourceStart.pts, c.sourceStart.timeBase, seq.frameRate);
         const auto head = std::min(c.timeline.begin, start);
+        rippleBegin = std::max(rippleBegin, target->timeline.begin - start);
         begin = std::max(begin, target->timeline.begin - head);
         end = std::min(end, target->timeline.begin + asset->frames(seq.frameRate) - start);
     }
-    return {{"begin", int(begin)}, {"end", int(end)}};
+    return {{"begin", int(begin)}, {"end", int(end)}, {"rippleBegin", int(rippleBegin)}};
 }
 
 bool Backend::trimSelected(int newBegin, int newEnd, const QString& clipId, int expectedRevision,
@@ -4242,6 +4402,40 @@ bool Backend::setClipGain(double gainDb) {
     return commitOps({manduo::SetAudioParams{target->clipId, audio}}, "Gain");
 }
 
+QVariantMap Backend::timelineTrackFlags() const {
+    QVariantMap flags;
+    if (!session_ || session_->store().sequenceIds().empty()) return flags;
+    const auto& seq=viewSequence();
+    for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks})
+        for (const auto& track:*tracks)
+            flags.insert(QString::fromStdString(track.trackId),
+                         QVariantMap{{"muted",track.muted},{"solo",track.solo},{"hidden",track.hidden}});
+    return flags;
+}
+
+bool Backend::setTrackFlags(const QStringList& trackIds,const QString& field,bool value,int expectedRevision) {
+    if (!session_ || trackIds.isEmpty() || revision()!=expectedRevision ||
+        session_->store().sequenceIds().empty()) return false;
+    if (field!="muted" && field!="solo" && field!="hidden") return false;
+    const auto& seq=viewSequence();
+    if (seq.revision!=expectedRevision) return false;
+    std::vector<manduo::Command> ops;
+    QSet<QString> seen;
+    for (const auto& key:trackIds) {
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+        const auto* t=manduo::findTrack(seq,key.toStdString());
+        if (!t || (field=="hidden")!=(t->kind==manduo::TrackKind::Video)) return false;
+        const bool current=field=="muted"?t->muted:field=="solo"?t->solo:t->hidden;
+        if (current==value) continue;
+        if (field=="muted") ops.emplace_back(manduo::SetTrackMute{t->trackId,value});
+        else ops.emplace_back(manduo::EditTrack{t->trackId,field.toStdString(),value?"1":"0"});
+    }
+    if (ops.empty()) return true;
+    const auto label=field=="muted"?tr("轨道静音"):field=="solo"?tr("轨道独听"):tr("轨道可见性");
+    return commitOps(std::move(ops),label,&seq);
+}
+
 bool Backend::editTrack(const QString& id,const QString& op,const QString& value) {
     return commitOps({manduo::EditTrack{id.toStdString(),op.toStdString(),value.trimmed().toStdString()}},QStringLiteral("轨道"));
 }
@@ -4365,13 +4559,29 @@ void Backend::loadActionCatalog() {
             auto catalog=QJsonDocument::fromJson(f.readAll()).object();
             auto actions=catalog["actions"].toArray();
             auto settings=appSettings();
+            // An existing user binding takes precedence over shortcuts added on upgrade.
+            // Only filter the in-memory defaults, so resetting restores the full catalog.
+            QSet<QString> assigned;
             for (int i=0;i<actions.size();++i) {
                 auto item=actions[i].toObject();
                 const auto key="shortcuts/"+item["id"].toString();
                 if (settings.contains(key)) {
-                    item["sequences"]=QJsonArray::fromStringList(settings.value(key).toStringList());
+                    const auto custom=settings.value(key).toStringList();
+                    for (const auto& binding:custom) assigned.insert(binding);
+                    item["sequences"]=QJsonArray::fromStringList(custom);
                     actions[i]=item;
                 }
+            }
+            for (int i=0;!assigned.isEmpty() && i<actions.size();++i) {
+                auto item=actions[i].toObject();
+                if (settings.contains("shortcuts/"+item["id"].toString())) continue;
+                auto keys=item["sequences"].toArray();
+                for (auto j=keys.size(); j>0; --j) {
+                    const auto key=QKeySequence::fromString(keys.at(j-1).toString(),QKeySequence::PortableText);
+                    if (assigned.contains(key.toString(QKeySequence::PortableText))) keys.removeAt(j-1);
+                }
+                item["sequences"]=keys;
+                actions[i]=item;
             }
             catalog["actions"]=actions;
             const auto next=QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact));
@@ -8890,15 +9100,20 @@ bool Backend::previewClipGain(double gainDb)
 #endif
 }
 
-QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bool defer, int offset, int fullWidth)
+QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bool defer, int offset, int fullWidth, double pixelsPerFrame)
 {
     if (!session_ || clipId.isEmpty()) return {};
     // A zoomed strip can end with a single pixel. Padding its last page
     // would shift the source interval back into the preceding page.
     width = std::clamp(width,1,2048);
     height = std::clamp(height,8,768);
-    fullWidth=std::max(width,fullWidth);
-    offset=std::clamp(offset,0,fullWidth-width);
+    // The timeline can expose whole pages outside the committed edit. Offsets
+    // stay relative to the original cut, independent of the moving trim edge.
+    const bool extension=pixelsPerFrame>0 && (offset<0 || offset>=fullWidth);
+    if (!extension) {
+        fullWidth=std::max(width,fullWidth);
+        offset=std::clamp(offset,0,fullWidth-width);
+    }
     const auto& seq=viewSequence();
     const auto item=stripClips_.find(clipId.toStdString());
     if (item==stripClips_.end()) return {};
@@ -8913,6 +9128,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                                 : skinToken("accent");
     const auto keySrc = (audioClip ? (clip->speed?"wave7|":"wave6|")+QString::number(clip->audio.audioStreamIndex)+"|"+
         QString::fromStdString(clip->audio.channel)+"|" : QStringLiteral("strip4|"))+QString::number(offset)+"|"+QString::number(fullWidth)+"|"
+        + (pixelsPerFrame>0 ? QString::number(pixelsPerFrame,'g',16)+"|" : QString{})
         + accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
         + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
@@ -8928,7 +9144,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
 #ifdef MANDUO_HAS_MEDIA
     if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath) || (defer && pendingStrips_.contains(outPath))) return {};
     // Snapshot values only. The session can close or change while decoding.
-    const auto make=[outPath,mediaPath,accent,width,height,offset,fullWidth,audioClip,clip=*clip,rate=seq.frameRate,
+    const auto make=[outPath,mediaPath,accent,width,height,offset,fullWidth,pixelsPerFrame,extension,audioClip,clip=*clip,rate=seq.frameRate,
                      schedule=defer?thumbnails_:nullptr,
                      hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
         try {
@@ -8938,15 +9154,21 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
             };
             if (audioClip) {
                 std::vector<double> boundaries;
-                if (clip.speed) {
+                if (clip.speed || pixelsPerFrame>0) {
                     const manduo::SpeedMap map(clip.speed,
                         manduo::ticksToProjectFrameDouble(clip.sourceStart.pts,clip.sourceStart.timeBase,rate),
                         manduo::ticksToProjectFrameDouble(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));
                     boundaries.reserve(width+1);
                     for (int x=0;x<=width;++x) {
-                        const auto t=double(offset+x)*clip.timeline.duration()/fullWidth;
-                        boundaries.push_back(map.sourceAtTimeline(t)/rate.toDouble());
+                        const auto t=pixelsPerFrame>0 ? (double(offset)+x)/pixelsPerFrame
+                                                     : double(offset+x)*clip.timeline.duration()/fullWidth;
+                        boundaries.push_back(std::max(0.,map.sourceAtTimeline(t)/rate.toDouble()));
                     }
+                }
+                if (extension) {
+                    auto start=clip.sourceStart, end=clip.sourceEnd;
+                    start.pts=end.pts=0; // Envelope clamps each column to media, not the old cut.
+                    return save(waveform(mediaPath,hash,{width,height},accent,start,end,true,0,width,clip.audio,boundaries));
                 }
                 return save(waveform(mediaPath,hash,{width,height},accent,clip.sourceStart,clip.sourceEnd,true,
                                      offset,fullWidth,clip.audio,boundaries));
@@ -8955,8 +9177,6 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
             const auto src0=manduo::ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,rate);
             const auto src1=std::max(src0+1,manduo::ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,rate));
             const int tileW = std::max(16, height * 16 / 9);
-            const int firstTile=offset/tileW;
-            const int lastTile=(offset+width-1)/tileW;
             QImage img(width,height,QImage::Format_RGB888);
             img.fill(QColor("#2a2e36"));
             QPainter p(&img);
@@ -8970,18 +9190,25 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
                 const double u1 = manduo::ticksToProjectFrameDouble(clip.sourceEnd.pts, clip.sourceEnd.timeBase, rate);
                 sm.emplace(clip.speed, u0, u1);
             }
+            // Lock tile boundaries to source time. In particular, committing
+            // a left trim must not renumber all thumbnails from the new edge.
+            const double origin=sm ? -sm->timelineAtSource(0) : double(src0);
+            const double phase=pixelsPerFrame>0 ? std::fmod(origin*pixelsPerFrame,tileW) : 0;
+            const int firstTile=int(std::floor((double(offset)+std::round(phase))/tileW));
+            const int lastTile=int(std::floor((double(offset)+width-1+std::round(phase))/tileW));
             for (int i=firstTile; i<=lastTile; ++i) {
                 if (!background.continueWork()) return false;
-                const double fraction=double(i*tileW)/fullWidth;
-                const int64_t fr = sm
-                    ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip.timeline.duration()) * fraction)))
-                    : (src0 + static_cast<int64_t>((src1 - src0 - 1)*fraction));
+                const double tileX=double(i)*tileW-phase;
+                const double t=pixelsPerFrame>0 ? tileX/pixelsPerFrame : tileX*clip.timeline.duration()/fullWidth;
+                const int64_t fr = std::max<int64_t>(0,sm ? std::llround(sm->sourceAtTimeline(t))
+                    : pixelsPerFrame>0 ? std::llround(src0+t)
+                    : src0+static_cast<int64_t>((src1-src0-1)*tileX/fullWidth));
                 int w = 0, h = 0;
                 std::vector<uint8_t> rgb;
                 if (!decoder.getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height,rate)) continue;
                 decoded=true;
                 QImage tile = QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).copy();
-                p.drawImage(QRect(i * tileW-offset, 0, tileW, height), tile);
+                p.drawImage(QRect(int(double(i)*tileW-std::round(phase)-offset), 0, tileW, height), tile);
             }
             p.end();
             return decoded && save(img);

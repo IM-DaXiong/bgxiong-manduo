@@ -50,7 +50,7 @@ MdDialog {
     function label(row) {
         const verbs = {insertClip:"插入", deleteClip:"删除", trimClip:"裁切", splitClip:"分割",
             moveClip:"移动", addTrack:"添加轨道", removeTrack:"移除轨道", revertEdit:"回退",
-            setAudioParams:"调整声音", setClipEnabled:"启停片段", setClipMembership:"调整编组",
+            setAudioParams:"调整声音", setClipEnabled:"启停片段", setClipColor:"片段颜色", setClipMembership:"调整编组",
             setMarker:"修改标记", setCaptions:"修改字幕", editTrack:"编辑轨道",
             openSpace:"插入空白", closeGap:"关闭间隙", extractRange:"提取区间",
             overwriteClip:"覆盖片段", replaceClip:"替换片段", rippleDeleteClip:"波纹删除",

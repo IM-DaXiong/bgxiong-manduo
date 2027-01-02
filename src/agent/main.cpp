@@ -55,6 +55,7 @@ int main(int argc, char** argv) try {
     }
 
     catalog.setProfile(httpOpts.profile);
+    catalog.setTransport("stdio");
     if (!httpOpts.allowedDirs.empty()) catalog.setAllowedDirectories(httpOpts.allowedDirs);
 
     if (httpMode) {

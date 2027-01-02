@@ -33,18 +33,82 @@ if (arguments.contains("--self-test-timeline-notes")) {
         if (!item) return false;
         const QPointF pt = rel.x() >= 0 ? rel : QPointF(item->width() / 2.0, item->height() / 2.0);
         const QPointF scene = item->mapToScene(pt);
-        QMouseEvent p(QEvent::MouseButtonPress, scene, win->mapToGlobal(scene.toPoint()), btn, btn, Qt::NoModifier);
-        QMouseEvent r(QEvent::MouseButtonRelease, scene, win->mapToGlobal(scene.toPoint()), btn, Qt::NoButton, Qt::NoModifier);
-        QCoreApplication::sendEvent(win, &p);
-        QCoreApplication::sendEvent(win, &r);
+        for (auto type : {QEvent::MouseMove, QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent event(type, scene, scene, win->mapToGlobal(scene.toPoint()),
+                              type == QEvent::MouseMove ? Qt::NoButton : btn,
+                              type == QEvent::MouseButtonPress ? btn : Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(win, &event);
+        }
         settle(60);
         return true;
     };
 
-    win->setGeometry(120, 90, 1280, 760);
+    win->setGeometry(120, 90, 1920, 1080);
     win->show();
     win->requestActivate();
     settle(300);
+
+    auto* timeline = findVisible("timeline");
+    auto* listBtn = findVisible("timelineNotesListButton");
+    auto* body = findVisible("timelineBody");
+    auto* split = findVisible("timelineTrackSplit");
+    auto* blankMenu = win->findChild<QObject*>("blankTimelineMenu");
+    auto* noteDialog = win->findChild<QObject*>("timelineNoteDialog");
+    if (!timeline || !listBtn || !body || !split || !blankMenu || !noteDialog) return 974;
+    if (timeline->property("noteListOpen").toBool()) return 975;
+
+    auto checkPanel = [&] {
+        const auto frame = backend.playhead();
+        if (!clickItem(listBtn)) return false;
+        auto* panel = findVisible("timelineNotesPanel");
+        if (!panel || backend.playhead() != frame) return false;
+        const auto buttonRect = listBtn->mapRectToItem(timeline, listBtn->boundingRect());
+        const auto panelRect = panel->mapRectToItem(timeline, panel->boundingRect());
+        const auto bodyRect = body->mapRectToItem(timeline, body->boundingRect());
+        const auto gap = panelRect.top() - buttonRect.bottom();
+        qInfo() << "notes layout" << timeline->width() << buttonRect << panelRect << bodyRect;
+        return std::abs(timeline->width() - buttonRect.right() - 12) < 1 && gap >= 0 && gap <= 10
+            && std::abs(panelRect.right() - timeline->width()) < 1 && panelRect.left() <= buttonRect.left()
+            && !panelRect.intersects(bodyRect);
+    };
+    const auto minWidth = win->minimumWidth();
+    win->setMinimumWidth(640);
+    for (int width : {1920, 720}) {
+        win->resize(width, 1080);
+        settle();
+        if ((timeline->width() < 760) != (width < 760) || !checkPanel()) {
+            qWarning() << "notes button failed" << width << win->size() << timeline->width()
+                       << listBtn->mapToScene(listBtn->boundingRect().center()) << listBtn->isEnabled()
+                       << timeline->property("noteListOpen");
+            win->grabWindow().save(QDir(evidenceDir).filePath("notes-button-failure.png"));
+            return 1001;
+        }
+        win->grabWindow().save(QDir(evidenceDir).filePath(QString("notes-%1.png").arg(width)));
+        if (!clickItem(findVisible("notesPanelCloseBtn")) || findVisible("timelineNotesPanel")) return 1002;
+    }
+    win->setMinimumWidth(minWidth);
+    win->resize(1920, 1080);
+    settle();
+    const auto blankAt = [&](QQuickItem* area, QPointF pos) {
+        const auto frame = backend.playhead();
+        if (!clickItem(area, Qt::RightButton, pos) || !blankMenu->property("visible").toBool()
+            || blankMenu->property("lockedBegin").toInt() != frame || backend.playhead() != frame) {
+            qWarning() << "blank menu failed" << area << pos << frame << backend.playhead();
+            return false;
+        }
+        sendKey(Qt::Key_Escape);
+        return !blankMenu->property("visible").toBool();
+    };
+    // Above the video tracks, within V1, between panes and within the bottom audio track.
+    auto* divider = split->property("splitHandle").value<QQuickItem*>();
+    auto* topVideo = findVisible("timelineTrack.V2");
+    if (!divider || !divider->isVisible() || !topVideo || topVideo->mapToItem(split, {0,0}).y() <= 8) {
+        qWarning() << "missing track divider" << divider << split->height();
+        return 1003;
+    }
+    if (!blankAt(split, {360, 8}) || !blankAt(split, {420, divider->y() - 18})
+        || !blankAt(divider, {330, 3}) || !blankAt(split, {400, split->height() - 12})) return 1004;
+    if (!backend.timelineNotes().isEmpty()) return 1005;
 
     // Seed 10 empty notes via Backend API (A1/A2/A10)
     const int rev0 = backend.revision();
@@ -72,20 +136,16 @@ if (arguments.contains("--self-test-timeline-notes")) {
     if (!backend.redo() || backend.timelineNotes().size() != 10) return 973;
 
     // A10: Note list default collapsed; opening does not move playhead; click 9th jumps paused & pans without history
-    auto* timeline = win->findChild<QQuickItem*>("timeline");
-    auto* listBtn = findVisible("timelineNotesListButton");
-    if (!timeline || !listBtn) return 974;
-    if (timeline->property("noteListOpen").toBool()) return 975;
+    auto* noteMenu = win->findChild<QObject*>("noteContextMenu");
+    const QString firstId = notes10.first().toMap().value("id").toString();
+    if (!blankAt(findVisible("timelineNoteStrip"), {1800, 15})) return 1007;
+    if (!noteMenu || !clickItem(findVisible("timelineNote." + firstId), Qt::RightButton)
+        || !noteMenu->property("visible").toBool() || blankMenu->property("visible").toBool()) return 1006;
+    sendKey(Qt::Key_Escape);
+    win->resize(1280, 760);
     backend.setPlayhead(50);
     settle(60);
-    qInfo() << "A10 listBtn rect" << listBtn->mapToScene(QPointF(0, 0)) << listBtn->width() << listBtn->height() << "enabled=" << listBtn->isEnabled();
-    clickItem(listBtn);
-    if (!timeline->property("noteListOpen").toBool()) {
-        // Check if toolbar clipped or Qt Quick Controls button needs direct clicked() signal
-        QMetaObject::invokeMethod(listBtn, "clicked");
-        settle(60);
-    }
-    if (!timeline->property("noteListOpen").toBool() || backend.playhead() != 50) {
+    if (!checkPanel() || backend.playhead() != 50) {
         qWarning() << "A10 open failed noteListOpen=" << timeline->property("noteListOpen") << "playhead=" << backend.playhead();
         return 976;
     }
@@ -104,9 +164,11 @@ if (arguments.contains("--self-test-timeline-notes")) {
     // A9: Open note dialog via blank right-click at playhead 100 (4s), verify dialog focus, Tab->OK, Shift+Tab->TextArea, Enter newline, Ctrl+Enter submit
     backend.setPlayhead(100);
     settle(60);
-    auto* noteDialog = win->findChild<QObject*>("timelineNoteDialog");
-    if (!noteDialog) return 979;
-    QMetaObject::invokeMethod(noteDialog, "openNew", Q_ARG(QVariant, 100), Q_ARG(QVariant, 175), Q_ARG(QVariant, QVariant::fromValue(timeline)));
+    clickItem(split, Qt::RightButton, {350, 10});
+    auto* menuItems = blankMenu->property("contentItem").value<QQuickItem*>();
+    if (!blankMenu->property("visible").toBool() || backend.playhead() != 100
+        || blankMenu->property("lockedBegin").toInt() != 100 || blankMenu->property("lockedEnd").toInt() != 175
+        || !clickItem(menuItems, Qt::LeftButton, {45, 16})) return 979;
     settle(160);
     auto* textArea = findVisible("noteTextArea");
     auto* confirmBtn = findVisible("noteConfirmBtn");

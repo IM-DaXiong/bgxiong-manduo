@@ -111,6 +111,7 @@ int runHttpServer(application::ToolCatalog& catalog, const HttpServerOptions& op
     std::string token = opts.token;
     if (token.empty()) token = newSessionId();
     catalog.setProfile(opts.profile);
+    catalog.setTransport("http");
     catalog.setPrincipal(token);
     if (!opts.allowedDirs.empty()) catalog.setAllowedDirectories(opts.allowedDirs);
 

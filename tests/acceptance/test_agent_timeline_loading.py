@@ -117,8 +117,8 @@ def main(app, mcp, out):
                 clips = {c["clipId"]: c for track in seq["videoTracks"] for c in track["clips"]}
                 assert len(clips) == 5
                 clip = clips["take"]
-                assert clip["end"] == clip["start"] + 20
-                return clip["start"]
+                assert clip["timeline"]["end"] == clip["timeline"]["begin"] + 20
+                return clip["timeline"]["begin"]
 
             def write(name, begin, operations=None, undo=None, run=None, cli=False):
                 nonlocal rev
@@ -277,7 +277,7 @@ def main(app, mcp, out):
                 offset = log.stat().st_size
                 rows = call("dump_sequence", sequenceId=sid, summaryOnly=True)["sequence"]
                 take = [c for t in rows["videoTracks"] for c in t["clips"] if c["clipId"] == "take"]
-                assert [c["end"] for c in take] == ([26] if name == "trim" else [])
+                assert [c["timeline"]["end"] for c in take] == ([26] if name == "trim" else [])
             check_read("mcp-after-edit", offset, "MCP", "读取时间线", "序列摘要")
 
             # Same project ID, different root. Rebinding the reader must not notify

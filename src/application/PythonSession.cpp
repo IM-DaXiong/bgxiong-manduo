@@ -41,23 +41,34 @@ void checkArgs(const Json& v,const Json& target) {
         checkArgs(child,target);
     }
 }
-void redact(Json& v) {
-    if(v.is_array())for(auto& child:v)redact(child);
+void redact(Json& v,bool artifact=false) {
+    if(v.is_array())for(auto& child:v)redact(child,artifact);
     if(!v.is_object())return;
     for(auto it=v.begin();it!=v.end();) {
         auto& name=it.key();
-        if(prohibited(name) || name=="path" || name=="paths" || name=="directory" || name=="root" ||
+        const bool keep=(name=="outputPath" && it.value().is_string()) ||
+                        (artifact && name=="path" && it.value().is_string());
+        if(!keep && (prohibited(name) || name=="path" || name=="paths" || name=="directory" || name=="root" ||
            name.ends_with("Path") || name.ends_with("Dir") || name.ends_with("Directory") ||
-           name=="base64" || name=="bytesBase64" || name=="dataBase64")it=v.erase(it);
-        else {redact(it.value());++it;}
+           name=="base64" || name=="bytesBase64" || name=="dataBase64"))it=v.erase(it);
+        else if(name=="artifacts" && it.value().is_array()) {
+            for(auto& item:it.value()) if(item.is_object()) {
+                Json kept=item.contains("path") && item.at("path").is_string() ? item.at("path") : Json();
+                redact(item,false);
+                if(!kept.is_null()) item["path"]=std::move(kept);
+            }
+            ++it;
+        } else {redact(it.value());++it;}
     }
 }
-void nativeError(Json& row,const std::string& code,const std::string& phase) {
+void nativeError(Json& row,const std::string& code,const std::string& phase,const std::string& detail={}) {
     const bool unknown=row.at("state")=="unknown"||code=="PROGRAM_UNKNOWN";
+    auto explained=explain(code,detail);
     row["state"]=unknown?"unknown":code=="CANCELLED"?"cancelled":"failed";
     row["error"]={{"code",code},{"phase",phase},{"retryable",false},
         {"writeState",unknown?"unknown":row.at("applied").empty()?"none":"committed"},
-        {"nextAction",unknown?"status":"review"}};
+        {"message",explained.at("message")},
+        {"nextAction",unknown?"status":explained.at("nextAction")}};
 }
 void workerError(Json& row,const Json& terminal) {
     auto code=terminal.value("code","SCRIPT_EXCEPTION");
@@ -75,7 +86,10 @@ void checkTarget(Catalog& c,const Json& input,bool open) {
     if(input.at("target").at("kind")=="project"){
         if(open && c.prepareSession)c.prepareSession();
         const auto b=c.projectBinding();
-        require(b.contains("id") && b.at("id")==input.at("target").at("id"),"TARGET_MISMATCH");
+        if(!b.contains("id")) throw Error("PROJECT_REQUIRED");
+        if(b.at("id")!=input.at("target").at("id"))
+            throw Error("TARGET_MISMATCH","expected "+input.at("target").at("id").get<std::string>()+
+                        ", current "+b.at("id").get<std::string>());
     }
 }
 struct EndRun {};
@@ -88,8 +102,6 @@ Json business(Catalog& c,RunStore& store,Json& row,const Json& frame,bool review
     const auto effect=frame.value("effectId","");
     require(effect.size()<=256,"LIMIT_EXCEEDED");
     const auto& target=input.at("target");
-    static const std::set<std::string> hostReads={"manduo_capabilities","manduo_connection_status","manduo_list_skills",
-        "manduo_get_skill","manduo_list_workspaces","manduo_update_status","manduo_asr_models"};
     Json steps=Json::array(),ret=Json::object();
     bool writes=false;
     for(const auto& item:items){
@@ -101,17 +113,24 @@ Json business(Catalog& c,RunStore& store,Json& row,const Json& frame,bool review
         const auto& args=item.at("args");
         op.check(args,false);
         const auto cls=op.effective(args);
+        const auto kinds=targetKinds(op);
+        const auto kind=target.at("kind").get<std::string>();
+        if(std::find(kinds.begin(),kinds.end(),kind)==kinds.end()) {
+            std::string accepted;
+            for(const auto& kindName:kinds) { if(!accepted.empty()) accepted+=", "; accepted+=kindName; }
+            throw Error("TARGET_REQUIRED",op.name+" accepts "+accepted+", received "+kind);
+        }
         checkArgs(args,target);
         require(c.pythonAuthorized(args),"DIRECTORY_NOT_AUTHORIZED");
-        const bool workspace=op.name=="manduo_begin_editing" || op.name=="manduo_import_status" || op.name=="manduo_import_directory";
-        if(target.at("kind")=="workspace")
-            require(workspace && args.contains("workspaceId") && args.at("workspaceId")==target.at("id"),"TARGET_MISMATCH");
-        else if(target.at("kind")=="host")
-            require(hostReads.contains(op.name) || (cls==Effect::Open && !workspace),"TARGET_REQUIRED");
-        else {
-            require(cls!=Effect::Open && !workspace,"TARGET_MISMATCH");
-            if(args.contains("workspaceId"))require(args.at("workspaceId")==c.projectBinding().at("workspaceId"),"TARGET_MISMATCH");
-            if(args.contains("projectPath"))require(args.at("projectPath")==c.projectBinding().at("path"),"TARGET_MISMATCH");
+        if(kind=="workspace") {
+            if(!args.contains("workspaceId") || args.at("workspaceId")!=target.at("id"))
+                throw Error("TARGET_MISMATCH","workspace id does not match the target");
+        } else if(kind=="project") {
+            const auto binding=c.projectBinding();
+            if(args.contains("workspaceId") && args.at("workspaceId")!=binding.value("workspaceId",Json()))
+                throw Error("TARGET_MISMATCH","workspaceId does not match the bound project");
+            if(args.contains("projectPath") && args.at("projectPath")!=binding.value("path",Json()))
+                throw Error("TARGET_MISMATCH","projectPath does not match the bound project");
         }
         if(cls!=Effect::Read)writes=true;
         if(!review && args.value("returnInline",false))require(c.media->size()<8,"LIMIT_EXCEEDED");
@@ -160,9 +179,14 @@ Json business(Catalog& c,RunStore& store,Json& row,const Json& frame,bool review
             row["state"]=result.at("state");
             if(result.contains("error")){
                 auto code=result.at("error").value("code","NATIVE_ERROR");
-                nativeError(row,code,"native");
-                for(auto key:{"nativeCode","argumentPath","stepId"})if(result.at("error").contains(key))
+                nativeError(row,code,"native",result.at("error").value("message",""));
+                for(auto key:{"nativeCode","argumentPath","stepId","message"})if(result.at("error").contains(key))
                     row["error"][key]=result.at("error").at(key);
+                if(result.at("error").contains("native")) {
+                    auto native=result.at("error").at("native");
+                    redact(native);
+                    row["error"]["native"]=std::move(native);
+                }
             }
             throw EndRun{};
         }
@@ -320,9 +344,15 @@ Json executeScript(Catalog& c,const std::string& entry,const Json& p) {
         else {row["state"]="succeeded";row["output"]=terminal.at("output");}
     } catch(const EndRun&) {
     } catch(const std::exception& e) {
-        const auto code=dynamic_cast<const Error*>(&e)?std::string(e.what()):"SCRIPT_INVALID";
-        if(!owned)return failed(c,p,code);
-        nativeError(row,code,"dispatch");
+        const auto* typed=dynamic_cast<const Error*>(&e);
+        const auto code=typed?std::string(typed->what()):"SCRIPT_INVALID";
+        const auto detail=typed?typed->detail:clipUtf8(e.what(),500);
+        if(!owned) {
+            auto out=failed(c,p,code);
+            out["error"]["message"]=explain(code,detail).at("message");
+            return out;
+        }
+        nativeError(row,code,"dispatch",detail);
         if(auto error=dynamic_cast<const ArgumentError*>(&e);error && !error->pointer.empty())
             row["error"]["argumentPath"]=error->pointer;
     }

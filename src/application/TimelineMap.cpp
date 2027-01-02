@@ -1,4 +1,5 @@
 #include "TimelineMap.h"
+#include "domain/SpeedMap.h"
 
 #include <algorithm>
 #include <charconv>
@@ -218,6 +219,15 @@ nlohmann::json mapTimeline(const Sequence& seq, const Json& args) {
     } catch (const Json::exception& e) {
         return failure("INVALID_ARGUMENTS",e.what());
     }
+}
+
+std::pair<double,double> sourceFramesInRange(const Clip& clip, int64_t begin, int64_t end, const Rational& fps) {
+    const auto frame=[&](const SourceTime& p){return ticksToProjectFrameDouble(p.pts,p.timeBase,fps);};
+    const auto u0=frame(clip.sourceStart), u1=frame(clip.sourceEnd);
+    SpeedMap map(clip.speed,u0,u1);
+    const auto a=std::max(u0,map.sourceAtTimeline(double(begin-clip.timeline.begin)));
+    const auto b=std::min(u1,map.sourceAtTimeline(double(end-clip.timeline.begin)));
+    return {a,b};
 }
 
 }  // namespace manduo::application

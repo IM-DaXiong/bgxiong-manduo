@@ -2553,7 +2553,7 @@ Rectangle {
         id: area
         property string clipId: ""
         property bool grabbing: false
-        acceptedButtons: clipId ? Qt.LeftButton : (Qt.LeftButton | Qt.RightButton)
+        acceptedButtons: Qt.LeftButton
         readonly property bool nearPlayhead: !clipId &&
             Math.abs(mapToItem(body, mouseX, mouseY).x - root.xOf(backend.playhead)) <= 5
         hoverEnabled: true
@@ -2564,18 +2564,6 @@ Rectangle {
             backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x), dragging)
         }
         onPressed: function(mouse) {
-            if (!clipId && mouse.button === Qt.RightButton) {
-                if (root.pendingClipEdit || root.assetGesture || root.clipCaptured || root.noteDrag) return
-                const pos = mapToItem(root, mouse.x, mouse.y)
-                root.takeOver()
-                root.forceActiveFocus()
-                backend.activateMonitor("program")
-                blankTimelineMenu.lockedBegin = backend.playhead
-                blankTimelineMenu.lockedEnd = root.defaultNoteEnd(backend.playhead)
-                blankTimelineMenu.popup(root, pos)
-                mouse.accepted = true
-                return
-            }
             if (root.pendingClipEdit || root.assetGesture || root.clipCaptured) {
                 mouse.accepted = false
                 return
@@ -3433,8 +3421,10 @@ Rectangle {
 
                 property int gap: 8
                 readonly property real sideHeight: Math.max(28, zoomCluster.height)
+                readonly property real notesSpace: notesButton.width + gap
+                readonly property real editWidth: Math.max(0, width - notesSpace)
                 readonly property bool singleRow: width >= editCluster.naturalWidth
-                    + 2 * (Math.max(timelineTitle.width, zoomCluster.width) + gap)
+                    + 2 * (Math.max(timelineTitle.width, zoomCluster.width + notesSpace) + gap)
 
                 Row {
                     id: timelineTitle
@@ -3463,8 +3453,9 @@ Rectangle {
                     id: editCluster
                     objectName: "timelineEditCluster"
                     readonly property real naturalWidth: editToolbar.width + propertiesCluster.width + headWrap.gap
-                    readonly property bool wrapped: naturalWidth > headWrap.width
-                    width: Math.min(headWrap.width, naturalWidth)
+                    // Keep the edit group centered. Only the last row shares space with Notes.
+                    readonly property bool wrapped: naturalWidth + 2 * headWrap.notesSpace > headWrap.width
+                    width: wrapped ? headWrap.width : naturalWidth
                     height: wrapped ? editToolbar.height + propertiesCluster.height + 4
                                     : Math.max(editToolbar.height, propertiesCluster.height)
                     x: (headWrap.width - width) / 2
@@ -3536,15 +3527,6 @@ Rectangle {
                                 MenuItem { text: "删除空隙   "+root.actionKeys["edit.closeGap"]; onTriggered: rangeDraft.present("gap","删除空隙") }
                             }
                         }
-                        TimelineButton {
-                            objectName: "timelineNotesListButton"
-                            text: (root.english ? "Notes " : "便签列表 ") + root.notesModel.length
-                            checkable: true
-                            checked: root.noteListOpen
-                            primary: checked
-                            tooltipText: root.english ? "Show or hide timeline notes list" : "展开或收起当前时间线便签列表"
-                            onClicked: root.noteListOpen = !root.noteListOpen
-                        }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.split"; text: "分割"; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; text: "波纹删除"; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.unlink"; text: "解绑"; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
@@ -3590,7 +3572,7 @@ Rectangle {
 
                     Row {
                         id: propertiesCluster
-                        x: editCluster.wrapped ? Math.max(0, (editCluster.width - width) / 2)
+                        x: editCluster.wrapped ? Math.max(0, Math.min((editCluster.width - width) / 2, headWrap.editWidth - width))
                                                : editToolbar.width + headWrap.gap
                         y: editCluster.wrapped ? editToolbar.height + 4 : (editCluster.height - height) / 2
                         spacing: 4
@@ -3599,7 +3581,7 @@ Rectangle {
                             id: clipProperties
                             visible: !!backend.selectedClipId || root.height>=265
                             previewGainDb: root.activeGainLine ? root.activeGainLine.db : null
-                            width: Math.min(implicitWidth, headWrap.width - snapButton.width - rippleSwitch.width - followButton.width - 12)
+                            width: Math.max(0, Math.min(implicitWidth, headWrap.editWidth - snapButton.width - rippleSwitch.width - followButton.width - 12))
                             height: implicitHeight
                             showDivider: !editCluster.wrapped
                         }
@@ -3658,6 +3640,7 @@ Rectangle {
                     objectName: "zoomCluster"
                     spacing: 4
                     anchors.right: parent.right
+                    anchors.rightMargin: headWrap.singleRow ? headWrap.notesSpace : 0
                     y: headWrap.singleRow ? (headWrap.height - height) / 2 : (headWrap.sideHeight - height) / 2 + 4
                     TimelineButton { objectName: "mdButton"; actionId: "track.addVideo"; text: "＋ 轨道"; tooltipText: "添加视频轨"; onClicked: backend.addVideoTrack() }
                     TimelineButton { objectName: "mdButton"; actionId: "track.addAudio"; text: "＋ 音轨"; onClicked: backend.addAudioTrack() }
@@ -3674,9 +3657,23 @@ Rectangle {
                     }
                     TimelineButton { text: "＋"; implicitWidth: 28; tooltipText: "放大时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame + 0.15, root.nameWidth) } }
                 }
+                TimelineButton {
+                    id: notesButton
+                    objectName: "timelineNotesListButton"
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 8
+                    text: (root.english ? "Notes (" : "便签列表 (") + root.notesModel.length + ")"
+                    checkable: true
+                    checked: root.noteListOpen
+                    primary: checked
+                    tooltipText: root.english ? "Show or hide timeline notes list" : "展开或收起当前时间线便签列表"
+                    onClicked: root.noteListOpen = !root.noteListOpen
+                }
             }
         }
 
+        Item { width: parent.width; height: root.noteListHeight }
 
         Item {
             id: body
@@ -3732,6 +3729,24 @@ Rectangle {
             width: Math.max(0, parent.width - root.noteListWidth)
             height: Math.max(0, parent.height - timelineHead.height - root.noteListHeight)
             clip: true
+
+            // Behind the tracks and notes so their own context menus take priority.
+            MouseArea {
+                anchors.fill: parent
+                anchors.topMargin: ruler.height
+                acceptedButtons: Qt.RightButton
+                onPressed: function(mouse) {
+                    if (root.pendingClipEdit || root.assetGesture || root.clipCaptured || root.noteDrag) return
+                    if (mouse.y < noteStrip.height && mouse.x < root.nameWidth) return
+                    const pos = mapToItem(root, mouse.x, mouse.y)
+                    root.takeOver()
+                    root.forceActiveFocus()
+                    backend.activateMonitor("program")
+                    blankTimelineMenu.lockedBegin = backend.playhead
+                    blankTimelineMenu.lockedEnd = root.defaultNoteEnd(blankTimelineMenu.lockedBegin)
+                    blankTimelineMenu.popup(root, pos)
+                }
+            }
 
             Rectangle {
                 id: noteStrip
@@ -4459,7 +4474,7 @@ Rectangle {
         objectName: "timelineNotesPanel"
         visible: root.noteListOpen
         x: root.notesWideLayout ? (root.width - width) : 0
-        y: root.notesWideLayout ? timelineHead.height : (root.height - height)
+        y: timelineHead.height
         width: root.notesWideLayout ? root.noteListWidth : root.width
         height: root.notesWideLayout ? Math.max(0, root.height - timelineHead.height) : root.noteListHeight
         color: backend.displaySkin.bgRaised

@@ -15,6 +15,7 @@
 #mdnote27 .tabs{display:flex;align-items:center;gap:2px;margin-right:auto}
 #mdnote27 .tabs button{background:none;border:0;border-radius:0;border-bottom:2px solid transparent;color:var(--dim);padding:6px 10px}
 #mdnote27 .tabs button[aria-pressed=true]{color:var(--ink);background:#2e3034;border-bottom-color:var(--orange)}
+#mdnote27 #mdAll{margin-left:auto}
 #mdnote27 .tools{background:#202124;padding:8px 12px;border-bottom:1px solid #111}
 #mdnote27 .clock,#mdnote27 .mono{font:13px Consolas,monospace;font-variant-numeric:tabular-nums}
 #mdnote27 .clock{color:var(--orange);font-size:16px}
@@ -98,7 +99,7 @@
 #mdnote27 .grid .hot{background:#40342b;box-shadow:inset 2px 0 var(--orange)}
 #mdnote27 .grid .hot span:first-child,#mdnote27 #mdAll[aria-expanded=true]{color:var(--orange)}
 #mdnote27 .dialog button:focus-visible{outline:2px solid #fff;outline-offset:2px}
-@container (max-width:675px){#mdnote27 .workspace{display:block}#mdnote27 .drawer{width:100%;height:174px;border-top:1px solid #111;border-left:none}#mdnote27 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(182px,1fr));align-content:start}}
+@container (max-width:759px){#mdnote27 .workspace{flex-direction:column}#mdnote27 .drawer{order:-1}#mdnote27 .stage{flex:auto}#mdnote27 .drawer{width:100%;height:174px;border-top:1px solid #111;border-left:none}#mdnote27 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(182px,1fr));align-content:start}}
 @container (max-width:475px){#mdnote27 .tools .muted{display:none}#mdnote27 .tools .clock{flex:1}#mdnote27 .tools .sp{display:none}#mdnote27 .tools{justify-content:flex-end}#mdnote27 .tools #mdKeys{order:-2}#mdnote27 .tools .clock{order:-3}#mdnote27 .tools:before{content:"";flex-basis:100%;order:-1;height:0}}
 @container (max-width:500px){#mdnote27 .keyrow{grid-template-columns:1fr 1fr}#mdnote27 .keyrow b{grid-column:1/-1}#mdnote27 .stage{--head:46px}#mdnote27 .name svg,#mdnote27 .brand,#mdnote27 .ruler span:nth-child(even){display:none}#mdnote27 .bar,#mdnote27 .tools,#mdnote27 .status{padding:8px;gap:6px}#mdnote27 .tabs button{padding:6px}#mdnote27 .mono{font-size:12px}#mdnote27 .reads{padding:10px}#mdnote27 .clock{font-size:14px}#mdnote27 .bar button,#mdnote27 .tools button{font-size:12px;padding:6px}#mdnote27 .dialog:not(.keys) input,#mdnote27 textarea{font-size:16px}}
 @container (max-width:335px){#mdnote27 .keyrow{grid-template-columns:1fr}#mdnote27 .keylist{padding-right:12px}#mdnote27 .keyrow b{grid-column:auto}}
@@ -113,7 +114,7 @@
 @container (max-width:380px){#mdnote27 .tools{gap:4px}#mdnote27 .tools .muted{display:none}#mdnote27 .status{gap:4px}#mdnote27 .status button{font-size:12px;padding:4px}#mdnote27 .status .mono{font-size:11px}#mdnote27 .reads .section{gap:4px}#mdnote27 .reads button{padding:4px 5px}#mdnote27 .reads .section .muted{order:5;flex-basis:100%}}
 </style>
 <div class="bar"><span class="section brand"><svg viewBox="0 0 20 20" fill="none" stroke="#ff9858" stroke-width="1.6"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M2 8h16M6 8v9M10 3v5"/></svg>漫朵</span><div class="tabs"><button aria-pressed="true">主时间线</button><button aria-pressed="false">十张空便签</button></div><span class="muted">交互演示</span></div>
-<div class="tools"><span class="clock"></span><span class="muted">25 fps</span><span class="sp"></span><button id="mdKeys">快捷键</button><button id="mdUndo" disabled aria-label="撤销上次便签修改">撤销</button><button id="mdAll" aria-controls="mdDrawer" aria-expanded="false">便签列表</button><button id="mdAdd" class="primary">＋ 添加便签</button></div>
+<div class="tools"><span class="clock"></span><span class="muted">25 fps</span><span class="sp"></span><button id="mdKeys">快捷键</button><button id="mdUndo" disabled aria-label="撤销上次便签修改">撤销</button><button id="mdAdd" class="primary">＋ 添加便签</button><button id="mdAll" aria-controls="mdDrawer" aria-expanded="false">便签列表</button></div>
 <div class="workspace">
 <div class="stage">
 <div class="name muted">时间</div><div class="row ruler"><input type="range" min="0" max="499" step="1" aria-label="播放头"></div>
@@ -121,6 +122,7 @@
 <div class="name">V2</div><div class="row video"></div>
 <div class="name">V1</div><div class="row video"></div>
 <div class="name">A1</div><div class="row sound"></div>
+<div class="row" style="grid-column:1/-1;height:48px;background:#191a1e"></div>
 <div class="overlay"><div class="guide"></div><div class="head"></div></div>
 </div>
 <aside class="drawer" id="mdDrawer" hidden><div class="section"><b>便签列表</b><span class="sp"></span><button aria-label="收起便签列表">×</button></div><div class="grid"></div></aside>
@@ -180,7 +182,7 @@ if(n){const hits=films.filter(f=>f[1]<n.e&&f[2]>n.b),names=[...new Set(hits.map(
 $(".detail").append(el("strong","","第 "+idx+" 张"),el("span","mono","["+n.b+", "+n.e+") 帧"),el("span","",((n.e-n.b)/25).toFixed(2)+" 秒"),el("span","",names.join(" · ")))
 $(".desc").textContent=n.t.trim()?n.t:"意见为空，可在对话里指定改法"}
 else $(".desc").textContent="当前时间线没有便签"
-$("#mdDrawer").hidden=!full;$("#mdAll").setAttribute("aria-expanded",full);$("#mdAll").textContent="便签列表 "+list.length
+$("#mdDrawer").hidden=!full;$("#mdAll").setAttribute("aria-expanded",full);$("#mdAll").textContent="便签列表 ("+list.length+")"
 let old=grid.scrollTop,had=grid.contains(document.activeElement)
 grid.replaceChildren();if(full){if(!list.length)grid.append(el("div","muted","当前时间线没有便签"))
 list.forEach((v,i)=>{let row=action("",()=>{if(drag)return;a.p=v.b;updateHead();select(v);grid.querySelector(".hot")?.focus({preventScroll:true})},v===n?"hot":"")
@@ -230,7 +232,7 @@ box.onkeydown=e=>{if(e.key!=="Tab"||e.defaultPrevented||e.isComposing)return;con
 stage.oncontextmenu=e=>{
 e.preventDefault();if(drag)return
 let c=e.target.closest(".clip"),b=e.target.closest(".note"),m=e.target.closest(".row")
-if(!m)return
+if(!m&&e.target!==stage)return
 menu.replaceChildren()
 if(b){let n=s().notes.find(v=>v.id===+b.dataset.id);select(n);menu.append(action("编辑便签",()=>edit(n)),action("删除便签",()=>remove(n)))}
 else if(c)menu.append(action("添加便签 · 覆盖此片段",()=>edit(null,+c.dataset.b,+c.dataset.e)))
@@ -272,4 +274,4 @@ render()
 if(globalThis.Tweak){const tweakState={width:2,color:"#5a516b",tint:7},t=new Tweak({container:root,onChange:()=>{root.style.setProperty("--edge",tweakState.width+"px");root.style.setProperty("--violet",tweakState.color);root.style.setProperty("--wash",tweakState.tint/100)}});t.addSlider(tweakState,"width",{label:"便签边框",min:1,max:4,unit:"px"});t.addColorPicker(tweakState,"color",{label:"便签底色"});t.addSlider(tweakState,"tint",{label:"覆盖范围底色",min:0,max:18,unit:"%"})}
 })()
 </script>
-<footer>演示 · 右键片段或空白处添加，双击便签改字，拖左右边框改范围。Tab 后按 Enter 或直接 Ctrl+Enter 确定。便签列表可跳到起点。示例只保留在本页。<br><a href="../plans/20270102-PLAN-全时间线范围便签.md">实施计划</a><a href="../specs/20270102-SPEC-时间线便签读写.md">读写合同</a><a href="timeline-notes.png">效果图</a> N1 · 2027-01-02 · R2</footer></main></html>
+<footer>演示 · 右键片段或空白处添加，双击便签改字，拖左右边框改范围。Tab 后按 Enter 或直接 Ctrl+Enter 确定。便签列表可跳到起点。示例只保留在本页。<br><a href="../plans/20270102-PLAN-全时间线范围便签.md">实施计划</a><a href="../specs/20270102-SPEC-时间线便签读写.md">读写合同</a><a href="timeline-notes.png">效果图</a> N1 · 2027-01-02 · R3</footer></main></html>

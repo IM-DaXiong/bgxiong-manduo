@@ -10,6 +10,7 @@
 #define PYTHON_WINDOWS
 #include "agent/WorkspaceClient.h"
 #include <QProcess>
+#include <QDir>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -27,6 +28,17 @@ constexpr auto version="3.12.13-20260310";
 #ifdef PYTHON_WINDOWS
 QString component(const QString& path) {
     return QDir(QCoreApplication::applicationDirPath()).filePath("creator-python/"+path);
+}
+std::string isolationDetail(QProcess& proc, const char* stage) {
+    if(proc.state()!=QProcess::NotRunning) proc.waitForFinished(200);
+    auto err=QString::fromUtf8(proc.readAllStandardError());
+    const auto home=QDir::homePath();
+    if(!home.isEmpty()) err.replace(home, "~");
+    if(err.size()>300) err=err.left(300);
+    return std::string("stage=")+stage+" exit="+std::to_string(proc.exitCode())+" stderr="+err.toStdString();
+}
+[[noreturn]] void isolationFailed(QProcess& proc, const char* stage) {
+    throw Error("ISOLATION_UNAVAILABLE", isolationDetail(proc, stage));
 }
 QString interpreter() {
     const auto host=application::discoverRuntime().creatorDataRoot;
@@ -170,7 +182,7 @@ Json runIsolated(const Json& request,const Handler& handler,const std::function<
         const QByteArray ready="{\"type\":\"ready\",\"version\":1}\n";
         while(!proc.canReadLine()) {
             require(!interrupted(),"CANCELLED");
-            require(proc.state()!=QProcess::NotRunning,"ISOLATION_UNAVAILABLE");
+            if(proc.state()==QProcess::NotRunning) isolationFailed(proc,"start");
             require(proc.bytesAvailable()<=ready.size(),"FRAME_INVALID");
             proc.waitForReadyRead(50);
         }
@@ -194,7 +206,7 @@ Json runIsolated(const Json& request,const Handler& handler,const std::function<
         }
     }
     auto& proc=worker->process;
-    require(proc.state()==QProcess::Running && proc.bytesAvailable()==0,"ISOLATION_UNAVAILABLE");
+    if(proc.state()!=QProcess::Running || proc.bytesAvailable()!=0) isolationFailed(proc,"handoff");
     beforeSend();
     require(!check(),"CANCELLED");
     std::clog<<"PY_READY host=manduo spare="<<spare<<" elapsedMs="<<elapsed.elapsed()<<'\n';
@@ -212,7 +224,7 @@ Json runIsolated(const Json& request,const Handler& handler,const std::function<
         while(!proc.canReadLine()) {
             require(!cancelled(),"CANCELLED");
             require(!limit.hasExpired() && proc.bytesAvailable()<=frameSize,"LIMIT_EXCEEDED");
-            require(proc.state()!=QProcess::NotRunning,"ISOLATION_UNAVAILABLE");
+            if(proc.state()==QProcess::NotRunning) isolationFailed(proc,"execute");
             proc.waitForReadyRead(50);
         }
         const auto line=proc.readLine(frameSize+2);

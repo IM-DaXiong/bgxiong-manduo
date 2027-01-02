@@ -15,6 +15,7 @@ public:
     ~ToolCatalog();
     void setProfile(ToolProfile profile);
     ToolProfile profile() const noexcept;
+    void setTransport(const std::string& transport);
     bool isExportStatusRead(const nlohmann::json& request) const;
     void setPrincipal(const std::string& bearer);
     std::function<bool()> exchangeDisconnect(std::function<bool()> probe);

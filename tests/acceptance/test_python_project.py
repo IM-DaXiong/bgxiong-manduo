@@ -1,5 +1,5 @@
 """Offline PY31 bridge acceptance. Use the native fixture only, never a live Creator host."""
-import hashlib, json, shutil, sqlite3, subprocess, sys
+import hashlib, json, os, shutil, sqlite3, subprocess, sys
 from pathlib import Path
 from array import array
 from program_pairs import clip, batch, tracks
@@ -9,6 +9,11 @@ from test_python_program import Client, test_env
 EXE,FIX,OUT = (Path(v).resolve() for v in sys.argv[1:4])
 assert FIX.name=="manduo-audio-fixture.exe" and FIX.is_file()
 OUT.mkdir(parents=True,exist_ok=False)
+runtime=os.environ.get("BGXIONG_CREATOR_DATA_ROOT")
+if runtime:
+    managed=OUT/"Manduo"
+    managed.mkdir()
+    subprocess.check_call(["cmd","/c","mklink","/J",str(managed/"runtimes"),str(Path(runtime)/"runtimes")])
 PROJECT=OUT/"project"
 CLI=EXE.with_name("manduo-cli.exe")
 ENV=dict(test_env(OUT),LOCALAPPDATA=str(OUT),APPDATA=str(OUT),BGXIONG_CREATOR_CLI=str(OUT/"missing.exe"),
@@ -58,7 +63,8 @@ def verify_context(c, context, snapshot):
 
 with Episode() as c:
     bad=c.script("missing","def main(i): pass",{"kind":"project","id":"a"*64})
-    assert c.call("read",bad,"failed")["error"]["code"]=="TARGET_MISMATCH"
+    missing=c.call("read",bad,"failed")["error"]
+    assert missing["code"]=="PROJECT_REQUIRED" and missing["message"]
     assert not PROJECT.exists()
     c.native("create_project",path=str(PROJECT),projectId="a"*64,name="PY31",width=320,height=240,fpsNum=25,fpsDen=1)
     c.refresh()

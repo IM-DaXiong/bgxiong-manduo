@@ -138,3 +138,18 @@ for profile,allowed in [('full',False),('standard',False),('lite',False),('full'
         assert proc.wait(timeout=8)==0
 assert len(set(seen))==4
 print('PASS distinct Full / Standard / Lite and directory scopes')
+proc=subprocess.Popen([EXE,'--profile','full'],cwd=EXE.parent,env=env,text=True,encoding='utf8',stdin=-1,stdout=-1)
+try:
+    host=rpc('initialize',protocolVersion='2025-06-18',capabilities={})['result']['_meta']
+    proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    stale=rpc('tools/call',name='manduo_read',arguments=dict(programVersion=1,programId='stale',catalogRev='old',
+              steps=[dict(id='s',op='manduo_connection_status',args={})],**{'return':{'$ref':'s#'}}))
+    assert stale['error']['code']==-32602 and stale['error']['message']=='STALE_CATALOG'
+    assert stale['error']['data']['catalogRev']==host['nextCatalogRev'] and stale['error']['data']['message']
+    fresh,_=call('read',programVersion=1,programId='fresh',catalogRev=stale['error']['data']['catalogRev'],
+                 steps=[dict(id='s',op='manduo_connection_status',args={})],**{'return':{'$ref':'s#'}})
+    assert fresh['state']=='succeeded' and fresh['output']['transport']=='stdio' and fresh['output']['binding']=={'kind':'host'}
+    print('PASS stale catalog returns the current revision and the retry succeeds')
+finally:
+    proc.stdin.close()
+    assert proc.wait(timeout=8)==0

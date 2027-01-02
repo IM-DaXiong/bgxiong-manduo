@@ -6,6 +6,48 @@ import Manduo
 
 Rectangle {
     id: root
+    signal poolPressed()
+    Item {
+        anchors.fill: parent
+        z: 10000
+        PointHandler {
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onActiveChanged: if (active) root.poolPressed()
+        }
+    }
+    component BinBackground: TapHandler {
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onTapped: (eventPoint, button) => {
+            const p = root.activeList.contentItem.mapFromItem(parent, eventPoint.position)
+            if (root.activeList.indexAt(p.x, p.y) >= 0) return
+            root.forceActiveFocus()
+            if (button === Qt.RightButton) {
+                blankMenu.project = backend.projectPath
+                blankMenu.popup(root, root.mapFromItem(parent, eventPoint.position))
+            }
+        }
+    }
+    MdMenu {
+        id: blankMenu
+        objectName: "binPasteMenu"
+        property string project
+        Action {
+            text: qsTr("粘贴图片")
+            enabled: !!blankMenu.project && blankMenu.project === backend.projectPath && !backend.importing
+            onTriggered: backend.pasteImage(false, "")
+        }
+    }
+    Connections {
+        target: backend
+        function onImagePasted(id, binIndex) {
+            root.resetFilters()
+            root.scope = "current"
+            backend.setLayoutValue("binScope", root.scope)
+            root.selected = [id]
+            root.refreshHits(Math.floor(binIndex / 60))
+            root.followImport({id, binIndex}, true)
+        }
+    }
     required property int actionBarHeight
     required property var presentation
     readonly property var activeList: viewMode === "card" ? cardView : listView
@@ -479,6 +521,11 @@ Rectangle {
             enabled: assetMenu.project === backend.projectPath && assetMenu.targets.length > 0
             onTriggered: if (backend.editBin(assetMenu.targets, assetMenu.restoring ? "restore" : "remove", "")) root.selected=[]
         }
+        Action {
+            text: qsTr("粘贴图片")
+            enabled: assetMenu.project === backend.projectPath && !backend.importing
+            onTriggered: backend.pasteImage(false, "")
+        }
     }
     component BinScroll: ScrollBar {
         id: bar
@@ -527,6 +574,7 @@ Rectangle {
         cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
         onPressed: function(mouse) {
+            root.forceActiveFocus(Qt.MouseFocusReason)
             if (mouse.button === Qt.RightButton) {
                 info = null
                 const id = tile.assetId
@@ -766,6 +814,7 @@ Rectangle {
         // List view
         ListView {
             id: listView
+            BinBackground {}
             ScrollBar.vertical: BinScroll {}
             WheelHandler { target: null; blocking: false; onWheel: root.takeOver() }
             onDragStarted: root.takeOver()
@@ -921,6 +970,7 @@ Rectangle {
         // Card view
         GridView {
             id: cardView
+            BinBackground {}
             ScrollBar.vertical: BinScroll {}
             WheelHandler { target: null; blocking: false; onWheel: root.takeOver() }
             onDragStarted: root.takeOver()

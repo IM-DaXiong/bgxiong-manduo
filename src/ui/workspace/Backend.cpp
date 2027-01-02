@@ -81,6 +81,7 @@
 #include <QJsonArray>
 #include <QSettings>
 #include <QClipboard>
+#include <QMimeData>
 #include <QGuiApplication>
 #include <QWindow>
 #include <QTextStream>
@@ -182,6 +183,8 @@ Backend::~Backend() {
 }
 
 Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparingTrailer_(prepareTrailer) {
+    if (auto* cb=QGuiApplication::clipboard())
+        connect(cb,&QClipboard::dataChanged,this,[this] { clipsCopiedLast_=false; });
     connect(this,&Backend::selectionChanged,this,&Backend::checkSilenceContext);
     connect(this,&Backend::projectChanged,this,&Backend::timelineMetadataChanged);
     connect(this,&Backend::projectChanged,this,&Backend::timelineColorsChanged);
@@ -1105,6 +1108,7 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     marked_ = false;
     monitor_[0].loop = 0;
     playhead_ = sourcePlayhead_ = markIn_ = markOut_ = 0;
+    clipsCopiedLast_=false;
     clipboard_.clear();
     clipboardCues_.clear();
     clipboardMarks_.clear();
@@ -2346,7 +2350,7 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
         for (const auto& m:seq.markers)
             if (m.binding=="clip" && chosen.contains(m.clipId)) marks.push_back(m);
     }
-    auto remember=[&] {clipboard_=clips;clipboardCues_=cues;clipboardMarks_=marks;};
+    auto remember=[&] {clipsCopiedLast_=true;clipboard_=clips;clipboardCues_=cues;clipboardMarks_=marks;};
     if (action=="copy") {remember();refresh(QStringLiteral("已复制 %1 个片段").arg(clips.size()));return true;}
     std::vector<manduo::Command> ops;
     QStringList next;
@@ -6353,6 +6357,96 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
     return true;
 }
 
+static std::string nextVideoTrackId(const manduo::Sequence& seq) {
+    int n = static_cast<int>(seq.videoTracks.size());
+    std::string id;
+    do {
+        ++n;
+        id = (seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"V"+std::to_string(n);
+    } while (manduo::findTrack(seq, id));
+    return id;
+}
+
+bool Backend::pasteImage(bool timeline,const QString& trackId) {
+    auto* cb=QGuiApplication::clipboard();
+    const auto* mime=cb ? cb->mimeData() : nullptr;
+    if (timeline && (clipsCopiedLast_ || !mime || !mime->hasImage())) return invokeAction("edit.paste");
+    if (!session_ || importing()) {
+        refresh(importing()?tr("请等待当前导入完成"):tr("请先打开工程"));
+        return false;
+    }
+    const auto image=cb ? cb->image() : QImage{};
+    if (image.isNull()) {refresh(tr("剪贴板中没有可读取的图片"));return false;}
+    bool registered=false;
+    try {
+        if (timeline) pause();
+        const auto at=playhead_;
+        auto& store=session_->store();
+        auto seq=timeline ? store.loadSequence(store.resolveSequence()) : manduo::Sequence{};
+        const QDir project(projectPath());
+        if (!project.mkpath("media")) {refresh(tr("工程媒体目录不可写"));return false;}
+        QTemporaryFile png(project.filePath("media/"+tr("截图-")+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss")+"-XXXXXX.png"));
+        if (!png.open() || !image.save(&png,"PNG") || !png.flush()) {
+            refresh(tr("无法保存截图，请检查工程目录和磁盘空间"));return false;
+        }
+        png.close();
+        auto rec=prepareImport(png.fileName());
+        if (!rec) {refresh(tr("无法读取保存的截图"));return false;}
+        rec->relativePath=project.relativeFilePath(png.fileName()).toStdString();
+        rec->shotIndex=nextImportIndex(store);
+        manduo::project::SearchQuery query;
+        query.scope="current";
+        query.limit=-1;
+        int index=0;
+        for (const auto& row:store.binPage(query,nlohmann::json::object()))
+            if (row.asset.shotIndex.value_or(100000)<*rec->shotIndex) ++index;
+        store.upsertAsset(*rec);
+        png.setAutoRemove(false);
+        registered=true;
+        ++canvasMediaEdits_;
+        const auto id=QString::fromStdString(rec->assetVersionId);
+        selectAsset(id);
+        refresh(tr("截图已存入工程媒体目录"));
+        emit imagePasted(id,index);
+        if (!timeline) return true;
+
+        const auto frames=rec->frames(seq.frameRate);
+        if (at<0 || frames<=0 || at>INT_MAX-frames) {
+            refresh(tr("截图已入池，播放头位置超出范围"));return false;
+        }
+        const manduo::HalfOpenRange range{at,at+frames};
+        auto* target=manduo::findTrack(seq,trackId.toStdString());
+        if (!target || target->kind!=manduo::TrackKind::Video) {
+            target=seq.videoTracks.empty()?nullptr:&seq.videoTracks.front();
+            for (auto& track:seq.videoTracks) if (track.target) {target=&track;break;}
+        }
+        const auto overlaps=[&](const auto& item){return range.overlaps({item.begin,item.end});};
+        const bool occupied=!target || target->locked || target->hidden || manduo::hasCollision(*target,range)
+            || std::any_of(seq.adjustments.begin(),seq.adjustments.end(),[&](const auto& layer){
+                return layer.trackId==target->trackId && overlaps(layer);
+            }) || (target==&seq.videoTracks.front() && std::any_of(seq.nested.begin(),seq.nested.end(),overlaps));
+        std::vector<manduo::Command> ops;
+        const auto track=occupied ? nextVideoTrackId(seq) : target->trackId;
+        if (occupied) ops.emplace_back(manduo::AddTrack{track,manduo::TrackKind::Video,-1});
+        const auto clip=newClipId("screenshot");
+        ops.emplace_back(manduo::InsertClip{track,clip,rec->assetVersionId,range,
+            sourceFromFrames(0,seq.frameRate),sourceFromFrames(frames,seq.frameRate),std::nullopt});
+        // The renderer already fits to the canvas. Undo only its upscaling.
+        manduo::Transform transform;
+        transform.scale=std::max({0.01,double(image.width())/seq.width,double(image.height())/seq.height});
+        if (transform.scale<1) ops.emplace_back(manduo::SetTransform{clip,transform});
+        if (!commitOps(std::move(ops),tr("粘贴截图"),&seq)) {
+            refresh(tr("截图已入池，未能上轨：%1").arg(statusText()));return false;
+        }
+        selectClip(QString::fromStdString(clip));
+        setPlayhead(int(at));
+        return true;
+    } catch (const std::exception& ex) {
+        refresh((registered?tr("截图已入池，后续操作失败：%1"):tr("粘贴图片失败：%1")).arg(QString::fromUtf8(ex.what())));
+        return false;
+    }
+}
+
 bool Backend::importFiles(const QStringList& paths) {
     try {
     if (!session_) {
@@ -7118,12 +7212,7 @@ bool Backend::arrangeByShot() {
 bool Backend::addVideoTrack() {
     if (!session_ || session_->store().sequenceIds().empty()) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
-    int n = static_cast<int>(seq.videoTracks.size());
-    std::string id;
-    do {
-        ++n;
-        id = (seq.sequenceId=="seq-1"?"":seq.sequenceId+"-")+"V"+std::to_string(n);
-    } while (manduo::findTrack(seq, id));
+    const auto id=nextVideoTrackId(seq);
     return commitOps({manduo::AddTrack{id, manduo::TrackKind::Video, -1}}, "Add video track");
 }
 

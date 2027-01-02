@@ -197,6 +197,24 @@ Rectangle {
             }
         }
     }
+    property string pasteTrack: ""
+    signal pasteTargetChangedByClick()
+    signal pasteTargetReset()
+    Item {
+        anchors.fill: parent
+        z: 10000
+        PointHandler {
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onActiveChanged: if (active) {
+                const focused = root.Window.activeFocusItem
+                if (focused && (focused instanceof TextInput || focused instanceof TextEdit) &&
+                    !focused.contains(focused.mapFromItem(root, point.position))) root.forceActiveFocus(Qt.MouseFocusReason)
+                const row = root.rowAt(body.mapFromItem(root, point.position).y)
+                if (row?.modelData.kind === "video") root.pasteTrack = row.modelData.trackId
+                root.pasteTargetChangedByClick()
+            }
+        }
+    }
     property var seq: ({})
     property var gainRange: null
     onSeqChanged: {
@@ -1102,6 +1120,8 @@ Rectangle {
         trackBrush = null
         const incoming = JSON.parse(next)
         if (sequenceProject !== backend.projectPath || seq.sequenceId !== incoming.sequenceId) {
+            root.pasteTrack = ""
+            root.pasteTargetReset()
             // A temporary overview must not become another sequence's manual zoom.
             if (fitRestoreScale > 0) {
                 pixelsPerFrame = fitRestoreScale
@@ -3196,7 +3216,7 @@ Rectangle {
                                 MenuItem { text: "全选   "+root.actionKeys["edit.selectAll"]; onTriggered: backend.invokeAction("edit.selectAll") }
                                 MenuItem { text: "复制   "+root.actionKeys["edit.copy"]; onTriggered: backend.invokeAction("edit.copy") }
                                 MenuItem { text: "剪切   "+root.actionKeys["edit.cut"]; onTriggered: backend.invokeAction("edit.cut") }
-                                MenuItem { text: "粘贴到播放头   "+root.actionKeys["edit.paste"]; onTriggered: backend.invokeAction("edit.paste") }
+                                MenuItem { text: "粘贴到播放头   "+root.actionKeys["edit.paste"]; onTriggered: backend.pasteImage(true, root.pasteTrack) }
                                 MenuItem { text: "复制副本   "+root.actionKeys["edit.duplicate"]; onTriggered: backend.invokeAction("edit.duplicate") }
                                 MenuItem { text: "编组   "+root.actionKeys["edit.group"]; onTriggered: backend.invokeAction("edit.group") }
                                 MenuItem { text: "解组   "+root.actionKeys["edit.ungroup"]; onTriggered: backend.invokeAction("edit.ungroup") }

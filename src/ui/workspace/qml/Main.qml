@@ -633,6 +633,16 @@ ApplicationWindow {
         property Item owner
     }
 
+    property string pasteArea: ""
+    Connections {
+        target: timelineSurface
+        function onPasteTargetChangedByClick() {
+            root.pasteArea = "timeline"
+        }
+        function onPasteTargetReset() {
+            root.pasteArea = ""
+        }
+    }
     readonly property bool shortcutOk: {
         var it = activeFocusItem
         return !(it && (it.inputMethodComposing || it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
@@ -707,9 +717,17 @@ ApplicationWindow {
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
                      !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !soundRoutes.visible && !mixer.visible && !sequencesDialog.visible && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
             readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
-            autoRepeat: !ripple && !deletion
+            autoRepeat: !ripple && !deletion && modelData.id !== "edit.paste"
             sequences: root.actionBindings[modelData.id] || []
-            onActivated: backend.invokeAction(modelData.id)
+            onActivated: {
+                if (modelData.id !== "edit.paste" || !root.pasteArea) {
+                    backend.invokeAction(modelData.id)
+                    return
+                }
+                if (root.Overlay.overlay.visible || timelineSurface.clipCaptured ||
+                    timelineSurface.pendingClipEdit || assetBin.draggingAsset || sourceView.draggingSource) return
+                backend.pasteImage(root.pasteArea === "timeline", timelineSurface.pasteTrack)
+            }
             onActivatedAmbiguously: console.warn("快捷键冲突",modelData.id)
         }
     }
@@ -1091,6 +1109,7 @@ ApplicationWindow {
 
             MdBin {
                 id: assetBin
+                onPoolPressed: root.pasteArea = "bin"
                 presentation: workspaceFlow
                 actionBarHeight: workArea.actionBarHeight
                 onOpenEpisodeContext: root.episodeContextOpen = !root.episodeContextOpen

@@ -314,6 +314,7 @@ public:
     Q_INVOKABLE QVariantList projectLibrary() const;
     Q_INVOKABLE bool openLibraryProject(const QString& key);
     Q_INVOKABLE bool cleanLibraryProject(const QString& key, bool removeProject);
+    Q_INVOKABLE bool pasteImage(bool timeline, const QString& trackId);
     Q_INVOKABLE bool importFiles(const QStringList& paths);
     Q_INVOKABLE bool importUrls(const QVariant& urls);
     Q_INVOKABLE QString binJson(const QString& scope = QStringLiteral("all"), const QString& text = {},
@@ -564,6 +565,7 @@ signals:
     void importThumbsPrepared(QVariantList items);
     void directoryImportFinished(bool success, QString error);
     void libraryCleaned(QString message);
+    void imagePasted(QString id, int binIndex);
     void importRequested();
     void canvasWorkflowChanged();
     void syncProgressChanged();
@@ -780,6 +782,7 @@ private:
     struct SequenceView { QString id; int frame,inPoint,outPoint,loop; };
     QList<SequenceView> sequenceParents_;
     void focusSequence(const manduo::Id& id);
+    bool clipsCopiedLast_{false};
     std::vector<manduo::Clip> clipboard_;
     std::vector<manduo::Cue> clipboardCues_;
     std::vector<manduo::Marker> clipboardMarks_;

@@ -8,6 +8,7 @@
 #include <QUuid>
 #include <QLockFile>
 #include <QKeyEvent>
+#include <QClipboard>
 #include <QInputMethodEvent>
 #include "media/AudioEnvelope.h"
 #include <QSettings>
@@ -4684,7 +4685,7 @@ int main(int argc, char* argv[]) {
                 if (!backend.undo() || !backend.dropOnTimeline("new",0,"V1") || !render("gui-drop")) return 622;
                 return capture("done.png") ? 0 : 623;
             }
-            if (arguments.contains("--self-test-edit28") || arguments.contains("--self-test-bin28")) {
+            if (arguments.contains("--self-test-paste-image") || arguments.contains("--self-test-edit28") || arguments.contains("--self-test-bin28")) {
                 auto clips=[&](QString key,int lane=0) {
                     const auto tracks=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()[key].toArray();
                     return lane<tracks.size()?tracks[lane].toObject()["clips"].toArray():QJsonArray{};
@@ -4717,6 +4718,119 @@ int main(int argc, char* argv[]) {
                     std::cerr<<"menu "<<index<<" "<<backend.statusText().toStdString()<<std::endl;
                     return !menu->property("opened").toBool();
                 };
+                if (arguments.contains("--self-test-paste-image")) {
+                    // Never replace the desktop clipboard in a self-test.
+                    if (app.platformName()!="offscreen") return 801;
+                    auto* cb=app.clipboard();
+                    auto* bin=lookup(root,"mediaBin");
+                    auto* tl=lookup(root,"timeline");
+                    auto* row=lookup(root,"timelineTrack.V1");
+                    if (!bin || !tl || !row) return 802;
+                    bin->setProperty("viewMode","card");
+                    settle();
+                    const auto source=clips("videoTracks");
+                    auto paste=[&] {
+                        for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                            QKeyEvent event(type,Qt::Key_V,Qt::ControlModifier);
+                            QCoreApplication::sendEvent(win,&event);
+                        }
+                        settle();
+                        std::cerr<<"paste "<<win->property("pasteArea").toString().toStdString()
+                                 <<" "<<backend.statusText().toStdString()<<std::endl;
+                    };
+                    const QDir media(tmp.filePath("demo/media"));
+                    auto files=[&]{return media.entryList({"*.png"},QDir::Files);};
+                    QImage tinyImage(160,90,QImage::Format_RGB32);
+                    tinyImage.fill(Qt::red);
+                    cb->setImage(tinyImage);
+                    auto* menu=win->findChild<QObject*>("binPasteMenu");
+                    auto* view=lookup(bin,"binCards");
+                    if (!rightClick(view) || !menu || !menu->property("opened").toBool() || !menuClick(menu,0)) return 803;
+                    if (files().size()!=1 || QImage(media.filePath(files().first())).convertToFormat(tinyImage.format())!=tinyImage) return 804;
+                    if (!click(view)) return 805;
+                    paste();
+                    if (files().size()!=2 || clips("videoTracks")!=source) return 806;
+                    cb->setText("text");
+                    paste();
+                    if (files().size()!=2 || clips("videoTracks")!=source) return 807;
+                    cb->setImage(tinyImage);
+                    if (!click(row)) return 808;
+                    backend.setPlayhead(30);
+                    paste();
+                    if (files().size()!=3 || clips("videoTracks")!=source || clips("videoTracks",2).size()!=1) return 809;
+                    auto read=[&] {
+                        auto store=manduo::project::ProjectStore::open(manduo::pathFromUtf8(backend.projectPath().toStdString()));
+                        const auto rec=store.getAsset(backend.selectedAssetId().toStdString());
+                        if (!rec || !rec->relativePath || !rec->relativePath->starts_with("media/")) throw std::runtime_error("missing retained image");
+                        return store.loadSequence(store.resolveSequence());
+                    };
+                    auto seq=read();
+                    const auto& still=seq.videoTracks.at(2).clips.front();
+                    if (still.timeline.begin!=30 || still.timeline.end!=102 || still.transform.scale!=.25) return 810;
+                    capture("small.png");
+                    if (!backend.undo() || read().videoTracks.size()!=2 || !backend.redo()) return 811;
+                    settle();
+                    QImage wide(1280,400,QImage::Format_RGB32);
+                    wide.fill(Qt::green);
+                    cb->setImage(wide);
+                    if (!click(lookup(root,"timelineTrack.V3")) || tl->property("pasteTrack").toString()!="V3") return 812;
+                    backend.setPlayhead(102);
+                    paste();
+                    seq=read();
+                    if (seq.videoTracks.size()!=3 || seq.videoTracks[2].clips.size()!=2 ||
+                        seq.videoTracks[2].clips.back().transform.scale!=1) return 813;
+                    capture("wide.png");
+                    backend.setPlayhead(0);
+                    paste();
+                    if (read().videoTracks.size()!=4 || clips("videoTracks")!=source) return 814;
+                    if (!backend.invokeAction("edit.copy")) return 815;
+                    backend.setPlayhead(102);
+                    paste();
+                    if (files().size()!=5 || clips("videoTracks",3).size()!=2) return 816;
+                    cb->setImage(wide);
+                    if (!click(lookup(bin,"binCards"))) return 817;
+                    paste();
+                    if (files().size()!=6 || read().videoTracks.size()!=4) return 818;
+                    auto* search=lookup(bin,"binSearch");
+                    if (!click(search)) return 819;
+                    cb->setText("clipboard-text");
+                    paste();
+                    if (search->property("text").toString()!="clipboard-text" || files().size()!=6) return 820;
+                    cb->setImage(tinyImage);
+                    win->resize(1600,1440);
+                    settle();
+                    if (!click(lookup(root,"timelineTrack.V2")) || tl->property("pasteTrack").toString()!="V2") return 821;
+                    backend.setPlayhead(0);
+                    paste();
+                    std::cerr<<"files "<<files().size()<<" V2 "<<clips("videoTracks",1).size()<<std::endl;
+                    if (files().size()!=7 || clips("videoTracks",1).size()!=1) return 822;
+                    if (!backend.setTrackLocked("V2",true)) return 823;
+                    backend.setPlayhead(120);
+                    paste();
+                    if (files().size()!=8 || read().videoTracks.size()!=5) return 824;
+                    QImage portrait(400,1440,QImage::Format_RGB32);
+                    portrait.fill(Qt::blue);
+                    cb->setImage(portrait);
+                    backend.setPlayhead(200);
+                    paste();
+                    capture("portrait.png");
+                    if (files().size()!=9 || read().videoTracks.back().clips.front().transform.scale!=1) return 825;
+                    bin->setProperty("viewMode","list");
+                    settle();
+                    auto* assetMenu=win->findChild<QObject*>("assetMenu");
+                    auto* list=lookup(bin,"binList");
+                    if (!list || !rightClick(lookup(list,"binAsset")) || !assetMenu ||
+                        !assetMenu->property("opened").toBool() || !menuClick(assetMenu,1) || files().size()!=10) return 826;
+                    // Make the media path a file in a fresh disposable project.
+                    if (!backend.createProject(tmp.filePath("blocked"),"blocked","QA",640,360,24,1)) return 827;
+                    const auto blocked=tmp.filePath("blocked/media");
+                    if (QDir(blocked).exists() && !QDir().rmdir(blocked)) return 828;
+                    QFile obstruction(blocked);
+                    if (!obstruction.open(QIODevice::NewOnly|QIODevice::WriteOnly)) return 829;
+                    obstruction.close();
+                    if (backend.pasteImage(false,{}) || !QJsonDocument::fromJson(backend.binJson("current","",60).toUtf8()).array().isEmpty()) return 830;
+                    return 0;
+                }
                 if (arguments.contains("--self-test-bin28")) {
                     const auto before=clips("videoTracks");
                     const auto path=arguments.at(arguments.indexOf("--self-test-bin28")+1);

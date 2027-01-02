@@ -4,8 +4,9 @@
 #include <cmath>
 #include <fstream>
 #include "common/PathUtf8.h"
-#include "domain/PlayheadRipple.h"
+#include "domain/RippleDelete.h"
 #include "project/ProjectStore.h"
+#include "project/Schema.h"
 #include "application/RoughCutPlanner.h"
 #include "project/SearchNormalize.h"
 #include "application/MusicBudget.h"
@@ -50,6 +51,88 @@ int main() {
         CHECK(ticksToProjectFrame(2500, {1, 24000}, {24, 1}) == 3);
         CHECK(ticksToProjectFrame(3750, {1, 90000}, {24, 1}) == 1);
         auto seq = demoSequence();
+        {
+            auto base=seq;
+            base.videoTracks.push_back({"V2",TrackKind::Video,1});
+            base.audioTracks.push_back({"A2",TrackKind::Audio,1});
+            base.audioTracks.push_back({"A3",TrackKind::Audio,2});
+            auto scene=insert("scene","V1",0,100), linked=insert("linked","A2",0,100);
+            scene.linkGroupId=linked.linkGroupId="sync";
+            auto fixture=applyBatch(base,{scene,linked,insert("music","A3",0,96),
+                insert("left","V2",0,22),insert("middle","V2",22,26),insert("right","V2",26,100),
+                insert("one","A1",10,30),insert("two","A1",50,60),insert("last","A1",70,90)});
+            CHECK(fixture.ok);
+            auto& timeline=fixture.sequence;
+            timeline.markers={{70,"tail"}};
+            const std::vector<Clip> chosen{*findClip(timeline,"one"),*findClip(timeline,"two")};
+            auto plan=planRippleDelete(timeline,chosen,"test");
+            CHECK(plan.error.empty() && plan.ops.size()==2);
+            auto edited=applyBatch(timeline,plan.ops);
+            CHECK(edited.ok);
+            const auto& out=edited.sequence;
+            CHECK(!findClip(out,"middle") && !findClip(out,"one") && !findClip(out,"two"));
+            CHECK(findClip(out,"left")->timeline.end==10 && findClip(out,"right")->timeline.begin==10);
+            CHECK(findClip(out,"last")->timeline.begin==40 && out.markers.front().frame==40);
+            CHECK(out.audioTracks[2]==timeline.audioTracks[2]);
+            CHECK(out.videoTracks[0].clips.size()==3 && out.audioTracks[1].clips.size()==3);
+            for (int j=0;j<3;++j) {
+                const auto& v=out.videoTracks[0].clips[j];
+                const auto& a=out.audioTracks[1].clips[j];
+                CHECK(v.timeline==a.timeline && v.linkGroupId==a.linkGroupId && v.sourceStart==a.sourceStart);
+            }
+            CHECK(out.videoTracks[0].clips[2].sourceStart.pts==60);
+            auto overlap=planRippleDelete(timeline,{chosen.front(),*findClip(timeline,"music")},"overlap");
+            auto combined=applyBatch(timeline,overlap.ops);
+            CHECK(overlap.error.empty() && combined.ok && combined.sequence.videoTracks[0].clips.size()==1);
+            CHECK(combined.sequence.videoTracks[0].clips.front().sourceStart.pts==96);
+            CHECK(findClip(combined.sequence,"two")->timeline.begin==30);
+            auto adjacent=applyBatch(timeline,{insert("next","A1",30,43)});
+            CHECK(adjacent.ok);
+            auto joined=planRippleDelete(adjacent.sequence,{chosen.front(),*findClip(adjacent.sequence,"next")},"joined");
+            CHECK(joined.error.empty() && joined.ops.size()==1 && std::get<SpliceRange>(joined.ops[0]).timeline.duration()==33);
+            // The original sound for a later picture needs to move, but its
+            // track also has an unrelated independent recording under the cut.
+            auto conflict=timeline;
+            auto* v=findClip(conflict,"scene");
+            auto* a=findClip(conflict,"linked");
+            v->timeline.begin=a->timeline.begin=40;
+            v->sourceStart.pts=a->sourceStart.pts=40;
+            auto blockedFixture=applyBatch(conflict,{insert("voice","A2",0,40)});
+            CHECK(blockedFixture.ok);
+            auto protect=planRippleDelete(blockedFixture.sequence,chosen,"test");
+            CHECK(!protect.error.empty() && protect.ops.empty());
+            // The linked soundtrack is quiet on [12,23), but an overlapping
+            // second recording has speech until 18 and again from 21.
+            std::vector<Clip> voices{*findClip(timeline,"linked"),chosen.front()};
+            const auto silence=commonSilenceRanges(voices,{{{12,23},{70,80}},{{18,21}}});
+            CHECK(silence.size()==2 && silence[0].begin==18 && silence[0].end==21);
+            CHECK(silence[1].begin==70 && silence[1].end==80);
+            auto strip=planRippleDelete(timeline,voices,"strip",&silence);
+            // A second, unselected recording occupies A1 at [70,90).
+            CHECK(!strip.error.empty() && strip.ops.empty());
+            const auto clean=commonSilenceRanges(voices,{{{12,23},{35,45}},{{18,21}}});
+            strip=planRippleDelete(timeline,voices,"strip",&clean);
+            CHECK(strip.error.empty() && strip.ops.size()==2);
+            auto silenced=applyBatch(timeline,strip.ops);
+            CHECK(silenced.ok && silenced.sequence.audioTracks[2]==timeline.audioTracks[2]);
+            CHECK(silenced.sequence.videoTracks[0].clips.size()==3);
+            CHECK(silenced.sequence.videoTracks[0].clips.back().timeline.end==87);
+            CHECK(silenced.sequence.audioTracks[1].clips.back().timeline.end==87);
+            CHECK(silenced.sequence.videoTracks[1].clips.back().timeline.end==87);
+            const std::vector<Clip> linkedOnly{voices[0]};
+            const auto single=commonSilenceRanges(linkedOnly,{{{12,18}}});
+            auto oneCut=planRippleDelete(timeline,linkedOnly,"single",&single);
+            auto singleEdit=applyBatch(timeline,oneCut.ops);
+            CHECK(singleEdit.ok && singleEdit.sequence.videoTracks[1].clips.back().timeline.end==94);
+            CHECK(singleEdit.sequence.audioTracks[0]==timeline.audioTracks[0]);
+            CHECK(commonSilenceRanges(voices,{{{12,23}}, {}}).empty());
+            timeline.videoTracks[1].locked=true;
+            auto blocked=planRippleDelete(timeline,chosen,"test");
+            CHECK(!blocked.error.empty() && blocked.ops.empty());
+            timeline.videoTracks[1].locked=false;
+            timeline.audioTracks[1].locked=true;
+            CHECK(!planRippleDelete(timeline,chosen,"test").error.empty());
+        }
         {
             auto pair=insert("pic","V1",0,100);
             pair.linkSourceAudio=true;
@@ -676,7 +759,7 @@ int main() {
                 CHECK(lc && lc->speed && lc->speed->keys.size() == 4);
                 CHECK(lc->transform.keys.size() == 2 && lc->transform.keys[0].curve == "easeInOut");
             }
-            // Simulate schema v4 project -> reopen upgrades to v9 and creates pre-v9 backup
+            // Simulate schema v4 project -> reopen creates a backup before migrating to the current schema
             {
                 sqlite3* raw = nullptr;
                 CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
@@ -686,15 +769,18 @@ int main() {
                 auto migrated = project::ProjectStore::open(k1Dir);
                 bool foundBackup = false;
                 for (const auto& entry : std::filesystem::directory_iterator(k1Dir)) {
-                    if (entry.path().filename().string().rfind("pre-v9-", 0) == 0) foundBackup = true;
+                    if (entry.path().filename().string().rfind("pre-v" + std::to_string(project::kSchemaVersion) + "-", 0) == 0) foundBackup = true;
                 }
                 CHECK(foundBackup);
             }
-            // Simulate future schema v10 -> open must refuse
+            // Simulate a future schema -> open must refuse
             {
                 sqlite3* raw = nullptr;
                 CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
-                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=10; UPDATE schema_version SET version=10;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                const auto future = std::to_string(project::kSchemaVersion + 1);
+                const auto upgrade = "UPDATE project SET schema_version=" + future +
+                                     "; UPDATE schema_version SET version=" + future + ";";
+                CHECK(sqlite3_exec(raw, upgrade.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
                 sqlite3_close(raw);
 
                 bool refusedFuture = false;

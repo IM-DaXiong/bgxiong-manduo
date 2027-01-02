@@ -3420,8 +3420,10 @@ int main(int argc, char* argv[]) {
     AutoAudio audioTask;
     QQmlApplicationEngine engine;
     const int realTest=arguments.indexOf("--self-test-real-cadence");
+    const int spaceTest=arguments.indexOf("--self-test-space-start");
     if(realTest>=0 && (realTest!=1 || testRoot.isEmpty()))return 571;
-    auto cadence=realTest>=0?std::make_shared<RealCadenceTrace>():nullptr;
+    if(spaceTest>=0 && (spaceTest!=1 || arguments.size()!=2 || testRoot.isEmpty()))return 571;
+    auto cadence=(realTest>=0 || spaceTest>=0)?std::make_shared<RealCadenceTrace>():nullptr;
     engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend,cadence));
     engine.addImportPath(QCoreApplication::applicationDirPath());
     engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
@@ -3497,6 +3499,51 @@ int main(int argc, char* argv[]) {
         auto *win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         auto *flow = win ? win->findChild<QQuickItem*>("workspaceFlow") : nullptr;
         if (!flow) return 2;
+        if(spaceTest>=0)return spaceStart(backend,win,flow,testRoot,cadence);
+        if (arguments.contains("--self-test-silence-copy")) {
+            // Use only a standalone SQLite backup with external media references.
+            QTemporaryDir scratch;
+            if (!scratch.isValid() ||
+                !QFile::copy(QDir(testRoot).filePath("snapshot.manduo"),scratch.filePath("project.manduo")) ||
+                !backend.openProject(scratch.path())) return 884;
+            QMetaObject::invokeMethod(flow,"skip");
+            const auto timeline=[&]{return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();};
+            const auto before=timeline();
+            backend.selectRange({"A1"},0,INT_MAX,false);
+            const auto count=backend.silenceSelectionCount();
+            if (!count) return 885;
+            const auto rev=backend.revision();
+            QObject witness;
+            int cuts=-1,removed=0;
+            QObject::connect(&backend,&Backend::silenceAnalyzed,&witness,[&](int c,int frames,QString msg) {
+                cuts=c;removed=frames;
+                std::cerr<<"analysis clips="<<count<<" cuts="<<cuts<<" frames="<<frames<<" "<<msg.toStdString()<<std::endl;
+            });
+            backend.analyzeSilence(1,-40,3,5,12);
+            if (!waitUntil(backend,[&]{return cuts>=0;},120000) || cuts<1 || removed<1 || backend.revision()!=rev)
+                return 886;
+            if (!backend.applySilence() || backend.revision()!=rev+1) {
+                std::cerr<<backend.statusText().toStdString()<<std::endl;
+                return 887;
+            }
+            auto length=[](QJsonValue tracks){
+                int end=0;
+                for (const auto& t:tracks.toArray()) for (const auto& clip:t.toObject()["clips"].toArray())
+                    end=std::max(end,clip.toObject()["timeline"].toObject()["end"].toInt());
+                return end;
+            };
+            const auto after=timeline();
+            for (auto k:{"videoTracks","audioTracks"}) {
+                const auto diff=length(before[k])-length(after[k]);
+                std::cerr<<k<<" shortened="<<diff<<std::endl;
+                if (diff!=removed) return 888;
+            }
+            if (!backend.undo()) return 889;
+            const auto restored=timeline();
+            for (auto k:{"videoTracks","audioTracks"})
+                if (restored[k]!=before[k]) return 890;
+            return 0;
+        }
         if(cadence)return realCadence(backend,win,flow,testRoot,arguments.mid(2),cadence);
         QObject::connect(&backend,&Backend::agentReadActivity,flow,[flow]{
             const auto text=flow->property("readSummary").toString();
@@ -4245,6 +4292,8 @@ int main(int argc, char* argv[]) {
             {"p50",times[49]},{"p95",times[94]},{"pageSwitches",8}}).toJson(QJsonDocument::Compact));
         return 0;
     }
+#include "RippleDeleteSelfTest.inc"
+#include "SilenceEditSelfTest.inc"
     if (arguments.contains("--self-test-panels")) {
         if (engine.rootObjects().isEmpty()) return 220;
         auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
@@ -4294,6 +4343,7 @@ int main(int argc, char* argv[]) {
 #include "MixSelfTest.inc"
 #include "SequencesSelfTest.inc"
 #include "BinProxySelfTest.inc"
+#include "FilterZoomSelfTest.inc"
 #include "CaptionsSelfTest.inc"
 #include "ABReviewSelfTest.inc"
 #include "PortableSelfTest.inc"

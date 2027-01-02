@@ -481,3 +481,7 @@ std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std:
     return {};
 }
 }
+
+#ifdef MANDUO_MEDIA_PROBE
+#include "Silence.inc"
+#endif

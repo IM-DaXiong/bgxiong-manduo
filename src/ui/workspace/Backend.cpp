@@ -30,7 +30,7 @@
 #endif
 #include <QThreadPool>
 #include <QScreen>
-#include "domain/PlayheadRipple.h"
+#include "domain/RippleDelete.h"
 #include <QtEndian>
 #include "CaptionAsr.h"
 #include "CanvasSyncCache.h"
@@ -155,6 +155,7 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
 }
 
 Backend::~Backend() {
+    cancelSilence();
     if (agentHttp_) {
         agentHttp_->disconnect(this);
         agentHttp_->closeWriteChannel();
@@ -179,6 +180,8 @@ Backend::~Backend() {
 }
 
 Backend::Backend(QObject* parent,bool prepareTrailer) : QObject(parent),preparingTrailer_(prepareTrailer) {
+    connect(this,&Backend::selectionChanged,this,&Backend::checkSilenceContext);
+    connect(this,&Backend::projectChanged,this,&Backend::checkSilenceContext);
     stripPool_.setMaxThreadCount(1);
 #ifdef MANDUO_HAS_MEDIA
     listeningPool_.setMaxThreadCount(1);
@@ -1374,7 +1377,7 @@ void Backend::prepareMonitorAudio(bool play) {
     const auto loop=monitor_[program].loop;
     const auto range=MonitorStart::range(program?programLength_:sourceLength_,
         program?programIn_:markIn_,program?programOut_:markOut_,loop);
-    if (range.end<=range.begin || (!play && (rate.toDouble()<48 || !workspaceWindow_ ||
+    if (range.end<=range.begin || (!play && ((!program && rate.toDouble()<48) || !workspaceWindow_ ||
                                               !workspaceWindow_->isExposed()))) {
         discardAudioPreparation();
         return;
@@ -1495,7 +1498,12 @@ void Backend::pollMonitorAudio(AudioPreparation* job) {
     const bool graph=!job->ready || job->ready->listeningUsesGraph();
     const bool blocked=thumbnails_->blocksPlayback(graph);
     const bool runway=!job->resident.isRunning() && buffer.ready(key.frame,clockEnd_);
-    const bool needImage=visible && !job->headReady;
+    // A composited frame may never appear in the direct-decode queue
+    // (different geometry, grades or overlapping layers). The exact still
+    // already on screen is also a valid start at the same position.
+    const bool onScreen=monitorIndex_[program]==key.frame &&
+                        !(program ? programFrame_ : sourceFrame_).isNull();
+    const bool needImage=visible && !job->headReady && !onScreen;
     if (trace) {
         const int pending=(!job->claimed) | (blocked<<1) | (!runway<<2) | (needImage<<3);
         trace->closes.put({Trace::now(),"prepareWait",key.frame,pending,
@@ -1545,7 +1553,7 @@ void Backend::applyShuttleTimer() {
     const bool wasPlaying=playing_;
     if (proxyRefresh_ && !wasPlaying && shuttleRate_ && session_) rebuildEngine(false,true);
     if (media_) media_->stopPreview();
-    if (listener_ && clockFps_>=48 && asyncMonitor(activeMonitor_=="program")) {
+    if (listener_ && (activeMonitor_=="program" || clockFps_>=48) && asyncMonitor(activeMonitor_=="program")) {
         // Stop callbacks and join the decoder before reporting pause. Only
         // release the detached MLT graph in the background, ahead of any
         // subsequent pre-roll on the same serial worker.
@@ -1623,7 +1631,9 @@ void Backend::applyShuttleTimer() {
             ensureProgramGraph();
             if (programGraphReady_) media_->startPreview(pos+1,clockEnd_,960);
         }
-        if (clockFps_>=48 && asyncMonitor(program)) {
+        // The listening graph excludes picture-only tracks. Preparing it on
+        // the GUI thread made every 24/25/30 fps resume reopen all the video files.
+        if ((program || clockFps_>=48) && asyncMonitor(program) && workspaceWindow_) {
             prepareMonitorAudio(true);
             playing_=true;
             emit playingChanged();
@@ -1634,7 +1644,8 @@ void Backend::applyShuttleTimer() {
         auto seq=listeningSequence(program,clockEnd_);
         if (program) engine->setMediaInputs(scrubGraph_->originals);
         else engine->setMediaInputs({{"input",{sourceMedia_,"audio",true}}});
-        if (engine->ok() && !engine->buildGraph(seq, {}, program))
+        engine->setMinFrames(clockEnd_);
+        if (engine->ok() && !engine->buildGraph(seq, {}, program, pos))
             refresh(tr("无法读取声音，请检查原片并重新选择音流与声道"));
         else if (engine->ok() && engine->listen(pos, clockBegin_, clockEnd_, option.loop != 0, option.level(), outputDevice_.toStdString()))
             listener_ = std::move(engine);
@@ -1650,7 +1661,9 @@ void Backend::startPlaybackClock() {
     clock_.restart();
 #ifdef MANDUO_HAS_MEDIA
     const bool program=activeMonitor_=="program";
-    if (asyncMonitor(program)) requestPicture(program,true);
+    // Avoid rendering the paused frame twice before the first clock tick.
+    if (asyncMonitor(program) && (monitorIndex_[program]!=clockStart_ ||
+        (program ? programFrame_ : sourceFrame_).isNull())) requestPicture(program,true);
     if (shuttleRate_==1 && clockFps_>=48 && asyncMonitor(program) && workspaceWindow_) {
         videoSamples_=sampleAt_=lastSync_=0;
         // Sample the device just before Qt synchronizes the scene. Keep a
@@ -2233,12 +2246,9 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
     std::vector<manduo::Command> ops;
     QStringList next;
     if (action=="rippleDelete") {
-        // Keep the original coordinates of every cut. The domain folds coincident
-        // A/V spans and overlaps before mapping annotations.
-        std::sort(clips.begin(),clips.end(),[](const auto& a,const auto& b) {
-            return a.timeline.begin>b.timeline.begin;
-        });
-        for (const auto& cut:clips) ops.emplace_back(manduo::RippleDeleteClip{cut.clipId});
+        auto plan=manduo::planRippleDelete(seq,clips,newClipId("extract"));
+        if (!plan.error.empty()) {refresh(QString::fromStdString(plan.error));return false;}
+        ops=std::move(plan.ops);
     }
     if (action=="cut" || action=="delete" || move)
         for (const auto& c:clips) ops.emplace_back(manduo::DeleteClip{c.clipId});
@@ -3024,6 +3034,7 @@ bool Backend::splitAtPlayhead() {
 }
 
 bool Backend::deleteSelected() {
+    if (layoutValue("rippleTrim",false).toBool()) return rippleDeleteSelected();
     if (selectedClips_.size()>1) return selectionEdit("delete");
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
@@ -3043,6 +3054,8 @@ bool Backend::deleteSelected() {
     }
     return ok;
 }
+
+#include "SilenceEdit.inc"
 
 bool Backend::rippleDeleteSelected() {
     if (!session_) return false;
@@ -4286,11 +4299,17 @@ bool Backend::seedTestTimeline() {
 }
 
 QVariant Backend::layoutValue(const QString& key, const QVariant& fallback) const {
+    // Deletion must follow this window's switch, even if a second editor
+    // changes the persisted default while this timeline stays open.
+    if (key=="rippleTrim" && rippleTrimMode_) return *rippleTrimMode_;
     auto settings = appSettings();
-    return settings.value(QStringLiteral("layout/") + key, fallback);
+    const auto value=settings.value(QStringLiteral("layout/") + key, fallback);
+    if (key=="rippleTrim") rippleTrimMode_=value.toBool();
+    return value;
 }
 
 void Backend::setLayoutValue(const QString& key, const QVariant& value) {
+    if (key=="rippleTrim") rippleTrimMode_=value.toBool();
     auto settings = appSettings();
     settings.setValue(QStringLiteral("layout/") + key, value);
 }
@@ -5026,6 +5045,7 @@ QSettings Backend::appSettings() const {
 
 void Backend::setSettingsFileForTest(const QString& path) {
     settingsFileOverride_ = path;
+    rippleTrimMode_.reset();
     g_settingsFileOverride = path;
     loadActionCatalog();
     loadRecentProjects();

@@ -366,6 +366,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdSequences.qml
       src/ui/shared/qml/MdLayerEditor.qml
       src/ui/shared/qml/MdTimeline.qml
+      src/ui/shared/qml/MdSilenceDialog.qml
       src/ui/shared/qml/MdSpeedLane.qml
       src/ui/shared/qml/MdCurveWindow.qml
       src/ui/shared/qml/MdDragGhost.qml

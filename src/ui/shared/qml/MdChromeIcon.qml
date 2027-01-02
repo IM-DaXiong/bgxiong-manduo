@@ -64,7 +64,29 @@ Item {
             ctx.lineCap = "round"
             ctx.lineJoin = "round"
             ctx.beginPath()
-            if (k === "transform") {
+            if (k === "binCurrent") {
+                ctx.moveTo(2,18); ctx.lineTo(2,5); ctx.lineTo(9,5); ctx.lineTo(11,8)
+                ctx.lineTo(22,8); ctx.lineTo(22,19); ctx.lineTo(2,19); ctx.closePath()
+                ctx.moveTo(9,13); ctx.lineTo(11,15); ctx.lineTo(15,11)
+            } else if (k === "binHistory") {
+                ctx.arc(12,12,9,Math.PI * 1.05,Math.PI * 2.82)
+                ctx.moveTo(3,5); ctx.lineTo(3,11); ctx.lineTo(8,10)
+                ctx.moveTo(12,7); ctx.lineTo(12,12); ctx.lineTo(16,14)
+            } else if (k === "binAll") {
+                for (const x of [3,14]) for (const y of [3,14]) ctx.rect(x,y,7,7)
+            } else if (k === "binVideo") {
+                ctx.rect(2,5,20,14)
+                ctx.moveTo(10,9); ctx.lineTo(15,12); ctx.lineTo(10,15); ctx.closePath()
+            } else if (k === "binAudio") {
+                for (let i=0; i<5; ++i) {
+                    const h=[3,7,10,5,3][i]
+                    ctx.moveTo(4+i*4,12-h); ctx.lineTo(4+i*4,12+h)
+                }
+            } else if (k === "binImage") {
+                ctx.rect(3,4,18,16)
+                ctx.moveTo(3,17); ctx.lineTo(9,11); ctx.lineTo(14,16); ctx.lineTo(17,13); ctx.lineTo(21,17)
+                ctx.moveTo(17,9); ctx.arc(15.5,9,1.5,0,2*Math.PI)
+            } else if (k === "transform") {
                 ctx.rect(5,5,14,14)
                 for (const x of [3,17]) for (const y of [3,17]) ctx.rect(x,y,4,4)
             } else if (k === "first" || k === "last") {

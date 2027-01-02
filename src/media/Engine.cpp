@@ -2086,7 +2086,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
                     continue;
                 }
             }
-            // Audio routing has already probed this MP4. The ordinary loader
+            // Audio routing has already probed this source. The ordinary loader
             // opens, analyses and closes the entire movie, then repeats that
             // work at first read. Keep the loader's conversion filters, but
             // defer the one avformat open to the actual listening producer.
@@ -2094,7 +2094,7 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             for (auto& c:suffix) if (c>=u8'A' && c<=u8'Z') c+=u8'a'-u8'A';
             const bool deferredAudio=monitoring && playsSound && track.kind==TrackKind::Audio &&
                 (!clip.speed || clip.speed->keys.empty()) &&
-                suffix==u8".mp4";
+                (suffix==u8".mp4" || suffix==u8".wav");
             const auto input=deferredAudio ? "avformat-novalidate:"+resource : resource;
             mlt_producer prod =
 #ifdef MANDUO_STILL_IMAGE
@@ -2263,7 +2263,9 @@ bool Engine::buildGraph(const Sequence& original, const std::vector<std::filesys
             // attached. Do not extend the live, already-mixed sample queue.
             if (monitoring && playsSound && !isVideo && !hasSpeed && warmed<6 &&
                 clip.timeline.begin>monitorStart &&
-                clip.timeline.begin-monitorStart<=20.*sequence.frameRate.toDouble()) {
+                // PCM has no GOP to seek. Only open an imminent WAV cut
+                // before starting, leaving later clips to the mix worker.
+                clip.timeline.begin-monitorStart<=(suffix==u8".wav"?1.:20.)*sequence.frameRate.toDouble()) {
                 ++warmed;
                 mlt_properties_set_int(properties,"mute_on_pause",0);
                 mlt_producer_seek(prod,in);

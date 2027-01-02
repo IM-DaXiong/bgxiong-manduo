@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -262,6 +263,10 @@ public:
     Q_INVOKABLE bool setMarkOut();
     Q_INVOKABLE bool deleteSelected();
     Q_INVOKABLE bool rippleDeleteSelected();
+    Q_INVOKABLE int silenceSelectionCount() const;
+    Q_INVOKABLE void analyzeSilence(int track,int thresholdDb,int headFrames,int tailFrames,int minFrames);
+    Q_INVOKABLE void cancelSilence();
+    Q_INVOKABLE bool applySilence();
     Q_INVOKABLE bool trimInToPlayhead();
     Q_INVOKABLE bool trimOutToPlayhead();
     Q_INVOKABLE bool beginTimelineGesture();
@@ -525,6 +530,7 @@ signals:
     void activeMonitorChanged();
     void timelineCommand(const QString& command);
     void selectionChanged();
+    void silenceAnalyzed(int cuts,int frames,QString message);
     void framesChanged();
     void skinChanged();
     void trimChanged();
@@ -636,6 +642,10 @@ private:
                                 const manduo::Id& target, MarqueeEdit edit, bool preview);
     struct GestureCheck { int expected; bool preview; };
     const GestureCheck* gestureCheck_ = nullptr;
+    struct SilenceJob;
+    std::shared_ptr<SilenceJob> silenceJob_;
+    bool silenceCurrent() const;
+    void checkSilenceContext();
     std::vector<manduo::Command> rangeOps_;
     std::weak_ptr<manduo::application::Session> rangeSession_;
     std::string rangeSequence_;
@@ -731,6 +741,7 @@ private:
     quint64 switchSerial_{0};
     QVariantList recentProjects_;
     QString settingsFileOverride_;
+    mutable std::optional<bool> rippleTrimMode_;
     bool rememberRecentEnabled_{true};
     QString status_{"未打开"};
     bool playing_{false};

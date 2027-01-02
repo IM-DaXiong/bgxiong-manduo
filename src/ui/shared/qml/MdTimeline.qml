@@ -240,7 +240,6 @@ Rectangle {
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
     property real scrollX: 0
     property bool rippleTrim: Boolean(backend.layoutValue("rippleTrim",false))
-    onRippleTrimChanged: if (gesture?.pressed) gesture.abortMove()
     property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
     MdDialog {
         id: marker
@@ -789,6 +788,10 @@ Rectangle {
                 }
             }
         }
+    }
+    MdSilenceDialog {
+        id: silenceDialog
+        frameRate: root.frameRate
     }
     property var editingTrack: ({})
     MdDialog {
@@ -1789,6 +1792,10 @@ Rectangle {
 
     component ClipDragArea: MouseArea {
         id: gesture
+        Connections {
+            target: gesture.pressed ? root : null
+            function onRippleTrimChanged() { gesture.abortMove() }
+        }
         property string edge: "move"
         property Item gainLine: null
         readonly property bool nearGain: gainLine && !originRow.modelData.locked &&
@@ -2832,6 +2839,18 @@ Rectangle {
                                 if (clip && clip.clipId===backend.selectedClipId) mix.load(clip,false)
                             }
                         }
+                        MdButton {
+                            objectName: "timelineRemoveSilence"
+                            text: "去静音"
+                            flat: true
+                            pixelSize: 12
+                            enabled: !!backend.projectPath && !root.clipCaptured && !root.pendingClipEdit
+                            tooltipText: "选择一个或多个音频片段，分析静音并同步收拢画面"
+                            onClicked: {
+                                root.takeOver()
+                                silenceDialog.present()
+                            }
+                        }
                     }
 
                     Row {
@@ -2852,13 +2871,18 @@ Rectangle {
                         MdButton {
                             id: rippleSwitch
                             objectName: "timelineRippleButton"
-                            text: "波纹"
-                            flat: !root.rippleTrim
+                            text: checked ? "波纹 开" : "波纹 关"
+                            checkable: true
+                            checked: root.rippleTrim
+                            primary: checked
+                            leftPadding: 7
+                            rightPadding: 7
                             anchors.verticalCenter: parent.verticalCenter
-                            tooltipText: "拖边波纹修剪"
-                            onClicked: {
-                                root.rippleTrim=!root.rippleTrim
-                                backend.setLayoutValue("rippleTrim",root.rippleTrim)
+                            tooltipText: checked ? "波纹已开启，拖边和删除会收拢，删除独立音频会同步删除同期画面" :
+                                                   "波纹已关闭，普通删除保留空隙"
+                            onToggled: {
+                                root.rippleTrim = checked
+                                backend.setLayoutValue("rippleTrim", checked)
                             }
                         }
                         MdIconButton {
@@ -3314,14 +3338,16 @@ Rectangle {
                 }
             }
 
-            WheelHandler {
-                acceptedModifiers: Qt.NoModifier
+            component ZoomWheel: WheelHandler {
                 onWheel: function(event) {
-                    if (event.angleDelta.y)
-                        root.zoomAt(root.pixelsPerFrame * Math.pow(1.15, event.angleDelta.y / 120), event.x)
+                    const delta = event.angleDelta.y || event.pixelDelta.y * 2
+                    if (delta)
+                        root.zoomAt(root.pixelsPerFrame * Math.pow(1.15, delta / 120), event.x)
                     event.accepted = true
                 }
             }
+            ZoomWheel { acceptedModifiers: Qt.NoModifier }
+            ZoomWheel { acceptedModifiers: Qt.AltModifier }
             WheelHandler {
                 acceptedModifiers: Qt.ShiftModifier
                 onWheel: function(event) {

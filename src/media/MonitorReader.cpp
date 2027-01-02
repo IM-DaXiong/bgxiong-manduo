@@ -641,7 +641,17 @@ QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int f
                 image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::FastTransformation);
             return image;
         }
-        return source(it->second.path,seq.frameRate,int(slot),limit,obsolete,{seq.width,seq.height});
+        // With no composition, the monitor can fit a native smaller frame
+        // directly. Avoid enlarging it to the project raster only to shrink
+        // it again for display. Exact stills and export retain their raster.
+        const bool direct=mode_==Mode::Native && seq.captions.empty() &&
+                          base->transform.transition.id.empty();
+        const QSize raster(seq.width,seq.height);
+        auto result=source(it->second.path,seq.frameRate,int(slot),limit,obsolete,direct ? QSize{} : raster);
+        if (direct && !result.isNull() && result.size()!=raster &&
+            (result.width()>seq.width || result.height()>seq.height ||
+             int64_t(result.width())*seq.height!=int64_t(result.height())*seq.width)) return {};
+        return result;
     };
     auto image=fetch(*base);
     if (image.isNull()) return {};

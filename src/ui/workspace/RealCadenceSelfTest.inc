@@ -60,6 +60,115 @@ struct RealCadenceTrace {
     }
 };
 
+// MANDUO_TEST_ROOT/project must be a disposable copy of the editing project.
+// Measure actual shortcut dispatch, SDL consumption and Qt swaps separately.
+int spaceStart(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QString& root,
+               const std::shared_ptr<RealCadenceTrace>& trace) {
+    const QDir dir(root);
+    const auto project=dir.filePath("project");
+    if(!win || !trace || !dir.exists("project/project.manduo") ||
+       QFileInfo(project).canonicalPath()!=dir.canonicalPath() ||
+       QGuiApplication::platformName()=="offscreen" || QGuiApplication::platformName()=="minimal")return 571;
+    using Audio=manduo::media::PlaybackTrace;
+    static Audio audio;
+    const auto zero=Audio::now()-trace->clock.nsecsElapsed()/1000;
+    Audio::capture=&audio;
+    QObject lifetime;
+    QObject::connect(win,&QQuickWindow::beforeSynchronizing,&lifetime,[trace]{trace->sync();},Qt::DirectConnection);
+    QObject::connect(win,&QQuickWindow::frameSwapped,&lifetime,[trace]{trace->swap();},Qt::DirectConnection);
+    QObject::connect(&backend,&Backend::playbackStarted,&lifetime,[&]{trace->event("start",true,backend.playhead());});
+    auto finish=[&](int code) {
+        Audio::capture=nullptr;
+        if(backend.playing())backend.pause();
+        trace->save(dir.filePath("events.tsv"));
+        std::cerr<<"space-start result="<<code<<" frame="<<backend.playhead()<<std::endl;
+        return code;
+    };
+    auto wait=[](auto ready,int timeout=10000){
+        QElapsedTimer elapsed;elapsed.start();
+        while(!ready() && elapsed.elapsed()<timeout){
+            QEventLoop loop;
+            QTimer::singleShot(5,&loop,&QEventLoop::quit);
+            loop.exec();
+        }
+        return ready();
+    };
+    auto space=[&]{
+        for(auto type:{QEvent::KeyPress,QEvent::KeyRelease}){
+            QKeyEvent key(type,Qt::Key_Space,Qt::NoModifier);
+            QCoreApplication::sendEvent(win,&key);
+        }
+    };
+    win->resize(1440,900);
+    win->show();
+    if(!backend.openProject(project))return finish(573);
+    QMetaObject::invokeMethod(flow,"skip");
+    backend.activateMonitor("program");
+    const int revision=backend.revision();
+    QFile data(dir.filePath("space.tsv"));
+    if(!data.open(QIODevice::WriteOnly|QIODevice::Truncate))return finish(580);
+    data.write("case\tframe\treturn_us\taudio_us\tswap_us\tpause_us\tend_frame\n");
+    for(int target:{0,-1,-1,-1,400,5400,14000,140,1312}){
+        if(target>=0)backend.setPlayhead(target);
+        const int frame=backend.playhead();
+        win->requestActivate();
+        if(!wait([&]{
+            std::lock_guard guard(trace->lock);
+            return win->isExposed() && win->isActive() && trace->displayed[1].frame==frame;
+        },20000))return finish(575);
+        backend.monitorOptions(true,0,0,true); // Keep the output path active at zero gain.
+        const auto first=audio.callbacks.count.load();
+        const auto begin=Audio::now();
+        trace->event("play",true,frame);
+        space();
+        const auto returned=Audio::now()-begin;
+        if(!backend.playing() || backend.activeMonitor()!="program")return finish(578);
+        if(!wait([&]{
+            std::lock_guard guard(trace->lock);
+            return trace->displayed[1].frame>=frame+5 && backend.deviceSamples()>0;
+        }))return finish(579);
+        const auto stop=Audio::now();
+        trace->event("pause",true,backend.playhead());
+        space();
+        const auto paused=Audio::now()-stop;
+        if(backend.playing() || backend.revision()!=revision)return finish(589);
+        qint64 sample=-1,swap=-1;
+        const auto last=audio.callbacks.count.load();
+        if(last>audio.callbacks.entries.size())return finish(591);
+        for(auto i=first;i<last;++i){
+            const auto& entry=audio.callbacks.entries[i];
+            if(entry.ready.load() && entry.row.extra>0 && entry.row.time>=begin){
+                sample=entry.row.time-begin;
+                break;
+            }
+        }
+        {
+            std::lock_guard guard(trace->lock);
+            for(const auto& row:trace->rows)
+                if(row.program && row.usec+zero>=begin && row.frame>frame && !qstrcmp(row.key,"swap")){
+                    swap=row.usec+zero-begin;
+                    break;
+                }
+        }
+        QByteArray line(target==0?"first":target<0?"resume":"seek");
+        for(qint64 v:{qint64(frame),qint64(returned),sample,swap,qint64(paused),qint64(backend.playhead())})
+            line+='\t'+QByteArray::number(v);
+        std::cerr<<line.constData()<<std::endl;
+        if(data.write(line+'\n')!=line.size()+1 || !data.flush())return finish(580);
+        if(sample<0 || swap<0)return finish(592);
+    }
+    if (!wait([&]{return trace->full(true,backend.playhead());})) return finish(593);
+    // A second Space during preparation must cancel before the audio clock starts.
+    const auto stoppedAt=backend.playhead();
+    space();
+    space();
+    QEventLoop settle;
+    QTimer::singleShot(700,&settle,&QEventLoop::quit);
+    settle.exec();
+    if (backend.playing() || backend.playhead()!=stoppedAt || backend.deviceSamples()>0) return finish(594);
+    return finish(0);
+}
+
 int realCadence(Backend& backend,QQuickWindow* win,QQuickItem* flow,const QString& root,
                 const QStringList& args,const std::shared_ptr<RealCadenceTrace>& trace) {
     if(!win || !trace || args.size()!=6 || root.isEmpty() ||

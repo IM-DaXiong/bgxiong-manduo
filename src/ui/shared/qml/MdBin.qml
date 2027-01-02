@@ -606,63 +606,95 @@ Rectangle {
         anchors.bottomMargin: root.actionBarHeight
         spacing: 0
 
-        RowLayout {
+        Item {
+            id: filterBar
+            objectName: "binFilterBar"
             Layout.fillWidth: true
-            spacing: 18
-            MdButton {
-                id: tabCurrent
-                objectName: "binTabCurrent"
-                flat: true
-                text: "当前素材"
-                contentItem: Text {
-                    text: tabCurrent.text
-                    color: root.visibleScope === "current" ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
-                    font.pixelSize: 14
-                }
-                background: Item {
-                    Rectangle {
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        height: 2
-                        color: root.visibleScope === "current" ? backend.displaySkin.accentInk : "transparent"
-                    }
-                }
-                onClicked: { root.takeOver(); root.scope = "current"; backend.setLayoutValue("binScope", "current"); root.refreshHits() }
-            }
-            MdButton {
-                id: tabHistory
-                objectName: "binTabHistory"
-                flat: true
-                text: "历史版本"
-                contentItem: Text {
-                    text: tabHistory.text
-                    color: root.visibleScope === "history" ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
-                    font.pixelSize: 14
-                }
-                background: Item {
-                    Rectangle {
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        height: 2
-                        color: root.visibleScope === "history" ? backend.displaySkin.accentInk : "transparent"
-                    }
-                }
-                onClicked: { root.takeOver(); root.scope = "history"; backend.setLayoutValue("binScope", "history"); root.refreshHits() }
-            }
-            Item { Layout.fillWidth: true }
-        }
+            Layout.preferredHeight: 28
+            // Other rows can have a larger minimum width than the narrowest bin.
+            readonly property int available: Math.max(0, Math.min(width, root.width - 19))
+            readonly property int divider: available < 200 ? 5 : 11
+            readonly property int scopeText: Math.ceil(Math.max(metrics.advanceWidth("当前素材"),
+                                                                metrics.advanceWidth("历史版本"))) + 14
+            readonly property int typeText: Math.ceil(Math.max(...types.map(t => metrics.advanceWidth(t)))) + 16
+            readonly property var types: ["全部", "视频", "音频", "图片"]
+            readonly property bool iconTypes: available < 2 * scopeText + divider + 4 * typeText
+            readonly property bool iconScopes: available < 2 * scopeText + divider + 4 * 24
+            readonly property int scopeWidth: iconScopes ? Math.floor((available - divider) / 6) : scopeText
+            readonly property real typeWidth: (available - 2 * scopeWidth - divider) / 4
+            FontMetrics { id: metrics; font.pixelSize: 14 }
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 2
+            Rectangle {
+                x: 2 * filterBar.scopeWidth + Math.floor(filterBar.divider / 2)
+                anchors.verticalCenter: parent.verticalCenter
+                width: 1; height: 16
+                color: backend.displaySkin.border
+            }
             Repeater {
-                model: ["全部", "视频", "音频", "图片"]
-                MdButton {
+                model: ["当前素材", "历史版本"].concat(filterBar.types)
+                AbstractButton {
+                    id: filterButton
                     required property int index
                     required property string modelData
-                    readonly property string kind: ["", "video", "audio", "image"][index]
-                    Layout.fillWidth: true
+                    readonly property bool isScope: index < 2
+                    readonly property string value: ["current", "history", "", "video", "audio", "image"][index]
+                    readonly property bool compact: isScope ? filterBar.iconScopes : filterBar.iconTypes
+                    objectName: ["binTabCurrent", "binTabHistory", "binFilterAll", "binFilterVideo",
+                                 "binFilterAudio", "binFilterImage"][index]
+                    x: isScope ? index * filterBar.scopeWidth :
+                                 2 * filterBar.scopeWidth + filterBar.divider + Math.round((index - 2) * filterBar.typeWidth)
+                    width: isScope ? filterBar.scopeWidth : Math.round((index - 1) * filterBar.typeWidth)
+                                                           - Math.round((index - 2) * filterBar.typeWidth)
+                    height: filterBar.height
                     text: modelData
-                    flat: (root.showBatch ? "" : root.mediaFilter) !== kind
-                    onClicked: { root.takeOver(); root.mediaFilter = kind; root.refreshHits() }
+                    Accessible.name: text
+                    checked: isScope ? root.visibleScope === value : (root.showBatch ? "" : root.mediaFilter) === value
+                    hoverEnabled: true
+                    readonly property color ink: checked ? backend.displaySkin.accentInk :
+                                                 hovered || !isScope ? backend.displaySkin.text : backend.displaySkin.textMuted
+                    background: Rectangle {
+                        radius: 4
+                        color: filterButton.checked && !filterButton.isScope ? backend.displaySkin.selectedRow :
+                               filterButton.hovered || filterButton.down ? backend.displaySkin.buttonHover : "transparent"
+                        border.width: filterButton.visualFocus ? 1 : 0
+                        border.color: backend.displaySkin.accentInk
+                        Rectangle {
+                            visible: filterButton.isScope && filterButton.checked
+                            anchors { bottom: parent.bottom; left: parent.left; right: parent.right }
+                            height: 2
+                            color: filterButton.ink
+                        }
+                    }
+                    contentItem: Item {
+                        Text {
+                            anchors.centerIn: parent
+                            visible: !filterButton.compact
+                            text: filterButton.text
+                            color: filterButton.ink
+                            font: metrics.font
+                        }
+                        MdChromeIcon {
+                            anchors.centerIn: parent
+                            visible: filterButton.compact
+                            kind: ["binCurrent", "binHistory", "binAll", "binVideo", "binAudio", "binImage"][filterButton.index]
+                            ink: filterButton.ink
+                        }
+                    }
+                    MdToolTip {
+                        anchorItem: filterButton
+                        interested: filterButton.compact && (filterButton.hovered || filterButton.visualFocus)
+                        pressed: filterButton.down
+                        text: filterButton.text
+                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    onClicked: {
+                        root.takeOver()
+                        if (isScope) {
+                            root.scope = value
+                            backend.setLayoutValue("binScope", value)
+                        } else root.mediaFilter = value
+                        root.refreshHits()
+                    }
                 }
             }
         }

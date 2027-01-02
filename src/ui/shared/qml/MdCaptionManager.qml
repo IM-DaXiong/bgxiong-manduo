@@ -52,6 +52,27 @@ Item {
         }
         return out
     }
+    function languageLabel(code) {
+        const c = String(code || "").trim().toLowerCase()
+        if (!c) return "全部"
+        if (c === "zh" || c === "zh-cn" || c === "zh-hans") return "中文"
+        if (c === "zh-tw" || c === "zh-hant") return "繁体中文"
+        if (c === "en") return "英文"
+        if (c === "ja") return "日文"
+        if (c === "ko") return "韩文"
+        if (c === "yue") return "粤语"
+        return String(code || "").trim()
+    }
+    function languageFilterOptions() {
+        const out = ["", "zh", "en"]
+        for (const row of rows) {
+            const code = String(row.language || "").trim()
+            if (code && out.indexOf(code) < 0) out.push(code)
+        }
+        const cur = String(langFilter || "").trim()
+        if (cur && out.indexOf(cur) < 0) out.push(cur)
+        return out
+    }
     readonly property var filteredFonts: {
         const all = backend.systemFontFamilies || []
         const q = fontSearch.trim().toLowerCase()
@@ -695,16 +716,24 @@ Item {
             Layout.fillWidth: true
             spacing: 4
             Text { text: "语言"; color: mgr.skin.textMuted; font.pixelSize: 11 }
-            TextField {
+            MdButton {
                 objectName: "captionMgrLangFilter"
-                Layout.preferredWidth: 54
-                Layout.preferredHeight: 24
-                placeholderText: "全部"
-                color: mgr.ink
-                font.pixelSize: 11
-                text: mgr.langFilter
-                onTextChanged: mgr.langFilter = text
-                background: Rectangle { color: mgr.skin.bgSunken; radius: 4; border.color: mgr.skin.border }
+                pixelSize: 11
+                text: mgr.languageLabel(mgr.langFilter)
+                onClicked: mgrLangMenu.popup()
+                MdMenu {
+                    id: mgrLangMenu
+                    Instantiator {
+                        model: mgr.languageFilterOptions()
+                        delegate: MenuItem {
+                            required property var modelData
+                            text: mgr.languageLabel(modelData)
+                            onTriggered: mgr.langFilter = String(modelData)
+                        }
+                        onObjectAdded: (index, object) => mgrLangMenu.insertItem(index, object)
+                        onObjectRemoved: (index, object) => mgrLangMenu.removeItem(object)
+                    }
+                }
             }
             Text { text: "移帧"; color: mgr.skin.textMuted; font.pixelSize: 11 }
             TextField {

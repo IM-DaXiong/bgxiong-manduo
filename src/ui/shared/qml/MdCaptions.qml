@@ -137,6 +137,34 @@ MdDialog {
         return catalogModels.find(m => m.id === modelId) || null
     }
 
+    function languageLabel(code) {
+        const c = String(code || "").trim().toLowerCase()
+        if (c === "zh" || c === "zh-cn" || c === "zh-hans") return "中文"
+        if (c === "zh-tw" || c === "zh-hant") return "繁体中文"
+        if (c === "en") return "英文"
+        if (c === "ja") return "日文"
+        if (c === "ko") return "韩文"
+        if (c === "yue") return "粤语"
+        if (c === "fr") return "法文"
+        if (c === "de") return "德文"
+        if (c === "es") return "西班牙文"
+        return String(code || "").trim() || "中文"
+    }
+
+    function languageOptions() {
+        const out = ["zh", "en"]
+        const m = selectedModel()
+        const langs = (m && Array.isArray(m.languages)) ? m.languages : []
+        for (const raw of langs) {
+            const code = String(raw || "").trim()
+            if (!code || code.toLowerCase() === "auto") continue
+            if (out.indexOf(code) < 0) out.push(code)
+        }
+        const cur = String(dlg.langText || "").trim()
+        if (cur && out.indexOf(cur) < 0) out.push(cur)
+        return out
+    }
+
     function needsCloudConsent() {
         const m = selectedModel()
         return !!(m && (m.location === "cloud" || m.runtimeScope === "cloud"))
@@ -347,15 +375,26 @@ MdDialog {
                         }
                     }
                     Text { text: "语言"; color: backend.displaySkin.textMuted; font.pixelSize: 13; height: 30; verticalAlignment: Text.AlignVCenter }
-                    TextField {
-                        Layout.preferredWidth: 72
-                        width: 72
-                        height: 30
-                        color: dlg.ink
-                        font.pixelSize: 13
-                        text: dlg.langText
-                        onTextChanged: dlg.langText = text
-                        background: Rectangle { color: backend.displaySkin.bgSunken; radius: 4; border.color: backend.displaySkin.border }
+                    MdButton {
+                        objectName: "captionLangBtn"
+                        enabled: !backend.recognizing
+                        text: dlg.languageLabel(dlg.langText)
+                        onClicked: langMenu.popup()
+                        MdMenu {
+                            id: langMenu
+                            Instantiator {
+                                model: dlg.languageOptions()
+                                delegate: MenuItem {
+                                    required property var modelData
+                                    text: dlg.languageLabel(modelData)
+                                    onTriggered: {
+                                        dlg.langText = String(modelData)
+                                    }
+                                }
+                                onObjectAdded: (index, object) => langMenu.insertItem(index, object)
+                                onObjectRemoved: (index, object) => langMenu.removeItem(object)
+                            }
+                        }
                     }
                     MdButton {
                         visible: dlg.scope !== "clip"

@@ -13,6 +13,16 @@ Window {
     minimumWidth: 600
     minimumHeight: 420
     color: "transparent"
+    palette.window: backend.displaySkin.bgRaised
+    palette.windowText: backend.displaySkin.text
+    palette.base: backend.displaySkin.bgSunken
+    palette.text: backend.displaySkin.text
+    palette.button: backend.displaySkin.button
+    palette.buttonText: backend.displaySkin.text
+    palette.highlight: backend.displaySkin.accentFill
+    palette.highlightedText: backend.displaySkin.accentText
+    palette.toolTipBase: backend.displaySkin.bgRaised
+    palette.toolTipText: backend.displaySkin.text
     title: (activeTab === "speed" ? "速度曲线" : "关键帧曲线") + (draft.clipName ? (" · " + draft.clipName) : "")
 
     property string activeTab: "speed" // speed | scale | position | rotation | opacity | volume

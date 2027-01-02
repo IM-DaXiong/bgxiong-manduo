@@ -58,6 +58,13 @@ public:
         file_=file;
         rate_=rate;
     }
+    // Discard cached composited frames (e.g. after live caption edits) without waiting for old decoders.
+    void clearCache() {
+        cancel(*state_);
+        auto retired=std::exchange(state_,std::make_shared<State>(composite_));
+        if (!composite_) state_->history=Reader::makeHistory();
+        (void)QtConcurrent::run([retired=std::move(retired)]{});
+    }
     auto history() const { return state_->history; }
     void suspend(int still=-1,bool inactive=false) {
         auto& s=*state_;

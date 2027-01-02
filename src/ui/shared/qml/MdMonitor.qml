@@ -546,10 +546,12 @@ Item {
                         const hit = hitTest(pt)
                         if (!hit) {
                             cancelCaptionGesture()
+                            if (backend.editTargetKind === "caption") backend.clearEditTarget()
                             return
                         }
                         root.flushCaptionPendingRequested()
                         if (backend.playing) backend.pause()
+                        backend.prepareCaptionPreviewBase()
                         const rev = backend.revision
                         const seq = backend.currentSequenceId
                         const curFrame = backend.playhead

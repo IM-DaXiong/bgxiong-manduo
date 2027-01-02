@@ -479,7 +479,21 @@ static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) 
     for (const auto& it : items) {
         const auto& c = *it.cue;
         painter.setFont(it.font);
-        if (c.background) painter.fillRect(it.box, QColor(QString::fromStdString(c.backgroundColor)));
+        if (c.background) {
+            const QColor bg(QString::fromStdString(c.backgroundColor));
+            if (c.backgroundRadius > 0) {
+                painter.save();
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(bg);
+                const double rad = std::min({std::clamp(c.backgroundRadius, 0, 60) * it.unit,
+                                             it.box.width() * 0.5, it.box.height() * 0.5});
+                painter.drawRoundedRect(it.box, rad, rad);
+                painter.restore();
+            } else {
+                painter.fillRect(it.box, bg);
+            }
+        }
         painter.setPen(QColor(QString::fromStdString(c.outlineColor)));
         if (c.outline > 0) {
             double r = std::clamp(c.outline, 0, 20) * it.unit;

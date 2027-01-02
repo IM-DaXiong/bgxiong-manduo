@@ -1004,6 +1004,7 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
                         (c.align!="left" && c.align!="center" && c.align!="right") ||
                         (c.role!="subtitle" && c.role!="title" && c.role!="text" && c.role!="name") ||
                         !validColor(c.color) || !validColor(c.outlineColor) || !validColor(c.backgroundColor) ||
+                        c.backgroundRadius<0 || c.backgroundRadius>60 ||
                         c.y<0 || c.y>100 || c.spacing<0 || c.spacing>60 || c.outline<0 || c.outline>20)
                         return fail(std::move(sequence),{index,"invalid_caption","Check caption time, text and style"});
                 }

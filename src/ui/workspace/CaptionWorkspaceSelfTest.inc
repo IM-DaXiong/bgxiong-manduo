@@ -268,6 +268,72 @@
         auto* taskBtn = findItem(win->contentItem(), "workspaceTaskButton");
         if (!taskBtn) { std::cerr << "V23 missing workspaceTaskButton\n"; return 631; }
 
-        std::cout << "PASS caption workspace R3 self-test (V19/V20/V21/V23/V29/V30)" << std::endl;
+        // ---- Bug 2 fix: Verify rendered programFrame() pixels actually change on move & background edits ----
+        auto countDiffPixels = [](const QImage& a, const QImage& b) -> int {
+            if (a.isNull() || b.isNull() || a.size() != b.size()) return -1;
+            const QImage qa = a.convertToFormat(QImage::Format_RGB32);
+            const QImage qb = b.convertToFormat(QImage::Format_RGB32);
+            int diff = 0;
+            for (int y = 0; y < qa.height(); ++y) {
+                const auto* ra = reinterpret_cast<const QRgb*>(qa.constScanLine(y));
+                const auto* rb = reinterpret_cast<const QRgb*>(qb.constScanLine(y));
+                for (int x = 0; x < qa.width(); ++x) {
+                    if (ra[x] != rb[x]) ++diff;
+                }
+            }
+            return diff;
+        };
+        backend.setPlayhead(10);
+        settle(400);
+        const QImage frameBefore = backend.programFrame().copy();
+        if (!backend.moveCaptionPosition(c1, 50, 20, backend.revision(), backend.currentSequenceIdQml())) {
+            std::cerr << "Bug2 moveCaptionPosition failed\n";
+            return 632;
+        }
+        settle(400);
+        const QImage frameAfterMove = backend.programFrame().copy();
+        const int moveDiff = countDiffPixels(frameBefore, frameAfterMove);
+        if (moveDiff <= 50) {
+            std::cerr << "Bug2 programFrame pixels did NOT move with caption! diff=" << moveDiff << "\n";
+            return 633;
+        }
+
+        // ---- Bug 4 / Feature: background, backgroundColor, backgroundRadius persistence + pixel update ----
+        if (!backend.applySingleStyleField("track", c1, {c1}, "backgroundRadius", 14, backend.revision(), backend.currentSequenceIdQml()).isEmpty()) return 634;
+        if (!backend.applySingleStyleField("track", c1, {c1}, "backgroundColor", "#EE10203A", backend.revision(), backend.currentSequenceIdQml()).isEmpty()) return 635;
+        settle(400);
+        const QImage frameAfterBg = backend.programFrame().copy();
+        if (countDiffPixels(frameAfterMove, frameAfterBg) <= 20) {
+            std::cerr << "Feature bg color/radius did not change programFrame pixels!\n";
+            return 636;
+        }
+        const auto c1After = readCue(c1);
+        if (c1After.value("backgroundRadius").toInt() != 14 ||
+            c1After.value("backgroundColor").toString() != QStringLiteral("#EE10203A")) {
+            std::cerr << "Feature bg fields did not persist\n";
+            return 637;
+        }
+        if (!backend.applySingleStyleField("track", c1, {c1}, "background", false, backend.revision(), backend.currentSequenceIdQml()).isEmpty()) return 638;
+        settle(400);
+        if (countDiffPixels(frameAfterBg, backend.programFrame()) <= 20) {
+            std::cerr << "Feature bg toggle off did not change programFrame pixels!\n";
+            return 639;
+        }
+        backend.undo();
+        settle(200);
+        if (readCue(c1).value("background").toBool() != true) return 640;
+
+        // ---- Bug 3 fix: Blank click clearEditTarget() cancels caption focus cleanly ----
+        backend.selectCaptions({c1}, c1, backend.revision(), backend.currentSequenceIdQml());
+        if (backend.activeCaptionId() != c1 || backend.editTargetKind() != QStringLiteral("caption")) return 641;
+        backend.clearEditTarget();
+        settle(80);
+        if (!backend.activeCaptionId().isEmpty() || !backend.selectedCaptionIds().isEmpty() ||
+            !backend.editTargetKind().isEmpty()) {
+            std::cerr << "Bug3 clearEditTarget did not clear caption selection!\n";
+            return 642;
+        }
+
+        std::cout << "PASS caption workspace R3 self-test (V19/V20/V21/V23/V29/V30 + bg/radius + pixel-sync + blank-deselect)" << std::endl;
         return 0;
     }

@@ -3382,8 +3382,11 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
             if (scrubGraph_ && scrubGraph_->sequence.sequenceId == current) {
                 scrubGraph_->sequence.captions = applied.sequence.captions;
                 scrubGraph_->sequence.revision = result.newRevision;
+                scrubGraph_->programReady = false;
+                scrubGraph_->buffer[true].clearCache();
                 for (auto& epoch : scrubGraph_->generation) ++epoch;
             }
+            programBuildPending_ = true;
 #endif
             viewJson_.clear();
             (void)viewSequence();
@@ -3393,8 +3396,10 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
             emit timelineMetadataChanged();
 #ifdef MANDUO_HAS_MEDIA
             if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == playhead_ &&
-                baseProgramSequence_.toStdString() == current) {
-                QImage composited = baseProgramFrame_.copy();
+                baseProgramSequence_.toStdString() == current && baseProgramLimit_ == previewLimit_) {
+                QImage composited = baseProgramFrame_.format() == QImage::Format_RGB32
+                    ? baseProgramFrame_.copy()
+                    : baseProgramFrame_.convertToFormat(QImage::Format_RGB32);
                 if (!applied.sequence.captions.empty()) {
                     manduo::media::overlayMonitorCaptions(composited, applied.sequence.captions, playhead_);
                 }
@@ -9568,12 +9573,33 @@ QVariantList Backend::previewCaptionDelta(const QStringList& targetIds, const QV
     const bool hasY = patch.contains("y");
     const bool hasSize = patch.contains("size");
     const bool hasText = patch.contains("text");
+    const bool hasOutline = patch.contains("outline");
+    const bool hasSpacing = patch.contains("spacing");
+    const bool hasColor = patch.contains("color");
+    const bool hasOutlineColor = patch.contains("outlineColor");
+    const bool hasBg = patch.contains("background");
+    const bool hasBgColor = patch.contains("backgroundColor");
+    const bool hasBgRadius = patch.contains("backgroundRadius");
+    const bool hasAlign = patch.contains("align");
+    const bool hasFont = patch.contains("font");
     for (auto& c : tempCues) {
         if (!ids.contains(QString::fromStdString(c.id))) continue;
         if (hasX) c.x = std::clamp(patch.value("x").toInt(), 0, 100);
         if (hasY) c.y = std::clamp(patch.value("y").toInt(), 0, 100);
         if (hasSize) c.size = std::clamp(patch.value("size").toInt(), 8, 360);
         if (hasText) c.text = patch.value("text").toString().toStdString();
+        if (hasOutline) c.outline = std::clamp(patch.value("outline").toInt(), 0, 20);
+        if (hasSpacing) c.spacing = std::clamp(patch.value("spacing").toInt(), 0, 60);
+        if (hasColor) c.color = patch.value("color").toString().toStdString();
+        if (hasOutlineColor) c.outlineColor = patch.value("outlineColor").toString().toStdString();
+        if (hasBg) c.background = patch.value("background").toBool();
+        if (hasBgColor) c.backgroundColor = patch.value("backgroundColor").toString().toStdString();
+        if (hasBgRadius) c.backgroundRadius = std::clamp(patch.value("backgroundRadius").toInt(), 0, 60);
+        if (hasAlign) {
+            const auto a = patch.value("align").toString();
+            if (a == "left" || a == "center" || a == "right") c.align = a.toStdString();
+        }
+        if (hasFont) c.font = patch.value("font").toString().toStdString();
     }
     captionPreviewActive_ = true;
     captionPreviewGestureGen_ = gestureGen;
@@ -9609,6 +9635,20 @@ QVariantList Backend::previewCaptionDelta(const QStringList& targetIds, const QV
 #endif
 }
 
+void Backend::prepareCaptionPreviewBase() {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || !scrubGraph_) return;
+    const auto curSeq = currentSequenceIdQml();
+    const int curRev = revision();
+    const int curFrame = playhead_;
+    const int limit = previewLimit_;
+    if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == curFrame &&
+        baseProgramSequence_ == curSeq && baseProgramRevision_ == curRev &&
+        baseProgramLimit_ == limit) return;
+    decodeCleanProgramBaseAsync(curSeq, curRev, curFrame, limit);
+#endif
+}
+
 void Backend::setCaptionPreview(const QString& json, int gestureGen) {
 #ifdef MANDUO_HAS_MEDIA
     if (!session_) return;
@@ -9629,8 +9669,11 @@ void Backend::clearCaptionPreview() {
     captionPreviewJson_.clear();
     if (!session_) return;
     if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == playhead_ &&
-        baseProgramSequence_ == currentSequenceIdQml() && baseProgramRevision_ == revision()) {
-        QImage composited = baseProgramFrame_.copy();
+        baseProgramSequence_ == currentSequenceIdQml() && baseProgramRevision_ == revision() &&
+        baseProgramLimit_ == previewLimit_) {
+        QImage composited = baseProgramFrame_.format() == QImage::Format_RGB32
+            ? baseProgramFrame_.copy()
+            : baseProgramFrame_.convertToFormat(QImage::Format_RGB32);
         const auto& seq = viewSequence();
         if (!seq.captions.empty()) {
             manduo::media::overlayMonitorCaptions(composited, seq.captions, playhead_);
@@ -9643,13 +9686,93 @@ void Backend::clearCaptionPreview() {
 #endif
 }
 
+void Backend::decodeCleanProgramBaseAsync(const QString& curSeq, int curRev, int curFrame, int limit) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!scrubGraph_) return;
+    if (baseDecodeInFlight_) {
+        baseDecodePending_ = true;
+        return;
+    }
+    baseDecodeInFlight_ = true;
+    baseDecodePending_ = false;
+    auto graph = scrubGraph_;
+    auto alive = alive_;
+    QPointer<Backend> self(this);
+    auto* watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this, [self, alive, watcher, curSeq, curRev, curFrame, limit] {
+        const auto base = watcher->result();
+        watcher->deleteLater();
+        if (!alive->load() || !self) return;
+        self->baseDecodeInFlight_ = false;
+        const bool currentKeyMatches = (self->playhead_ == curFrame && self->revision() == curRev &&
+                                        self->currentSequenceIdQml() == curSeq && self->previewLimit_ == limit);
+        if (!base.isNull() && currentKeyMatches) {
+            self->baseProgramFrame_ = base.format() == QImage::Format_RGB32
+                ? base : base.convertToFormat(QImage::Format_RGB32);
+            self->baseProgramFrameIndex_ = curFrame;
+            self->baseProgramRevision_ = curRev;
+            self->baseProgramLimit_ = limit;
+            self->baseProgramSequence_ = curSeq;
+        }
+        const bool reRender = self->captionPreviewActive_ && (currentKeyMatches || self->baseDecodePending_);
+        self->baseDecodePending_ = false;
+        if (reRender) {
+            self->renderCaptionPreviewOverlay();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([graph, curFrame, limit]() -> QImage {
+        try {
+            const auto obsolete = [] { return false; };
+            // Use a thread-local MonitorReader so we never race with renderPendingScrub on graph->reader.
+            manduo::Sequence noCaps = graph->sequence;
+            noCaps.captions.clear();
+            noCaps.audioTracks.clear();
+            manduo::media::MonitorReader localReader;
+            if (manduo::media::MonitorReader::supportsSize(noCaps.width, noCaps.height)) {
+                QImage img = localReader.program(noCaps, graph->paths, curFrame, limit, obsolete, false);
+                if (!img.isNull()) {
+                    return img.format() == QImage::Format_RGB32 ? img : img.convertToFormat(QImage::Format_RGB32);
+                }
+            }
+            // Windowed picture-only copy matching ScrubGraph::preparePicture(curFrame) for fast decode.
+            manduo::Sequence picture = noCaps;
+            for (auto& track : picture.videoTracks) {
+                manduo::Id incoming;
+                std::erase_if(track.clips, [&](auto& clip) {
+                    if (!clip.enabled || track.hidden) return true;
+                    if (clip.timeline.end <= curFrame) return true;
+                    if (!incoming.empty() && clip.clipId == incoming) {
+                        clip.transform.transition = {};
+                        return false;
+                    }
+                    if (clip.timeline.begin > curFrame) return true;
+                    incoming = clip.transform.transition.incoming;
+                    return false;
+                });
+            }
+            const bool hasPicture = std::any_of(picture.videoTracks.begin(), picture.videoTracks.end(),
+                                                [](const auto& track) { return !track.clips.empty(); });
+            manduo::media::Engine eng;
+            eng.setMediaInputs(graph->paths);
+            eng.setMinFrames(graph->length);
+            if (!eng.buildGraph(hasPicture ? picture : noCaps)) return {};
+            int w = 0, h = 0;
+            std::vector<uint8_t> rgb;
+            if (!eng.getFrameRgb(curFrame, w, h, rgb, limit)) return {};
+            return QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).convertToFormat(QImage::Format_RGB32);
+        } catch (...) { return {}; }
+    }));
+#else
+    Q_UNUSED(curSeq); Q_UNUSED(curRev); Q_UNUSED(curFrame); Q_UNUSED(limit);
+#endif
+}
+
 void Backend::renderCaptionPreviewOverlay() {
 #ifdef MANDUO_HAS_MEDIA
     if (!session_ || !captionPreviewActive_) return;
     const auto curSeq = currentSequenceIdQml();
     const int curRev = revision();
     const int curFrame = playhead_;
-    const int gen = captionPreviewGestureGen_;
     std::vector<manduo::Cue> tempCues;
     try {
         tempCues = nlohmann::json::parse(captionPreviewJson_.toStdString()).get<std::vector<manduo::Cue>>();
@@ -9657,7 +9780,9 @@ void Backend::renderCaptionPreviewOverlay() {
 
     auto drawOnBase = [&](const QImage& base) {
         if (base.isNull()) return;
-        QImage composited = base.copy();
+        QImage composited = base.format() == QImage::Format_RGB32
+            ? base.copy()
+            : base.convertToFormat(QImage::Format_RGB32);
         if (!tempCues.empty()) {
             manduo::media::overlayMonitorCaptions(composited, tempCues, curFrame);
         }
@@ -9671,57 +9796,7 @@ void Backend::renderCaptionPreviewOverlay() {
         drawOnBase(baseProgramFrame_);
         return;
     }
-    if (!scrubGraph_) return;
-    if (baseDecodeInFlight_) {
-        baseDecodePending_ = true;
-        return;
-    }
-    baseDecodeInFlight_ = true;
-    baseDecodePending_ = false;
-    auto graph = scrubGraph_;
-    const int limit = previewLimit_;
-    auto alive = alive_;
-    QPointer<Backend> self(this);
-    auto* watcher = new QFutureWatcher<QImage>(this);
-    connect(watcher, &QFutureWatcher<QImage>::finished, this, [self, alive, watcher, curSeq, curRev, curFrame, gen, limit] {
-        const auto base = watcher->result();
-        watcher->deleteLater();
-        if (!alive->load() || !self) return;
-        self->baseDecodeInFlight_ = false;
-        const bool currentKeyMatches = (self->playhead_ == curFrame && self->revision() == curRev &&
-                                        self->currentSequenceIdQml() == curSeq && self->previewLimit_ == limit);
-        if (!base.isNull() && currentKeyMatches) {
-            self->baseProgramFrame_ = base;
-            self->baseProgramFrameIndex_ = curFrame;
-            self->baseProgramRevision_ = curRev;
-            self->baseProgramLimit_ = limit;
-            self->baseProgramSequence_ = curSeq;
-        }
-        if (self->captionPreviewActive_ && (self->baseDecodePending_ || self->captionPreviewGestureGen_ == gen)) {
-            self->baseDecodePending_ = false;
-            self->renderCaptionPreviewOverlay();
-        } else {
-            self->baseDecodePending_ = false;
-        }
-    });
-    watcher->setFuture(QtConcurrent::run([graph, curFrame, limit]() -> QImage {
-        try {
-            const auto obsolete = [] { return false; };
-            if (manduo::media::MonitorReader::supportsSize(graph->sequence.width, graph->sequence.height)) {
-                QImage img = graph->reader.program(graph->sequence, graph->paths, curFrame, limit, obsolete, false);
-                if (!img.isNull()) return img;
-            }
-            manduo::Sequence noCaps = graph->sequence;
-            noCaps.captions.clear();
-            manduo::media::Engine eng;
-            eng.setMediaInputs(graph->paths);
-            if (!eng.buildGraph(noCaps)) return {};
-            int w = 0, h = 0;
-            std::vector<uint8_t> rgb;
-            if (!eng.getFrameRgb(curFrame, w, h, rgb, limit)) return {};
-            return QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).copy();
-        } catch (...) { return {}; }
-    }));
+    decodeCleanProgramBaseAsync(curSeq, curRev, curFrame, previewLimit_);
 #endif
 }
 
@@ -9958,7 +10033,7 @@ QString Backend::applySingleStyleField(const QString& scopeMode, const QString& 
     if (!session_) return QStringLiteral("未打开工程");
     static const QSet<QString> allowedFields = {
         "font", "size", "spacing", "color", "outlineColor", "outline",
-        "background", "backgroundColor", "align"
+        "background", "backgroundColor", "backgroundRadius", "align"
     };
     if (!allowedFields.contains(field)) return QStringLiteral("不支持的样式字段");
     const auto curSeq = currentSequenceIdQml();
@@ -9994,6 +10069,7 @@ QString Backend::applySingleStyleField(const QString& scopeMode, const QString& 
         else if (field == QLatin1String("outline")) c.outline = std::clamp(value.toInt(), 0, 20);
         else if (field == QLatin1String("background")) c.background = value.toBool();
         else if (field == QLatin1String("backgroundColor")) c.backgroundColor = value.toString().toStdString();
+        else if (field == QLatin1String("backgroundRadius")) c.backgroundRadius = std::clamp(value.toInt(), 0, 60);
         else if (field == QLatin1String("align")) {
             const auto a = value.toString();
             if (a != "left" && a != "center" && a != "right") return QStringLiteral("无效对齐方式");

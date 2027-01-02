@@ -209,6 +209,7 @@ struct Cue {
     int x{50}, layer{};
     std::string align{"center"}, role{"subtitle"};
     std::string color{"#FFFFFF"}, outlineColor{"#000000"}, backgroundColor{"#A2000000"};
+    int backgroundRadius{0};
     bool isSubtitle() const { return !title && role=="subtitle"; }
     friend bool operator==(const Cue&,const Cue&)=default;
 };

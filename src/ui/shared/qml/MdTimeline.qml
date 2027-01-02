@@ -2616,7 +2616,7 @@ Rectangle {
             } else if (clipId) {
                 backend.chooseClip(clipId, !!(mouse.modifiers & Qt.ControlModifier), !!(mouse.modifiers & Qt.ShiftModifier))
             } else {
-                backend.selectClip("")
+                backend.clearEditTarget()
                 seek(mouse, false)
             }
         }
@@ -2816,7 +2816,7 @@ Rectangle {
                                             mouseX<grip || mouseX>width-grip?Qt.SizeHorCursor:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
                                         onPressed:m=>{
                                             root.selectedAdjustment=gradeBlock.modelData.id
-                                            backend.selectClip("")
+                                            backend.clearEditTarget()
                                             backend.activateMonitor("program")
                                             startX=mapToItem(body,m.x,m.y).x
                                             baseRevision=backend.revision

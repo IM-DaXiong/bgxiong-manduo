@@ -27,7 +27,7 @@ inline void from_json(const nlohmann::json& j, TimelineNote& n) {
         throw std::invalid_argument("invalid_note");
     n = std::move(out);
 }
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline,id,binding,clipId,x,layer,align,role,color,outlineColor,backgroundColor)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline,id,binding,clipId,x,layer,align,role,color,outlineColor,backgroundColor,backgroundRadius)
 
 
 inline nlohmann::json toJson(const Rational& r) { return {{"num", r.num}, {"den", r.den}}; }

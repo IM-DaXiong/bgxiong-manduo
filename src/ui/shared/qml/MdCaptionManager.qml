@@ -282,6 +282,148 @@ Item {
         return false
     }
 
+    // Inline scrubbable numeric input: drag horizontally to adjust with live preview, or click to type.
+    component ScrubNumber: Item {
+        id: sn
+        property int value: 0
+        property int minValue: 0
+        property int maxValue: 100
+        property real dragScale: 0.45
+        property string suffix: ""
+        property bool enabled: true
+        property bool dragging: false
+        property bool editing: false
+        property int startVal: 0
+        property int liveVal: 0
+        property real startGlobalX: 0
+
+        signal previewed(int nextVal)
+        signal committed(int nextVal)
+        signal canceled()
+
+        implicitWidth: 50
+        implicitHeight: 26
+        opacity: enabled ? 1 : 0.45
+
+        function clampVal(v) { return Math.max(minValue, Math.min(maxValue, Math.round(v))) }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 4
+            color: mgr.skin.bgSunken
+            border.width: 1
+            border.color: (sn.dragging || sn.editing) ? mgr.skin.accentInk : mgr.skin.border
+        }
+
+        Text {
+            anchors.fill: parent
+            visible: !sn.editing
+            text: String(sn.dragging ? sn.liveVal : sn.value) + sn.suffix
+            color: mgr.ink
+            font.pixelSize: 12
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            visible: !sn.editing
+            enabled: sn.enabled
+            hoverEnabled: true
+            preventStealing: true
+            cursorShape: Qt.SizeHorCursor
+            onPressed: mouse => {
+                sn.startVal = sn.value
+                sn.liveVal = sn.value
+                sn.startGlobalX = mapToItem(null, mouse.x, mouse.y).x
+                sn.dragging = false
+                if (typeof backend !== "undefined" && backend) backend.prepareCaptionPreviewBase()
+            }
+            onPositionChanged: mouse => {
+                if (!pressed) return
+                const dx = mapToItem(null, mouse.x, mouse.y).x - sn.startGlobalX
+                if (!sn.dragging && Math.abs(dx) < 3) return
+                sn.dragging = true
+                const next = sn.clampVal(sn.startVal + dx * sn.dragScale)
+                if (next !== sn.liveVal) {
+                    sn.liveVal = next
+                    sn.previewed(next)
+                }
+            }
+            onReleased: {
+                if (sn.dragging) {
+                    const finalV = sn.liveVal
+                    const changed = (finalV !== sn.startVal)
+                    sn.dragging = false
+                    if (changed) sn.committed(finalV)
+                    else sn.canceled()
+                } else {
+                    sn.editing = true
+                    editInput.text = String(sn.value)
+                    editInput.forceActiveFocus()
+                    editInput.selectAll()
+                }
+            }
+            onCanceled: {
+                if (sn.dragging) {
+                    sn.dragging = false
+                    sn.canceled()
+                }
+            }
+        }
+
+        TextInput {
+            id: editInput
+            anchors.fill: parent
+            anchors.leftMargin: 4
+            anchors.rightMargin: 4
+            visible: sn.editing
+            color: mgr.ink
+            font.pixelSize: 12
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            selectByMouse: true
+            validator: IntValidator { bottom: sn.minValue; top: sn.maxValue }
+            function finishEdit(accept) {
+                if (!sn.editing) return
+                sn.editing = false
+                if (accept && acceptableInput) {
+                    const next = sn.clampVal(Number(text))
+                    if (next !== sn.value) sn.committed(next)
+                }
+            }
+            onAccepted: finishEdit(true)
+            onActiveFocusChanged: if (!activeFocus) finishEdit(true)
+            Keys.onEscapePressed: finishEdit(false)
+        }
+    }
+
+    function bgColorAlphaPercent(hex) {
+        const s = String(hex || "#A2000000")
+        if (s.length === 9 && s[0] === "#") {
+            const a = parseInt(s.slice(1, 3), 16)
+            if (!isNaN(a)) return Math.round((a / 255) * 100)
+        }
+        return 100
+    }
+    function bgColorRgb(hex) {
+        const s = String(hex || "#A2000000")
+        if (s.length === 9 && s[0] === "#") return ("#" + s.slice(3)).toUpperCase()
+        if (s.length === 7 && s[0] === "#") return s.toUpperCase()
+        return "#000000"
+    }
+    function composeBgColor(rgbHex, alphaPct) {
+        const a = Math.max(0, Math.min(100, Math.round(alphaPct)))
+        const byteVal = Math.max(0, Math.min(255, Math.round(a * 2.55)))
+        const aa = byteVal.toString(16).padStart(2, "0").toUpperCase()
+        const rgb = bgColorRgb(rgbHex).slice(1)
+        return "#" + aa + rgb
+    }
+    function activeStyleTargetIds() {
+        if (!activeCue) return []
+        return backend.resolveStyleTargetIds(styleScope, activeCue.id, selectedIds)
+    }
+
     function patchStyleField(field, value) {
         if (!activeCue) return
         flushPending()
@@ -318,6 +460,7 @@ Item {
             color: "#FFFFFF",
             outlineColor: "#000000",
             backgroundColor: "#A2000000",
+            backgroundRadius: 0,
             size: role === "title" ? 80 : 52,
             spacing: 0,
             outline: 2,
@@ -461,7 +604,7 @@ Item {
         if (!name || !activeCue) return
         if (presets.some(p => p.name === name)) { notice = "样式名已存在"; return }
         const copy = {}
-        for (const k of ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "align", "x", "y"])
+        for (const k of ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "backgroundRadius", "align", "x", "y"])
             copy[k] = activeCue[k]
         presets = presets.concat([{name: name, values: copy}])
         backend.setLayoutValue("captionPresets", JSON.stringify(presets))
@@ -523,8 +666,8 @@ Item {
     function applyPreset(values) {
         if (!activeCue || !values) return
         const allowed = styleScope === "track"
-            ? ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "align"]
-            : ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "align", "x", "y"]
+            ? ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "backgroundRadius", "align"]
+            : ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "backgroundRadius", "align", "x", "y"]
         flushPending()
         const next = rows.map(c => {
             const hit = styleScope === "single" ? c.id === activeCue.id
@@ -1064,7 +1207,7 @@ Item {
                 }
             }
 
-            // D4 / S9 Searchable System Font Picker + Size + Layer
+            // D4 / S9 Searchable System Font Picker (explicit dark theme) + Scrubbable Size & Layer
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 4
@@ -1082,17 +1225,19 @@ Item {
                     }
                     Popup {
                         id: fontPopup
+                        objectName: "captionFontPopup"
                         y: -height - 4
-                        width: Math.max(240, fontBtn.width)
-                        height: 260
+                        width: Math.max(250, fontBtn.width)
+                        height: 270
                         padding: 6
-                        background: Rectangle { color: mgr.skin.bgRaised; border.color: mgr.skin.border; radius: 6 }
+                        background: Rectangle { color: mgr.skin.bgRaised; border.color: mgr.skin.border; border.width: 1; radius: 6 }
                         ColumnLayout {
                             anchors.fill: parent
                             spacing: 4
                             TextField {
                                 Layout.fillWidth: true
                                 placeholderText: "搜索中英文字体或输入族名"
+                                placeholderTextColor: mgr.skin.textMuted
                                 color: mgr.ink
                                 font.pixelSize: 12
                                 text: mgr.fontSearch
@@ -1109,92 +1254,218 @@ Item {
                                 pixelSize: 12
                                 onClicked: { mgr.patchStyleField("font", ""); fontPopup.close() }
                             }
-                            ListView {
+                            Rectangle {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
+                                color: mgr.skin.bgSunken
+                                border.color: mgr.skin.border
+                                border.width: 1
+                                radius: 4
                                 clip: true
-                                model: mgr.filteredFonts
-                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                                delegate: ItemDelegate {
-                                    required property string modelData
-                                    width: ListView.view.width
-                                    height: 28
-                                    contentItem: Text {
-                                        text: modelData + "  样例"
-                                        font.family: modelData
-                                        font.pixelSize: 12
-                                        color: mgr.ink
-                                        elide: Text.ElideRight
-                                        verticalAlignment: Text.AlignVCenter
+                                ListView {
+                                    anchors.fill: parent
+                                    anchors.margins: 2
+                                    clip: true
+                                    model: mgr.filteredFonts
+                                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                    delegate: ItemDelegate {
+                                        id: fontItem
+                                        required property string modelData
+                                        readonly property bool isCurrent: (mgr.activeCue?.font || "") === modelData
+                                        width: ListView.view.width
+                                        height: 28
+                                        background: Rectangle {
+                                            radius: 4
+                                            color: fontItem.hovered ? mgr.skin.buttonHover
+                                                 : fontItem.isCurrent ? mgr.skin.buttonDown
+                                                 : "transparent"
+                                        }
+                                        contentItem: Text {
+                                            text: fontItem.modelData + "  样例"
+                                            font.family: fontItem.modelData
+                                            font.pixelSize: 12
+                                            color: mgr.ink
+                                            elide: Text.ElideRight
+                                            verticalAlignment: Text.AlignVCenter
+                                        }
+                                        onClicked: { mgr.patchStyleField("font", fontItem.modelData); fontPopup.close() }
                                     }
-                                    onClicked: { mgr.patchStyleField("font", modelData); fontPopup.close() }
                                 }
                             }
                         }
                     }
                 }
                 Text { text: "字号"; color: mgr.skin.textMuted; font.pixelSize: 12 }
-                TextField {
+                ScrubNumber {
+                    objectName: "captionSizeScrub"
                     Layout.preferredWidth: 48
-                    Layout.preferredHeight: 28
-                    font.pixelSize: 12
-                    color: mgr.ink
-                    text: String(mgr.activeCue?.size ?? 52)
-                    validator: IntValidator { bottom: 8; top: 360 }
-                    onEditingFinished: if (acceptableInput) mgr.patchStyleField("size", Number(text))
-                    background: Rectangle { color: mgr.skin.bgSunken; radius: 4; border.color: mgr.skin.border }
+                    value: mgr.activeCue?.size ?? 52
+                    minValue: 8
+                    maxValue: 360
+                    dragScale: 0.5
+                    enabled: !!mgr.activeCue
+                    onPreviewed: v => backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {size: v}, ++mgr.gestureGen)
+                    onCommitted: v => mgr.patchStyleField("size", v)
+                    onCanceled: backend.clearCaptionPreview()
                 }
                 Text { text: "层"; color: mgr.skin.textMuted; font.pixelSize: 12 }
-                TextField {
+                ScrubNumber {
+                    objectName: "captionLayerScrub"
                     Layout.preferredWidth: 42
-                    Layout.preferredHeight: 28
-                    font.pixelSize: 12
-                    color: mgr.ink
-                    text: String(mgr.activeCue?.layer ?? 0)
-                    validator: IntValidator { bottom: 0; top: 999 }
-                    onEditingFinished: {
-                        if (!acceptableInput || !mgr.activeCue) return
-                        const lv = Number(text)
-                        const next = mgr.rows.map(c => c.id === mgr.activeCue.id ? Object.assign({}, c, {layer: lv}) : c)
+                    value: mgr.activeCue?.layer ?? 0
+                    minValue: 0
+                    maxValue: 999
+                    dragScale: 0.15
+                    enabled: !!mgr.activeCue
+                    onCommitted: v => {
+                        if (!mgr.activeCue) return
+                        const next = mgr.rows.map(c => c.id === mgr.activeCue.id ? Object.assign({}, c, {layer: v}) : c)
                         mgr.commitRowsImmediate(next, "")
                     }
-                    background: Rectangle { color: mgr.skin.bgSunken; radius: 4; border.color: mgr.skin.border }
                 }
             }
 
-            // Position & Align
+            // Scrubbable Position, Spacing, Outline & Align
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 4
                 Text { text: "X%"; color: mgr.skin.textMuted; font.pixelSize: 11 }
-                TextField {
-                    Layout.preferredWidth: 44; Layout.preferredHeight: 26; font.pixelSize: 12; color: mgr.ink
-                    text: String(mgr.activeCue?.x ?? 50)
-                    validator: IntValidator { bottom: 0; top: 100 }
-                    onEditingFinished: {
-                        if (!acceptableInput || !mgr.activeCue) return
-                        const v = Number(text)
-                        mgr.commitRowsImmediate(mgr.rows.map(c => c.id === mgr.activeCue.id ? Object.assign({}, c, {x: v}) : c), "")
+                ScrubNumber {
+                    objectName: "captionXScrub"
+                    Layout.preferredWidth: 42
+                    value: mgr.activeCue?.x ?? 50
+                    minValue: 0
+                    maxValue: 100
+                    dragScale: 0.4
+                    enabled: !!mgr.activeCue
+                    onPreviewed: v => { if (mgr.activeCue) backend.previewCaptionDelta([mgr.activeCue.id], {x: v}, ++mgr.gestureGen) }
+                    onCommitted: v => {
+                        if (!mgr.activeCue) return
+                        backend.moveCaptionPosition(mgr.activeCue.id, v, mgr.activeCue.y ?? 88, mgr.baseRevision, mgr.ownerSequence)
                     }
-                    background: Rectangle { color: mgr.skin.bgSunken; radius: 4; border.color: mgr.skin.border }
+                    onCanceled: backend.clearCaptionPreview()
                 }
                 Text { text: "Y%"; color: mgr.skin.textMuted; font.pixelSize: 11 }
-                TextField {
-                    Layout.preferredWidth: 44; Layout.preferredHeight: 26; font.pixelSize: 12; color: mgr.ink
-                    text: String(mgr.activeCue?.y ?? 88)
-                    validator: IntValidator { bottom: 0; top: 100 }
-                    onEditingFinished: {
-                        if (!acceptableInput || !mgr.activeCue) return
-                        const v = Number(text)
-                        mgr.commitRowsImmediate(mgr.rows.map(c => c.id === mgr.activeCue.id ? Object.assign({}, c, {y: v}) : c), "")
+                ScrubNumber {
+                    objectName: "captionYScrub"
+                    Layout.preferredWidth: 42
+                    value: mgr.activeCue?.y ?? 88
+                    minValue: 0
+                    maxValue: 100
+                    dragScale: 0.4
+                    enabled: !!mgr.activeCue
+                    onPreviewed: v => { if (mgr.activeCue) backend.previewCaptionDelta([mgr.activeCue.id], {y: v}, ++mgr.gestureGen) }
+                    onCommitted: v => {
+                        if (!mgr.activeCue) return
+                        backend.moveCaptionPosition(mgr.activeCue.id, mgr.activeCue.x ?? 50, v, mgr.baseRevision, mgr.ownerSequence)
                     }
-                    background: Rectangle { color: mgr.skin.bgSunken; radius: 4; border.color: mgr.skin.border }
+                    onCanceled: backend.clearCaptionPreview()
+                }
+                Text { text: "距"; color: mgr.skin.textMuted; font.pixelSize: 11 }
+                ScrubNumber {
+                    objectName: "captionSpacingScrub"
+                    Layout.preferredWidth: 36
+                    value: mgr.activeCue?.spacing ?? 0
+                    minValue: 0
+                    maxValue: 60
+                    dragScale: 0.35
+                    enabled: !!mgr.activeCue
+                    onPreviewed: v => backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {spacing: v}, ++mgr.gestureGen)
+                    onCommitted: v => mgr.patchStyleField("spacing", v)
+                    onCanceled: backend.clearCaptionPreview()
+                }
+                Text { text: "边"; color: mgr.skin.textMuted; font.pixelSize: 11 }
+                ScrubNumber {
+                    objectName: "captionOutlineScrub"
+                    Layout.preferredWidth: 36
+                    value: mgr.activeCue?.outline ?? 2
+                    minValue: 0
+                    maxValue: 20
+                    dragScale: 0.25
+                    enabled: !!mgr.activeCue
+                    onPreviewed: v => backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {outline: v}, ++mgr.gestureGen)
+                    onCommitted: v => mgr.patchStyleField("outline", v)
+                    onCanceled: backend.clearCaptionPreview()
                 }
                 Item { Layout.fillWidth: true }
                 MdButton { text: "左"; pixelSize: 11; flat: mgr.activeCue?.align !== "left"; onClicked: mgr.patchStyleField("align", "left") }
                 MdButton { text: "中"; pixelSize: 11; flat: mgr.activeCue?.align !== "center"; onClicked: mgr.patchStyleField("align", "center") }
                 MdButton { text: "右"; pixelSize: 11; flat: mgr.activeCue?.align !== "right"; onClicked: mgr.patchStyleField("align", "right") }
             }
+
+            // Background settings: toggle, color swatches, opacity & corner radius
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 4
+                Text { text: "背景"; color: mgr.skin.textMuted; font.pixelSize: 11 }
+                MdButton {
+                    objectName: "captionBgToggle"
+                    text: mgr.activeCue?.background !== false ? "开" : "关"
+                    pixelSize: 11
+                    implicitHeight: 24
+                    primary: mgr.activeCue?.background !== false
+                    enabled: !!mgr.activeCue
+                    onClicked: mgr.patchStyleField("background", !(mgr.activeCue?.background !== false))
+                }
+                Repeater {
+                    model: ["#000000", "#20242C", "#FFFFFF", "#10203A", "#3A2414"]
+                    delegate: Rectangle {
+                        required property string modelData
+                        readonly property bool activeSwatch: mgr.bgColorRgb(mgr.activeCue?.backgroundColor) === modelData.toUpperCase()
+                        width: 18; height: 18; radius: 4
+                        color: modelData
+                        border.width: activeSwatch ? 2 : 1
+                        border.color: activeSwatch ? mgr.skin.accentInk : mgr.skin.border
+                        opacity: mgr.activeCue?.background !== false ? 1 : 0.45
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !!mgr.activeCue
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                const alpha = mgr.bgColorAlphaPercent(mgr.activeCue?.backgroundColor)
+                                const nextHex = mgr.composeBgColor(modelData, alpha)
+                                mgr.patchStyleField("backgroundColor", nextHex)
+                            }
+                        }
+                    }
+                }
+                Text { text: "透"; color: mgr.skin.textMuted; font.pixelSize: 11 }
+                ScrubNumber {
+                    objectName: "captionBgOpacityScrub"
+                    Layout.preferredWidth: 46
+                    value: mgr.bgColorAlphaPercent(mgr.activeCue?.backgroundColor)
+                    minValue: 0
+                    maxValue: 100
+                    suffix: "%"
+                    dragScale: 0.5
+                    enabled: !!mgr.activeCue && mgr.activeCue?.background !== false
+                    onPreviewed: v => {
+                        if (!mgr.activeCue) return
+                        const hex = mgr.composeBgColor(mgr.activeCue.backgroundColor, v)
+                        backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {backgroundColor: hex}, ++mgr.gestureGen)
+                    }
+                    onCommitted: v => {
+                        if (!mgr.activeCue) return
+                        const hex = mgr.composeBgColor(mgr.activeCue.backgroundColor, v)
+                        mgr.patchStyleField("backgroundColor", hex)
+                    }
+                    onCanceled: backend.clearCaptionPreview()
+                }
+                Text { text: "圆角"; color: mgr.skin.textMuted; font.pixelSize: 11 }
+                ScrubNumber {
+                    objectName: "captionBgRadiusScrub"
+                    Layout.preferredWidth: 40
+                    value: mgr.activeCue?.backgroundRadius ?? 0
+                    minValue: 0
+                    maxValue: 60
+                    dragScale: 0.35
+                    enabled: !!mgr.activeCue && mgr.activeCue?.background !== false
+                    onPreviewed: v => backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {backgroundRadius: v}, ++mgr.gestureGen)
+                    onCommitted: v => mgr.patchStyleField("backgroundRadius", v)
+                    onCanceled: backend.clearCaptionPreview()
+                }
+            }
+
             // Style presets (excludes x/y on whole-track scope, S9)
             RowLayout {
                 Layout.fillWidth: true
@@ -1205,6 +1476,7 @@ Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 26
                     placeholderText: "样式名"
+                    placeholderTextColor: mgr.skin.textMuted
                     color: mgr.ink
                     font.pixelSize: 11
                     background: Rectangle { color: mgr.skin.bgSunken; radius: 4; border.color: mgr.skin.border }

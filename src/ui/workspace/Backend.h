@@ -317,6 +317,7 @@ public:
     Q_INVOKABLE void ensureSystemFontsLoaded(bool forceRefresh = false);
     Q_INVOKABLE QVariantList captionBoxesAt(int frame) const;
     Q_INVOKABLE QVariantList previewCaptionDelta(const QStringList& targetIds, const QVariantMap& patch, int gestureGen);
+    Q_INVOKABLE void prepareCaptionPreviewBase();
     Q_INVOKABLE void setCaptionPreview(const QString& json, int gestureGen);
     Q_INVOKABLE void clearCaptionPreview();
     QString captionStyleScope() const { return captionStyleScope_; }
@@ -894,6 +895,7 @@ private:
     int baseProgramLimit_{-1};
     QString baseProgramSequence_;
     void renderCaptionPreviewOverlay();
+    void decodeCleanProgramBaseAsync(const QString& curSeq, int curRev, int curFrame, int limit);
     void releaseInput();
     void voiceTick();
     bool pumpVoice();

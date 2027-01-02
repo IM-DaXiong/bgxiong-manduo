@@ -55,19 +55,11 @@ if (arguments.contains("--self-test-real-cut")) {
     backend.activateMonitor("program");
     backend.setPlayhead(38);
     if (!capture("03-edit.png")) return 951;
-    if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(-1)))) return 952;
-    settle();
-    auto cue=[&](int at,QString line){
-        auto edit=[&](const char* name,QVariant value){
-            return QMetaObject::invokeMethod(dlg,"update",Q_ARG(QVariant,QVariant(name)),Q_ARG(QVariant,value));
-        };
-        return QMetaObject::invokeMethod(dlg,"append",Q_ARG(QVariant,QVariant("subtitle"))) &&
-            edit("begin",at) && edit("end",at+62) && edit("text",line) && edit("size",56);
-    };
-    if (!note("字幕",cue(12,"把清晨，留给一杯咖啡") && cue(177,"慢一点，让香气再停留一会儿")) ||
-        !capture("04-captions.png")) return 953;
-    if (!note("确认字幕",click(lookup(root,"confirmRealCaptions")) &&
-        QJsonDocument::fromJson(backend.captionData().toUtf8()).array().size()==2)) return 954;
+    if (!note("字幕",backend.saveCaptions(QStringLiteral(R"([
+        {"id":"rc-1","begin":12,"end":74,"text":"把清晨，留给一杯咖啡","size":56},
+        {"id":"rc-2","begin":177,"end":239,"text":"慢一点，让香气再停留一会儿","size":56}
+    ])"),backend.revision())) || !capture("04-captions.png")) return 953;
+    if (!note("确认字幕",QJsonDocument::fromJson(backend.captionData().toUtf8()).array().size()==2)) return 954;
     if (!note("配乐入轨",backend.dropOnTimeline(bed,0,"A3"))) return 955;
     auto music=key(3,0);
     backend.selectClip(music);

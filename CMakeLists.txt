@@ -218,7 +218,7 @@ if(MANDUO_ENABLE_MLT)
 endif()
 
 if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp")
-  add_library(manduo_media STATIC src/application/TimelineMap.cpp src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/SubtitleSource.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
+  add_library(manduo_media STATIC src/application/TimelineMap.cpp src/application/TimelineExchange.cpp src/application/Multicam.cpp src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/FrameConvert.cpp src/media/ContactBoard.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/SubtitleSource.cpp src/application/SubtitleLayout.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp src/application/FolderTriage.cpp)
   target_include_directories(manduo_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   if(MLT_FOUND)
     target_link_libraries(manduo_media PUBLIC mlt++)
@@ -381,6 +381,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdEpisodeContext.qml
       src/ui/shared/qml/MdDialog.qml
       src/ui/shared/qml/MdNoteDialog.qml
+      src/ui/shared/qml/MdCaptionManager.qml
       src/ui/shared/qml/MdCaptions.qml
       src/ui/shared/qml/MdMotionProject.qml
       src/ui/shared/qml/MdMenu.qml

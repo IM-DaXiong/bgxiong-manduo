@@ -10,8 +10,8 @@ MdDialog {
     property bool showAgent: false
     readonly property bool english: !!agentActivity?.english
     heading: showAgent ? (english ? "Agent steps" : "剪辑步骤") : "修改记录"
-    width: Math.min(810, Overlay.overlay.width - 32)
-    height: Math.min(560, Overlay.overlay.height - 32)
+    initialWidth: 810
+    initialHeight: 560
     property var rows: []
     property int offset: 0
     property int revision: -1

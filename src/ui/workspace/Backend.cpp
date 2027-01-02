@@ -35,6 +35,8 @@
 #include "CaptionAsr.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "application/SubtitleSource.h"
+#include "application/SubtitleLayout.h"
+#include "application/SpeechAnalysis.h"
 #endif
 #include "CanvasSyncCache.h"
 #include "ProjectLibrary.h"
@@ -1145,10 +1147,16 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     clipboard_.clear();
     clipboardCues_.clear();
     clipboardMarks_.clear();
+    resetCaptionEditState();
     selectedClips_.clear();
     if (!clipId.isEmpty()) selectedClips_.append(clipId);
     selectedClipId_ = clipId;
+    referenceClipId_ = clipId;
+    editTargetKind_ = clipId.isEmpty() ? QString() : QStringLiteral("clip");
     selectedAssetId_ = assetId;
+    emit editTargetChanged();
+    emit referenceClipChanged();
+    emit captionSelectionChanged();
     activateMonitor(QStringLiteral("program"));
     programUrl_.clear();
     sourceUrl_.clear();
@@ -2408,7 +2416,17 @@ void Backend::selectClip(const QString& clipId) {
     selectedClips_.clear();
     if (!clipId.isEmpty()) {
         selectedClips_<<clipId;
+        referenceClipId_ = clipId;
+        editTargetKind_ = QStringLiteral("clip");
+        selectedCaptionIds_.clear();
+        activeCaptionId_.clear();
         lastSelectionSource_ = QStringLiteral("clip");
+        emit editTargetChanged();
+        emit referenceClipChanged();
+        emit captionSelectionChanged();
+    } else if (editTargetKind_ == QLatin1String("clip")) {
+        editTargetKind_.clear();
+        emit editTargetChanged();
     }
     emit selectionChanged();
 }
@@ -2417,7 +2435,7 @@ void Backend::chooseClip(const QString& id,bool toggle,bool extend) {
     if (!presentingAgent_) agentMonitor_.pauseFollow(true);
     if (!session_ || id.isEmpty()) return;
     auto& store=session_->store();
-    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto seq=store.loadSequence(store.resolveSequence());
     auto* hit=manduo::findClip(seq,id.toStdString());
     if (!hit) return;
     const auto* anchor=selectedClips_.empty()?nullptr:manduo::findClip(seq,selectedClips_.first().toStdString());
@@ -2438,7 +2456,18 @@ void Backend::chooseClip(const QString& id,bool toggle,bool extend) {
             }
         selectedClipId_=remove?selectedClips_.value(0):id;
     }
+    selectedCaptionIds_.clear();
+    activeCaptionId_.clear();
+    if (!selectedClipId_.isEmpty()) {
+        referenceClipId_ = selectedClipId_;
+        editTargetKind_ = QStringLiteral("clip");
+    } else if (editTargetKind_ == QLatin1String("clip")) {
+        editTargetKind_.clear();
+    }
     emit selectionChanged();
+    emit captionSelectionChanged();
+    emit referenceClipChanged();
+    emit editTargetChanged();
 }
 
 void Backend::selectRange(const QStringList& tracks,int begin,int end,bool additive,bool unlockedOnly) {
@@ -2455,7 +2484,18 @@ void Backend::selectRange(const QStringList& tracks,int begin,int end,bool addit
         }
     }
     selectedClipId_=selectedClips_.value(0);
+    selectedCaptionIds_.clear();
+    activeCaptionId_.clear();
+    if (!selectedClipId_.isEmpty()) {
+        referenceClipId_ = selectedClipId_;
+        editTargetKind_ = QStringLiteral("clip");
+    } else if (editTargetKind_ == QLatin1String("clip")) {
+        editTargetKind_.clear();
+    }
     emit selectionChanged();
+    emit captionSelectionChanged();
+    emit referenceClipChanged();
+    emit editTargetChanged();
 }
 
 bool Backend::pasteToTrack(const QString& id,bool push) {
@@ -2471,7 +2511,7 @@ bool Backend::selectionEdit(const QString& action,int begin,const QString& track
         return true;
     }
     auto& store=session_->store();
-    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto seq=store.loadSequence(store.resolveSequence());
     const bool paste=action=="paste" || action=="pastePush", move=action=="move";
     const bool dragCopy=action=="duplicate" && !grabbed.isEmpty();
     std::vector<manduo::Clip> clips;
@@ -3248,7 +3288,8 @@ const manduo::Clip* Backend::resolveTargetClip(const manduo::Sequence& seq, mand
 }
 
 bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
-                        const manduo::Sequence* finishingTimelineGesture, bool liveGain) {
+                        const manduo::Sequence* finishingTimelineGesture, bool liveGain,
+                        const QString& expectedSequence, int expectedRevision) {
     if (!session_) {
         refresh(QStringLiteral("未打开"));
         return false;
@@ -3264,14 +3305,22 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
         refresh(tr("原序列已删除，本次编辑未提交，请重新选择序列"));
         return false;
     }
+    if (!expectedSequence.isEmpty() && expectedSequence.toStdString() != current) {
+        refresh(tr("序列已切换，本次编辑未提交"));
+        return false;
+    }
     const auto seq = finishingTimelineGesture ? manduo::Sequence{} : store.loadSequence(current);
     const auto& before = finishingTimelineGesture ? *finishingTimelineGesture : seq;
     if (before.sequenceId!=current) {refresh(tr("序列已切换，本次编辑未提交"));return false;}
+    if (expectedRevision >= 0 && before.revision != expectedRevision) {
+        refresh(tr("工程或序列已变化，请刷新后重试"));
+        return false;
+    }
     manduo::EditBatch batch;
     batch.requestId = "ui-" + label.toStdString() + "-" + std::to_string(store.currentRevision() + 1);
     batch.projectId = session_->projectId();
     batch.sequenceId = before.sequenceId;
-    batch.expectedRevision = before.revision;
+    batch.expectedRevision = expectedRevision >= 0 ? expectedRevision : before.revision;
     batch.operations = std::move(ops);
     if (gestureCheck_) {
         if (gestureCheck_->expected != before.revision) return false;
@@ -3290,6 +3339,7 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
     // color edits preserve the playing graph, timeline delegates, and video
     // thumbnails while letting colored audio clips fetch color-keyed waveforms.
     const bool markerOnly=batch.operations.size()==1 && std::holds_alternative<manduo::SetMarker>(batch.operations.front());
+    const bool captionsOnly=batch.operations.size()==1 && std::holds_alternative<manduo::SetCaptions>(batch.operations.front());
     const bool notesOnly=!batch.operations.empty() && std::all_of(batch.operations.begin(),batch.operations.end(),
         [](const auto& op){
             return std::holds_alternative<manduo::AddNote>(op) ||
@@ -3305,6 +3355,45 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
                 return edit->action=="solo" || edit->action=="hidden";
             return std::holds_alternative<manduo::SetTrackMute>(op);
         });
+    if (result.ok && captionsOnly) {
+        // Fast path for live caption edits: update in-memory sequence cache and re-render
+        // current monitor frame without tearing down and rebuilding the entire video/audio graph.
+        auto applied = manduo::applyBatch(before, batch.operations);
+        if (applied.ok) {
+            if (stripSequence_.sequenceId == current) {
+                stripSequence_.captions = applied.sequence.captions;
+                stripRevision_ = stripSequence_.revision = result.newRevision;
+            }
+#ifdef MANDUO_HAS_MEDIA
+            if (scrubGraph_ && scrubGraph_->sequence.sequenceId == current) {
+                scrubGraph_->sequence.captions = applied.sequence.captions;
+                scrubGraph_->sequence.revision = result.newRevision;
+                for (auto& epoch : scrubGraph_->generation) ++epoch;
+            }
+#endif
+            viewJson_.clear();
+            (void)viewSequence();
+            status_ = label;
+            captionPreviewActive_ = false;
+            emit captionsChanged();
+            emit timelineMetadataChanged();
+#ifdef MANDUO_HAS_MEDIA
+            if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == playhead_ &&
+                baseProgramSequence_.toStdString() == current) {
+                QImage composited = baseProgramFrame_.copy();
+                if (!applied.sequence.captions.empty()) {
+                    manduo::media::overlayMonitorCaptions(composited, applied.sequence.captions, playhead_);
+                }
+                baseProgramRevision_ = int(result.newRevision);
+                publishMonitorFrame(true, composited, playhead_);
+                emit framesChanged();
+            } else {
+                requestPicture(true, false);
+            }
+#endif
+            return true;
+        }
+    }
     if (result.ok && (markerOnly || notesOnly || colorsOnly || flagsOnly) && finishingTimelineGesture==&stripSequence_) {
         bool visibility=false;
         if (notesOnly) {
@@ -3391,7 +3480,7 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
 
 bool Backend::splitAtPlayhead() {
     if (!session_) return false;
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
+    auto seq = session_->store().loadSequence(session_->store().resolveSequence());
     std::vector<manduo::Command> ops;
     std::set<manduo::Id> chosen;
     bool skipped=false,lockedLink=false;
@@ -3424,13 +3513,26 @@ bool Backend::splitAtPlayhead() {
 }
 
 bool Backend::deleteSelected() {
+    if (!session_) return false;
+    // D1/P0: Route strictly by mutually exclusive editTargetKind BEFORE rippleTrim,
+    // selectionEdit, or any playhead-based clip lookup.
+    if (editTargetKind_ == QLatin1String("caption")) {
+        if (selectedCaptionIds_.isEmpty()) {
+            refresh(tr("没有选中的字幕可删除"));
+            return false;
+        }
+        return deleteCaptions(selectedCaptionIds_, revision(), currentSequenceIdQml());
+    }
+    if (editTargetKind_ != QLatin1String("clip") || selectedClips_.isEmpty()) {
+        refresh(tr("请先选择要删除的片段或字幕"));
+        return false;
+    }
     if (layoutValue("rippleTrim",false).toBool()) return rippleDeleteSelected();
     if (selectedClips_.size()>1) return selectionEdit("delete");
-    if (!session_) return false;
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
-    const auto* target = resolveTargetClip(seq);
+    auto seq = session_->store().loadSequence(session_->store().resolveSequence());
+    const auto* target = manduo::findClip(seq, selectedClipId_.toStdString());
     if (!target) {
-        refresh(tr("请先选择片段或将播放头移到片段上"));
+        refresh(tr("所选片段已不存在，未执行删除"));
         return false;
     }
     const auto id = target->clipId;
@@ -3440,7 +3542,9 @@ bool Backend::deleteSelected() {
     if (ok && selectedClipId_.toStdString() == id) {
         selectedClips_.clear();
         selectedClipId_.clear();
+        if (editTargetKind_ == QLatin1String("clip")) editTargetKind_.clear();
         emit selectionChanged();
+        emit editTargetChanged();
     }
     return ok;
 }
@@ -3449,14 +3553,15 @@ bool Backend::deleteSelected() {
 
 bool Backend::rippleDeleteSelected() {
     if (!session_) return false;
-    if (!selectedClips_.empty()) return selectionEdit("rippleDelete");
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
-    const auto* target = resolveTargetClip(seq);
-    if (!target) {
-        refresh(tr("请先选择片段或将播放头移到片段上"));
+    // D1/P0: Ripple delete is forbidden in caption context and never falls back to playhead lookup.
+    if (editTargetKind_ == QLatin1String("caption")) {
+        refresh(tr("字幕不支持波纹删除"));
         return false;
     }
-    chooseClip(QString::fromStdString(target->clipId),false,false);
+    if (editTargetKind_ != QLatin1String("clip") || selectedClips_.isEmpty()) {
+        refresh(tr("请先选择要波纹删除的片段"));
+        return false;
+    }
     return selectionEdit("rippleDelete");
 }
 
@@ -8986,82 +9091,920 @@ void Backend::rememberSubtitleChoice(const QString& sourceId, const QString& mod
     setLayoutValue(QStringLiteral("subtitleFollowDefault"), modelId.isEmpty());
 }
 
-bool Backend::commitRecognizedCaptions(const QJsonArray& cues, const QString& language,
-                                       int expectedRevision, const QString& sequenceId,
-                                       QString& notice, int& addedCount, int& firstBegin) {
-    addedCount=0; firstBegin=-1;
-    if (!session_ || revision()!=expectedRevision || viewSequence().sequenceId!=sequenceId.toStdString()) {
-        notice=QStringLiteral("工程或序列已变化，请重新选择识别范围");
+void Backend::clearCaptionRetry() {
+    recognitionRetry_ = {};
+    recognitionStaged_ = QJsonArray();
+    recognitionFailedIds_ = QJsonArray();
+    recognitionWindows_.clear();
+}
+
+void Backend::resetCaptionEditState() {
+    editTargetKind_.clear();
+    selectedCaptionIds_.clear();
+    activeCaptionId_.clear();
+    referenceClipId_.clear();
+    captionPreviewActive_ = false;
+    captionPreviewJson_.clear();
+    baseProgramFrame_ = {};
+    baseProgramFrameIndex_ = -1;
+    baseProgramRevision_ = -1;
+    baseProgramSequence_.clear();
+    lastRecognitionBatch_ = {};
+}
+
+QString Backend::currentSequenceIdQml() const {
+    if (!session_) return {};
+    try { return QString::fromStdString(session_->store().resolveSequence()); }
+    catch (...) { return {}; }
+}
+
+int Backend::programVideoWidth() const {
+    if (!session_) return 0;
+    return viewSequence().width;
+}
+
+int Backend::programVideoHeight() const {
+    if (!session_) return 0;
+    return viewSequence().height;
+}
+
+QString Backend::allocateCaptionId(const QString& prefix) {
+    const QString safe = prefix.isEmpty() ? QStringLiteral("cue") : prefix;
+    const auto rev = session_ ? revision() : 0;
+    const auto tick = ++captionIdSerial_;
+    return QStringLiteral("%1-%2-%3-%4").arg(safe).arg(rev).arg(QDateTime::currentMSecsSinceEpoch()).arg(tick);
+}
+
+bool Backend::selectCaptions(const QStringList& ids, const QString& activeId,
+                             int expectedRevision, const QString& expectedSequence) {
+    if (!session_) return false;
+    const auto& seq = viewSequence();
+    if (!expectedSequence.isEmpty() && expectedSequence.toStdString() != seq.sequenceId) return false;
+    if (expectedRevision >= 0 && seq.revision != expectedRevision) return false;
+
+    QSet<QString> valid;
+    for (const auto& c : seq.captions) valid.insert(QString::fromStdString(c.id));
+
+    QStringList filtered;
+    QSet<QString> seen;
+    for (const auto& id : ids) {
+        if (id.isEmpty() || !valid.contains(id) || seen.contains(id)) continue;
+        seen.insert(id);
+        filtered.append(id);
+    }
+
+    if (filtered.isEmpty()) {
+        selectedCaptionIds_.clear();
+        activeCaptionId_.clear();
+        if (editTargetKind_ == QLatin1String("caption")) editTargetKind_.clear();
+        emit captionSelectionChanged();
+        emit editTargetChanged();
         return false;
     }
-    try {
-        auto existing=viewSequence().captions;
-        auto incoming=nlohmann::json::parse(QJsonDocument(cues).toJson(QJsonDocument::Compact).toStdString())
-            .get<std::vector<manduo::Cue>>();
-        if (incoming.empty()) {
-            notice=QStringLiteral("未识别到语音");
-            return false;
-        }
-        auto overlaps=[](const manduo::Cue& a,const manduo::Cue& b){return a.begin<b.end && b.begin<a.end;};
-        int layer=-1;
-        for (int candidate=0; candidate<=999; ++candidate) {
-            bool blocked=false;
-            for (size_t i=0;i<incoming.size() && !blocked;++i) {
-                incoming[i].language=language.toStdString();
-                incoming[i].layer=candidate;
-                incoming[i].title=false;
-                incoming[i].role="subtitle";
-                for (size_t j=0;j<i;++j) if (overlaps(incoming[i], incoming[j])) blocked=true;
-                for (const auto& old:existing) {
-                    if (!old.visible || !old.isSubtitle() || old.language!=language.toStdString() || old.layer!=candidate) continue;
-                    if (overlaps(old, incoming[i])) blocked=true;
-                }
-            }
-            if (!blocked) { layer=candidate; break; }
-        }
-        if (layer<0) {
-            notice=QStringLiteral("字幕层已满，请先整理现有字幕");
-            return false;
-        }
-        firstBegin=static_cast<int>(incoming.front().begin);
-        for (auto& cue:incoming) {
-            cue.layer=layer;
-            firstBegin=std::min(firstBegin, static_cast<int>(cue.begin));
-            existing.push_back(std::move(cue));
-            ++addedCount;
-        }
-        std::stable_sort(existing.begin(), existing.end(), [](const auto& a,const auto& b){return a.begin<b.begin;});
-        if (!commitOps({manduo::SetCaptions{std::move(existing)}}, "识别字幕")) {
-            notice=statusText();
-            addedCount=0;
-            return false;
-        }
-        notice=tr("已写入 %1 条字幕").arg(addedCount);
-        return true;
-    } catch (...) {
-        notice=QStringLiteral("请检查识别字幕的文字和时间");
-        addedCount=0;
-        return false;
+
+    selectedClips_.clear();
+    selectedClipId_.clear();
+    selectedCaptionIds_ = filtered;
+    activeCaptionId_ = (!activeId.isEmpty() && seen.contains(activeId)) ? activeId : filtered.first();
+    editTargetKind_ = QStringLiteral("caption");
+    lastSelectionSource_ = QStringLiteral("caption");
+    emit selectionChanged();
+    emit captionSelectionChanged();
+    emit editTargetChanged();
+    return true;
+}
+
+void Backend::setEditTargetNote(bool active) {
+    if (active) {
+        selectedClips_.clear();
+        selectedClipId_.clear();
+        selectedCaptionIds_.clear();
+        activeCaptionId_.clear();
+        editTargetKind_ = QStringLiteral("note");
+        emit selectionChanged();
+        emit captionSelectionChanged();
+        emit editTargetChanged();
+    } else if (editTargetKind_ == QLatin1String("note")) {
+        editTargetKind_.clear();
+        emit editTargetChanged();
     }
 }
 
+void Backend::clearEditTarget() {
+    const bool hadClip = !selectedClips_.isEmpty() || !selectedClipId_.isEmpty();
+    const bool hadCap = !selectedCaptionIds_.isEmpty() || !activeCaptionId_.isEmpty();
+    const bool hadTarget = !editTargetKind_.isEmpty();
+    selectedClips_.clear();
+    selectedClipId_.clear();
+    selectedCaptionIds_.clear();
+    activeCaptionId_.clear();
+    editTargetKind_.clear();
+    if (hadClip) emit selectionChanged();
+    if (hadCap) emit captionSelectionChanged();
+    if (hadTarget) emit editTargetChanged();
+}
+
+bool Backend::deleteCaptions(const QStringList& ids, int expectedRevision, const QString& expectedSequence) {
+    if (!session_) return false;
+    if (ids.isEmpty()) {
+        refresh(QStringLiteral("未指定要删除的字幕编号"));
+        return false;
+    }
+    const auto currentSeq = currentSequenceIdQml();
+    if (currentSeq.isEmpty() || (!expectedSequence.isEmpty() && expectedSequence != currentSeq)) {
+        refresh(QStringLiteral("序列已切换，未执行删除"));
+        return false;
+    }
+    auto seq = session_->store().loadSequence(currentSeq.toStdString());
+    if (seq.revision != expectedRevision) {
+        refresh(QStringLiteral("工程或序列已变化，未执行删除"));
+        return false;
+    }
+    QSet<QString> toDelete;
+    for (const auto& id : ids) {
+        if (id.isEmpty() || toDelete.contains(id)) {
+            refresh(QStringLiteral("字幕删除集合无效或包含重复编号"));
+            return false;
+        }
+        toDelete.insert(id);
+    }
+    QSet<QString> existingIds;
+    std::vector<manduo::Cue> remaining;
+    remaining.reserve(seq.captions.size());
+    for (const auto& c : seq.captions) {
+        const auto qid = QString::fromStdString(c.id);
+        existingIds.insert(qid);
+        if (!toDelete.contains(qid)) remaining.push_back(c);
+    }
+    for (const auto& id : toDelete) {
+        if (!existingIds.contains(id)) {
+            refresh(QStringLiteral("待删除的字幕已不存在，未执行删除"));
+            return false;
+        }
+    }
+    lastRecognitionBatch_ = {};
+    if (!commitOps({manduo::SetCaptions{std::move(remaining)}}, QStringLiteral("删除字幕"),
+                   nullptr, false, currentSeq, expectedRevision)) {
+        return false;
+    }
+    // Keep only still-alive previously selected caption IDs; never select next cue or restore video clip.
+    QStringList survivors;
+    for (const auto& id : selectedCaptionIds_) {
+        if (!toDelete.contains(id)) survivors.append(id);
+    }
+    selectedClips_.clear();
+    selectedClipId_.clear();
+    selectedCaptionIds_ = survivors;
+    if (survivors.isEmpty()) {
+        activeCaptionId_.clear();
+        editTargetKind_.clear();
+    } else if (toDelete.contains(activeCaptionId_)) {
+        activeCaptionId_ = survivors.first();
+        editTargetKind_ = QStringLiteral("caption");
+    }
+    emit selectionChanged();
+    emit captionSelectionChanged();
+    emit editTargetChanged();
+    refresh(tr("已删除 %1 条字幕").arg(toDelete.size()));
+    return true;
+}
+
+void Backend::ensureSystemFontsLoaded(bool forceRefresh) {
+    if (systemFontsLoaded_ && !forceRefresh) return;
+    static bool hooked = false;
+    if (!hooked) {
+        hooked = true;
+    }
+    QStringList fams = QFontDatabase::families();
+    fams.removeDuplicates();
+    std::sort(fams.begin(), fams.end(), [](const QString& a, const QString& b) {
+        return QString::localeAwareCompare(a, b) < 0;
+    });
+    systemFontFamilies_ = std::move(fams);
+    systemFontsLoaded_ = true;
+    emit systemFontFamiliesChanged();
+}
+
+QVariantList Backend::captionBoxesAt(int frame) const {
+    QVariantList out;
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_) return out;
+    const auto& seq = viewSequence();
+    std::vector<manduo::Cue> cues = seq.captions;
+    if (captionPreviewActive_ && !captionPreviewJson_.isEmpty()) {
+        try {
+            cues = nlohmann::json::parse(captionPreviewJson_.toStdString()).get<std::vector<manduo::Cue>>();
+        } catch (...) {}
+    }
+    const auto boxes = manduo::media::layoutCaptions(seq.width, seq.height, cues, frame);
+    for (const auto& b : boxes) {
+        out.append(QVariantMap{
+            {"id", QString::fromStdString(b.id)},
+            {"layer", b.layer},
+            {"role", QString::fromStdString(b.role)},
+            {"x", b.x},
+            {"y", b.y},
+            {"w", b.w},
+            {"h", b.h},
+            {"anchorX", b.anchorX},
+            {"anchorY", b.anchorY},
+            {"size", b.size}
+        });
+    }
+#else
+    Q_UNUSED(frame);
+#endif
+    return out;
+}
+
+void Backend::setCaptionPreview(const QString& json, int gestureGen) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_) return;
+    captionPreviewActive_ = true;
+    captionPreviewGestureGen_ = gestureGen;
+    captionPreviewJson_ = json;
+    renderCaptionPreviewOverlay();
+#else
+    Q_UNUSED(json);
+    Q_UNUSED(gestureGen);
+#endif
+}
+
+void Backend::clearCaptionPreview() {
+#ifdef MANDUO_HAS_MEDIA
+    if (!captionPreviewActive_) return;
+    captionPreviewActive_ = false;
+    captionPreviewJson_.clear();
+    if (!session_) return;
+    if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == playhead_ &&
+        baseProgramSequence_ == currentSequenceIdQml() && baseProgramRevision_ == revision()) {
+        QImage composited = baseProgramFrame_.copy();
+        const auto& seq = viewSequence();
+        if (!seq.captions.empty()) {
+            manduo::media::overlayMonitorCaptions(composited, seq.captions, playhead_);
+        }
+        publishMonitorFrame(true, composited, playhead_);
+        emit framesChanged();
+    } else {
+        requestPicture(true, false);
+    }
+#endif
+}
+
+void Backend::renderCaptionPreviewOverlay() {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || !captionPreviewActive_) return;
+    const auto curSeq = currentSequenceIdQml();
+    const int curRev = revision();
+    const int curFrame = playhead_;
+    const int gen = captionPreviewGestureGen_;
+    std::vector<manduo::Cue> tempCues;
+    try {
+        tempCues = nlohmann::json::parse(captionPreviewJson_.toStdString()).get<std::vector<manduo::Cue>>();
+    } catch (...) { return; }
+
+    auto drawOnBase = [&](const QImage& base) {
+        if (base.isNull()) return;
+        QImage composited = base.copy();
+        if (!tempCues.empty()) {
+            manduo::media::overlayMonitorCaptions(composited, tempCues, curFrame);
+        }
+        publishMonitorFrame(true, composited, curFrame);
+        emit framesChanged();
+    };
+
+    if (!baseProgramFrame_.isNull() && baseProgramFrameIndex_ == curFrame &&
+        baseProgramSequence_ == curSeq && baseProgramRevision_ == curRev) {
+        drawOnBase(baseProgramFrame_);
+        return;
+    }
+    if (!scrubGraph_) return;
+    auto graph = scrubGraph_;
+    const int limit = previewLimit_;
+    auto* watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, curSeq, curRev, curFrame, gen, limit] {
+        const auto base = watcher->result();
+        watcher->deleteLater();
+        if (!captionPreviewActive_ || captionPreviewGestureGen_ != gen ||
+            playhead_ != curFrame || revision() != curRev || currentSequenceIdQml() != curSeq) return;
+        if (base.isNull()) return;
+        baseProgramFrame_ = base;
+        baseProgramFrameIndex_ = curFrame;
+        baseProgramRevision_ = curRev;
+        baseProgramLimit_ = limit;
+        baseProgramSequence_ = curSeq;
+        renderCaptionPreviewOverlay();
+    });
+    watcher->setFuture(QtConcurrent::run([graph, curFrame, limit]() -> QImage {
+        try {
+            const auto obsolete = [] { return false; };
+            if (manduo::media::MonitorReader::supportsSize(graph->sequence.width, graph->sequence.height)) {
+                QImage img = graph->reader.program(graph->sequence, graph->paths, curFrame, limit, obsolete, false);
+                if (!img.isNull()) return img;
+            }
+            manduo::Sequence noCaps = graph->sequence;
+            noCaps.captions.clear();
+            manduo::media::Engine eng;
+            eng.setMediaInputs(graph->paths);
+            if (!eng.buildGraph(noCaps)) return {};
+            int w = 0, h = 0;
+            std::vector<uint8_t> rgb;
+            if (!eng.getFrameRgb(curFrame, w, h, rgb, limit)) return {};
+            return QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).copy();
+        } catch (...) { return {}; }
+    }));
+#endif
+}
+
+QVariantMap Backend::planCaptionMixdown(const QVariantMap& request) const {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_) return {{"ok", false}, {"code", "no_project"}, {"message", "请先打开工程"}};
+    try {
+        auto jsonReq = nlohmann::json::parse(QJsonDocument(QJsonObject::fromVariantMap(request)).toJson(QJsonDocument::Compact).toStdString());
+        const auto plan = manduo::application::planDesktopSpeechMixdown(session_->store(), jsonReq);
+        return QJsonDocument::fromJson(QByteArray::fromStdString(plan.dump())).object().toVariantMap();
+    } catch (const std::exception& e) {
+        return {{"ok", false}, {"code", "invalid_request"}, {"message", QString::fromUtf8(e.what())}};
+    }
+#else
+    Q_UNUSED(request);
+    return {{"ok", false}, {"code", "no_media"}, {"message", "请检查媒体组件"}};
+#endif
+}
+
+int Backend::verifyMixdownV14ForTest(const QString& audioPath) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_) return 431;
+    // Generate a deterministic 6s 440Hz mono 16kHz PCM16 WAV fixture inside the temp project dir
+    // so V14 never depends on whether the passed sample has an audio stream.
+    Q_UNUSED(audioPath);
+    const QString wavSrc = QDir(projectPath()).filePath(QStringLiteral("v14_tone.wav"));
+    {
+        QFile f(wavSrc);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 432;
+        const uint32_t sampleRate = 16000;
+        const uint32_t totalSamples = sampleRate * 6;
+        const uint32_t dataBytes = totalSamples * 2;
+        const uint32_t riffSize = 36 + dataBytes;
+        QByteArray hdr;
+        hdr.reserve(44);
+        hdr.append("RIFF", 4);
+        auto appendU32 = [&](uint32_t v) { hdr.append(reinterpret_cast<const char*>(&v), 4); };
+        auto appendU16 = [&](uint16_t v) { hdr.append(reinterpret_cast<const char*>(&v), 2); };
+        appendU32(riffSize);
+        hdr.append("WAVEfmt ", 8);
+        appendU32(16);
+        appendU16(1); // PCM
+        appendU16(1); // mono
+        appendU32(sampleRate);
+        appendU32(sampleRate * 2);
+        appendU16(2);
+        appendU16(16);
+        hdr.append("data", 4);
+        appendU32(dataBytes);
+        f.write(hdr);
+        std::vector<int16_t> samples(totalSamples);
+        for (uint32_t i = 0; i < totalSamples; ++i) {
+            samples[i] = static_cast<int16_t>(12000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / sampleRate));
+        }
+        f.write(reinterpret_cast<const char*>(samples.data()), dataBytes);
+    }
+    if (!importFiles({wavSrc})) return 433;
+    const auto aid = selectedAssetId().toStdString();
+    auto seq = viewSequence();
+    if (seq.frameRate.num != 25 || seq.frameRate.den != 1) return 434;
+    std::vector<manduo::Command> ops;
+    if (seq.audioTracks.size() < 2) {
+        ops.emplace_back(manduo::AddTrack{"A2", manduo::TrackKind::Audio});
+    }
+    // 40 contiguous 3-frame cut clips on A1 spanning [250, 370) (crosses frame 300).
+    for (int i = 0; i < 40; ++i) {
+        const int64_t t0 = 250 + i * 3;
+        const int64_t t1 = t0 + 3;
+        const int64_t s0 = i * 3;
+        const int64_t s1 = s0 + 3;
+        ops.emplace_back(manduo::InsertClip{
+            "A1", "v14_a1_" + std::to_string(i), aid,
+            {t0, t1}, sourceFromFrames(s0, seq.frameRate), sourceFromFrames(s1, seq.frameRate),
+            std::nullopt
+        });
+    }
+    // Separate clip on A2 at [0, 100) that must be excluded when trackIds=["A1"].
+    ops.emplace_back(manduo::InsertClip{
+        "A2", "v14_a2_0", aid,
+        {0, 100}, sourceFromFrames(0, seq.frameRate), sourceFromFrames(100, seq.frameRate),
+        std::nullopt
+    });
+    if (!commitOps(std::move(ops), QStringLiteral("V14 setup"))) return 435;
+    const auto plan = planCaptionMixdown({
+        {"scope", "track"},
+        {"trackIds", QStringList{"A1"}},
+        {"sequenceId", currentSequenceIdQml()},
+        {"expectedRevision", revision()}
+    });
+    if (!plan.value("ok").toBool()) return 436;
+    if (plan.value("beginFrame").toLongLong() != 250 || plan.value("endFrame").toLongLong() != 370) return 437;
+    if (plan.value("estimatedRequests").toInt() != 1) return 438;
+    const auto selIds = plan.value("selectedTrackIds").toStringList();
+    if (selIds != QStringList{"A1"}) return 439;
+    // Build isolated A1-only mixSeq and run Engine::exportMixdownWav.
+    auto mixSeq = viewSequence();
+    mixSeq.videoTracks.clear();
+    mixSeq.audioTracks.erase(std::remove_if(mixSeq.audioTracks.begin(), mixSeq.audioTracks.end(),
+        [](const manduo::Track& t) { return t.trackId != "A1"; }), mixSeq.audioTracks.end());
+    for (auto& t : mixSeq.audioTracks) { t.muted = false; t.solo = false; t.hidden = true; }
+    const auto asset = session_->store().getAsset(aid);
+    if (!asset) return 440;
+    std::filesystem::path srcPath;
+    if (asset->relativePath && !asset->relativePath->empty()) srcPath = session_->store().root() / manduo::pathFromUtf8(*asset->relativePath);
+    else if (asset->originalPath && !asset->originalPath->empty()) srcPath = manduo::pathFromUtf8(*asset->originalPath);
+    manduo::media::MediaInputs inputs;
+    inputs[aid] = manduo::media::MediaInput{srcPath, asset->kindName(), asset->hasAudio};
+    manduo::media::Engine engine;
+    engine.setMediaInputs(inputs);
+    if (!engine.buildGraph(mixSeq)) return 441;
+    const std::filesystem::path outWav = (QDir(projectPath()).filePath(QStringLiteral("v14_mix.wav"))).toStdWString();
+    const auto report = engine.exportMixdownWav(outWav, 250, 370);
+    if (!report.ok || report.metrics.digitalSilence) return 442;
+    const int64_t expectedSamples = 120LL * 16000 / 25; // 76800
+    if (report.metrics.totalSamples != expectedSamples) return 443;
+    // Inspect WAV header bytes for 1ch, 16000 Hz, 16-bit PCM.
+    QFile wf(QString::fromStdWString(outWav.wstring()));
+    if (!wf.open(QIODevice::ReadOnly)) return 444;
+    const QByteArray wh = wf.read(44);
+    if (wh.size() != 44 || wh.mid(0, 4) != "RIFF" || wh.mid(8, 4) != "WAVE") return 445;
+    uint16_t channels = 0, bps = 0;
+    uint32_t srate = 0;
+    std::memcpy(&channels, wh.constData() + 22, 2);
+    std::memcpy(&srate, wh.constData() + 24, 4);
+    std::memcpy(&bps, wh.constData() + 34, 2);
+    if (channels != 1 || srate != 16000 || bps != 16) return 446;
+    // Verify commitRecognizedCaptions maps 1200ms..3600ms from F0=250 at 25fps to [280, 340) timeline-bound.
+    QJsonArray segs;
+    segs.append(QJsonObject{{"startMs", 1200}, {"endMs", 3600}, {"text", "跨切点验证"}});
+    QString notice;
+    int added = 0;
+    QStringList addedIds;
+    if (!commitRecognizedCaptions(segs, QStringLiteral("zh"), QStringLiteral("track"), QString(),
+                                  250, 370, 6, 16, revision(), currentSequenceIdQml(),
+                                  notice, added, addedIds, false) || added != 1 || addedIds.size() != 1) {
+        return 447;
+    }
+    const auto caps = QJsonDocument::fromJson(captionData().toUtf8()).array();
+    bool foundCross = false;
+    for (const auto& v : caps) {
+        const auto o = v.toObject();
+        if (o["id"].toString() == addedIds.first()) {
+            foundCross = (o["begin"].toInt() == 280 && o["end"].toInt() == 340 &&
+                          o["binding"].toString() == "timeline" && o["clipId"].toString().isEmpty());
+        }
+    }
+    if (!foundCross) return 448;
+    return 0;
+#else
+    Q_UNUSED(audioPath);
+    return 0;
+#endif
+}
+
+QVariantList Backend::mergeShortCaptionCues(const QString& json, int minChars, int maxChars) const {
+    QVariantList out;
+#ifdef MANDUO_HAS_MEDIA
+    std::string err;
+    if (!manduo::application::validateLengthPrefs(minChars, maxChars, &err)) return out;
+    try {
+        auto cues = nlohmann::json::parse(json.toStdString()).get<std::vector<manduo::Cue>>();
+        std::vector<manduo::application::TimedSegment> segs;
+        segs.reserve(cues.size());
+        const auto rate = viewSequence().frameRate;
+        for (const auto& c : cues) {
+            manduo::application::TimedSegment s;
+            s.startMs = manduo::mulDivRound(c.begin, 1000LL * rate.den, rate.num);
+            s.endMs = manduo::mulDivRound(c.end, 1000LL * rate.den, rate.num);
+            s.text = c.text;
+            segs.push_back(std::move(s));
+        }
+        int merged = 0;
+        const auto result = manduo::application::mergeShortCues(segs, {minChars, maxChars}, &merged);
+        for (const auto& s : result) {
+            out.append(QVariantMap{
+                {"begin", int(manduo::mulDivRound(s.startMs, rate.num, 1000LL * rate.den))},
+                {"end", int(manduo::mulDivRound(s.endMs, rate.num, 1000LL * rate.den))},
+                {"text", QString::fromStdString(s.text)}
+            });
+        }
+    } catch (...) {}
+#else
+    Q_UNUSED(json); Q_UNUSED(minChars); Q_UNUSED(maxChars);
+#endif
+    return out;
+}
+
+QVariantMap Backend::splitCaptionAtText(const QString& cueId, int cursorPos, int playheadFrame,
+                                        int expectedRevision, const QString& expectedSequence) {
+    if (!session_) return {{"ok", false}, {"message", "请先打开工程"}};
+    const auto curSeq = currentSequenceIdQml();
+    if (!expectedSequence.isEmpty() && expectedSequence != curSeq)
+        return {{"ok", false}, {"message", "序列已切换"}};
+    auto seq = session_->store().loadSequence(curSeq.toStdString());
+    if (seq.revision != expectedRevision)
+        return {{"ok", false}, {"message", "工程或序列已变化，请刷新"}};
+    auto idx = -1;
+    for (int i = 0; i < int(seq.captions.size()); ++i) {
+        if (seq.captions[i].id == cueId.toStdString()) { idx = i; break; }
+    }
+    if (idx < 0) return {{"ok", false}, {"message", "未找到目标字幕"}};
+    const auto orig = seq.captions[idx];
+    const QString text = QString::fromStdString(orig.text);
+    const int pos = std::clamp(cursorPos, 0, int(text.size()));
+    const QString leftText = text.left(pos).trimmed();
+    const QString rightText = text.mid(pos).trimmed();
+    if (leftText.isEmpty() || rightText.isEmpty())
+        return {{"ok", false}, {"message", "拆分点两侧都必须有文字"}};
+    if (playheadFrame <= orig.begin || playheadFrame >= orig.end)
+        return {{"ok", false}, {"message", "请先将播放头移动到该字幕内部作为拆分时间锚点"}};
+    manduo::Cue left = orig;
+    left.end = playheadFrame;
+    left.text = leftText.toStdString();
+    manduo::Cue right = orig;
+    right.id = allocateCaptionId(QStringLiteral("cue")).toStdString();
+    right.begin = playheadFrame;
+    right.text = rightText.toStdString();
+    auto next = seq.captions;
+    next[idx] = left;
+    next.insert(next.begin() + idx + 1, right);
+    lastRecognitionBatch_ = {};
+    if (!commitOps({manduo::SetCaptions{std::move(next)}}, QStringLiteral("拆分字幕"),
+                   nullptr, false, curSeq, expectedRevision)) {
+        return {{"ok", false}, {"message", statusText()}};
+    }
+    return {{"ok", true}, {"leftId", QString::fromStdString(left.id)},
+            {"rightId", QString::fromStdString(right.id)}, {"revision", revision()}};
+}
+
+QString Backend::applySingleStyleField(const QString& scopeMode, const QString& activeCueId,
+                                       const QStringList& selectedIds, const QString& field,
+                                       const QVariant& value, int expectedRevision,
+                                       const QString& expectedSequence) {
+    if (!session_) return QStringLiteral("未打开工程");
+    static const QSet<QString> allowedFields = {
+        "font", "size", "spacing", "color", "outlineColor", "outline",
+        "background", "backgroundColor", "align"
+    };
+    if (!allowedFields.contains(field)) return QStringLiteral("不支持的样式字段");
+    const auto curSeq = currentSequenceIdQml();
+    if (!expectedSequence.isEmpty() && expectedSequence != curSeq)
+        return QStringLiteral("序列已切换");
+    auto seq = session_->store().loadSequence(curSeq.toStdString());
+    if (seq.revision != expectedRevision) return QStringLiteral("工程或序列已变化");
+
+    const manduo::Cue* active = nullptr;
+    for (const auto& c : seq.captions) {
+        if (c.id == activeCueId.toStdString()) { active = &c; break; }
+    }
+    if (!active) return QStringLiteral("未找到目标字幕");
+
+    const QSet<QString> explicitSet(selectedIds.begin(), selectedIds.end());
+    auto isTarget = [&](const manduo::Cue& c) -> bool {
+        if (scopeMode == QLatin1String("single")) return c.id == active->id;
+        if (scopeMode == QLatin1String("selected")) return explicitSet.contains(QString::fromStdString(c.id));
+        // Default S9: whole subtitle track (same language & layer, subtitle role only, including hidden).
+        if (!active->isSubtitle()) return c.id == active->id;
+        return c.isSubtitle() && c.language == active->language && c.layer == active->layer;
+    };
+
+    auto next = seq.captions;
+    int changed = 0;
+    for (auto& c : next) {
+        if (!isTarget(c)) continue;
+        if (field == QLatin1String("font")) c.font = value.toString().toStdString();
+        else if (field == QLatin1String("size")) c.size = std::clamp(value.toInt(), 8, 360);
+        else if (field == QLatin1String("spacing")) c.spacing = std::clamp(value.toInt(), 0, 60);
+        else if (field == QLatin1String("color")) c.color = value.toString().toStdString();
+        else if (field == QLatin1String("outlineColor")) c.outlineColor = value.toString().toStdString();
+        else if (field == QLatin1String("outline")) c.outline = std::clamp(value.toInt(), 0, 20);
+        else if (field == QLatin1String("background")) c.background = value.toBool();
+        else if (field == QLatin1String("backgroundColor")) c.backgroundColor = value.toString().toStdString();
+        else if (field == QLatin1String("align")) {
+            const auto a = value.toString();
+            if (a != "left" && a != "center" && a != "right") return QStringLiteral("无效对齐方式");
+            c.align = a.toStdString();
+        }
+        ++changed;
+    }
+    if (!changed) return QStringLiteral("没有可更新的字幕");
+    lastRecognitionBatch_ = {};
+    if (!commitOps({manduo::SetCaptions{std::move(next)}}, QStringLiteral("修改字幕样式"),
+                   nullptr, false, curSeq, expectedRevision)) {
+        return statusText();
+    }
+    return {};
+}
+
+bool Backend::canRelayoutLastRecognition() const {
+    if (!session_ || lastRecognitionBatch_.isEmpty()) return false;
+    return lastRecognitionBatch_.value("revision").toInt(-1) == revision() &&
+           lastRecognitionBatch_.value("sequenceId").toString() == currentSequenceIdQml();
+}
+
+QVariantMap Backend::relayoutLastRecognition(int minChars, int maxChars) {
+#ifdef MANDUO_HAS_MEDIA
+    if (!canRelayoutLastRecognition())
+        return {{"ok", false}, {"message", "工程已变化，无法重新排版上次识别结果"}};
+    std::string err;
+    if (!manduo::application::validateLengthPrefs(minChars, maxChars, &err))
+        return {{"ok", false}, {"message", QString::fromStdString(err)}};
+
+    const auto batch = lastRecognitionBatch_;
+    const auto oldIdsList = batch.value("addedIds").toArray();
+    QSet<QString> oldIds;
+    for (const auto& v : oldIdsList) oldIds.insert(v.toString());
+    const auto curSeq = currentSequenceIdQml();
+    const int baseRev = revision();
+    auto seq = session_->store().loadSequence(curSeq.toStdString());
+    auto savedCaptions = seq.captions;
+    // Temporarily remove old batch IDs from the working copy before committing replacements.
+    std::vector<manduo::Cue> kept;
+    for (const auto& c : seq.captions) {
+        if (!oldIds.contains(QString::fromStdString(c.id))) kept.push_back(c);
+    }
+    QString notice;
+    int added = 0;
+    QStringList newIds;
+    // Re-run layout and layer assignment against kept captions in one atomic SetCaptions.
+    const auto segments = batch.value("segments").toArray();
+    const auto language = batch.value("language").toString();
+    const auto scope = batch.value("scope").toString();
+    const auto clipId = batch.value("clipId").toString();
+    const int64_t f0 = batch.value("f0").toInteger();
+    const int64_t f1 = batch.value("f1").toInteger();
+
+    std::vector<manduo::application::TimedSegment> raw;
+    for (const auto& sv : segments) {
+        const auto obj = sv.toObject();
+        manduo::application::TimedSegment seg;
+        seg.startMs = obj.value("startMs").toInteger();
+        seg.endMs = obj.value("endMs").toInteger();
+        seg.text = obj.value("text").toString().toStdString();
+        for (const auto& uv : obj.value("units").toArray()) {
+            const auto uo = uv.toObject();
+            seg.units.push_back({uo.value("startMs").toInteger(), uo.value("endMs").toInteger(),
+                                 uo.value("text").toString().toStdString()});
+        }
+        raw.push_back(std::move(seg));
+    }
+    const auto laid = manduo::application::layoutRecognizedSubtitles(raw, {minChars, maxChars});
+    const auto rate = seq.frameRate;
+    std::vector<manduo::Cue> incoming;
+    for (const auto& ls : laid.cues) {
+        manduo::Cue c;
+        c.id = allocateCaptionId(QStringLiteral("cue")).toStdString();
+        c.begin = f0 + manduo::mulDivRound(ls.startMs, rate.num, 1000LL * rate.den);
+        c.end = f0 + manduo::mulDivRound(ls.endMs, rate.num, 1000LL * rate.den);
+        if (c.end <= c.begin && c.begin < f1) c.end = c.begin + 1;
+        if (c.end <= c.begin) continue;
+        c.text = ls.text;
+        c.language = language.toStdString();
+        c.title = false;
+        c.role = "subtitle";
+        c.binding = (scope == QLatin1String("clip") && !clipId.isEmpty()) ? "clip" : "timeline";
+        c.clipId = (c.binding == "clip") ? clipId.toStdString() : std::string{};
+        incoming.push_back(std::move(c));
+    }
+    auto overlaps = [](const manduo::Cue& a, const manduo::Cue& b) { return a.begin < b.end && b.begin < a.end; };
+    for (auto& cue : incoming) {
+        int chosenLayer = -1;
+        for (int cand = 0; cand <= 999; ++cand) {
+            bool blocked = false;
+            for (const auto& old : kept) {
+                if (old.visible && old.isSubtitle() && old.language == cue.language && old.layer == cand && overlaps(old, cue)) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) { chosenLayer = cand; break; }
+        }
+        if (chosenLayer < 0) return {{"ok", false}, {"message", "字幕层已满，无法重新排版"}};
+        cue.layer = chosenLayer;
+        newIds.append(QString::fromStdString(cue.id));
+        kept.push_back(cue);
+        ++added;
+    }
+    std::stable_sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+    if (!commitOps({manduo::SetCaptions{std::move(kept)}}, QStringLiteral("字幕重新排版"),
+                   nullptr, false, curSeq, baseRev)) {
+        return {{"ok", false}, {"message", statusText()}};
+    }
+    QJsonArray idArr;
+    for (const auto& id : newIds) idArr.append(id);
+    lastRecognitionBatch_["addedIds"] = idArr;
+    lastRecognitionBatch_["revision"] = revision();
+    if (!newIds.isEmpty()) selectCaptions({newIds.first()}, newIds.first(), revision(), curSeq);
+    return {{"ok", true}, {"addedCount", added}, {"splitCount", laid.splitCount},
+            {"mergedCount", laid.mergedCount}, {"overflowCount", laid.overflowCount},
+            {"addedIds", newIds}};
+#else
+    Q_UNUSED(minChars); Q_UNUSED(maxChars);
+    return {{"ok", false}, {"message", "请检查媒体组件"}};
+#endif
+}
+
+bool Backend::commitRecognizedCaptions(const QJsonArray& segments, const QString& language,
+                                       const QString& scope, const QString& clipId,
+                                       int64_t f0, int64_t f1, int minChars, int maxChars,
+                                       int expectedRevision, const QString& sequenceId,
+                                       QString& notice, int& addedCount, QStringList& addedIds,
+                                       bool cacheForRelayout) {
+    addedCount = 0;
+    addedIds.clear();
+#ifdef MANDUO_HAS_MEDIA
+    if (!session_ || revision() != expectedRevision || viewSequence().sequenceId != sequenceId.toStdString()) {
+        notice = QStringLiteral("工程或序列已变化，请重新选择识别范围");
+        return false;
+    }
+    try {
+        std::vector<manduo::application::TimedSegment> raw;
+        raw.reserve(size_t(segments.size()));
+        for (const auto& sv : segments) {
+            const auto obj = sv.toObject();
+            manduo::application::TimedSegment seg;
+            seg.startMs = obj.value("startMs").toInteger();
+            seg.endMs = obj.value("endMs").toInteger();
+            seg.text = obj.value("text").toString().toStdString();
+            for (const auto& uv : obj.value("units").toArray()) {
+                const auto uo = uv.toObject();
+                seg.units.push_back({uo.value("startMs").toInteger(), uo.value("endMs").toInteger(),
+                                     uo.value("text").toString().toStdString()});
+            }
+            if (!seg.text.empty() && seg.endMs > seg.startMs) raw.push_back(std::move(seg));
+        }
+        if (raw.empty()) {
+            notice = QStringLiteral("服务未返回有效句段");
+            return false;
+        }
+        std::string prefErr;
+        if (!manduo::application::validateLengthPrefs(minChars, maxChars, &prefErr)) {
+            notice = QString::fromStdString(prefErr);
+            return false;
+        }
+        const auto laid = manduo::application::layoutRecognizedSubtitles(raw, {minChars, maxChars});
+        auto existing = viewSequence().captions;
+        const auto rate = viewSequence().frameRate;
+        std::vector<manduo::Cue> incoming;
+        incoming.reserve(laid.cues.size());
+        for (const auto& ls : laid.cues) {
+            manduo::Cue c;
+            c.id = allocateCaptionId(QStringLiteral("cue")).toStdString();
+            // Exact integer time base mapping: F0 + round((tMs / 1000) * N / D).
+            c.begin = f0 + manduo::mulDivRound(ls.startMs, rate.num, 1000LL * rate.den);
+            c.end = f0 + manduo::mulDivRound(ls.endMs, rate.num, 1000LL * rate.den);
+            if (c.end <= c.begin && c.begin < f1) c.end = c.begin + 1;
+            if (c.begin < 0 || c.end <= c.begin) continue;
+            c.text = ls.text;
+            c.language = language.toStdString();
+            c.title = false;
+            c.role = "subtitle";
+            // Mixdown sentences spanning cut points use timeline binding; only explicit clip mode binds clipId.
+            if (scope == QLatin1String("clip") && !clipId.isEmpty()) {
+                c.binding = "clip";
+                c.clipId = clipId.toStdString();
+            } else {
+                c.binding = "timeline";
+                c.clipId.clear();
+            }
+            incoming.push_back(std::move(c));
+        }
+        if (incoming.empty()) {
+            notice = QStringLiteral("未生成有效时间线字幕");
+            return false;
+        }
+
+        // Per-cue layer assignment (0..999): prefer one free layer for the entire batch first;
+        // on internal overlaps or occupied slots, assign minimal non-overlapping layers per cue.
+        auto overlaps = [](const manduo::Cue& a, const manduo::Cue& b) { return a.begin < b.end && b.begin < a.end; };
+        int singleBatchLayer = -1;
+        for (int cand = 0; cand <= 999; ++cand) {
+            bool blocked = false;
+            for (size_t i = 0; i < incoming.size() && !blocked; ++i) {
+                for (size_t j = 0; j < i; ++j) if (overlaps(incoming[i], incoming[j])) { blocked = true; break; }
+                for (const auto& old : existing) {
+                    if (old.visible && old.isSubtitle() && old.language == incoming[i].language &&
+                        old.layer == cand && overlaps(old, incoming[i])) { blocked = true; break; }
+                }
+            }
+            if (!blocked) { singleBatchLayer = cand; break; }
+        }
+        if (singleBatchLayer >= 0) {
+            for (auto& cue : incoming) cue.layer = singleBatchLayer;
+        } else {
+            std::vector<manduo::Cue> placed = existing;
+            for (auto& cue : incoming) {
+                int chosenLayer = -1;
+                for (int cand = 0; cand <= 999; ++cand) {
+                    bool blocked = false;
+                    for (const auto& p : placed) {
+                        if (p.visible && p.isSubtitle() && p.language == cue.language &&
+                            p.layer == cand && overlaps(p, cue)) { blocked = true; break; }
+                    }
+                    if (!blocked) { chosenLayer = cand; break; }
+                }
+                if (chosenLayer < 0) {
+                    notice = tr("字幕层已满（冲突起帧 %1），未写入").arg(cue.begin);
+                    return false;
+                }
+                cue.layer = chosenLayer;
+                placed.push_back(cue);
+            }
+        }
+
+        // Visual bounding-box avoidance against existing visible cues at the same frame.
+        const auto seqW = viewSequence().width;
+        const auto seqH = viewSequence().height;
+        if (seqW > 0 && seqH > 0) {
+            for (auto& cue : incoming) {
+                const auto oldBoxes = manduo::media::layoutCaptions(seqW, seqH, existing, cue.begin);
+                if (oldBoxes.empty()) continue;
+                for (int step = 0; step < 8; ++step) {
+                    const auto myBoxes = manduo::media::layoutCaptions(seqW, seqH, {cue}, cue.begin);
+                    if (myBoxes.empty()) break;
+                    const auto& mb = myBoxes.front();
+                    bool hit = false;
+                    for (const auto& ob : oldBoxes) {
+                        if (ob.x < mb.x + mb.w && mb.x < ob.x + ob.w &&
+                            ob.y < mb.y + mb.h && mb.y < ob.y + ob.h) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (!hit || cue.y <= 12) break;
+                    cue.y = std::max(8, cue.y - 9);
+                }
+            }
+        }
+
+        for (auto& cue : incoming) {
+            addedIds.append(QString::fromStdString(cue.id));
+            existing.push_back(std::move(cue));
+            ++addedCount;
+        }
+        std::stable_sort(existing.begin(), existing.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+        if (!commitOps({manduo::SetCaptions{std::move(existing)}}, QStringLiteral("识别字幕"),
+                       nullptr, false, sequenceId, expectedRevision)) {
+            notice = statusText();
+            addedCount = 0;
+            addedIds.clear();
+            return false;
+        }
+        if (cacheForRelayout) {
+            QJsonArray idArr;
+            for (const auto& id : addedIds) idArr.append(id);
+            lastRecognitionBatch_ = {
+                {"segments", segments},
+                {"language", language},
+                {"scope", scope},
+                {"clipId", clipId},
+                {"f0", f0},
+                {"f1", f1},
+                {"addedIds", idArr},
+                {"sequenceId", sequenceId},
+                {"revision", revision()}
+            };
+        }
+        notice = tr("已写入 %1 条字幕").arg(addedCount);
+        if (laid.overflowCount > 0) notice += tr("（%1 条超长因缺词时码保留原句）").arg(laid.overflowCount);
+        return true;
+    } catch (...) {
+        notice = QStringLiteral("请检查识别字幕的文字和时间");
+        addedCount = 0;
+        addedIds.clear();
+        return false;
+    }
+#else
+    Q_UNUSED(segments); Q_UNUSED(language); Q_UNUSED(scope); Q_UNUSED(clipId);
+    Q_UNUSED(f0); Q_UNUSED(f1); Q_UNUSED(minChars); Q_UNUSED(maxChars);
+    Q_UNUSED(expectedRevision); Q_UNUSED(sequenceId); Q_UNUSED(cacheForRelayout);
+    notice = QStringLiteral("请检查媒体组件");
+    return false;
+#endif
+}
+
 bool Backend::saveCaptions(const QString& json,int expectedRevision,const QString& expectedSequence) {
-    if (!session_ || revision()!=expectedRevision ||
-        (!expectedSequence.isEmpty() && viewSequence().sequenceId!=expectedSequence.toStdString())) {
-        refresh("工程或序列已变化，请重新打开字幕");return false;
+    if (!session_) return false;
+    const auto curSeq = currentSequenceIdQml();
+    if (curSeq.isEmpty() || (!expectedSequence.isEmpty() && expectedSequence != curSeq)) {
+        refresh("工程或序列已变化，请重新打开字幕");
+        return false;
+    }
+    if (revision() != expectedRevision) {
+        refresh("工程或序列已变化，请重新打开字幕");
+        return false;
     }
     try {
         auto cues=nlohmann::json::parse(json.toStdString()).get<std::vector<manduo::Cue>>();
         std::stable_sort(cues.begin(),cues.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
-        return commitOps({manduo::SetCaptions{std::move(cues)}},"编辑字幕");
+        lastRecognitionBatch_ = {};
+        return commitOps({manduo::SetCaptions{std::move(cues)}},"编辑字幕", nullptr, false, curSeq, expectedRevision);
     } catch (...) { refresh("请检查字幕文字、时间和样式");return false; }
-}
-
-bool Backend::recognizeClip(const QString& language) {
-    const auto remembered=rememberedSubtitleChoice();
-    return recognizeCaptions(language,QStringLiteral("clip"),
-                             remembered.value("sourceId").toString(),
-                             remembered.value("followDefault").toBool()?QString():remembered.value("modelId").toString());
 }
 
 bool Backend::captionFontAvailable(const QString& family) const {
@@ -9069,33 +10012,74 @@ bool Backend::captionFontAvailable(const QString& family) const {
 }
 
 bool Backend::recognizeCaptions(const QString& language,const QString& scope,const QString& sourceId,
-                                const QString& modelId,const QString& configRevision,bool cloudConsent) {
+                                const QString& modelId,const QString& configRevision,bool cloudConsent,
+                                const QStringList& trackIds,int minChars,int maxChars,
+                                bool allowChunking,qint64 maxInputBytes,qint64 maxDurationMs) {
 #ifndef MANDUO_HAS_MEDIA
     refresh("请检查媒体组件");return false;
 #else
     if (!session_ || recognition_ || language.trimmed().isEmpty()) return false;
+    std::string prefErr;
+    if (!manduo::application::validateLengthPrefs(minChars, maxChars, &prefErr)) {
+        refresh(QString::fromStdString(prefErr));
+        return false;
+    }
     auto owner=session_;
     const auto seq=viewSequence();
     const auto source=sourceId.isEmpty()?QStringLiteral("bigbear"):sourceId;
     const bool custom=source!=QLatin1String("bigbear");
-    QJsonObject request{{"scope",scope},{"clipId",selectedClipId_},{"language",language},
-        {"sequenceId",QString::fromStdString(seq.sequenceId)},{"expectedRevision",qint64(seq.revision)},
-        {"beginFrame",programIn_},{"endFrame",programOut_},{"projectPath",projectPath()},
-        {"sourceId",source},{"modelId",modelId},{"configRevision",configRevision},
-        {"desktopSubtitle",true},{"cloudConsent",cloudConsent}};
+    QJsonArray tracksArr;
+    for (const auto& tid : trackIds) if (!tid.isEmpty()) tracksArr.append(tid);
+    const QString clipTarget = (scope == QLatin1String("clip")) ? referenceClipId_ : QString();
+
+    QJsonObject request{
+        {"scope", scope},
+        {"trackIds", tracksArr},
+        {"clipId", clipTarget},
+        {"language", language},
+        {"sequenceId", QString::fromStdString(seq.sequenceId)},
+        {"expectedRevision", qint64(seq.revision)},
+        {"beginFrame", programIn_},
+        {"endFrame", programOut_},
+        {"projectPath", projectPath()},
+        {"sourceId", source},
+        {"modelId", modelId},
+        {"configRevision", configRevision},
+        {"desktopSubtitle", true},
+        {"cloudConsent", cloudConsent},
+        {"minChars", minChars},
+        {"maxChars", maxChars},
+        {"allowChunking", allowChunking},
+        {"maxInputBytes", maxInputBytes},
+        {"maxDurationMs", maxDurationMs}
+    };
+    QVariantMap retryWindows;
     if (scope=="retry") {
+        if (recognitionRetry_.isEmpty()) { refresh("没有可重试的失败窗口"); return false; }
         request=recognitionRetry_;
+        retryWindows = recognitionWindows_;
         if (request["projectPath"].toString()!=projectPath() || request["expectedRevision"].toInteger()!=seq.revision ||
-            request["sequenceId"].toString().toStdString()!=seq.sequenceId)
-            {refresh("工程已变化，请重新选择识别范围");return false;}
+            request["sequenceId"].toString().toStdString()!=seq.sequenceId) {
+            clearCaptionRetry();
+            refresh("工程已变化，请重新选择识别范围");
+            return false;
+        }
     } else {
-        if (!manduo::findClip(seq,selectedClipId_.toStdString())) {refresh("请先在时间线上选择一段带声素材");return false;}
-        if (scope=="range" && programOut_<=programIn_) {refresh("请先设置时间线入出点");return false;}
+        if (scope == QLatin1String("range") && programOut_ <= programIn_) {
+            refresh("请先设置时间线入出点");
+            return false;
+        }
+        if ((scope == QLatin1String("track") || scope == QLatin1String("range")) && tracksArr.isEmpty()) {
+            refresh("请至少勾选一条有效声音轨");
+            return false;
+        }
+        if (scope == QLatin1String("clip") && clipTarget.isEmpty()) {
+            refresh("片段模式下请先选择一个声音片段");
+            return false;
+        }
         clearCaptionRetry();
     }
     const auto service=QString::fromStdString(manduo::application::discoverAny2Text());
-    auto ff=QStandardPaths::findExecutable("ffmpeg");
-    if (ff.isEmpty()) {refresh("请安装 FFmpeg，或导入已有字幕");return false;}
     if (!custom && (!QFileInfo(service).isAbsolute() || !QFileInfo(service).isExecutable())) {
         refresh("请先打开比格熊后再识别字幕");return false;
     }
@@ -9103,75 +10087,91 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
         refresh("请先打开比格熊后再识别字幕");return false;
     }
     const auto rev=seq.revision;
+    const quint64 batchToken = ++recognitionToken_;
     auto token=recognition_=std::make_shared<std::atomic_bool>(false);
     setRecognitionStage(QStringLiteral("prepare"),0,0);
     emit recognizingChanged();
     auto* job=new QFutureWatcher<QJsonObject>(this);
     connect(job,&QFutureWatcher<QJsonObject>::finished,this,[=,this] {
         const auto result=job->result();job->deleteLater();
+        if (batchToken != recognitionToken_) return;
         const bool cancelled=*token;
         recognition_.reset();
         setRecognitionStage({},0,0);
         emit recognizingChanged();
         if (cancelled || owner!=session_) {
             clearCaptionRetry();
-            emit captionRecognitionFinished(false, cancelled?QStringLiteral("已停止等待，服务端任务可能仍在运行"):QStringLiteral("工程已切换"), 0, -1);
+            emit captionRecognitionFinished(false, cancelled?QStringLiteral("已停止等待，服务端任务可能仍在运行"):QStringLiteral("工程已切换"), 0, {});
             return;
         }
         if (revision()!=rev || viewSequence().sequenceId!=request["sequenceId"].toString().toStdString()) {
             clearCaptionRetry();
-            emit captionRecognitionFinished(false, QStringLiteral("工程或序列已变化，请重新选择片段"), 0, -1);
+            emit captionRecognitionFinished(false, QStringLiteral("工程或序列已变化，未写入识别结果"), 0, {});
             return;
         }
-        QJsonArray failed;
-        for (const auto& item:result.value("failures").toArray()) failed.append(item.toObject()["clipId"]);
-        auto mergeStaged=[&](const QJsonArray& fresh) {
-            QSet<QString> retryIds;
-            for (const auto& id:recognitionFailedIds_) retryIds.insert(id.toString());
-            QJsonArray kept;
-            for (const auto& cue:recognitionStaged_) {
-                const auto clip=cue.toObject().value("clipId").toString();
-                if (!retryIds.contains(clip)) kept.append(cue);
+        const auto failedWindows = result.value("failedWindows").toArray();
+        const bool unknownOutcome = result.value("unknownOutcome").toBool(false);
+        QString notice = result.value("message").toString();
+        if (!failedWindows.isEmpty()) {
+            const auto winResults = result.value("windowResults").toObject().toVariantMap();
+            if (!unknownOutcome && result.value("code").toString() != QLatin1String("asr_catalog_error")) {
+                bool allRetryable = true;
+                for (const auto& fw : failedWindows) {
+                    if (!fw.toObject().value("retryable").toBool(false)) allRetryable = false;
+                }
+                if (allRetryable) {
+                    recognitionWindows_ = winResults;
+                    recognitionRetry_ = request;
+                    notice = tr("%1 个窗口失败，可仅重试失败窗口：%2").arg(failedWindows.size()).arg(notice);
+                } else {
+                    clearCaptionRetry();
+                }
+            } else {
+                clearCaptionRetry();
             }
-            for (const auto& cue:fresh) kept.append(cue);
-            recognitionStaged_=kept;
-        };
-        mergeStaged(result.value("cues").toArray());
-        QString notice=result.value("message").toString();
-        if (!failed.isEmpty()) {
-            recognitionFailedIds_=failed;
-            recognitionRetry_=request;
-            recognitionRetry_.insert("retryClipIds",failed);
-            notice=tr("%1 段失败，%2").arg(failed.size()).arg(notice.isEmpty()?QStringLiteral("可只重试失败段"):notice);
-            emit captionRecognitionFinished(false, notice, 0, -1);
+            emit captionRecognitionFinished(false, notice, 0, {});
             return;
         }
-        if (recognitionStaged_.isEmpty()) {
+        if (!result.value("ok").toBool(false)) {
             clearCaptionRetry();
-            emit captionRecognitionFinished(false, notice.isEmpty()?result.value("message").toString():notice, 0, -1);
-            if (notice.isEmpty() && !result.value("message").toString().isEmpty()) refresh(result.value("message").toString());
+            emit captionRecognitionFinished(false, notice.isEmpty()?QStringLiteral("识别未完成"):notice, 0, {});
             return;
         }
-        setRecognitionStage(QStringLiteral("write"), recognitionDone_, recognitionTotal_);
-        int added=0, first=-1;
+        setRecognitionStage(QStringLiteral("write"), 100, 100);
+        int added=0;
+        QStringList addedIds;
         QString commitNotice;
-        const bool committed=commitRecognizedCaptions(recognitionStaged_, request.value("language").toString(),
-                                                      rev, request.value("sequenceId").toString(),
-                                                      commitNotice, added, first);
+        const bool committed = commitRecognizedCaptions(
+            result.value("segments").toArray(),
+            request.value("language").toString(),
+            result.value("scope").toString(),
+            result.value("clipId").toString(),
+            result.value("f0").toInteger(),
+            result.value("f1").toInteger(),
+            request.value("minChars").toInt(6),
+            request.value("maxChars").toInt(16),
+            rev,
+            request.value("sequenceId").toString(),
+            commitNotice, added, addedIds, true);
         clearCaptionRetry();
-        emit captionRecognitionFinished(committed, commitNotice, added, first);
+        if (committed && !addedIds.isEmpty()) {
+            selectCaptions({addedIds.first()}, addedIds.first(), revision(), request.value("sequenceId").toString());
+        }
+        emit captionRecognitionFinished(committed, commitNotice, added, addedIds);
         if (!committed) refresh(commitNotice);
     });
     job->setFuture(QtConcurrent::run([=]()->QJsonObject {
         try {
             QString chosenModel=request.value("modelId").toString();
-            QString revision=request.value("configRevision").toString();
+            QString cfgRev=request.value("configRevision").toString();
             QString location;
             nlohmann::json catalog;
             if (custom) catalog=manduo::application::listCustomSubtitleModels(source.toStdString());
             else catalog=manduo::application::listSubtitleModels();
             if (!catalog.value("ok", false)) {
-                return QJsonObject{{"ok",false},{"message",QString::fromStdString(catalog.value("message", std::string("无法读取识别模型")))},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+                return QJsonObject{{"ok",false},{"code","asr_catalog_error"},
+                                   {"message",QString::fromStdString(catalog.value("message", std::string("无法读取识别模型")))},
+                                   {"segments",QJsonArray()},{"failedWindows",QJsonArray()}};
             }
             const auto models=catalog.value("models", nlohmann::json::array());
             int defaults=0;
@@ -9182,39 +10182,42 @@ bool Backend::recognizeCaptions(const QString& language,const QString& scope,con
                 if (!chosenModel.isEmpty() && model.value("id","")==chosenModel.toStdString()) { picked=model; found=true; }
             }
             if (chosenModel.isEmpty()) {
-                if (defaults!=1) return QJsonObject{{"ok",false},{"message","没有唯一默认模型，请先选择"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+                if (defaults!=1) return QJsonObject{{"ok",false},{"message","没有唯一默认模型，请先选择"},{"segments",QJsonArray()},{"failedWindows",QJsonArray()}};
                 for (const auto& model:models) if (model.value("isDefault", false)) { picked=model; found=true; chosenModel=QString::fromStdString(model.value("id","")); }
             }
-            if (!found) return QJsonObject{{"ok",false},{"message","所识别模型已不可用，请刷新后重选"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+            if (!found) return QJsonObject{{"ok",false},{"message","所选识别模型已不可用，请刷新后重选"},{"segments",QJsonArray()},{"failedWindows",QJsonArray()}};
             location=QString::fromStdString(picked.value("location", picked.value("runtimeScope", std::string("local"))));
-            if (revision.isEmpty()) revision=QString::fromStdString(picked.value("configRevision", catalog.value("configRevision", std::string())));
-            if (!revision.isEmpty() && picked.contains("configRevision") && picked.value("configRevision","")!=revision.toStdString())
-                return QJsonObject{{"ok",false},{"message","识别配置已更新，请刷新后重选"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+            if (cfgRev.isEmpty()) cfgRev=QString::fromStdString(picked.value("configRevision", catalog.value("configRevision", std::string())));
+            if (!cfgRev.isEmpty() && picked.contains("configRevision") && picked.value("configRevision","")!=cfgRev.toStdString())
+                return QJsonObject{{"ok",false},{"message","识别配置已更新，请刷新后重选"},{"segments",QJsonArray()},{"failedWindows",QJsonArray()}};
             if (location==QLatin1String("cloud") && !request.value("cloudConsent").toBool())
-                return QJsonObject{{"ok",false},{"message","请确认将所选音频发送到云端或外部服务后再识别"},{"cues",QJsonArray()},{"failures",QJsonArray()}};
+                return QJsonObject{{"ok",false},{"message","请确认将所选音频发送到云端或外部服务后再识别"},{"segments",QJsonArray()},{"failedWindows",QJsonArray()}};
             manduo::application::SpeechAnalysisOptions opts;
             opts.asrCommand=service.toStdString();
             opts.asrArgs={"--mcp"};
-            opts.ffmpegExecutable=ff.toStdString();
             opts.language=request.value("language").toString().toStdString();
             opts.modelId=chosenModel.toStdString();
             opts.sourceId=source.toStdString();
-            opts.configRevision=revision.toStdString();
+            opts.configRevision=cfgRev.toStdString();
+            opts.expectedLocation=location.toStdString();
             opts.desktopSubtitle=true;
             auto params=nlohmann::json::parse(QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString());
-            params["modelId"]=opts.modelId;
-            params["configRevision"]=opts.configRevision;
-            params["sourceId"]=opts.sourceId;
-            params["desktopSubtitle"]=true;
-            const auto report=manduo::application::timelineSpeech(owner->store(),params,opts,token.get(),
-                [this](int done,int total,const std::string& stage){
-                    QMetaObject::invokeMethod(this, [this,done,total,stage]{
-                        if (!recognition_) return;
+            if (picked.contains("maxInputBytes") && picked["maxInputBytes"].is_number_unsigned())
+                params["maxInputBytes"] = picked["maxInputBytes"];
+            if (picked.contains("maxDurationMs") && picked["maxDurationMs"].is_number_unsigned())
+                params["maxDurationMs"] = picked["maxDurationMs"];
+            auto retryJson = nlohmann::json::parse(QJsonDocument(QJsonObject::fromVariantMap(retryWindows)).toJson(QJsonDocument::Compact).toStdString());
+            const auto report=manduo::application::runDesktopMixdownSpeech(owner->store(),params,opts,token.get(),
+                [this, batchToken](int done,int total,const std::string& stage){
+                    QMetaObject::invokeMethod(this, [this,batchToken,done,total,stage]{
+                        if (batchToken != recognitionToken_ || !recognition_) return;
                         setRecognitionStage(QString::fromStdString(stage), done, total);
                     }, Qt::QueuedConnection);
-                });
+                }, retryJson);
             return QJsonDocument::fromJson(QByteArray::fromStdString(report.dump())).object();
-        } catch (...) {return QJsonObject{{"ok",false},{"message","读取素材失败，请检查原件"},{"cues",QJsonArray()},{"failures",QJsonArray()}};}
+        } catch (...) {
+            return QJsonObject{{"ok",false},{"message","读取素材失败，请检查原件"},{"segments",QJsonArray()},{"failedWindows",QJsonArray()}};
+        }
     }));
     return true;
 #endif
@@ -9248,6 +10251,7 @@ QString Backend::importCaptions(const QString& path) {
             return qRound64((n(0)*3600+n(1)*60+n(2)+n(3)/1000.)*fps);
         };
         manduo::Cue cue;
+        cue.id = allocateCaptionId(QStringLiteral("cue")).toStdString();
         cue.begin=frame(1);
         cue.end=frame(5);
         // SRT and VTT sidecars encode interior empty lines as a single space.

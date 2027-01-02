@@ -7,8 +7,8 @@ MdDialog {
     id: dialog
     objectName: "multicamDialog"
     heading: "多机位剪辑"
-    width: Math.min(860, Overlay.overlay.width - 32)
-    height: Math.min(620, Overlay.overlay.height - 36)
+    initialWidth: 860
+    initialHeight: 620
     property string project: ""
     property string mode: "timecode"
     property string pending: ""

@@ -355,24 +355,24 @@ if (arguments.contains("--self-test-clip-labels")) {
         }
     }
     if (!full) {
-        auto* dlg=win->findChild<QObject*>("captionsDialog");
+        auto* openMgr=win->findChild<QObject*>("openCaptionManager");
         win->resize(1480,900);settle();
         auto shot=[&](QString name){
             settle(260);
             const auto output=qEnvironmentVariable("MANDUO_LABEL_TEST_IMAGE");
             return output.isEmpty() || win->grabWindow().save(QFileInfo(output).dir().filePath(name+".png"));
         };
-        if(!dlg || !QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(-1))) ||
+        if(!openMgr || !QMetaObject::invokeMethod(win,"openCaptionManager",Q_ARG(QVariant,QVariant("")),Q_ARG(QVariant,QVariant(false))) ||
            !shot("caption-empty"))return 934;
-        auto* create=item("captionCreateFirst");
+        auto* create=item("captionMgrAddSub");
         if(!create)return 935;
         const auto p=centerOf(create);
         mouse(QEvent::MouseButtonPress,p);
         mouse(QEvent::MouseButtonRelease,p);
-        if(!shot("caption-edit") || dlg->property("selected").toInt()!=0)return 936;
+        settle(150);
+        if(!shot("caption-edit") || backend.activeCaptionId().isEmpty())return 936;
         win->resize(1100,550);
         if(!shot("caption-small"))return 937;
-        QMetaObject::invokeMethod(dlg,"close");
     }
     std::cerr<<"PASS clip colors, keyboard markers, zoom, track brush and history"<<std::endl;
     return 0;

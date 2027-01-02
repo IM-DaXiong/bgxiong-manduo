@@ -6,8 +6,7 @@ import Manduo
 MdDialog {
     id: dlg
     objectName: "timelineNoteDialog"
-    anchors.centerIn: parent
-    width: Math.min(440, (parent ? parent.width : 640) - 24)
+    initialWidth: 440
     heading: editMode ? (english ? "Edit note" : "编辑便签") : (english ? "Add note" : "添加便签")
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 

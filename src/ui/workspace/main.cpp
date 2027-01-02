@@ -4,6 +4,7 @@
 #include "CaptionAsr.h"
 #include "application/RuntimeRegistry.h"
 #include "application/SubtitleSource.h"
+#include "application/SubtitleLayout.h"
 #include "common/PathUtf8.h"
 #include <QDir>
 #include <QUuid>
@@ -2555,26 +2556,135 @@ int main(int argc, char* argv[]) {
         if (!tmp.isValid()) return 297;
         qputenv("BGXIONG_BRIDGE_REGISTRY_DIR",tmp.path().toUtf8());
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
-        if (!backend.createProject(tmp.filePath("test"),"asr","Test",320,180,24,1) ||
+        if (!backend.createProject(tmp.filePath("test"),"asr","Test",320,180,25,1) ||
             !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 298;
-        backend.selectClip(QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"].toArray()
-            .first().toObject()["clips"].toArray().first().toObject()["clipId"].toString());
+        const auto seqObj=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+        const auto audioTracks=seqObj["audioTracks"].toArray();
+        QStringList trackIds;
+        for (const auto& t:audioTracks) trackIds.append(t.toObject()["trackId"].toString());
+        if (trackIds.isEmpty()) return 299;
         QString status;
-        QObject::connect(&backend,&Backend::captionRecognitionFinished,&app,[&](bool,QString text,int,int){status=text;});
+        QObject::connect(&backend,&Backend::captionRecognitionFinished,&app,[&](bool,QString text,int,QStringList){status=text;});
         auto wait=[&]{
             QElapsedTimer t;t.start();
             while (backend.recognizing() && t.elapsed()<20000) {app.processEvents();QThread::msleep(10);}
         };
         auto rev=backend.revision();
-        if (backend.recognizeClip("zh")) { backend.cancelRecognition(); wait(); }
-        if (!status.isEmpty() && !status.contains("比格熊") && backend.recognizeClip("zh")) wait();
-        else if (status.isEmpty() && !backend.statusText().contains("比格熊")) {
-            if (!backend.recognizeClip("zh")) status=backend.statusText();
-            else wait();
-        }
+        const auto remembered=backend.rememberedSubtitleChoice();
+        const bool started=backend.recognizeCaptions(QStringLiteral("zh"),QStringLiteral("track"),
+            remembered.value("sourceId").toString(),QString(),QString(),false,trackIds,6,16,false,0,0);
+        if (started) wait();
         if (status.isEmpty()) status=backend.statusText();
         std::cout<<status.toStdString()<<std::endl;
         if (backend.recognizing() || !status.contains("比格熊") || backend.revision()!=rev || backend.captionData()!="[]") return 301;
+        return 0;
+    }
+    if (arguments.contains("--self-test-caption-r2")) {
+        // Comprehensive R2.1 automated self-test covering V6, V8 geometry, V9 fonts, V16 layout, V17 style, V18 split/merge/stale-rev.
+        QTemporaryDir tmp;
+        if (!tmp.isValid()) return 400;
+        backend.setSettingsFileForTest(tmp.filePath("r2.ini"));
+        if (!backend.createProject(tmp.filePath("r2"),"r2","R2",640,360,25,1) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 401;
+        auto seqJson = [&]{ return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object(); };
+        auto clipCount = [&]{
+            int n = 0;
+            for (const auto* k : {"videoTracks","audioTracks"})
+                for (const auto& tv : seqJson()[k].toArray())
+                    n += tv.toObject()["clips"].toArray().size();
+            return n;
+        };
+        const int origClips = clipCount();
+        const auto origSeqJson = backend.sequenceJson();
+        const auto cuesJson = QStringLiteral(R"([
+            {"id":"c1","begin":10,"end":50,"language":"zh","layer":0,"text":"你好世界","color":"#112233","size":40,"x":50,"y":80,"visible":true,"role":"subtitle","binding":"timeline","clipId":""},
+            {"id":"c2","begin":55,"end":90,"language":"zh","layer":0,"text":"第二句测试","color":"#445566","size":48,"x":50,"y":85,"visible":false,"role":"subtitle","binding":"timeline","clipId":""},
+            {"id":"c3","begin":10,"end":50,"language":"en","layer":0,"text":"Hello","color":"#778899","size":42,"x":50,"y":70,"visible":true,"role":"subtitle","binding":"timeline","clipId":""},
+            {"id":"c4","begin":10,"end":50,"language":"zh","layer":1,"text":"标题","color":"#AABBCC","size":72,"x":50,"y":25,"visible":true,"role":"title","title":true,"binding":"timeline","clipId":""}
+        ])");
+        if (!backend.saveCaptions(cuesJson, backend.revision(), backend.currentSequenceIdQml())) return 402;
+        // V17: Single-field style update on whole subtitle track (same language & layer, incl. hidden c2; excludes c3/c4 & keeps x/y/color).
+        if (!backend.applySingleStyleField("track", "c1", {"c1"}, "size", 64, backend.revision(), backend.currentSequenceIdQml()).isEmpty()) return 403;
+        auto loadCaps = [&]{ return QJsonDocument::fromJson(backend.captionData().toUtf8()).array(); };
+        auto findCue = [&](const QString& id) -> QJsonObject {
+            for (const auto& v : loadCaps()) if (v.toObject()["id"].toString() == id) return v.toObject();
+            return {};
+        };
+        if (findCue("c1")["size"].toInt() != 64 || findCue("c1")["color"].toString() != "#112233" || findCue("c1")["x"].toInt() != 50) return 404;
+        if (findCue("c2")["size"].toInt() != 64 || findCue("c2")["color"].toString() != "#445566" || findCue("c2")["visible"].toBool()) return 405;
+        if (findCue("c3")["size"].toInt() != 42 || findCue("c4")["size"].toInt() != 72) return 406;
+        if (!backend.undo() || findCue("c1")["size"].toInt() != 40 || findCue("c2")["size"].toInt() != 48) return 407;
+        // V8: Layout geometry matches visible cues at frame 20 (c1, c3, c4; hidden c2 excluded).
+        const auto boxes = backend.captionBoxesAt(20);
+        if (boxes.size() != 3) return 408;
+        // V9: System fonts load & cache; missing font path reports unavailable without mutation.
+        backend.ensureSystemFontsLoaded();
+        if (backend.systemFontFamilies().isEmpty() || backend.captionFontAvailable("Manduo-Definitely-Missing-Font-R2")) return 409;
+        // V18: Split at cursor uses playhead inside cue, never duplicates full text.
+        const auto splitRes = backend.splitCaptionAtText("c1", 2, 30, backend.revision(), backend.currentSequenceIdQml());
+        if (!splitRes.value("ok").toBool()) return 410;
+        const auto leftCue = findCue("c1");
+        const auto rightCue = findCue(splitRes.value("rightId").toString());
+        if (leftCue["text"].toString() != "你好" || rightCue["text"].toString() != "世界" ||
+            leftCue["end"].toInt() != 30 || rightCue["begin"].toInt() != 30) return 411;
+        // Stale revision rejected.
+        if (backend.saveCaptions(cuesJson, backend.revision() - 1, backend.currentSequenceIdQml())) return 412;
+        if (backend.deleteCaptions({}, backend.revision(), backend.currentSequenceIdQml())) return 413;
+        // V6: Delete safety with BOTH rippleTrim=false and rippleTrim=true, follow on/off, never deletes video/audio clips!
+        for (bool ripple : {false, true}) {
+            backend.setLayoutValue("rippleTrim", ripple);
+            // Select caption, delete via deleteSelected -> ONLY removes caption, clipCount unchanged!
+            if (!backend.selectCaptions({rightCue["id"].toString()}, rightCue["id"].toString(), backend.revision(), backend.currentSequenceIdQml())) return 414;
+            if (backend.editTargetKind() != "caption" || !backend.selectedClipId().isEmpty()) return 415;
+            if (backend.rippleDeleteSelected()) return 416; // ripple disabled in caption context
+            if (!backend.deleteSelected()) return 417;
+            if (clipCount() != origClips || !backend.selectedClipId().isEmpty() || !backend.editTargetKind().isEmpty()) return 418;
+            // Empty target delete & rippleDelete must NOT fall back to playhead clip!
+            backend.setPlayhead(20);
+            if (backend.deleteSelected() || backend.rippleDeleteSelected() || clipCount() != origClips) return 419;
+            if (!backend.undo()) return 420;
+        }
+        // V16: SubtitleLayout unit checks (6/16 default, 100 vs 101ms merge boundary, invalid prefs, word-timed split).
+        {
+            using namespace manduo::application;
+            if (validateLengthPrefs(0, 16) || validateLengthPrefs(10, 5) || validateLengthPrefs(1, 121)) return 421;
+            if (!validateLengthPrefs(1, 1) || !validateLengthPrefs(120, 120) || !validateLengthPrefs(6, 16)) return 422;
+            std::vector<TimedSegment> m100 = {{0, 1000, "清晨", {}}, {1100, 2000, "江面很美", {}}};
+            std::vector<TimedSegment> m101 = {{0, 1000, "清晨", {}}, {1101, 2000, "江面很美", {}}};
+            std::vector<TimedSegment> mend = {{0, 1000, "清晨。", {}}, {1050, 2000, "江面很美", {}}};
+            if (mergeShortCues(m100, {6, 16}).size() != 1) return 423;
+            if (mergeShortCues(m101, {6, 16}).size() != 2) return 424;
+            if (mergeShortCues(mend, {6, 16}).size() != 2) return 425;
+            TimedSegment noUnits{0, 4000, "这是一条没有词级时间戳并且明显超过十六个字的长字幕测试", {}};
+            bool ovf = false;
+            const auto spNo = splitLongCue(noUnits, {6, 16}, &ovf);
+            if (!ovf || spNo.size() != 1) return 426;
+            TimedSegment withUnits{0, 4000, "清晨江面非常安静，远处的渔船慢慢靠岸了。", {
+                {0,500,"清晨"},{500,1000,"江面"},{1000,1500,"非常"},{1500,2000,"安静，"},
+                {2000,2500,"远处的"},{2500,3000,"渔船"},{3000,3500,"慢慢"},{3500,4000,"靠岸了。"}
+            }};
+            bool ovf2 = false;
+            const auto spYes = splitLongCue(withUnits, {6, 16}, &ovf2);
+            if (ovf2 || spYes.size() != 2 || spYes[0].endMs != 2000 || spYes[1].startMs != 2000) return 427;
+        }
+        // V10/V14: Mixdown planner excludes unselected tracks & isolates range.
+        const auto plan = backend.planCaptionMixdown({{"scope","track"},{"trackIds",QStringList{}},{"sequenceId",backend.currentSequenceIdQml()},{"expectedRevision",backend.revision()}});
+        if (plan.value("ok").toBool()) return 428; // empty trackIds rejected
+        const auto planAll = backend.planCaptionMixdown({{"scope","track"},{"trackIds",QStringList{"A1"}},{"sequenceId",backend.currentSequenceIdQml()},{"expectedRevision",backend.revision()}});
+        if (!planAll.value("ok").toBool() || planAll.value("estimatedRequests").toInt() != 1) return 429;
+        // Verify original media tracks never mutated.
+        if (clipCount() != origClips) return 430;
+        // V14: 25fps 40-cut continuous mixdown on A1 [250, 370) excluding A2 + cross-cut [280, 340) mapping.
+        {
+            QTemporaryDir tmp14;
+            if (!tmp14.isValid()) return 431;
+            backend.setSettingsFileForTest(tmp14.filePath("v14.ini"));
+            if (!backend.createProject(tmp14.filePath("v14"), "v14", "V14", 640, 360, 25, 1)) return 431;
+            const int v14Code = backend.verifyMixdownV14ForTest(arguments.last());
+            if (v14Code != 0) return v14Code;
+        }
+        (void)origSeqJson;
+        std::cout << "PASS R2.1 caption self-test (V6/V8/V9/V10/V14/V16/V17/V18)" << std::endl;
         return 0;
     }
     if (arguments.contains("--self-test-custom-subtitle")) {
@@ -5734,9 +5844,7 @@ int main(int argc, char* argv[]) {
             if (!capture("fades.png") || !backend.undo() || !backend.undo()) return 314;
             return 0;
         }
-        if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(-1))) ||
-            !QMetaObject::invokeMethod(dlg,"append",Q_ARG(QVariant,QVariant(false))) ||
-            !capture("captions.png")) return 224;
+        if (!QMetaObject::invokeMethod(dlg,"openRecognize") || !capture("captions.png")) return 224;
         QMetaObject::invokeMethod(dlg,"close");
         auto* rate=win->findChild<QObject*>("rateDialog");
         if (!rate || !QMetaObject::invokeMethod(rate,"open") || !capture("rate.png")) return 291;
@@ -5773,16 +5881,12 @@ int main(int argc, char* argv[]) {
         if (!capture("lanes.png")) return 256;
         auto* lanes=win->findChild<QObject*>("captionLanes");
         if (!lanes || lanes->property("contentHeight").toInt()!=60) return 257;
-        if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(0))) ||
-            !QMetaObject::invokeMethod(dlg,"alignAudio")) return 258;
+        if (!QMetaObject::invokeMethod(win,"openCaptionManager",Q_ARG(QVariant,QVariant("")),Q_ARG(QVariant,QVariant(false)))) return 258;
         settle();
-        const auto cue=dlg->property("cue").value<QJSValue>();
         const auto sound=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["audioTracks"].toArray().first()
             .toObject()["clips"].toArray().first().toObject()["timeline"].toObject();
-        std::cout<<"caption="<<cue.property("begin").toInt()<<","<<cue.property("end").toInt()<<" sound="<<sound["end"].toInt()<<std::endl;
-        if (!cue.isObject() || cue.property("begin").toInt()!=sound["begin"].toInt() ||
-            cue.property("end").toInt()!=sound["end"].toInt() || sound["end"].toInt()!=240) return 259;
-        QMetaObject::invokeMethod(dlg,"close");
+        std::cout<<"sound="<<sound["end"].toInt()<<std::endl;
+        if (sound["end"].toInt()!=240) return 259;
         backend.createProject(QDir(layoutOut).filePath("empty"),"empty","Empty",640,360);
         return 0;
     }

@@ -227,7 +227,6 @@ Rectangle {
     MdDialog {
         id: draftDialog
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "编辑备注尚未保存"
         contentItem: ColumnLayout {
             spacing: 10

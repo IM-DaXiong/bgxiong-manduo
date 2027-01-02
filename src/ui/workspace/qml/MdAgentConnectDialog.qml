@@ -42,7 +42,7 @@ MdDialog {
     onOpened: if (copyAgent.enabled) copyAgent.forceActiveFocus()
 
     heading: "比格熊 · 外部智能体接入"
-    width: Math.min(580, parent ? parent.width * 0.92 : 580)
+    initialWidth: 580
     contentItem: ColumnLayout {
         spacing: 10
         Text {

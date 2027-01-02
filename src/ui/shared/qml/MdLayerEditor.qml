@@ -7,9 +7,8 @@ MdDialog {
     id: dlg
     objectName: "layerEditor"
     parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.min(parent ? parent.width-20 : 950,950)
-    height: Math.min(parent ? parent.height-20 : 670,670)
+    initialWidth: 950
+    initialHeight: 670
     heading: layerMode ? "调整图层" : "蒙版与校色"
     property bool layerMode: false
     property int baseRevision: -1

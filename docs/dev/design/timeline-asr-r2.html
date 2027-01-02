@@ -1,0 +1,414 @@
+<!doctype html><html lang=zh-CN><meta charset=utf-8><title>漫朵 · 字幕编辑 R2.1</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0e1015;color:#edf0f6;font:14px "Microsoft YaHei UI",sans-serif;user-select:none}button,select,input{font:inherit;color:inherit;border:1px solid #404654;background:#222731;border-radius:5px;padding:5px 10px;min-width:0}button,select{cursor:pointer}button:hover{background:#384253}button:disabled{opacity:.45;cursor:default}button.main{background:#2463ec;border-color:#397bff;font-weight:bold}header,footer,.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,footer{padding:8px 14px;background:#191d25}small,.dim{color:#a6b1c5}.grow{flex:1}main{display:grid;grid-template-columns:clamp(300px,31%,480px) 1fr;height:62vh;gap:5px;margin:5px}aside,section,article{background:#181b22;padding:12px;overflow:auto}aside>*{margin-bottom:10px}section{display:flex;flex-direction:column;gap:8px}.image{margin:auto;aspect-ratio:16/9;width:min(100%,calc((62vh - 100px)*1.77));position:relative;overflow:hidden;background:linear-gradient(#497199,#edbd9a 55%,#638199 56%,#1b3744);container-type:inline-size}.image svg{width:100%;height:100%}#txt{position:absolute;white-space:nowrap;transform:translate(-50%,-50%);padding:4px 9px;text-shadow:0 2px 6px #0009;cursor:grab;font-weight:bold;color:white;outline:1px solid #95c6ff}
+.card{position:relative;border:1px solid #353b49;border-radius:5px;background:#212530;padding:8px 40px 8px 10px;cursor:pointer;line-height:1.7;margin:5px 0;overflow-wrap:anywhere}.picked{background:#1b2d4c;border-color:#6398ff}.x{background:none;border:0;width:30px;height:30px;font-size:20px;padding:0}.card .x{position:absolute;top:4px;right:4px}.card .x:hover{background:#9a3345}input{background:#10141b}#edit{border-top:1px solid #343945;padding-top:10px}#edit>*{margin:5px 0}#edit input[type=number]{width:68px}article{margin:5px;padding:8px 14px}.lane{background:repeating-linear-gradient(90deg,#212632 0 calc(10% - 1px),#393d45 10%);margin:4px 0;display:flex;align-items:center;height:32px}.lane b{width:80px;padding-left:6px}.clip{background:#32578b;border-radius:3px;padding:4px 10px;width:28%;cursor:grab;white-space:nowrap;overflow:hidden}.clip.active{outline:1px solid #83beff}.video{background:#4c5869;width:78%;cursor:default}.audio{background:repeating-linear-gradient(90deg,#235449 0 3px,#3a7768 3px 5px);width:78%}
+#shade{position:fixed;z-index:10;inset:0;background:#0009}#box{background:#191c24;border:1px solid #475063;box-shadow:0 16px 70px #0009;border-radius:9px;position:absolute;display:flex;flex-direction:column}#bar{cursor:move;font-size:19px;padding:0 8px 0 16px;min-height:40px;flex-wrap:nowrap;border-radius:9px 9px 0 0;border-bottom:1px solid #303644}#body{overflow:auto;flex:1;padding:10px 16px}#body>.line{margin-bottom:12px}footer{border-radius:0 0 9px 9px;border-top:1px solid #383f4d;padding:10px 16px;flex-wrap:nowrap}#status{min-width:0;overflow-wrap:anywhere;max-height:60px;overflow:auto}.track{display:grid;grid-template-columns:24px 38px 1fr 58px 74px;align-items:center;padding:10px 4px;border-bottom:1px solid #303644;cursor:pointer}.track:has(:checked){background:#1b2941}input[type=checkbox]{accent-color:#336ffe;width:16px;height:16px}#body select{max-width:100%}.edge{position:absolute}#handle{position:absolute;right:2px;bottom:2px;color:#798595;pointer-events:none} [hidden]{display:none!important}
+.knob{position:absolute;background:white;width:8px;height:8px;cursor:nwse-resize}
+.nw,.ne{top:-4px}.sw,.se{bottom:-4px}.nw,.sw{left:-4px}.ne,.se{right:-4px}.ne,.sw{cursor:nesw-resize}
+#txt{touch-action:none;max-width:96%;white-space:pre-wrap;overflow-wrap:anywhere;text-align:center;width:max-content}
+#txt:active{cursor:grabbing}#txt.preview{outline:none;cursor:pointer}#txt.preview i{display:none}
+#bar,#box .edge{touch-action:none}#closeBox{height:32px;width:32px}
+#notice{color:#b7ceff}#list:empty:after{content:"暂无字幕";color:#a6b1c5}
+#edit input#family{min-width:75px}#list .x{z-index:1}
+.lane{position:relative}.lane b{width:74px;font-size:13px}.lane .clip{min-width:0;text-overflow:ellipsis}.lane .cue{position:absolute}
+aside,section{min-width:0}main{grid-template-columns:clamp(352px,32%,480px) minmax(0,1fr)}.image{flex-shrink:0}
+#box header,#box footer{flex-shrink:0}footer button{flex-shrink:0}
+@media(max-width:760px){
+main{height:auto;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto}
+section{grid-row:1;position:sticky;top:0;z-index:2;padding:6px;gap:4px}
+aside{max-height:44vh}.image{width:min(100%,max(225px,55vh))}
+.track{grid-template-columns:24px 36px 1fr 48px 50px}
+footer{padding:8px;gap:6px}footer button{padding:5px 7px}
+}
+textarea{background:#10141b;resize:vertical;font:inherit;color:inherit;border:1px solid #404654;border-radius:5px;padding:6px;display:block;width:100%}#lengths input{width:68px}
+#manager .line{margin-bottom:9px}#manager input{width:80px}#manager button:not(.x){padding:5px 8px}
+#list .card{white-space:pre-wrap}.managing #list{max-height:175px;overflow:auto}.managing main{grid-template-columns:min(42%,540px) minmax(0,1fr)}
+.managing #edit{padding-top:4px}.managing #edit>*{margin:3px 0}.managing #list.whole{max-height:45vh}
+#list .card small{display:inline-block;margin-bottom:2px}.managing #edit textarea{min-height:40px}
+#body>.line{margin-bottom:8px}#body p{margin:10px 0}.track{padding:8px 4px}
+@media(max-width:800px){.managing main{grid-template-columns:minmax(0,1fr)}}
+.managing .card{padding-block:5px;line-height:1.45}.managing #edit textarea{height:42px}.managing #manager .line{margin-bottom:6px}.managing aside>*{margin-bottom:6px}
+.lane .cue{border-right:2px solid #141a23}
+</style>
+<header><b>漫朵</b>　沿江纪行 <small>R2.1 样稿 · 模拟数据</small><span class=grow></span><button id=undo>撤销</button><button id=redo>重做</button><button id=manage>字幕管理</button><button id=openASR class=main>识别字幕</button></header>
+<main><aside><div id=tools class=line><b class=grow>字幕与标题</b><button id=addTitle>＋ 标题</button><button id=addText>＋ 文字</button><button id=add>＋ 字幕</button></div><div id=manager hidden>
+<div class=line><b class=grow>字幕管理</b><small>字幕 zh · 图文 1</small><button class=x id=back aria-label="收起字幕管理">×</button></div>
+<div class=line><button id=full>全文编辑</button><button id=splitBtn>光标拆分</button><button id=mergeNext>合并下句</button><button id=mergeAll>整轨合并</button></div>
+<div class=line><input id=seekText class=grow placeholder="查找"><input id=repl class=grow placeholder="替换为"><button id=replaceBtn>全部替换</button></div>
+<div class=line><small class=grow id=hit></small>播放头帧 <input id=splitFrame type=number value=80><button id=breakLine>插入换行</button></div>
+</div><div id=list></div>
+<div id=edit><div class=line><b class=grow>文字样式</b><button id=fold class=x aria-label="收起精调">×</button></div><textarea id=copy rows=2 style="width:100%"></textarea><div class=line id=styleRow>样式范围 <select id=who><option>整条字幕轨<option>仅此条</select><small id=affected></small></div><div class=line>字体 <input class=grow id=family list=fonts placeholder="搜索系统字体"><datalist id=fonts><option>微软雅黑<option>宋体<option>黑体<option>楷体<option>Arial</datalist>字号 <input type=number id=size min=8 max=360></div><div class=line>横向 % <input type=number min=0 max=100 id=xx>纵向 % <input type=number min=0 max=100 id=yy></div><div class=line>图文轨 <select id=layer><option value=1>图文 1<option value=2>图文 2</select><span class=grow></span><small>实时同步</small></div></div></aside>
+<section><div class=line><b>节目</b><span class=grow></span><small>适应窗口</small></div><div class=image id=pic><svg viewBox="0 0 800 450" preserveAspectRatio="none"><circle cx="580" cy="177" r="44" fill="#ffe3b6"/><path fill="#696f86" d="M0 120L85 140 190 113 259 175 314 162 423 218 540 225 670 170 800 138V254H0Z"/><path fill="#394e63" d="M0 143L70 160 130 198 250 215 310 244 470 257 0 275M800 130L703 175 664 211 535 248 800 267"/><path fill="#1a3341" d="M0 173L85 211 145 268 300 291 0 316M800 189L705 245 605 270 800 291"/><path stroke="#eecda0" opacity=".7" stroke-width="3" d="M551 259h54m-62 7h43m-27 9h53m-77 7h53m-20 11h50m-83 13h71m-33 14h32m-69 15h47"/><path fill="#122636" d="M0 344L180 390 440 450H0M800 320L723 345 660 396 479 450H800"/></svg><div id=txt tabindex=-1><span id=labelText></span><i class="knob nw"></i><i class="knob ne"></i><i class="knob sw"></i><i class="knob se"></i></div></div><div class=line><span id=tc></span><span class=grow></span><small id=notice role=status></small></div></section></main>
+<article><div class=line><b>时间线</b>　<small>25 fps　 ·　 00:00 – 00:06</small></div><div id=lanes></div><div class=lane><b>V1</b><span class="clip video">江面 · 01.mp4</span></div><div class=lane><b>A1</b><span class="clip audio">旁白.wav</span></div><div class=lane><b>A2</b><span class="clip audio">环境音.wav</span></div><div class=lane><b>A3</b><span class="clip audio">人物对白.wav</span></div><div class=lane><b>A4</b><span class="clip audio">现场收音.wav</span></div></article>
+<div id=shade hidden><div id=box role=dialog aria-modal=true aria-label="标题与字幕"><header id=bar><span class=grow>标题与字幕</span><button id=closeBox class=x aria-label="关闭窗口">×</button></header>
+<div id=body><div class=line><b>语音识别</b><span>比格熊</span> · Qwen3-ASR <span class=dim>中文 · zh</span></div><div class=line>识别范围 <select id=scope><option>所选整轨<option>时间线选区<option>所选片段</select><span class=grow></span><button id=all>全选</button><button id=none>清空</button></div><div id=tracks></div><p id=count></p><div class=line id=mix hidden><b>识别输入</b><small id=mixInfo></small></div><div class=line id=lengths>建议最短 <input id=minChars type=number min=1 max=120 value=6> 字　最长 <input id=maxChars type=number min=1 max=120 value=16> 字 <button id=defaults>恢复默认</button></div><div class=line><span class=dim>模拟回执</span><select id=result><option>成功<option>服务返回空结果<option>时间码越界<option>提交后断线<option>超限分块 · 部分失败</select></div></div>
+<footer><span class=grow id=status role=status></span><button id=cancel>取消</button><button class=main id=run>识别字幕</button></footer><span id=handle>◢</span></div></div>
+<script>
+const byId = id => document.getElementById(id)
+const clamp=(x,a,b)=>Math.max(a,Math.min(x,b))
+const msg=byId('status'), checks=[], historyStack=[]
+let preciseOpen=false,whole=false,keyAt=0,lastKey='',redoStack=[]
+let serial=0, selected=null, frame=0, previous=null, when=0
+function make(s,k,l,t) {
+  return {id:++serial,s,k,l,t,len:50,x:50,y:l===1?84:46,n:l===1?48:94,f:'微软雅黑'}
+}
+let rows=[make('江上初晴','标题',2,0),make('清晨，江面渐渐亮了起来。','字幕',1,55),make('远处的渔船靠岸了。','字幕',1,105)]
+const snapshot=()=>structuredClone(rows)
+const entry=()=>rows.find(r=>r.id===selected)
+function remember(key='') {
+  const now=performance.now()
+  if(!key||key!==lastKey||now-keyAt>300)historyStack.push(snapshot())
+  lastKey=key;keyAt=now;redoStack=[]
+}
+function styleGroup(r){
+  return r?.k==='字幕'&&who.selectedIndex===0?rows.filter(c=>c.k==='字幕'&&c.l===r.l):[r]
+}
+const managedRows=()=>rows.filter(r=>r.k==='字幕'&&r.l===1).sort((a,b)=>a.t-b.t)
+function matches(){
+  const n=seekText.value?managedRows().reduce((v,r)=>v+r.s.split(seekText.value).length-1,0):0
+  hit.textContent=seekText.value?'找到 '+n+' 处':'共 '+managedRows().length+' 条'
+  replaceBtn.disabled=!n
+}
+function paint(){
+  const r=entry()||rows.find(r=>r.t<=frame&&frame<r.t+r.len)
+  tc.textContent='第 '+frame+' 帧'
+  txt.hidden=!r
+  if(!r)return
+  txt.classList.toggle('preview',!selected)
+  labelText.textContent=r.s
+  Object.assign(txt.style,{left:r.x+'%',top:r.y+'%',fontSize:r.n/19.2+'cqw',fontFamily:r.f||'sans-serif'})
+  if(selected) {
+    for(const [el,key] of [[xx,'x'],[yy,'y'],[size,'n'],[family,'f'],[copy,'s'],[layer,'l']])
+      if(document.activeElement!==el)el.value=r[key]
+  }
+}
+function refresh(){
+  paint()
+  undo.disabled=!historyStack.length;redo.disabled=!redoStack.length;matches()
+  list.replaceChildren()
+  lanes.replaceChildren()
+  const duration=Math.max(160,...rows.map(r=>r.t+r.len+2))
+  for(const l of [2,1]){
+    const lane=document.createElement('div')
+    lane.className='lane'
+    lane.innerHTML='<b>图文 '+l+'</b>'
+    lane.ondragover=e=>e.preventDefault()
+    lane.ondrop=e=>{
+      e.preventDefault()
+      const r=rows.find(r=>r.id===Number(e.dataTransfer.getData('text/plain')))
+      if(r)move(r,l)
+    }
+    lanes.append(lane)
+    for(const r of rows.filter(r=>r.l===l)){
+      const b=document.createElement('div')
+      b.id='block'+r.id
+      b.className='clip cue'+(selected===r.id?' active':'')
+      b.textContent=r.s
+      b.style.left='calc(74px + (100% - 74px) * '+r.t/duration+')'
+      b.style.width='calc((100% - 74px) * '+r.len/duration+')'
+      b.draggable=true
+      b.ondragstart=e=>e.dataTransfer.setData('text/plain',String(r.id))
+      b.onclick=()=>pick(r)
+      lane.append(b)
+    }
+  }
+  for(const r of manager.hidden?rows:managedRows()){
+    const a=document.createElement('div')
+    a.className='card'+(r.id===selected?' picked':'')
+    a.innerHTML='<small>'+r.k+'　·　图文 '+r.l+'　　'+r.t+' – '+(r.t+r.len)+' 帧</small><button class=x aria-label="删除此段">×</button>'
+    a.append(document.createElement('br'))
+    if(!whole)a.append(r.s)
+    else {const field=document.createElement('textarea');field.value=r.s;field.onfocus=()=>{selected=r.id;frame=r.t;paint()};field.onclick=e=>e.stopPropagation();field.oninput=()=>{if(!field.value.trim())return;remember('text'+r.id);r.s=field.value;paint();matches();undo.disabled=false;redo.disabled=true;byId('block'+r.id).textContent=r.s};a.append(field)}
+    a.onclick=()=>pick(r)
+    a.querySelector('button').onclick=e=>{
+      e.stopPropagation()
+      if(e.detail<2)removeCue(r.id)
+    }
+    list.append(a)
+  }
+  edit.hidden=!preciseOpen||!selected||whole
+  styleRow.hidden=entry()?.k!=='字幕'
+  affected.textContent=entry()?styleGroup(entry()).length+' 条':''
+  for(const node of edit.querySelectorAll('input,select'))node.disabled=!selected
+  if(!selected)copy.value=''
+  splitBtn.disabled=mergeNext.disabled=breakLine.disabled=!managedRows().includes(entry())||whole
+}
+function choose(r,precise=false){
+  selected=r?.id||null
+  if(r)frame=r.t
+  who.selectedIndex=0
+  preciseOpen=Boolean(r)&&(precise||!manager.hidden)
+  previous=null
+  notice.textContent=''
+  refresh()
+}
+function pick(r){
+  const now=performance.now()
+  if(!manager.hidden&&!managedRows().includes(r))openManager(false)
+  choose(r,previous===r.id&&now-when<450)
+  previous=r.id;when=now
+}
+function removeCue(id){
+  if(!id||!rows.some(r=>r.id===id))return
+  remember()
+  rows=rows.filter(r=>r.id!==id)
+  if(selected===id)selected=null
+  notice.textContent='已删除 1 段'
+  refresh()
+}
+function historyMove(from,to){
+  if(!from.length)return
+  to.push(snapshot());rows=from.pop();lastKey=''
+  choose(entry()||null,preciseOpen)
+}
+undo.onclick=()=>historyMove(historyStack,redoStack)
+redo.onclick=()=>historyMove(redoStack,historyStack)
+function move(r,l){
+  if(!r||r.l===l)return
+  if(rows.some(a=>a.id!==r.id&&a.l===l&&r.t<a.t+a.len&&a.t<r.t+r.len)) {
+    notice.textContent='目标区间已有图文，请另选轨道'
+    layer.value=r.l
+    return
+  }
+  remember()
+  r.l=l
+  if(!manager.hidden)openManager(false)
+  choose(r)
+}
+for(const [el,k] of [[copy,'s'],[family,'f'],[xx,'x'],[yy,'y'],[size,'n']]){
+  el.oninput=()=>{
+    if(!entry())return
+    if(el.type==='number'&&(!el.value||!el.checkValidity())||k==='s'&&!el.value.trim())return
+    remember(k+selected)
+    const targets=k==='n'||k==='f'?styleGroup(entry()):[entry()]
+    for(const row of targets)row[k]=el.type==='number'?+el.value:el.value
+    refresh()
+  }
+  el.onchange=()=>{if(entry())el.value=entry()[k]}
+}
+layer.onchange=()=>move(entry(),+layer.value)
+fold.onclick=()=>{preciseOpen=false;refresh()}
+who.onchange=refresh
+for(const [button,role] of [[add,'字幕'],[addTitle,'标题'],[addText,'文字']]){
+  button.onclick=()=>{
+    const r=make('新'+role,role,role==='字幕'?1:2,Math.max(0,...rows.map(a=>a.t+a.len+5)))
+    remember()
+    rows.push(r)
+    selected=r.id
+    choose(r,true)
+    copy.focus();copy.select()
+  }
+}
+let endGesture=null
+function drag(el,start){
+  el.onpointerdown=e=>{
+    if(e.target.closest('button')||e.button!==0)return
+    const update=start(e)
+    if(!update)return
+    el.setPointerCapture(e.pointerId)
+    el.onpointermove=m=>update(m.clientX-e.clientX,m.clientY-e.clientY)
+    endGesture=cancelled=>{
+      el.onpointermove=null
+      endGesture=null
+      update.finish?.(cancelled)
+      if(el.hasPointerCapture(e.pointerId))el.releasePointerCapture(e.pointerId)
+    }
+    el.onpointerup=()=>endGesture?.(false)
+    el.onpointercancel=el.onlostpointercapture=()=>endGesture?.(true)
+  }
+}
+drag(txt,e=>{
+  if(!entry()){choose(rows.find(r=>r.t<=frame&&frame<r.t+r.len));return}
+  const r=entry(), before=snapshot(), {x,y,n}=r
+  const scale=e.target.classList.contains('knob')
+  const sign=e.target.matches('.nw,.sw')?-1:1
+  const update=(dx,dy)=>{
+    if(scale){for(const row of styleGroup(r))row.n=clamp(n+dx*sign,8,360)}
+    else {
+      r.x=clamp(Math.round(x+dx*100/pic.clientWidth),0,100)
+      r.y=clamp(Math.round(y+dy*100/pic.clientHeight),4,96)
+    }
+    paint()
+  }
+  update.finish=cancelled=>{
+    if(cancelled)rows=before
+    else if(JSON.stringify(before)!==JSON.stringify(rows)){historyStack.push(before);redoStack=[]}
+    refresh()
+  }
+  return update
+})
+txt.ondblclick=()=>choose(entry(),true)
+choose(rows[0],true)
+function openManager(show){
+  document.body.classList.toggle('managing',show)
+  manager.hidden=!show;tools.hidden=show
+  whole=false;list.classList.remove('whole');full.textContent='全文编辑'
+  choose(show?managedRows()[0]:entry(),show)
+}
+manage.onclick=()=>openManager(true)
+back.onclick=()=>openManager(false)
+full.onclick=()=>{whole=!whole;list.classList.toggle('whole',whole);full.textContent=whole?'逐句校对':'全文编辑';refresh()}
+seekText.oninput=matches
+replaceBtn.onclick=()=>{
+  const a=managedRows(),next=a.map(r=>r.s.split(seekText.value).join(repl.value))
+  if(next.some(s=>!s.trim())){notice.textContent='替换后有空句';return}
+  if(!a.some((r,i)=>r.s!==next[i]))return
+  remember();a.forEach((r,i)=>r.s=next[i]);refresh();notice.textContent='已替换'
+}
+breakLine.onclick=()=>{copy.setRangeText('\n',copy.selectionStart,copy.selectionStart,'end');copy.oninput();copy.focus()}
+splitBtn.onclick=()=>{
+  const r=entry(),i=copy.selectionStart
+  if(!r||!r.s.slice(0,i).trim()||!r.s.slice(i).trim()||r.len<2){notice.textContent='请将光标放在句中';return}
+  const cut=Number(splitFrame.value)
+  if(!Number.isInteger(cut)||cut<=r.t||cut>=r.t+r.len){notice.textContent='请设置句内播放头帧';return}
+  remember()
+  rows.push({...r,id:++serial,t:cut,len:r.t+r.len-cut,s:r.s.slice(i)})
+  r.len=cut-r.t;r.s=r.s.slice(0,i);refresh()
+}
+function merge(allRows){
+  const a=managedRows(),index=a.indexOf(entry())
+  const g=allRows?a:a.slice(index,index+2)
+  if(g.length<2){notice.textContent='没有相邻字幕';return}
+  remember()
+  g[0].s=g.map(r=>r.s).join('')
+  g[0].len=g.at(-1).t+g.at(-1).len-g[0].t
+  rows=rows.filter(r=>!g.slice(1).includes(r));choose(g[0],true)
+}
+mergeNext.onclick=()=>merge(false)
+mergeAll.onclick=()=>merge(true)
+
+// 独立样稿。仅模拟识别，不访问设备音频、项目或外部服务。
+const bounds=()=>{const {x,y,width,height}=box.getBoundingClientRect();return [x,y,width,height]}
+function rect(x,y,w,h){
+  w=Math.min(innerWidth-16,Math.max(340,w))
+  h=Math.min(innerHeight-16,Math.max(260,h))
+  Object.assign(box.style,{left:clamp(x,8,innerWidth-w-8)+'px',top:clamp(y,8,innerHeight-h-8)+'px',width:w+'px',height:h+'px'})
+}
+let restore=null, positioned=false, timer=null, retry=false
+function fit(){rect(8,8,innerWidth-16,innerHeight-16)}
+bar.ondblclick=e=>{
+  if(e.target.closest('button'))return
+  if(restore){rect(...restore);restore=null}
+  else {restore=bounds();fit()}
+}
+drag(bar,()=>{
+  if(restore)return
+  const [x,y,w,h]=bounds()
+  return (a,b)=>rect(x+a,y+b,w,h)
+})
+for(const d of ['n','s','w','e','ne','nw','se','sw']){
+  const edge=document.createElement('i')
+  box.append(edge)
+  const l=d.includes('w'),t=d.includes('n'),v=t||d.includes('s'),h=l||d.includes('e')
+  edge.className='edge'
+  edge.style.cssText=(l?'left':'right')+':0;'+(t?'top':'bottom')+':0;width:'+(h?'7px':'100%')+';height:'+(v?'7px':'100%')+';cursor:'+d+'-resize'
+  drag(edge,()=>{
+    if(restore)return
+    const [x,y,w,z]=bounds()
+    return (i,j)=>{
+      const dx=h?(l?clamp(i,8-x,w-340):clamp(i,340-w,innerWidth-8-x-w)):0
+      const dy=v?(t?clamp(j,8-y,z-260):clamp(j,260-z,innerHeight-8-y-z)):0
+      rect(x+(l?dx:0),y+(t?dy:0),w+(l?-dx:dx),z+(t?-dy:dy))
+    }
+  })
+}
+onresize=()=>{if(!shade.hidden)restore?fit():rect(...bounds())}
+const names=['旁白','环境音','人物对白','现场收音']
+tracks.innerHTML=names.map((s,i)=>'<label class=track><input type=checkbox><b>A'+(i+1)+'</b>'+s+'<small>'+(i+1)+' 段</small><small>00:0'+(i+3)+'</small></label>').join('')
+checks.push(...tracks.querySelectorAll('input'))
+const ids=()=>checks.flatMap((c,i)=>c.checked?[i+1]:[])
+function countNow(){
+  const a=ids(),clip=scope.selectedIndex===2
+  const n=scope.selectedIndex===1?a.length:a.reduce((x,y)=>x+y,0)
+  tracks.hidden=all.hidden=none.hidden=clip
+  count.textContent=clip?'请先在时间线明确选择带声片段':a.length?
+    '已选 '+a.map(i=>'A'+i).join('、')+'　共 '+n+' 段'+(scope.selectedIndex===1?'　选区 00:00 – 00:01':''):'请至少选择一条音轨'
+  const seconds=scope.selectedIndex===1?1:Math.max(0,...a.map(id=>id+2))
+  mix.hidden=!a.length||clip
+  mixInfo.textContent='1 份混音　00:0'+seconds+'　约 '+(seconds*32)+' KB　'+(result.selectedIndex===4?'模拟超限 · 2 窗':'1 次提交')+'　模型断句'
+  run.disabled=!a.length||clip
+  const valid=minChars.value&&maxChars.value&&minChars.checkValidity()&&maxChars.checkValidity()&&+minChars.value<=+maxChars.value
+  if(!valid)run.disabled=true
+  msg.textContent=valid?'':'请填 1–120 的整数，最长不能小于最短'
+  retry=false
+  run.textContent='识别字幕'
+}
+minChars.oninput=maxChars.oninput=countNow
+defaults.onclick=()=>{minChars.value=6;maxChars.value=16;countNow()}
+scope.onchange=tracks.onchange=result.onchange=countNow
+all.onclick=none.onclick=e=>{checks.forEach(c=>c.checked=e.target===all);countNow()}
+const shell=document.querySelectorAll('body>header,main,article')
+openASR.onclick=()=>{
+
+  shade.hidden=false
+  shell.forEach(el=>el.inert=true)
+  scope.selectedIndex=result.selectedIndex=0
+  checks.forEach(c=>c.checked=false)
+  countNow()
+  if(!positioned){rect(innerWidth/2-380,innerHeight/2-240,760,480);positioned=true}
+  else restore?fit():rect(...bounds())
+  closeBox.focus()
+}
+function stop(){
+  clearTimeout(timer);timer=null
+  run.textContent='识别字幕'
+  byId('body').inert=false
+  run.disabled=false
+}
+closeBox.onclick=cancel.onclick=()=>{
+  stop()
+  shade.hidden=true
+  shell.forEach(el=>el.inert=false)
+  openASR.focus()
+}
+run.onclick=()=>{
+  if(timer){stop();countNow();msg.textContent='已停止 · 未写入';return}
+  const input=ids(),mode=result.selectedIndex
+  run.textContent='停止'
+  byId('body').inert=true
+  msg.textContent=retry?'正在重试第 2 窗':'正在混音…'
+  timer=setTimeout(()=>{
+    stop()
+    if(mode===1||mode===2) {
+      msg.textContent=mode===1?'服务返回空结果，请核对语言和模型':'时间码越界，请检查片段范围'
+      return
+    }
+    if(mode===3){msg.textContent='结果未知，未写入。请先核实服务任务';run.disabled=true;return}
+    if(mode===4&&!retry){
+      retry=true
+      run.textContent='重试失败项'
+      msg.textContent='第 2 窗失败 · 未写入'
+      return
+    }
+    const seconds=scope.selectedIndex===1?1:Math.max(...input.map(id=>id+2))
+    const batch=[make('江上的雾散了。','字幕',1,0)]
+    batch[0].len=Math.min(46,seconds*25)
+    if(seconds>=5){
+      const next=make('渡船正向我们驶来。','字幕',2,60)
+      next.len=seconds*25-64
+      next.y=84
+      batch.push(next)
+    }
+    if(batch.some(c=>rows.some(r=>c.l===r.l&&c.t<r.t+r.len&&r.t<c.t+c.len))){
+      msg.textContent='示例图文轨已占用，请先撤销上一批'
+      return
+    }
+    remember()
+    rows.push(...batch)
+    closeBox.click()
+    if(!manager.hidden)openManager(false)
+    choose(batch[0])
+    txt.focus()
+    notice.textContent='1 份混音 · 模拟新增 '+batch.length+' 条'
+  },920)
+}
+onkeydown=e=>{
+  if(e.key==='Escape'){
+    if(endGesture)endGesture(true)
+    else if(!shade.hidden)cancel.click()
+    else if(!manager.hidden)openManager(false);else fold.click()
+    return
+  }
+  if(e.key==='Delete'&&shade.hidden&&!endGesture&&!e.repeat&&!e.isComposing&&!e.target.closest('input,textarea,select,button'))removeCue(selected)
+}
+</script></html>

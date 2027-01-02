@@ -54,7 +54,6 @@ Item {
     MdDialog {
         id: guidesDialog
         parent:Overlay.overlay
-        anchors.centerIn:parent
         heading:"审片辅助线"
         onOpened:closeGuides.forceActiveFocus()
         contentItem:ColumnLayout {
@@ -158,6 +157,7 @@ Item {
     property int lastVolume: 75
     function applyOptions() { backend.monitorOptions(program, cycle, Math.round(level.value), silent) }
     signal activated()
+    signal editCaptionRequested(string cueId)
     signal sourceDragging(point position, var info)
     signal sourceReleased(point position, var info)
     signal sourceCanceled()
@@ -238,6 +238,200 @@ Item {
                         visible: status === Image.Ready
                         source: root.program ? backend.programFrameUrl : backend.sourceFrameUrl
                         Guides {anchors.fill:parent}
+                    }
+
+                    // D3 / S5: Direct caption hit/move/resize overlay on program monitor.
+                    Item {
+                        id: captionOverlay
+                        objectName: "programCaptionOverlay"
+                        visible: root.program && !root.transformMode && frame.visible &&
+                                 backend.programVideoWidth > 0 && backend.programVideoHeight > 0
+                        x: frame.x
+                        y: frame.y
+                        width: frame.width
+                        height: frame.height
+                        z: 5
+
+                        property int previewGen: 0
+                        property var gesture: null
+                        property var boxes: []
+                        property var previewCues: null
+
+                        function refreshBoxes() {
+                            if (!root.program || !backend.projectPath || gesture) return
+                            boxes = backend.captionBoxesAt(backend.playhead) || []
+                        }
+                        function scaleX() { return backend.programVideoWidth > 0 ? width / backend.programVideoWidth : 1 }
+                        function scaleY() { return backend.programVideoHeight > 0 ? height / backend.programVideoHeight : 1 }
+
+                        Connections {
+                            target: backend
+                            function onPlayheadChanged() { captionOverlay.refreshBoxes() }
+                            function onCaptionsChanged() { captionOverlay.refreshBoxes() }
+                            function onCaptionSelectionChanged() { captionOverlay.refreshBoxes() }
+                            function onProjectChanged() {
+                                if (captionOverlay.gesture) captionOverlay.cancelGesture()
+                                captionOverlay.refreshBoxes()
+                            }
+                        }
+                        Component.onCompleted: refreshBoxes()
+
+                        function cancelGesture() {
+                            gesture = null
+                            previewCues = null
+                            backend.clearCaptionPreview()
+                            refreshBoxes()
+                        }
+
+                        Shortcut {
+                            sequence: "Esc"
+                            enabled: !!captionOverlay.gesture
+                            onActivated: captionOverlay.cancelGesture()
+                        }
+
+                        Repeater {
+                            model: captionOverlay.boxes.slice().reverse()
+                            delegate: Item {
+                                id: boxItem
+                                required property var modelData
+                                readonly property bool isActive: modelData.id === backend.activeCaptionId
+                                readonly property real sx: captionOverlay.scaleX()
+                                readonly property real sy: captionOverlay.scaleY()
+                                objectName: "programCaptionBox." + modelData.id
+                                x: modelData.x * sx
+                                y: modelData.y * sy
+                                width: Math.max(12, modelData.w * sx)
+                                height: Math.max(12, modelData.h * sy)
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    color: "transparent"
+                                    border.width: boxItem.isActive ? 1.5 : 0
+                                    border.color: backend.displaySkin.accentFill
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    preventStealing: true
+                                    cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                                    onPressed: mouse => {
+                                        root.activated()
+                                        const rev = backend.revision
+                                        const seq = backend.currentSequenceId
+                                        backend.selectCaptions([boxItem.modelData.id], boxItem.modelData.id, rev, seq)
+                                        let cues = []
+                                        try { cues = JSON.parse(backend.captionData() || "[]") } catch (e) { cues = [] }
+                                        const orig = cues.find(c => c.id === boxItem.modelData.id)
+                                        if (!orig) return
+                                        const pt = mapToItem(captionOverlay, mouse.x, mouse.y)
+                                        captionOverlay.gesture = {
+                                            mode: "move", id: orig.id, origX: orig.x, origY: orig.y,
+                                            startPt: pt, rev: rev, seq: seq, cues: cues, moved: false
+                                        }
+                                    }
+                                    onPositionChanged: mouse => {
+                                        const g = captionOverlay.gesture
+                                        if (!pressed || !g || g.mode !== "move" || g.id !== boxItem.modelData.id) return
+                                        if (backend.revision !== g.rev || backend.currentSequenceId !== g.seq) {
+                                            captionOverlay.cancelGesture(); return
+                                        }
+                                        const pt = mapToItem(captionOverlay, mouse.x, mouse.y)
+                                        const dx = pt.x - g.startPt.x
+                                        const dy = pt.y - g.startPt.y
+                                        if (!g.moved && Math.hypot(dx, dy) < 2) return
+                                        g.moved = true
+                                        const nx = Math.max(0, Math.min(100, Math.round(g.origX + (dx / Math.max(1, captionOverlay.width)) * 100)))
+                                        const ny = Math.max(0, Math.min(100, Math.round(g.origY + (dy / Math.max(1, captionOverlay.height)) * 100)))
+                                        const temp = g.cues.map(c => c.id === g.id ? Object.assign({}, c, {x: nx, y: ny}) : c)
+                                        captionOverlay.previewCues = temp
+                                        backend.setCaptionPreview(JSON.stringify(temp), ++captionOverlay.previewGen)
+                                    }
+                                    onReleased: {
+                                        const g = captionOverlay.gesture
+                                        const temp = captionOverlay.previewCues
+                                        captionOverlay.gesture = null
+                                        captionOverlay.previewCues = null
+                                        if (!g || !g.moved || !temp || backend.revision !== g.rev || backend.currentSequenceId !== g.seq) {
+                                            backend.clearCaptionPreview()
+                                            captionOverlay.refreshBoxes()
+                                            return
+                                        }
+                                        backend.saveCaptions(JSON.stringify(temp), g.rev, g.seq)
+                                        captionOverlay.refreshBoxes()
+                                    }
+                                    onDoubleClicked: {
+                                        captionOverlay.cancelGesture()
+                                        root.editCaptionRequested(boxItem.modelData.id)
+                                    }
+                                    onCanceled: captionOverlay.cancelGesture()
+                                }
+
+                                Repeater {
+                                    model: boxItem.isActive ? [
+                                        {cx: 0, cy: 0, dir: -1, cur: Qt.SizeFDiagCursor},
+                                        {cx: 1, cy: 0, dir: 1,  cur: Qt.SizeBDiagCursor},
+                                        {cx: 0, cy: 1, dir: -1, cur: Qt.SizeBDiagCursor},
+                                        {cx: 1, cy: 1, dir: 1,  cur: Qt.SizeFDiagCursor}
+                                    ] : []
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        width: 8; height: 8; radius: 1
+                                        color: "#ffffff"
+                                        border.color: backend.displaySkin.accentFill
+                                        border.width: 1
+                                        x: modelData.cx * boxItem.width - 4
+                                        y: modelData.cy * boxItem.height - 4
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            anchors.margins: -3
+                                            preventStealing: true
+                                            cursorShape: parent.modelData.cur
+                                            onPressed: mouse => {
+                                                const rev = backend.revision
+                                                const seq = backend.currentSequenceId
+                                                let cues = []
+                                                try { cues = JSON.parse(backend.captionData() || "[]") } catch (e) { cues = [] }
+                                                const orig = cues.find(c => c.id === boxItem.modelData.id)
+                                                if (!orig) return
+                                                const pt = mapToItem(captionOverlay, mouse.x, mouse.y)
+                                                captionOverlay.gesture = {
+                                                    mode: "size", id: orig.id, origSize: orig.size || 52, newSize: orig.size || 52,
+                                                    startPt: pt, dir: parent.modelData.dir, rev: rev, seq: seq, cues: cues, moved: false
+                                                }
+                                            }
+                                            onPositionChanged: mouse => {
+                                                const g = captionOverlay.gesture
+                                                if (!pressed || !g || g.mode !== "size" || g.id !== boxItem.modelData.id) return
+                                                if (backend.revision !== g.rev || backend.currentSequenceId !== g.seq) {
+                                                    captionOverlay.cancelGesture(); return
+                                                }
+                                                const pt = mapToItem(captionOverlay, mouse.x, mouse.y)
+                                                const deltaPx = (pt.x - g.startPt.x) * g.dir
+                                                g.moved = true
+                                                const nextSize = Math.max(8, Math.min(360, Math.round(g.origSize + deltaPx / Math.max(0.2, captionOverlay.scaleX()) * 0.6)))
+                                                g.newSize = nextSize
+                                                const temp = g.cues.map(c => c.id === g.id ? Object.assign({}, c, {size: nextSize}) : c)
+                                                captionOverlay.previewCues = temp
+                                                backend.setCaptionPreview(JSON.stringify(temp), ++captionOverlay.previewGen)
+                                            }
+                                            onReleased: {
+                                                const g = captionOverlay.gesture
+                                                captionOverlay.gesture = null
+                                                captionOverlay.previewCues = null
+                                                if (!g || !g.moved || backend.revision !== g.rev || backend.currentSequenceId !== g.seq) {
+                                                    backend.clearCaptionPreview()
+                                                    return
+                                                }
+                                                backend.applySingleStyleField("track", g.id, [g.id], "size", g.newSize, g.rev, g.seq)
+                                                captionOverlay.refreshBoxes()
+                                            }
+                                            onCanceled: captionOverlay.cancelGesture()
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Text {

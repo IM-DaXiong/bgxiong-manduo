@@ -8,8 +8,7 @@ MdDialog {
     objectName: "silenceDialog"
     heading: "去静音"
     parent: Overlay.overlay
-    anchors.centerIn: parent
-    width: Math.min(468, parent.width - 32)
+    initialWidth: 468
     required property real frameRate
     property int count: 0
     property int cuts: 0

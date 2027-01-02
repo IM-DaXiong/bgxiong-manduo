@@ -378,70 +378,116 @@ static QString wrapSubtitle(const QString& text,const QFont& font,double width) 
     return split<0?text:text.left(split)+'\n'+text.mid(split);
 }
 
+struct LaidOutCaption {
+    const Cue* cue{nullptr};
+    QFont font;
+    QString text;
+    int flags{0};
+    QRectF box;
+    QRectF textRect;
+    double anchorX{0};
+    double anchorY{0};
+    double unit{1.0};
+};
+
+static QString resolveDefaultCaptionFont() {
+    static const QString kDefaultCaptionFont = []() -> QString {
+        const QStringList preferred = {"Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei", "SimSun"};
+        const QStringList avail = QFontDatabase::families();
+        for (const auto& name : preferred) {
+            if (avail.contains(name, Qt::CaseInsensitive)) return name;
+        }
+#ifdef _WIN32
+        const char* winFonts[] = {"C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/simhei.ttf", "C:/Windows/Fonts/simsun.ttc"};
+        for (const char* fp : winFonts) {
+            const int fid = QFontDatabase::addApplicationFont(QString::fromUtf8(fp));
+            if (fid >= 0) {
+                const auto fams = QFontDatabase::applicationFontFamilies(fid);
+                if (!fams.isEmpty()) return fams.first();
+            }
+        }
+#endif
+        return {};
+    }();
+    return kDefaultCaptionFont;
+}
+
+static std::vector<LaidOutCaption> layoutCaptionItems(int width, int height, const std::vector<Cue>& cues, int64_t pos) {
+    std::vector<LaidOutCaption> result;
+    if (width <= 0 || height <= 0) return result;
+    const double unit = std::min(height / 1080., width / 608.);
+    std::vector<const Cue*> layers;
+    for (const auto& c : cues)
+        if (c.visible && pos >= c.begin && pos < c.end) layers.push_back(&c);
+    std::stable_sort(layers.begin(), layers.end(), [](const Cue* a, const Cue* b) { return a->layer < b->layer; });
+    const QString defaultFont = resolveDefaultCaptionFont();
+    for (const auto* item : layers) {
+        const auto& c = *item;
+        QFont font;
+        if (!c.font.empty()) font.setFamily(QString::fromStdString(c.font));
+        else if (!defaultFont.isEmpty()) font.setFamily(defaultFont);
+        font.setPixelSize(std::max(1, qRound(std::clamp(c.size, 8, 360) * unit)));
+        font.setLetterSpacing(QFont::AbsoluteSpacing, std::clamp(c.spacing, 0, 60) * unit);
+        font.setBold(c.title || c.role == "title" || c.role == "name");
+        auto text = QString::fromStdString(c.text);
+        const int flags = (c.align == "left" ? Qt::AlignLeft : c.align == "right" ? Qt::AlignRight : Qt::AlignHCenter)
+                          | Qt::AlignTop | Qt::TextWrapAnywhere;
+        const double x = width * c.x / 100.;
+        const double maxWidth = std::max(1., std::min(width * .88,
+            c.align == "left" ? width - x : c.align == "right" ? x : 2. * std::min(x, width - x)));
+        if (!c.title && (c.role.empty() || c.role == "subtitle")) text = wrapSubtitle(text, font, maxWidth);
+        const double left = c.align == "left" ? x : c.align == "right" ? x - maxWidth : x - maxWidth * .5;
+        QFontMetricsF fm(font);
+        QRectF bounds = fm.boundingRect(QRectF(left, 0, maxWidth, height), flags, text);
+        bounds.moveTop(height * c.y / 100. - bounds.height() * .5);
+        if (bounds.bottom() > height * .96) bounds.moveBottom(height * .96);
+        if (bounds.top() < height * .04) bounds.moveTop(height * .04);
+        QRectF drawRect = bounds;
+        drawRect.setLeft(left);
+        drawRect.setRight(left + maxWidth);
+        QRectF hitBox = bounds.adjusted(-10 * unit, -4 * unit, 10 * unit, 4 * unit);
+        result.push_back({item, font, text, flags, hitBox, drawRect, x, height * c.y / 100., unit});
+    }
+    return result;
+}
+
+static std::vector<CaptionBox> layoutCaptionsImpl(int width, int height, const std::vector<Cue>& cues, int64_t pos) {
+    std::vector<CaptionBox> out;
+    for (const auto& it : layoutCaptionItems(width, height, cues, pos)) {
+        CaptionBox box;
+        box.id = it.cue->id;
+        box.layer = it.cue->layer;
+        box.role = it.cue->role;
+        box.x = it.box.x();
+        box.y = it.box.y();
+        box.w = it.box.width();
+        box.h = it.box.height();
+        box.anchorX = it.anchorX;
+        box.anchorY = it.anchorY;
+        box.size = it.cue->size;
+        out.push_back(std::move(box));
+    }
+    return out;
+}
+
 static int drawCaptions(QImage& image,const std::vector<Cue>& cues,int64_t pos) {
-    const auto width=image.width(),height=image.height();
+    const auto items = layoutCaptionItems(image.width(), image.height(), cues, pos);
+    if (items.empty()) return 0;
     QPainter painter(&image);
     if (!painter.isActive()) return 1;
     painter.setRenderHint(QPainter::TextAntialiasing);
-    const double unit=std::min(height/1080.,width/608.);
-    std::vector<const Cue*> layers;
-    for (const auto& c:cues)
-        if (c.visible && pos>=c.begin && pos<c.end) layers.push_back(&c);
-    std::stable_sort(layers.begin(),layers.end(),[](const Cue* a,const Cue* b){return a->layer<b->layer;});
-    for (const auto* item:layers) {
-        const auto& c=*item;
-        QFont font;
-        if (!c.font.empty()) {
-            font.setFamily(QString::fromStdString(c.font));
-        } else {
-            static const QString kDefaultCaptionFont = []() -> QString {
-                const QStringList preferred = {"Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei", "SimSun"};
-                const QStringList avail = QFontDatabase::families();
-                for (const auto& name : preferred) {
-                    if (avail.contains(name, Qt::CaseInsensitive)) return name;
-                }
-#ifdef _WIN32
-                const char* winFonts[] = {"C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/simhei.ttf", "C:/Windows/Fonts/simsun.ttc"};
-                for (const char* fp : winFonts) {
-                    const int fid = QFontDatabase::addApplicationFont(QString::fromUtf8(fp));
-                    if (fid >= 0) {
-                        const auto fams = QFontDatabase::applicationFontFamilies(fid);
-                        if (!fams.isEmpty()) return fams.first();
-                    }
-                }
-#endif
-                return {};
-            }();
-            if (!kDefaultCaptionFont.isEmpty()) font.setFamily(kDefaultCaptionFont);
-        }
-        font.setPixelSize(std::max(1,qRound(std::clamp(c.size,8,360)*unit)));
-        font.setLetterSpacing(QFont::AbsoluteSpacing,std::clamp(c.spacing,0,60)*unit);
-        font.setBold(c.title || c.role=="title" || c.role=="name");
-        painter.setFont(font);
-        auto text=QString::fromStdString(c.text);
-        const int flags=(c.align=="left"?Qt::AlignLeft:c.align=="right"?Qt::AlignRight:Qt::AlignHCenter)
-            | Qt::AlignTop | Qt::TextWrapAnywhere;
-        const double x=width*c.x/100.;
-        const double maxWidth=std::max(1.,std::min(width*.88,
-            c.align=="left"?width-x:c.align=="right"?x:2.*std::min(x,width-x)));
-        if (!c.title && (c.role.empty() || c.role=="subtitle")) text=wrapSubtitle(text,font,maxWidth);
-        const double left=c.align=="left"?x:c.align=="right"?x-maxWidth:x-maxWidth*.5;
-        QRectF bounds=painter.boundingRect(QRectF(left,0,maxWidth,height),flags,text);
-        bounds.moveTop(height*c.y/100.-bounds.height()*.5);
-        if (bounds.bottom()>height*.96) bounds.moveBottom(height*.96);
-        if (bounds.top()<height*.04) bounds.moveTop(height*.04);
-        if (c.background) painter.fillRect(bounds.adjusted(-10*unit,-4*unit,10*unit,4*unit),
-                                            QColor(QString::fromStdString(c.backgroundColor)));
-        bounds.setLeft(left);
-        bounds.setRight(left+maxWidth);
+    for (const auto& it : items) {
+        const auto& c = *it.cue;
+        painter.setFont(it.font);
+        if (c.background) painter.fillRect(it.box, QColor(QString::fromStdString(c.backgroundColor)));
         painter.setPen(QColor(QString::fromStdString(c.outlineColor)));
-        if (c.outline>0) {
-            double r=std::clamp(c.outline,0,20)*unit;
-            for (auto x:{-r,0.,r}) for (auto y:{-r,0.,r})
-                if (x || y) painter.drawText(bounds.translated(x,y),flags,text);
+        if (c.outline > 0) {
+            double r = std::clamp(c.outline, 0, 20) * it.unit;
+            for (auto dx : {-r, 0., r}) for (auto dy : {-r, 0., r})
+                if (dx || dy) painter.drawText(it.textRect.translated(dx, dy), it.flags, it.text);
         }
         painter.setPen(QColor(QString::fromStdString(c.color)));
-        painter.drawText(bounds,flags,text);
+        painter.drawText(it.textRect, it.flags, it.text);
     }
     return 0;
 }
@@ -1223,8 +1269,15 @@ std::filesystem::path defaultMltPrefix() {
 }
 
 #ifdef MANDUO_STILL_IMAGE
+std::vector<CaptionBox> layoutCaptions(int width, int height, const std::vector<Cue>& cues, int64_t pos) {
+    return layoutCaptionsImpl(width, height, cues, pos);
+}
 bool overlayMonitorCaptions(QImage& image, const std::vector<Cue>& cues, int64_t frame) {
     return drawCaptions(image,cues,frame)==0;
+}
+#else
+std::vector<CaptionBox> layoutCaptions(int, int, const std::vector<Cue>&, int64_t) {
+    return {};
 }
 #endif
 
@@ -2587,6 +2640,144 @@ std::vector<std::string> Engine::deliveryCodecs() {
     if (avcodec_find_encoder_by_name("pcm_s16le") && usable("prores_ks",AV_PIX_FMT_YUV422P10LE))
         supported.emplace_back("prores");
     return supported;
+}
+
+MixdownReport Engine::exportMixdownWav(const std::filesystem::path& outputWav, int64_t beginFrame, int64_t endFrame,
+                                        const std::atomic_bool* cancel,
+                                        const std::function<void(int64_t doneSamples, int64_t totalSamples)>& progress) {
+    MixdownReport report;
+    if (!tractor_ || !profile_ || !completeGraph_) {
+        report.code = "graph_incomplete";
+        report.message = "混音图缺少可用素材或音流";
+        return report;
+    }
+    if (outputWav.empty() || beginFrame < 0 || endFrame <= beginFrame) {
+        report.code = "invalid_range";
+        report.message = "混音区间无效";
+        return report;
+    }
+    constexpr int hz = 16000;
+    constexpr int chOut = 1;
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    const int64_t total = mulDivRound(endFrame - beginFrame, int64_t(hz) * profile->frame_rate_den, profile->frame_rate_num);
+    if (total <= 0 || total > static_cast<int64_t>((UINT32_MAX - 36) / (chOut * 2))) {
+        report.code = "riff_limit_exceeded";
+        report.message = "混音时长超出单个 WAV 文件上限";
+        return report;
+    }
+    std::error_code ec;
+    const auto parent = std::filesystem::absolute(outputWav).parent_path();
+    std::filesystem::create_directories(parent, ec);
+    const auto space = std::filesystem::space(parent, ec);
+    const uint64_t neededBytes = static_cast<uint64_t>(44 + total * 2);
+    if (!ec && space.available < neededBytes + 4096) {
+        report.code = "disk_full";
+        report.message = "磁盘空间不足，无法写入混音临时文件";
+        return report;
+    }
+
+    std::ofstream stream(outputWav, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+        report.code = "io_error";
+        report.message = "无法创建混音临时文件";
+        return report;
+    }
+    auto cleanupFile = [&] {
+        stream.close();
+        std::error_code rmEc;
+        std::filesystem::remove(outputWav, rmEc);
+    };
+    auto put = [&](uint32_t n, int bytes = 4) {
+        for (int i = 0; i < bytes; ++i) stream.put(static_cast<char>((n >> (8 * i)) & 255));
+    };
+    stream.write("RIFF", 4); put(static_cast<uint32_t>(36 + total * 2));
+    stream.write("WAVEfmt ", 8); put(16); put(1, 2); put(chOut, 2); put(hz);
+    put(hz * chOut * 2); put(chOut * 2, 2); put(16, 2);
+    stream.write("data", 4); put(static_cast<uint32_t>(total * 2));
+
+    int64_t written = 0;
+    double preSumSq = 0.0;
+    double postSumSq = 0.0;
+    int64_t preCount = 0;
+    int maxSourceCh = 0;
+    double prePeak = 0.0;
+    double postPeak = 0.0;
+    std::vector<int16_t> outBuf;
+
+    for (int64_t i = beginFrame; i < endFrame && stream; ++i) {
+        if (cancel && cancel->load()) {
+            cleanupFile();
+            report.code = "cancelled";
+            report.message = "已取消混音";
+            return report;
+        }
+        int rate = 0, channels = 0;
+        std::vector<int16_t> pcm;
+        if (!getAudioS16(i, rate, channels, pcm, hz) || rate != hz || channels < 1 || pcm.empty()) {
+            cleanupFile();
+            report.code = "audio_decode_failed";
+            report.message = "音频解码失败";
+            return report;
+        }
+        maxSourceCh = std::max(maxSourceCh, channels);
+        const int64_t limit = mulDivRound(i - beginFrame + 1, int64_t(hz) * profile->frame_rate_den, profile->frame_rate_num);
+        const int64_t n = limit - written;
+        const int64_t availFrames = static_cast<int64_t>(pcm.size() / channels);
+        if (std::abs(availFrames - n) > 2) {
+            cleanupFile();
+            report.code = "invalid_audio_duration";
+            report.message = "混音帧采样长度异常";
+            return report;
+        }
+        outBuf.resize(static_cast<size_t>(std::max<int64_t>(0, n)));
+        for (int64_t k = 0; k < n; ++k) {
+            const int64_t base = std::min<int64_t>(k, availFrames - 1) * channels;
+            int32_t acc = 0;
+            for (int c = 0; c < channels; ++c) {
+                const int s = pcm[static_cast<size_t>(base + c)];
+                const double norm = std::abs(s) / 32768.0;
+                if (norm > prePeak) prePeak = norm;
+                preSumSq += norm * norm;
+                ++preCount;
+                acc += s;
+            }
+            const int32_t mono = std::clamp<int32_t>(acc / channels, -32768, 32767);
+            const double mn = std::abs(mono) / 32768.0;
+            if (mn > postPeak) postPeak = mn;
+            postSumSq += mn * mn;
+            outBuf[static_cast<size_t>(k)] = static_cast<int16_t>(mono);
+        }
+        if (!outBuf.empty()) {
+            stream.write(reinterpret_cast<const char*>(outBuf.data()), static_cast<std::streamsize>(outBuf.size() * 2));
+        }
+        written = limit;
+        if (progress && ((i - beginFrame) % 10 == 0 || i + 1 == endFrame)) {
+            progress(written, total);
+        }
+    }
+    stream.close();
+    std::error_code szEc;
+    const uint64_t actualBytes = std::filesystem::file_size(outputWav, szEc);
+    if (!stream || written != total || szEc || actualBytes != neededBytes) {
+        std::error_code rmEc;
+        std::filesystem::remove(outputWav, rmEc);
+        report.code = "incomplete_wav";
+        report.message = "混音 WAV 长度校验失败";
+        return report;
+    }
+
+    report.ok = true;
+    report.code = "ok";
+    report.fileBytes = actualBytes;
+    report.metrics.totalSamples = written;
+    report.metrics.sourceChannels = maxSourceCh;
+    report.metrics.prePeak = prePeak;
+    report.metrics.postPeak = postPeak;
+    report.metrics.preRms = preCount > 0 ? std::sqrt(preSumSq / double(preCount)) : 0.0;
+    report.metrics.postRms = written > 0 ? std::sqrt(postSumSq / double(written)) : 0.0;
+    report.metrics.digitalSilence = postPeak == 0.0;
+    report.metrics.suspectedPhaseCancel = (maxSourceCh >= 2 && report.metrics.preRms > 1e-3 && report.metrics.postRms < report.metrics.preRms * 0.15);
+    return report;
 }
 
 ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps,const EncodeSettings& settings) {

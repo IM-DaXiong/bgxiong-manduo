@@ -24,7 +24,7 @@ public:
                   const std::function<bool()>& obsolete, QSize required = {},
                   const std::shared_ptr<History>& history = {});
     QImage program(const Sequence&, const MediaInputs&, int frame, int limit,
-                   const std::function<bool()>& obsolete);
+                   const std::function<bool()>& obsolete, bool includeCaptions = true);
 private:
     struct Device;
     const Mode mode_;

@@ -1,6 +1,7 @@
 #pragma once
 #include "domain/Model.h"
 #include "MediaProbe.h"
+#include <atomic>
 #include <cstdint>
 #include <array>
 #include <filesystem>
@@ -98,6 +99,36 @@ struct ExportReport {
     std::string notes;
 };
 
+struct CaptionBox {
+    Id id;
+    int layer{0};
+    std::string role;
+    double x{0}, y{0}, w{0}, h{0};
+    double anchorX{0}, anchorY{0};
+    int size{52};
+};
+
+struct MixdownMetrics {
+    int64_t totalSamples{0};
+    int sourceChannels{0};
+    double prePeak{0.0};
+    double preRms{0.0};
+    double postPeak{0.0};
+    double postRms{0.0};
+    bool digitalSilence{true};
+    bool suspectedPhaseCancel{false};
+};
+
+struct MixdownReport {
+    bool ok{false};
+    std::string code;
+    std::string message;
+    MixdownMetrics metrics;
+    uint64_t fileBytes{0};
+};
+
+std::vector<CaptionBox> layoutCaptions(int width, int height, const std::vector<Cue>& cues, int64_t pos);
+
 class Engine {
 public:
     explicit Engine(std::filesystem::path mltPrefix = {});
@@ -165,6 +196,9 @@ public:
     SeekReport measureSeek(const std::string& label, int count, uint32_t seed, bool hot, int rounds = 3);
     PlayReport measurePlayback(const std::string& label, double seconds, int fps);
     ExportReport exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps, const EncodeSettings& settings={});
+    MixdownReport exportMixdownWav(const std::filesystem::path& outputWav, int64_t beginFrame, int64_t endFrame,
+                                   const std::atomic_bool* cancel = nullptr,
+                                   const std::function<void(int64_t doneSamples, int64_t totalSamples)>& progress = {});
     const std::string& graphLog() const { return graphLog_; }
     bool getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm,int requestedRate=48000);
     AuditionReport auditionToSpeakers(int64_t startFrame, int milliseconds);

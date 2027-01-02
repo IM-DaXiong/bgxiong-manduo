@@ -7,10 +7,9 @@ MdDialog {
     id: dlg
     parent: Overlay.overlay
     objectName: "sequencesDialog"
-    anchors.centerIn: parent
     heading: "序列"
-    width: Math.min(parent.width-32,810)
-    height: Math.min(parent.height-32,530)
+    initialWidth: 810
+    initialHeight: 530
     readonly property var skin: backend.displaySkin
     property var rows: []
     property var current: ({})

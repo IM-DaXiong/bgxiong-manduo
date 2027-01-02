@@ -12,9 +12,8 @@ Item {
         id: visual
         objectName: "visualDialog"
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "画面与关键帧"
-        width: Math.min(parent.width-18,840)
+        initialWidth: 840
         property var draft: ({})
         property var copied: null
         property int frame: 0

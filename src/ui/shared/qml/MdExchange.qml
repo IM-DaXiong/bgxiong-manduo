@@ -7,8 +7,8 @@ MdDialog {
     id: root
     objectName: "exchangeDialog"
     heading: "导出时间线"
-    width: Math.min(640, Overlay.overlay.width - 32)
-    height: Math.min(510, Overlay.overlay.height - 32)
+    initialWidth: 640
+    initialHeight: 510
     property string format: "otio"
     property bool busy: false
     property string project: ""

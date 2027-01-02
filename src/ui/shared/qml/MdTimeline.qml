@@ -42,6 +42,7 @@ Rectangle {
         property int targetBegin: 0
         property int targetEnd: 1
         readonly property bool valid: target === backend.selectedClipId && !!target &&
+            backend.editTargetKind === "clip" &&
             project === backend.projectPath && revision === backend.revision
         Action { text: qsTr("删除"); enabled: clipMenu.valid; onTriggered: backend.deleteSelected() }
         Action { text: qsTr("波纹删除"); enabled: clipMenu.valid; onTriggered: backend.rippleDeleteSelected() }
@@ -141,11 +142,10 @@ Rectangle {
         return keys
     }
     signal chooseAudio()
-    signal editCaption(int index)
+    signal editCaption(string cueId)
     MdDialog {
         id:soundEdit
         heading:"声音剪点"
-        anchors.centerIn:parent
         property int base:0
         property string edge:"start"
         property string owner:""
@@ -392,6 +392,7 @@ Rectangle {
         onActivated: root.trackBrush = null
     }
     function syncSelection() {
+        if (backend.editTargetKind === "caption" || backend.editTargetKind === "note") return
         if (!selectionFollows || backend.activeMonitor !== "program" || clipCaptured ||
             pendingClipEdit || gainRange || root.Overlay.overlay.visible) return
         const frame = backend.playhead
@@ -484,7 +485,6 @@ Rectangle {
     MdDialog {
         id: marker
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "时间线标记"
         property int frame: 0
         property string mode: "timeline"
@@ -525,7 +525,6 @@ Rectangle {
         id: rangeDraft
         objectName:"rangeDraft"
         parent:Overlay.overlay
-        anchors.centerIn:parent
         property var report:({})
         function present(action,label) {
             report=backend.previewRangeEdit(action)
@@ -558,9 +557,8 @@ Rectangle {
         id: roll
         objectName:"rollDialog"
         heading:"滚动修剪"
-        anchors.centerIn:parent
         parent:Overlay.overlay
-        width:Math.min(780,root.width-16)
+        initialWidth: 780
         property var range:({})
         property int offset:0
         property int rendered:0
@@ -632,9 +630,8 @@ Rectangle {
     MdDialog {
         id: duck
         objectName:"duckDialog"
-        width:Math.min(parent.width-24,530)
+        initialWidth: 530
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading:"配乐避让对白"
         property var points:[]
         property int rev:0
@@ -759,7 +756,6 @@ Rectangle {
         id: voice
         objectName: "voiceDialog"
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "录制旁白"
         property bool busy: !!backend.voiceState
         property var inputs: []
@@ -830,9 +826,8 @@ Rectangle {
     MdDialog {
         id: processingDialog
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "处理片段"
-        width: 475
+        initialWidth: 475
         property bool pitch:true
         function run(op,value) {
             if (backend.processClip(op,value,pitch)) close()
@@ -871,7 +866,6 @@ Rectangle {
         id: dissolve
         objectName: "transitionEditor"
         parent: Overlay.overlay
-        anchors.centerIn:parent
         property int limit:0
         heading:"剪点转场"
         property int expected:0
@@ -980,7 +974,6 @@ Rectangle {
         id: conflict
         objectName: "timelineConflict"
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "时间线已更新"
         closePolicy: Popup.CloseOnEscape
         property var draft: null
@@ -1043,7 +1036,6 @@ Rectangle {
     MdDialog {
         id: mix
         parent: Overlay.overlay
-        anchors.centerIn: parent
         property bool trackMode: false
         property string key: ""
         heading: trackMode ? "轨道混音" : "片段混音"
@@ -1096,7 +1088,6 @@ Rectangle {
     MdDialog {
         id: trackSettings
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "轨道 · " + (root.editingTrack.trackId || "")
         property var row: root.editingTrack
         function change(op,val) {
@@ -1148,7 +1139,6 @@ Rectangle {
         id: deleteTrack
         objectName: "confirmTrackRemoval"
         parent: Overlay.overlay
-        anchors.centerIn: parent
         heading: "删除 " + (root.editingTrack.trackId||"") + " 及其中 " + (root.editingTrack.clips||[]).length + " 个片段？"
         contentItem: RowLayout {
             Item { Layout.fillWidth: true }
@@ -1178,6 +1168,7 @@ Rectangle {
     property string selectedNoteId: ""
     property string hoveredNoteId: ""
     property bool noteFocusActive: false
+    onNoteFocusActiveChanged: backend.setEditTargetNote(noteFocusActive)
     property bool noteListOpen: false
     property var noteDrag: null
     readonly property var notesModel: backend.timelineNotes || []
@@ -1396,7 +1387,19 @@ Rectangle {
             backend.setLayoutValue("timelineScale", root.fitRestoreScale || root.pixelsPerFrame)
         }
     }
-    Connections { target: backend; function onProjectChanged() { root.reload() } }
+    Connections {
+        target: backend
+        function onProjectChanged() { root.reload() }
+        function onCaptionsChanged() {
+            if (!root.seq || !root.seq.sequenceId) return
+            try {
+                const caps = JSON.parse(backend.captionData() || "[]")
+                const updated = Object.assign({}, root.seq, {captions: caps})
+                root.seq = updated
+                root.sequenceText = JSON.stringify(updated)
+            } catch (e) {}
+        }
+    }
     Component.onCompleted: reload()
     Component.onDestruction: if (saveZoom.running) backend.setLayoutValue("timelineScale", fitRestoreScale || pixelsPerFrame)
 
@@ -3437,7 +3440,7 @@ Rectangle {
                     TimelineButton {
                         text: "字幕"
                         enabled: !!backend.projectPath
-                        onClicked: root.editCaption(-1)
+                        onClicked: root.editCaption("")
                     }
                     TimelineButton {
                         text: "转场"
@@ -3528,7 +3531,7 @@ Rectangle {
                             }
                         }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.split"; text: "分割"; tooltipText: "在播放头分割 "+root.actionKeys["edit.split"]; onClicked: backend.invokeAction("edit.split") }
-                        TimelineButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; text: "波纹删除"; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
+                        TimelineButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; text: "波纹删除"; enabled: backend.editTargetKind === "clip" && !!backend.selectedClipId; tooltipText: "波纹删除 "+root.actionKeys["edit.rippleDelete"]; onClicked: backend.invokeAction("edit.rippleDelete") }
                         TimelineButton { objectName: "mdButton"; actionId: "edit.unlink"; text: "解绑"; tooltipText: "解除音画关联 "+root.actionKeys["edit.unlink"]; onClicked: backend.invokeAction("edit.unlink") }
                         TimelineButton { objectName: "timelineAddKeyframeBtn"; text: "速度 ◆"; tooltipText: "在播放头处添加速度关键帧"; onClicked: backend.addSpeedKeyAtPlayhead(backend.selectedClipId) }
                         TimelineButton {
@@ -4087,28 +4090,42 @@ Rectangle {
                 objectName: "timelineRuler"
                 width: parent.width
                 readonly property var layoutRows: {
-                    const labels=[], offsets=[], tracks=new Map(), keys=[]
-                    const entries=(root.seq.captions || []).map((c,i)=>({c,i})).sort((a,b)=>
-                        (b.c.layer||0)-(a.c.layer||0) || a.c.begin-b.c.begin)
-                    for (const {c,i} of entries) {
-                        const role=c.role==="name"?"人名条":c.role==="text"?"文字":c.title||c.role==="title"?"标题":"字幕"
-                        const key=JSON.stringify([c.language,role,c.layer||0])
-                        if (!tracks.has(key)) tracks.set(key,[])
-                        const lanes=tracks.get(key)
-                        let lane=lanes.find(t=>t.end<=c.begin)
+                    const labels = [], offsets = [], rowLayers = [], keys = []
+                    const caps = root.seq.captions || []
+                    const tracks = new Map()
+                    const occupiedLayers = new Set()
+                    const entries = caps.map((c, i) => ({c, i})).sort((a, b) =>
+                        (b.c.layer || 0) - (a.c.layer || 0) || a.c.begin - b.c.begin)
+                    for (const {c, i} of entries) {
+                        const layerNum = Math.max(0, Math.min(999, c.layer || 0))
+                        occupiedLayers.add(layerNum)
+                        const role = c.role === "name" ? "人名条" : c.role === "text" ? "文字" : c.title || c.role === "title" ? "标题" : "字幕"
+                        const key = JSON.stringify([c.language || "zh", role, layerNum])
+                        if (!tracks.has(key)) tracks.set(key, [])
+                        const lanes = tracks.get(key)
+                        let lane = lanes.find(t => t.end <= c.begin)
                         if (!lane) {
-                            lane={row:labels.length}
+                            lane = {row: labels.length}
                             lanes.push(lane)
                             keys.push(key)
-                            labels.push((role==="字幕"?c.language:role)+(c.layer?" · "+c.layer:"")+
-                                        (lanes.length>1?" ("+lanes.length+")":""))
+                            rowLayers.push(layerNum)
+                            labels.push((role === "字幕" ? ("字幕 " + (c.language || "zh")) : role) + " · " + layerNum +
+                                        (lanes.length > 1 ? " (" + lanes.length + ")" : ""))
                         }
-                        lane.end=c.end
-                        offsets[i]=lane.row
+                        lane.end = c.end
+                        offsets[i] = lane.row
                     }
-                    return {labels,offsets,keys}
+                    if (!labels.length) {
+                        labels.push("图文 0")
+                        rowLayers.push(0)
+                        keys.push("[\"zh\",\"字幕\",0]")
+                    }
+                    let freeLayer = 0
+                    while (occupiedLayers.has(freeLayer) && freeLayer <= 999) ++freeLayer
+                    const showNewZone = !!cueGesture.pressInfo && cueGesture.axis === "layer" && freeLayer <= 999
+                    return {labels, offsets, rowLayers, keys, freeLayer, showNewZone}
                 }
-                height: 14+20*Math.min(3,layoutRows.labels.length)
+                height: 14 + 20 * Math.min(4, layoutRows.labels.length + (layoutRows.showNewZone ? 1 : 0))
                 color: backend.displaySkin.bgRaised
                 z: 3
                 Canvas {
@@ -4205,39 +4222,66 @@ Rectangle {
                 Flickable {
                     id: captionLanes
                     objectName: "captionLanes"
-                    property var picked: []
+                    property var picked: Array.from(backend.selectedCaptionIds || [])
                     property var preview: ({})
-                    function choose(ids) {picked=ids}
+                    property int hoverRow: -1
+                    function choose(ids, activeId) {
+                        picked = ids
+                        backend.selectCaptions(ids, activeId || (ids.length ? ids[0] : ""), backend.revision, root.seq.sequenceId || "")
+                    }
                     Connections {
-                        target:backend
+                        target: backend
+                        function onCaptionSelectionChanged() {
+                            captionLanes.picked = Array.from(backend.selectedCaptionIds || [])
+                        }
                         function onProjectChanged() {
-                            captionLanes.choose([])
+                            captionLanes.picked = []
                             cueGesture.abort()
                         }
                     }
                     y: 14
                     width: parent.width
-                    height: parent.height-y
+                    height: parent.height - y
                     contentWidth: width
-                    contentHeight: ruler.layoutRows.labels.length*20
+                    contentHeight: (ruler.layoutRows.labels.length + (ruler.layoutRows.showNewZone ? 1 : 0)) * 20
                     boundsBehavior: Flickable.StopAtBounds
-                    clip:true
-                    ScrollBar.vertical: ScrollBar {policy:ScrollBar.AsNeeded}
+                    clip: true
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                     Repeater {
-                        model:ruler.layoutRows.labels
+                        model: ruler.layoutRows.labels
                         Rectangle {
                             required property int index
                             required property string modelData
-                            z:1
-                            color:backend.displaySkin.bgRaised
-                            width:root.nameWidth;height:20;y:index*20
+                            z: 1
+                            color: captionLanes.hoverRow === index ? backend.displaySkin.selectedRow : backend.displaySkin.bgRaised
+                            width: root.nameWidth; height: 20; y: index * 20
                             Text {
-                                anchors.fill:parent;anchors.leftMargin:6
-                                color:backend.displaySkin.text
-                                textFormat:Text.PlainText
-                                elide:Text.ElideRight
-                                text:parent.modelData
+                                anchors.fill: parent; anchors.leftMargin: 6
+                                color: backend.displaySkin.text
+                                font.pixelSize: 11
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                verticalAlignment: Text.AlignVCenter
+                                text: parent.modelData
                             }
+                        }
+                    }
+                    Rectangle {
+                        visible: ruler.layoutRows.showNewZone
+                        z: 1
+                        y: ruler.layoutRows.labels.length * 20
+                        width: captionLanes.width
+                        height: 20
+                        color: captionLanes.hoverRow === ruler.layoutRows.labels.length ? backend.displaySkin.selectedRow : backend.displaySkin.bgSunken
+                        border.color: backend.displaySkin.accentFill
+                        border.width: captionLanes.hoverRow === ruler.layoutRows.labels.length ? 1 : 0
+                        Text {
+                            x: 6
+                            height: 20
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: 11
+                            color: backend.displaySkin.accentInk
+                            text: "+ 新建层 · " + ruler.layoutRows.freeLayer
                         }
                     }
                     Repeater {
@@ -4245,131 +4289,194 @@ Rectangle {
                         delegate: Rectangle {
                             required property int index
                             required property var modelData
-                            objectName: "timelineCue."+modelData.id
-                            readonly property var span:captionLanes.preview[modelData.id] || modelData
+                            objectName: "timelineCue." + modelData.id
+                            readonly property var span: captionLanes.preview[modelData.id] || modelData
+                            readonly property int drawRow: (span.row !== undefined) ? span.row : (ruler.layoutRows.offsets[index] ?? 0)
                             x: root.xOf(span.begin)
-                            y: 20*(ruler.layoutRows.offsets[index] ?? 0)
-                            width: Math.max(1,(span.end-span.begin)*root.pixelsPerFrame-1)
+                            y: 20 * drawRow
+                            width: Math.max(1, (span.end - span.begin) * root.pixelsPerFrame - 1)
                             height: 19
                             color: backend.displaySkin.border
-                            border.width: captionLanes.picked.includes(modelData.id)?2:0
+                            border.width: captionLanes.picked.includes(modelData.id) ? 2 : 0
                             border.color: backend.displaySkin.accent
                             opacity: root.presentation && root.presentation.waiting("cut", "cue:" + index) ? 0 : modelData.visible ? 1 : .5
                             enabled: opacity > 0
                             Text {
                                 anchors.fill: parent; anchors.leftMargin: 3
-                                text: modelData.text.split("\\n")[0]
+                                text: modelData.text.split("\n")[0]
                                 textFormat: Text.PlainText; elide: Text.ElideRight; color: backend.displaySkin.text
                             }
                         }
                     }
                     MouseArea {
-                        id:cueGesture
-                        objectName:"captionGesture"
-                        x:root.nameWidth
-                        width:Math.max(0,captionLanes.width-x)
-                        height:captionLanes.contentHeight
-                        preventStealing:true
-                        hoverEnabled:true
-                        property var pressInfo:null
-                        property bool moved:false
-                        readonly property var rows:root.seq.captions || []
-                        function hit(px,py) {
-                            const line=Math.floor(py/20)
-                            const frame=(px+root.scrollX)/root.pixelsPerFrame
-                            return rows.findIndex((c,i)=>ruler.layoutRows.offsets[i]===line &&
-                                c.begin<=frame && frame<c.end)
+                        id: cueGesture
+                        objectName: "captionGesture"
+                        x: root.nameWidth
+                        width: Math.max(0, captionLanes.width - x)
+                        height: captionLanes.contentHeight
+                        preventStealing: true
+                        hoverEnabled: true
+                        property var pressInfo: null
+                        property bool moved: false
+                        property string axis: "" // "time" | "layer"
+                        readonly property var rows: root.seq.captions || []
+                        function hit(px, py) {
+                            const line = Math.floor(py / 20)
+                            const frame = (px + root.scrollX) / root.pixelsPerFrame
+                            return rows.findIndex((c, i) => ruler.layoutRows.offsets[i] === line &&
+                                c.begin <= frame && frame < c.end)
                         }
-                        function edge(i,px) {
-                            if (i<0) return "box"
-                            const c=rows[i], a=root.xOf(c.begin)-x, b=root.xOf(c.end)-x
-                            const grip=Math.min(5,(b-a)/4)
-                            return px-a<grip?"begin":b-px<grip?"end":"move"
+                        function edge(i, px) {
+                            if (i < 0) return "box"
+                            const c = rows[i], a = root.xOf(c.begin) - x, b = root.xOf(c.end) - x
+                            const grip = Math.min(5, (b - a) / 4)
+                            return px - a < grip ? "begin" : b - px < grip ? "end" : "move"
                         }
-                        cursorShape:{
-                            const i=hit(mouseX,mouseY)
-                            const mode=pressInfo?pressInfo.mode:edge(i,mouseX)
-                            return mode==="box"?Qt.CrossCursor:mode==="move"?
-                                (pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor):Qt.SizeHorCursor
+                        cursorShape: {
+                            const i = hit(mouseX, mouseY)
+                            const mode = pressInfo ? pressInfo.mode : edge(i, mouseX)
+                            if (axis === "layer") return Qt.SizeVerCursor
+                            return mode === "box" ? Qt.CrossCursor : mode === "move" ?
+                                (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.SizeHorCursor
                         }
                         function abort() {
-                            pressInfo=null
-                            captionLanes.preview=({})
-                            root.snapGuideFrame=-1
+                            pressInfo = null
+                            axis = ""
+                            captionLanes.hoverRow = -1
+                            captionLanes.preview = ({})
+                            root.snapGuideFrame = -1
                         }
-                        onPressed:mouse=>{
-                            const i=hit(mouse.x,mouse.y), c=rows[i]
-                            moved=false
-                            const mode=edge(i,mouse.x)
-                            let ids=captionLanes.picked
+                        onPressed: mouse => {
+                            const i = hit(mouse.x, mouse.y), c = rows[i]
+                            moved = false
+                            axis = ""
+                            const mode = edge(i, mouse.x)
+                            let ids = captionLanes.picked.slice()
+                            let activeId = ""
                             if (c) {
                                 if (mouse.modifiers & Qt.ControlModifier)
-                                    ids=ids.includes(c.id)?ids.filter(id=>id!==c.id):ids.concat(c.id)
-                                else if (mode!=="move" || !ids.includes(c.id)) ids=[c.id]
-                            } else if (!(mouse.modifiers & Qt.ControlModifier)) ids=[]
-                            captionLanes.choose(ids)
-                            pressInfo={mode,x:mouse.x,y:mouse.y,index:i,ids,rev:backend.revision,
-                                key:ruler.layoutRows.keys[Math.floor(mouse.y/20)],path:backend.projectPath}
+                                    ids = ids.includes(c.id) ? ids.filter(id => id !== c.id) : ids.concat(c.id)
+                                else if (mode !== "move" || !ids.includes(c.id)) ids = [c.id]
+                                activeId = c.id
+                            } else if (!(mouse.modifiers & Qt.ControlModifier)) ids = []
+                            // D1: Select caption target BEFORE moving playhead so follow-playhead never steals focus.
+                            captionLanes.choose(ids, activeId)
+                            pressInfo = {mode, x: mouse.x, y: mouse.y, index: i, ids, rev: backend.revision,
+                                seq: root.seq.sequenceId || "",
+                                key: ruler.layoutRows.keys[Math.floor(mouse.y / 20)], path: backend.projectPath,
+                                startRow: i >= 0 ? (ruler.layoutRows.offsets[i] ?? 0) : -1}
                         }
-                        onPositionChanged:mouse=>{
-                            const p=pressInfo
+                        onPositionChanged: mouse => {
+                            const p = pressInfo
                             if (!pressed || !p) return
-                            if (p.rev!==backend.revision || p.path!==backend.projectPath) {abort();return}
-                            if (!moved && Math.hypot(mouse.x-p.x,mouse.y-p.y)<3) return
-                            moved=true
-                            if (p.mode==="box") {
-                                const a=Math.min(p.x,mouse.x)+x, b=Math.max(p.x,mouse.x)+x
-                                let ids=p.ids.slice()
-                                rows.forEach((c,i)=>{
-                                    const line=ruler.layoutRows.offsets[i]
-                                    if (c.visible && ruler.layoutRows.keys[line]===p.key &&
-                                        line*20<=Math.max(p.y,mouse.y) && line*20+20>Math.min(p.y,mouse.y) &&
-                                        root.xOf(c.begin)<b && root.xOf(c.end)>a && !ids.includes(c.id)) ids.push(c.id)
+                            if (p.rev !== backend.revision || p.path !== backend.projectPath) { abort(); return }
+                            const dx = mouse.x - p.x
+                            const dy = mouse.y - p.y
+                            if (!moved && Math.hypot(dx, dy) < 4) return
+                            moved = true
+                            if (p.mode === "box") {
+                                const a = Math.min(p.x, mouse.x) + x, b = Math.max(p.x, mouse.x) + x
+                                let ids = p.ids.slice()
+                                rows.forEach((c, i) => {
+                                    const line = ruler.layoutRows.offsets[i]
+                                    if (c.visible && ruler.layoutRows.keys[line] === p.key &&
+                                        line * 20 <= Math.max(p.y, mouse.y) && line * 20 + 20 > Math.min(p.y, mouse.y) &&
+                                        root.xOf(c.begin) < b && root.xOf(c.end) > a && !ids.includes(c.id)) ids.push(c.id)
                                 })
                                 captionLanes.choose(ids)
                                 return
                             }
-                            const c=rows[p.index]
+                            const c = rows[p.index]
                             if (!c || !p.ids.includes(c.id)) return
-                            let delta=Math.round((mouse.x-p.x)/root.pixelsPerFrame)
-                            if (p.mode==="begin") delta=Math.min(delta,c.end-c.begin-1)
-                            if (p.mode==="end") delta=Math.max(delta,1-c.end+c.begin)
-                            const edges=p.mode==="move"?[c.begin,c.end]:[c[p.mode]]
-                            root.snapGuideFrame=-1
-                            if (!(mouse.modifiers & Qt.AltModifier))
-                                delta+=root.snapOffset(edges.map(v=>v+delta),null,v=>
-                                    p.mode==="move" || (p.mode==="begin"?c.begin+delta+v<c.end:c.end+delta+v>c.begin))
-                            const spans=Object.create(null)
-                            for (const item of rows) if (p.ids.includes(item.id)) {
-                                spans[item.id]={begin:item.begin+(p.mode==="end"?0:delta),
-                                                end:item.end+(p.mode==="begin"?0:delta)}
+                            if (!axis) {
+                                axis = (p.mode === "move" && Math.abs(dy) > Math.abs(dx) * 1.2) ? "layer" : "time"
                             }
-                            captionLanes.preview=spans
+                            if (axis === "layer") {
+                                const maxRow = ruler.layoutRows.labels.length // last slot = new layer zone
+                                const targetRow = Math.max(0, Math.min(maxRow, Math.floor(mouse.y / 20)))
+                                captionLanes.hoverRow = targetRow
+                                const targetLayer = targetRow === maxRow
+                                    ? ruler.layoutRows.freeLayer
+                                    : (ruler.layoutRows.rowLayers[targetRow] ?? 0)
+                                const layerDelta = targetLayer - (c.layer || 0)
+                                const spans = Object.create(null)
+                                for (const item of rows) if (p.ids.includes(item.id)) {
+                                    spans[item.id] = {begin: item.begin, end: item.end, layer: (item.layer || 0) + layerDelta, row: targetRow}
+                                }
+                                captionLanes.preview = spans
+                                // Auto-scroll vertical lane list near edges.
+                                if (mouse.y < captionLanes.contentY + 12)
+                                    captionLanes.contentY = Math.max(0, captionLanes.contentY - 8)
+                                else if (mouse.y > captionLanes.contentY + captionLanes.height - 12)
+                                    captionLanes.contentY = Math.min(Math.max(0, captionLanes.contentHeight - captionLanes.height), captionLanes.contentY + 8)
+                                return
+                            }
+                            let delta = Math.round(dx / root.pixelsPerFrame)
+                            if (p.mode === "begin") delta = Math.min(delta, c.end - c.begin - 1)
+                            if (p.mode === "end") delta = Math.max(delta, 1 - c.end + c.begin)
+                            const edges = p.mode === "move" ? [c.begin, c.end] : [c[p.mode]]
+                            root.snapGuideFrame = -1
+                            if (!(mouse.modifiers & Qt.AltModifier))
+                                delta += root.snapOffset(edges.map(v => v + delta), null, v =>
+                                    p.mode === "move" || (p.mode === "begin" ? c.begin + delta + v < c.end : c.end + delta + v > c.begin))
+                            const spans = Object.create(null)
+                            for (const item of rows) if (p.ids.includes(item.id)) {
+                                spans[item.id] = {begin: item.begin + (p.mode === "end" ? 0 : delta),
+                                                  end: item.end + (p.mode === "begin" ? 0 : delta)}
+                            }
+                            captionLanes.preview = spans
                         }
-                        onReleased:mouse=>{
-                            const p=pressInfo, spans=captionLanes.preview
+                        onReleased: mouse => {
+                            const p = pressInfo, spans = captionLanes.preview, dragAxis = axis
                             abort()
-                            if (!p || p.rev!==backend.revision || p.path!==backend.projectPath || p.index<0) return
-                            if (!moved) {backend.setPlayhead(rows[p.index].begin);return}
-                            const next=rows.map(c=>spans[c.id]?Object.assign({},c,spans[c.id]):c)
-                            if (next.some((c,i)=>c.begin!==rows[i].begin || c.end!==rows[i].end))
-                                backend.saveCaptions(JSON.stringify(next),p.rev)
+                            if (!p || p.rev !== backend.revision || p.path !== backend.projectPath || p.index < 0) return
+                            if (!moved) {
+                                const c = rows[p.index]
+                                if (c && (backend.playhead < c.begin || backend.playhead >= c.end))
+                                    backend.setPlayhead(c.begin)
+                                return
+                            }
+                            if (dragAxis === "layer") {
+                                // Validate layer bounds (0..999) and reject group on overlap/bounds error.
+                                const next = rows.map(c => spans[c.id] ? Object.assign({}, c, {layer: spans[c.id].layer}) : c)
+                                if (next.some(c => (c.layer || 0) < 0 || (c.layer || 0) > 999)) return
+                                let blocked = false
+                                for (let i = 0; i < next.length && !blocked; ++i) {
+                                    const a = next[i]
+                                    if (!a.visible || !spans[a.id]) continue
+                                    for (let j = 0; j < next.length; ++j) {
+                                        if (i === j) continue
+                                        const b = next[j]
+                                        if (b.visible && a.language === b.language && (a.role || "subtitle") === (b.role || "subtitle") &&
+                                            (a.layer || 0) === (b.layer || 0) && a.begin < b.end && b.begin < a.end) {
+                                            blocked = true; break
+                                        }
+                                    }
+                                }
+                                if (blocked) return
+                                if (next.some((c, i) => (c.layer || 0) !== (rows[i].layer || 0)))
+                                    backend.saveCaptions(JSON.stringify(next), p.rev, p.seq)
+                                return
+                            }
+                            const next = rows.map(c => spans[c.id] ? Object.assign({}, c, {begin: spans[c.id].begin, end: spans[c.id].end}) : c)
+                            if (next.some((c, i) => c.begin !== rows[i].begin || c.end !== rows[i].end))
+                                backend.saveCaptions(JSON.stringify(next), p.rev, p.seq)
                         }
-                        onDoubleClicked:mouse=>{
-                            const i=hit(mouse.x,mouse.y)
+                        onDoubleClicked: mouse => {
+                            const i = hit(mouse.x, mouse.y)
                             abort()
-                            if (i>=0) root.editCaption(i)
+                            if (i >= 0 && rows[i]) root.editCaption(rows[i].id)
                         }
-                        onCanceled:abort()
-                        Shortcut {sequence:"Esc";enabled:!!cueGesture.pressInfo;onActivated:cueGesture.abort()}
+                        onCanceled: abort()
+                        Shortcut { sequence: "Esc"; enabled: !!cueGesture.pressInfo; onActivated: cueGesture.abort() }
                         Rectangle {
-                            visible:cueGesture.pressInfo?.mode==="box" && cueGesture.moved
-                            x:Math.min(cueGesture.pressInfo?.x??0,cueGesture.mouseX)
-                            y:Math.min(cueGesture.pressInfo?.y??0,cueGesture.mouseY)
-                            width:Math.abs((cueGesture.pressInfo?.x??0)-cueGesture.mouseX)
-                            height:Math.abs((cueGesture.pressInfo?.y??0)-cueGesture.mouseY)
-                            color:backend.displaySkin.accent
-                            opacity:0.3
+                            visible: cueGesture.pressInfo?.mode === "box" && cueGesture.moved
+                            x: Math.min(cueGesture.pressInfo?.x ?? 0, cueGesture.mouseX)
+                            y: Math.min(cueGesture.pressInfo?.y ?? 0, cueGesture.mouseY)
+                            width: Math.abs((cueGesture.pressInfo?.x ?? 0) - cueGesture.mouseX)
+                            height: Math.abs((cueGesture.pressInfo?.y ?? 0) - cueGesture.mouseY)
+                            color: backend.displaySkin.accent
+                            opacity: 0.3
                         }
                     }
                 }

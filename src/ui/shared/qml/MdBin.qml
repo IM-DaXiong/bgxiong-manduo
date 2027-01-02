@@ -257,8 +257,7 @@ Rectangle {
         id: queue
         objectName: "proxyQueue"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        implicitWidth: Math.min(730,parent.width-20)
+        initialWidth: 730
         heading: "代理队列 · " + root.selectionLabel
         function jobLabel(job) {
             const title = job.label && job.label !== job.id ? job.label + " · " + job.id : job.id
@@ -326,8 +325,7 @@ Rectangle {
         id: tree
         objectName: "binDirectories"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        implicitWidth: 520
+        initialWidth: 520
         heading: "素材目录 · " + root.selectionLabel
         property string dir: ""
         property string moving: ""
@@ -424,8 +422,7 @@ Rectangle {
     MdDialog {
         id: manage
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        implicitWidth: 525
+        initialWidth: 525
         heading: "素材管理 · " + root.selectionLabel
         onOpened: { tags.text = ""; apply.forceActiveFocus() }
         contentItem: ColumnLayout {

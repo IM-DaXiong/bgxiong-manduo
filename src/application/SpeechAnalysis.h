@@ -1,6 +1,7 @@
 #pragma once
 #include "project/ProjectStore.h"
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <nlohmann/json.hpp>
@@ -24,6 +25,7 @@ struct SpeechAnalysisOptions {
     std::string modelId;           // Optional installed Any2Text configuration ID
     std::string sourceId;          // empty/bigbear uses Any2Text; otherwise a custom source id
     std::string configRevision;    // Frozen catalog revision for this batch
+    std::string expectedLocation;  // Frozen execution location ("local" / "cloud")
     bool desktopSubtitle{false};   // Desktop timeline recognition; CLI/MCP stay local-only
     std::string asrCommand;        // executable path for Any2Text stdio JSON-RPC service
     std::vector<std::string> asrArgs;
@@ -32,16 +34,24 @@ struct SpeechAnalysisOptions {
     std::string channel{"stereo"};
 };
 
-// Read-only draft. An explicit setCaptions commit is the only write.
+// Shared source selection & mixdown preview planner (used by UI preview and desktop execution).
+nlohmann::json planDesktopSpeechMixdown(project::ProjectStore& store, const nlohmann::json& request);
+
+// Read-only draft for external CLI/MCP (manduo_transcribe_source). Desktop never calls this.
 using SpeechProgress = std::function<void(int done, int total, const std::string& stage)>;
 nlohmann::json timelineSpeech(project::ProjectStore&, const nlohmann::json& selection,
                               SpeechAnalysisOptions, const std::atomic_bool* cancel,
                               const SpeechProgress& progress = {});
 
-/** T10 / A04 / H02: Headless speech extraction + Any2Text JSON-RPC stdio client.
-    Only sends the selected audio stream & range; preserves language, transcript,
-    sentence/word segments, speaker, manual overrides, unknowns & capabilityGaps.
-    Cleans up temporary WAV after release; never writes empty captions. */
+// Desktop continuous multi-track mixdown + single submit (or pause-window chunking when confirmed).
+nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
+                                       const nlohmann::json& request,
+                                       SpeechAnalysisOptions opts,
+                                       const std::atomic_bool* cancel,
+                                       const SpeechProgress& progress = {},
+                                       const nlohmann::json& retryWindowState = nlohmann::json::object());
+
+/** T10 / A04 / H02: Headless speech extraction + Any2Text JSON-RPC stdio client. */
 nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                                  const SpeechAnalysisOptions& opts,
                                  const std::atomic_bool* externalCancel = nullptr);

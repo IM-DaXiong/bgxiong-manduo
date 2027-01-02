@@ -8,8 +8,8 @@ import Manduo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
-    MdPythonInstall { id: pythonInstall; parent: Overlay.overlay; anchors.centerIn: parent }
-    MdPythonWorkflowConfirm { id: pythonWorkflow; parent: Overlay.overlay; anchors.centerIn: parent }
+    MdPythonInstall { id: pythonInstall; parent: Overlay.overlay }
+    MdPythonWorkflowConfirm { id: pythonWorkflow; parent: Overlay.overlay }
     Connections {
         target: backend
         function onPythonRequested(request) {
@@ -26,9 +26,9 @@ ApplicationWindow {
         onLocate: frame => timelineSurface.panTo(frame * timelineSurface.pixelsPerFrame
             - (timelineSurface.width - timelineSurface.nameWidth) * 0.2)
     }
-    MdExchange { id: exchangeDialog; parent: Overlay.overlay; anchors.centerIn: parent }
-    MdAgentConnectDialog { id: agentConnectDialog; parent: Overlay.overlay; anchors.centerIn: parent }
-    MdMulticam { id: multicamDialog; parent: Overlay.overlay; anchors.centerIn: parent }
+    MdExchange { id: exchangeDialog; parent: Overlay.overlay }
+    MdAgentConnectDialog { id: agentConnectDialog; parent: Overlay.overlay }
+    MdMulticam { id: multicamDialog; parent: Overlay.overlay }
     MdProjectLibrary { id: projectLibrary }
     // GUI acceptance uses the same action, fields and button as a user.
     function driveAudioForm(request) {
@@ -43,8 +43,7 @@ ApplicationWindow {
         objectName: "autoAudioDialog"
         heading: "智能配音配乐"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(610, root.width - 28)
+        initialWidth: 610
         readonly property bool done: audioTask.project.length > 0
         onOpened: {
             if (audioTask.running) audioStop.forceActiveFocus()
@@ -167,8 +166,7 @@ ApplicationWindow {
         property string folder
         property var points:[]
         heading:"从恢复点另存"
-        anchors.centerIn:parent
-        width:Math.min(580,root.width-40)
+        initialWidth: 580
         contentItem:ColumnLayout {
             spacing:12
             Text {
@@ -222,8 +220,7 @@ ApplicationWindow {
         property string folder
         property var report:({})
         heading:report.mode==="used"?"仅打包当前序列已用原件":"打包全部原件"
-        anchors.centerIn:parent
-        width:Math.min(530,root.width-40)
+        initialWidth: 530
         onOpened:if (publish.enabled) publish.forceActiveFocus()
         contentItem:ColumnLayout {
             spacing:14
@@ -271,20 +268,21 @@ ApplicationWindow {
             }
         }
     }
-    MdMotionProject { id: motion; anchors.centerIn: parent; width: Math.min(root.width-32,700) }
+    MdMotionProject { id: motion; initialWidth: 700 }
     MdCaptions {
         id: subtitles
-        anchors.centerIn: parent
-        width: Math.min(root.width - 32, populated ? 1000 : 464)
-        height: Math.min(root.height - 32, populated ? 608 : 338)
+        parent: Overlay.overlay
+        initialWidth: 760
+        initialHeight: 480
+        minDialogWidth: 340
+        minDialogHeight: 260
     }
     MdDialog {
         id: syncDialog
         objectName: "firstSyncDialog"
         property string canvasName
         heading: "同步画布"
-        anchors.centerIn: parent
-        width: Math.min(460, root.width * 0.95)
+        initialWidth: 460
         onOpened: syncOk.forceActiveFocus()
         onClosed: backend.answerSync(false)
         ColumnLayout {
@@ -314,9 +312,8 @@ ApplicationWindow {
     MdDialog {
         id: renderDialog
         objectName: "renderDialog"
-        anchors.centerIn: parent
         heading: "导出"
-        width: Math.min(root.width-48,650)
+        initialWidth: 650
         property string codec: "h264"
         property var supported: []
         property bool probing: false
@@ -797,9 +794,12 @@ ApplicationWindow {
                      (!fitViewer || !root.Overlay.overlay.visible) &&
                      (!directional || (!root.Overlay.overlay.visible && !timelineSurface.clipCaptured &&
                      !timelineSurface.pendingClipEdit && !assetBin.draggingAsset && !sourceView.draggingSource)) &&
-                     (!deletion || ((modelData.id==="edit.delete" && timelineSurface.canDeleteFocusedNote) ||
-                     (!!backend.selectedClipId && !root.Overlay.overlay.visible &&
-                     !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset))) &&
+                     (!deletion || (
+                        (modelData.id==="edit.delete" && timelineSurface.canDeleteFocusedNote) ||
+                        (modelData.id==="edit.delete" && backend.editTargetKind==="caption" && backend.selectedCaptionIds.length>0 &&
+                            !root.Overlay.overlay.visible && !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset && !sourceView.draggingSource) ||
+                        (backend.editTargetKind==="clip" && !!backend.selectedClipId &&
+                            !root.Overlay.overlay.visible && !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit && !assetBin.draggingAsset))) &&
                      (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
                      !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
                      !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !soundRoutes.visible && !mixer.visible && !sequencesDialog.visible && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
@@ -825,6 +825,19 @@ ApplicationWindow {
 
     property real splitRatio: Number(backend.layoutValue("splitRatio", 0.5))
     property real binRatio: Number(backend.layoutValue("binRatio", 0.21))
+    property bool captionManagerOpen: false
+    property bool captionManagerDetached: false
+    function openCaptionManager(cueId, focusBody) {
+        captionManagerOpen = true
+        if (captionManagerDetached) {
+            captionManagerWin.show()
+            captionManagerWin.raise()
+            captionManagerWin.requestActivate()
+            popoutCaptionMgr.openCue(cueId || "", !!focusBody)
+        } else {
+            dockedCaptionMgr.openCue(cueId || "", !!focusBody)
+        }
+    }
     property bool episodeContextOpen: false
     property bool shotReviewOpen: false
     property bool tallMediaPool: Boolean(backend.layoutValue("tallMediaPool", false))
@@ -925,7 +938,8 @@ ApplicationWindow {
                         Action { text: "修改记录…"; enabled: backend.projectPath.length > 0; onTriggered: reviewDialog.open() }
                         Action { text: "多机位剪辑…"; enabled: backend.projectPath.length > 0; onTriggered: multicamDialog.open() }
                         Action { text: motion.label("动态模板…", "Motion templates…"); enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
-                        Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
+                        Action { text: "字幕管理"; enabled: backend.projectPath.length > 0; onTriggered: root.openCaptionManager("", false) }
+                        Action { text: "识别字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.openRecognize() }
                         Action { text:"打包全部原件…"; enabled:!backend.copyingProject && !backend.canvasBusy && !!backend.projectPath; onTriggered:backend.inspectPackage(false) }
                         Action { text:"仅打包当前序列已用原件…"; enabled:!backend.copyingProject && !backend.canvasBusy && !!backend.projectPath; onTriggered:backend.inspectPackage(true) }
                         MenuItem { text:"取消复制"; visible:backend.copyingProject; height:visible?implicitHeight:0; onTriggered:backend.cancelProjectCopy() }
@@ -1195,7 +1209,7 @@ ApplicationWindow {
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
-                bottomItem: MdTimeline { id: timelineSurface; onChooseAudio: soundRoutes.showChoices(false); english: motion.english; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
+                bottomItem: MdTimeline { id: timelineSurface; onChooseAudio: soundRoutes.showChoices(false); english: motion.english; presentation: workspaceFlow; onEditCaption: cueId => root.openCaptionManager(cueId, !!cueId); anchors.fill: parent }
             }
 
             MdBin {
@@ -1290,6 +1304,7 @@ ApplicationWindow {
                         id: programView
                         reviewWindow: root
                         onChooseAudio: soundRoutes.showChoices(false)
+                        onEditCaptionRequested: cueId => root.openCaptionManager(cueId, true)
                         objectName: "programMonitor"
                         timelineEnd: timelineSurface.lastFrame - 1
                         frameRate: timelineSurface.frameRate
@@ -1414,6 +1429,13 @@ ApplicationWindow {
                 Text { text: backend.formatSummary; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
                 Item { Layout.fillWidth: true }
                 MdButton {
+                    objectName: "openCaptionManager"
+                    text: "字幕管理"
+                    flat: true
+                    enabled: !!backend.projectPath
+                    onClicked: root.openCaptionManager("", false)
+                }
+                MdButton {
                     objectName: "openSequences"
                     text: "序列"
                     flat: true
@@ -1442,16 +1464,104 @@ ApplicationWindow {
 
     MdSequences { id: sequencesDialog }
     MdMixer { id: mixer }
+
+    // D2a / S10: Docked subtitle manager keeping program monitor and timeline visible & draggable.
+    Rectangle {
+        id: captionDockPanel
+        objectName: "captionDockPanel"
+        parent: monitorTop
+        visible: root.captionManagerOpen && !root.captionManagerDetached && !!backend.projectPath
+        z: 38
+        color: backend.displaySkin.bgRaised
+        border.color: backend.displaySkin.border
+        border.width: 1
+        x: 0
+        y: 0
+        width: monitorTop.width < 720 ? monitorTop.width : Math.min(Math.max(330, monitorTop.width * 0.34), monitorTop.width - 260)
+        height: monitorTop.width < 720 ? Math.min(monitorTop.height * 0.52, monitorTop.height - 120) : monitorTop.height
+        MdCaptionManager {
+            id: dockedCaptionMgr
+            anchors.fill: parent
+            detached: false
+            onOpenRecognizeRequested: subtitles.openRecognize()
+            onCloseRequested: { root.captionManagerOpen = false }
+            onPopoutRequested: detach => {
+                if (detach) {
+                    dockedCaptionMgr.flushPending()
+                    root.captionManagerDetached = true
+                    captionManagerWin.show()
+                    captionManagerWin.raise()
+                    captionManagerWin.requestActivate()
+                    popoutCaptionMgr.syncFromBackend(true)
+                }
+            }
+        }
+    }
+
+    // D2a / S6: Frameless non-modal popout window for independent subtitle management.
+    Window {
+        id: captionManagerWin
+        objectName: "captionManagerWindow"
+        visible: root.captionManagerOpen && root.captionManagerDetached
+        flags: Qt.Window | Qt.FramelessWindowHint
+        width: 460
+        height: 620
+        minimumWidth: 320
+        minimumHeight: 360
+        color: backend.displaySkin.bgRaised
+        title: "字幕管理"
+        onClosing: { popoutCaptionMgr.flushPending(); root.captionManagerOpen = false }
+        Shortcut { sequence: "Esc"; context: Qt.WindowShortcut; onActivated: { popoutCaptionMgr.flushPending(); root.captionManagerOpen = false } }
+        Rectangle {
+            anchors.fill: parent
+            color: backend.displaySkin.bgRaised
+            border.width: 1
+            border.color: backend.displaySkin.windowFrame || backend.displaySkin.border
+            MouseArea {
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                height: 36
+                onPressed: captionManagerWin.startSystemMove()
+                onDoubleClicked: captionManagerWin.visibility === Window.Maximized ? captionManagerWin.showNormal() : captionManagerWin.showMaximized()
+            }
+            MdCaptionManager {
+                id: popoutCaptionMgr
+                anchors.fill: parent
+                anchors.margins: 1
+                detached: true
+                onOpenRecognizeRequested: subtitles.openRecognize()
+                onCloseRequested: { popoutCaptionMgr.flushPending(); root.captionManagerOpen = false }
+                onPopoutRequested: detach => {
+                    if (!detach) {
+                        popoutCaptionMgr.flushPending()
+                        root.captionManagerDetached = false
+                        dockedCaptionMgr.syncFromBackend(true)
+                    }
+                }
+            }
+            Item {
+                anchors.fill: parent
+                z: 100
+                readonly property int grip: 6
+                MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.LeftEdge | Qt.TopEdge) }
+                MouseArea { anchors.right: parent.right; anchors.top: parent.top; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.RightEdge | Qt.TopEdge) }
+                MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.LeftEdge | Qt.BottomEdge) }
+                MouseArea { anchors.right: parent.right; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: captionManagerWin.startSystemResize(Qt.RightEdge | Qt.BottomEdge) }
+                MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.topMargin: parent.grip; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: captionManagerWin.startSystemResize(Qt.LeftEdge) }
+                MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: parent.grip; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: captionManagerWin.startSystemResize(Qt.RightEdge) }
+                MouseArea { anchors.top: parent.top; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: parent.grip; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: captionManagerWin.startSystemResize(Qt.TopEdge) }
+                MouseArea { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: parent.grip; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: captionManagerWin.startSystemResize(Qt.BottomEdge) }
+            }
+        }
+    }
     MdDialog {
         id: soundRoutes
         objectName: "audioRoutes"
-        anchors.centerIn: parent
         property bool sourceMode: false
         property var dataSet: ({})
         property bool loading: false
         property int generation: 0
         heading: sourceMode ? qsTr("原片音流与声道") : qsTr("片段音流与声道")
-        width: Math.min(410,root.width*.95)
+        initialWidth: 410
         function showChoices(source) {
             dataSet = {}
             sourceMode = source
@@ -1790,8 +1900,7 @@ ApplicationWindow {
         id:rateDialog
         objectName:"rateDialog"
         heading:"更改帧率并另存"
-        anchors.centerIn:parent
-        width:Math.min(root.width-32,610)
+        initialWidth: 610
         property var report:({})
         property int choice:0
         function choose(index) {
@@ -1851,8 +1960,7 @@ ApplicationWindow {
         id: projectFormat
         objectName: "projectFormatDialog"
         heading: "新建工程"
-        width: Math.min(root.width-32,480)
-        anchors.centerIn: parent
+        initialWidth: 480
         property int format: 0
         property int rate: 2
         readonly property var formats: [[1920,1080],[1080,1920],[1080,1080],[1280,720],[3840,2160]]
@@ -1919,8 +2027,7 @@ ApplicationWindow {
         id: canvasDialog
         objectName: "canvasLeaveDialog"
         heading: "保存剪辑进度"
-        anchors.centerIn: parent
-        width: Math.min(480, root.width * 0.95)
+        initialWidth: 480
         property string projectToSave
         property string purpose: "switch"
         property string choice: "cancel"
@@ -1958,8 +2065,7 @@ ApplicationWindow {
     MdDialog {
         id: removeRecentDialog
         heading: "最近工程不可用"
-        anchors.centerIn: parent
-        width: Math.min(480, root.width * 0.95)
+        initialWidth: 480
         property string path
         property string label
         ColumnLayout {
@@ -1990,8 +2096,7 @@ ApplicationWindow {
         id: assetInfoDialog
         objectName: "assetInfoDialog"
         heading: "素材信息"
-        anchors.centerIn: parent
-        width: Math.min(420, root.width * 0.95)
+        initialWidth: 420
         Text {
             width: assetInfoDialog.availableWidth
             text: backend.selectedAssetId ? ("别名　" + (backend.assetAlias(backend.selectedAssetId) || "—") + "\n版本　" + backend.selectedAssetId) : "未选择素材"

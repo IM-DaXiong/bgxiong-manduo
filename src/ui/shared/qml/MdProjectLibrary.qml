@@ -7,9 +7,8 @@ MdDialog {
     id: library
     objectName: "projectLibrary"
     heading: "项目管理"
-    anchors.centerIn: Overlay.overlay
-    width: Math.min(820, Overlay.overlay.width - 36)
-    height: Math.min(550, Overlay.overlay.height - 40)
+    initialWidth: 820
+    initialHeight: 550
     property bool busy: false
     property string message: ""
     property var entries: []
@@ -117,8 +116,7 @@ MdDialog {
         id: confirm
         objectName: "libraryConfirm"
         parent: library.Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(420, library.width - 8)
+        initialWidth: 420
         heading: !library.target.managed ? "移除记录" : library.deleting ? "删除项目" : "清理缓存"
         onOpened: ok.forceActiveFocus()
         contentItem: ColumnLayout {

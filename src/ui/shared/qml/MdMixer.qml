@@ -7,10 +7,9 @@ MdDialog {
     id: mixer
     objectName: "mixerDialog"
     parent: Overlay.overlay
-    anchors.centerIn: parent
     heading: "混音台"
-    width: Math.min(parent.width - 28, 855)
-    height: Math.min(parent.height - 28, 494)
+    initialWidth: 855
+    initialHeight: 494
     readonly property var skin: backend.displaySkin
     readonly property var sequence: visible ? JSON.parse(backend.sequenceJson || "{}") : ({})
     readonly property var tracks: sequence.audioTracks || []

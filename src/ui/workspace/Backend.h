@@ -104,6 +104,14 @@ class Backend : public QObject {
     Q_PROPERTY(QString activeMonitor READ activeMonitor NOTIFY activeMonitorChanged)
     Q_PROPERTY(QStringList selectedClips READ selectedClips NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedClipId READ selectedClipId NOTIFY selectionChanged)
+    Q_PROPERTY(QString editTargetKind READ editTargetKind NOTIFY editTargetChanged)
+    Q_PROPERTY(QStringList selectedCaptionIds READ selectedCaptionIds NOTIFY captionSelectionChanged)
+    Q_PROPERTY(QString activeCaptionId READ activeCaptionId NOTIFY captionSelectionChanged)
+    Q_PROPERTY(QString referenceClipId READ referenceClipId NOTIFY referenceClipChanged)
+    Q_PROPERTY(QStringList systemFontFamilies READ systemFontFamilies NOTIFY systemFontFamiliesChanged)
+    Q_PROPERTY(QString currentSequenceId READ currentSequenceIdQml NOTIFY projectChanged)
+    Q_PROPERTY(int programVideoWidth READ programVideoWidth NOTIFY projectChanged)
+    Q_PROPERTY(int programVideoHeight READ programVideoHeight NOTIFY projectChanged)
     Q_PROPERTY(QString selectedMediaKind READ selectedMediaKind NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedAssetId READ selectedAssetId NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedClipJson READ selectedClipJson NOTIFY selectionChanged)
@@ -222,6 +230,7 @@ public:
     QVariantList recentProjects() const { return recentProjects_; }
     void setImportTailGateForTest(std::shared_ptr<QSemaphore> gate) { tailGate_=std::move(gate); }
     void setSettingsFileForTest(const QString& path);
+    int verifyMixdownV14ForTest(const QString& audioPath);
     void setRememberRecentEnabled(bool enabled) { rememberRecentEnabled_ = enabled; }
     Q_INVOKABLE QString search(const QString& text) const;
     Q_INVOKABLE QVariantList sequences() const;
@@ -273,11 +282,49 @@ public:
     Q_INVOKABLE void pressK();
     Q_INVOKABLE void pressL();
     QStringList selectedClips() const { return selectedClips_; }
+    QString editTargetKind() const { return editTargetKind_; }
+    QStringList selectedCaptionIds() const { return selectedCaptionIds_; }
+    QString activeCaptionId() const { return activeCaptionId_; }
+    QString referenceClipId() const { return referenceClipId_; }
+    QStringList systemFontFamilies() const { return systemFontFamilies_; }
+    QString currentSequenceIdQml() const;
+    int programVideoWidth() const;
+    int programVideoHeight() const;
     Q_INVOKABLE void focusSelectedClip(const QString& id) {
-        if (selectedClips_.contains(id)) { selectedClipId_=id; emit selectionChanged(); }
+        if (selectedClips_.contains(id)) {
+            selectedClipId_=id;
+            referenceClipId_=id;
+            editTargetKind_=QStringLiteral("clip");
+            selectedCaptionIds_.clear();
+            activeCaptionId_.clear();
+            emit selectionChanged();
+            emit captionSelectionChanged();
+            emit referenceClipChanged();
+            emit editTargetChanged();
+        }
     }
     Q_INVOKABLE void chooseClip(const QString& id,bool toggle,bool extend);
     Q_INVOKABLE void selectRange(const QStringList& tracks,int begin,int end,bool additive,bool unlockedOnly=false);
+    Q_INVOKABLE bool selectCaptions(const QStringList& ids, const QString& activeId = {},
+                                    int expectedRevision = -1, const QString& expectedSequence = {});
+    Q_INVOKABLE void setEditTargetNote(bool active);
+    Q_INVOKABLE void clearEditTarget();
+    Q_INVOKABLE bool deleteCaptions(const QStringList& ids, int expectedRevision, const QString& expectedSequence = {});
+    Q_INVOKABLE QString allocateCaptionId(const QString& prefix = QStringLiteral("cue"));
+    Q_INVOKABLE void ensureSystemFontsLoaded(bool forceRefresh = false);
+    Q_INVOKABLE QVariantList captionBoxesAt(int frame) const;
+    Q_INVOKABLE void setCaptionPreview(const QString& json, int gestureGen);
+    Q_INVOKABLE void clearCaptionPreview();
+    Q_INVOKABLE QVariantMap planCaptionMixdown(const QVariantMap& request) const;
+    Q_INVOKABLE QVariantMap relayoutLastRecognition(int minChars, int maxChars);
+    Q_INVOKABLE bool canRelayoutLastRecognition() const;
+    Q_INVOKABLE QVariantList mergeShortCaptionCues(const QString& json, int minChars, int maxChars) const;
+    Q_INVOKABLE QVariantMap splitCaptionAtText(const QString& cueId, int cursorPos, int playheadFrame,
+                                               int expectedRevision, const QString& expectedSequence = {});
+    Q_INVOKABLE QString applySingleStyleField(const QString& scopeMode, const QString& activeCueId,
+                                              const QStringList& selectedIds, const QString& field,
+                                              const QVariant& value, int expectedRevision,
+                                              const QString& expectedSequence = {});
     Q_INVOKABLE void selectClip(const QString& clipId);
     Q_INVOKABLE void selectAsset(const QString& assetVersionId);
     Q_INVOKABLE bool setMarkIn();
@@ -410,14 +457,19 @@ public:
     Q_INVOKABLE int loadCustomSubtitleSources();
     Q_INVOKABLE QVariantMap rememberedSubtitleChoice() const;
     Q_INVOKABLE void rememberSubtitleChoice(const QString& sourceId, const QString& modelId);
-    Q_INVOKABLE bool recognizeClip(const QString& language);
     Q_INVOKABLE bool recognizeCaptions(const QString& language,const QString& scope,
                                        const QString& sourceId = QStringLiteral("bigbear"),
                                        const QString& modelId = {},
                                        const QString& configRevision = {},
-                                       bool cloudConsent = false);
-    Q_INVOKABLE bool canRetryCaptions() const {return !recognitionRetry_.isEmpty();}
-    Q_INVOKABLE void clearCaptionRetry() {recognitionRetry_={}; recognitionStaged_=QJsonArray(); recognitionFailedIds_=QJsonArray();}
+                                       bool cloudConsent = false,
+                                       const QStringList& trackIds = {},
+                                       int minChars = 6,
+                                       int maxChars = 16,
+                                       bool allowChunking = false,
+                                       qint64 maxInputBytes = 0,
+                                       qint64 maxDurationMs = 0);
+    Q_INVOKABLE bool canRetryCaptions() const {return !recognitionWindows_.isEmpty();}
+    Q_INVOKABLE void clearCaptionRetry();
     Q_INVOKABLE bool captionFontAvailable(const QString& family) const;
     Q_INVOKABLE void cancelRecognition() {if (recognition_) recognition_->store(true);}
     Q_INVOKABLE QString importCaptions(const QString& path = {});
@@ -572,6 +624,11 @@ signals:
     void toggleFullscreenRequested();
     void timelineCommand(const QString& command);
     void selectionChanged();
+    void editTargetChanged();
+    void captionSelectionChanged();
+    void referenceClipChanged();
+    void systemFontFamiliesChanged();
+    void captionsChanged();
     void silenceAnalyzed(int cuts,int frames,QString message);
     void framesChanged();
     void skinChanged();
@@ -580,7 +637,7 @@ signals:
     void recognitionStageChanged();
     void subtitleCatalogLoaded(int requestId, QVariantMap catalog);
     void subtitleSourcesLoaded(int requestId, QVariantList sources, QString error);
-    void captionRecognitionFinished(bool committed, QString notice, int addedCount, int firstBegin);
+    void captionRecognitionFinished(bool committed, QString notice, int addedCount, QStringList addedIds);
     void voiceChanged();
     void processingClipChanged();
     void importingChanged();
@@ -678,7 +735,8 @@ private:
                    const std::string& asset, manduo::HalfOpenRange range, manduo::SourceTime start,
                    manduo::SourceTime end, bool audio, bool linked);
     bool commitOps(std::vector<manduo::Command> ops, const QString& label,
-                   const manduo::Sequence* finishingTimelineGesture = nullptr, bool liveGain = false);
+                   const manduo::Sequence* finishingTimelineGesture = nullptr, bool liveGain = false,
+                   const QString& expectedSequence = {}, int expectedRevision = -1);
     const manduo::Clip* resolveTargetClip(const manduo::Sequence& seq, manduo::Track** trackOut = nullptr,
                                            bool atPlayhead = false) const;
     manduo::SourceTime sourceAtFrame(const manduo::SourceTime& start, int64_t frames, const manduo::Rational& rate) const;
@@ -740,9 +798,12 @@ private:
     AgentRunMonitor agentMonitor_;
     bool presentingAgent_=false, pendingAgentRefresh_=false;
     std::shared_ptr<std::atomic_bool> recognition_;
+    quint64 recognitionToken_{0};
     QJsonObject recognitionRetry_;
     QJsonArray recognitionStaged_;
     QJsonArray recognitionFailedIds_;
+    QVariantMap recognitionWindows_;
+    QJsonObject lastRecognitionBatch_;
     QString recognitionStage_;
     int recognitionDone_{}, recognitionTotal_{};
     int catalogRequest_{};
@@ -750,9 +811,29 @@ private:
     void setRecognitionStage(const QString& stage, int done, int total);
     void clearAgentHttpSession();
     bool writeAgentHttpSession();
-    bool commitRecognizedCaptions(const QJsonArray& cues, const QString& language,
+    bool commitRecognizedCaptions(const QJsonArray& segments, const QString& language,
+                                  const QString& scope, const QString& clipId,
+                                  int64_t f0, int64_t f1, int minChars, int maxChars,
                                   int expectedRevision, const QString& sequenceId,
-                                  QString& notice, int& addedCount, int& firstBegin);
+                                  QString& notice, int& addedCount, QStringList& addedIds,
+                                  bool cacheForRelayout = true);
+    void resetCaptionEditState();
+    QString editTargetKind_;
+    QStringList selectedCaptionIds_;
+    QString activeCaptionId_;
+    QString referenceClipId_;
+    QStringList systemFontFamilies_;
+    bool systemFontsLoaded_{false};
+    quint64 captionIdSerial_{0};
+    bool captionPreviewActive_{false};
+    int captionPreviewGestureGen_{0};
+    QString captionPreviewJson_;
+    QImage baseProgramFrame_;
+    int baseProgramFrameIndex_{-1};
+    int baseProgramRevision_{-1};
+    int baseProgramLimit_{-1};
+    QString baseProgramSequence_;
+    void renderCaptionPreviewOverlay();
     void releaseInput();
     void voiceTick();
     bool pumpVoice();

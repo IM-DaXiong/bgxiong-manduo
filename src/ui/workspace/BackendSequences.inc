@@ -60,6 +60,7 @@ void Backend::focusSequence(const manduo::Id& id) {
     session_->store().preferSequence(id);
     appSettings().setValue(sequencePreference(projectPath()),QString::fromStdString(id));
     stripRevision_=-1; stripClips_.clear();
+    resetCaptionEditState();
     selectedClipId_.clear();selectedClips_.clear();invalidateNames();
     playhead_=0;programIn_=programOut_=monitor_[1].loop=0;
     agentMonitor_.setSession(session_);

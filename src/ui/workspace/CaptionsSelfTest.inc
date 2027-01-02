@@ -61,13 +61,9 @@ if (arguments.contains("--self-test-cut4-sound-review") || arguments.contains("-
     if (backend.proxyJobs().size()!=2) return 937;
     const auto original=backend.captionData();
     const int rev=backend.revision();
-    auto ui=engine.newQObject(dlg);
-    ui.property("editCue").callWithInstance(ui,{0});
+    if (!backend.sequenceAction("switch",{{"childId",copy}})) return 938;
     settle();
-    if (!ui.property("ownsDraft").toBool() ||
-        !backend.sequenceAction("switch",{{"childId",copy}})) return 938;
-    settle();
-    if (ui.property("ownsDraft").toBool() || backend.saveCaptions(original,rev,"seq-1") ||
+    if (backend.saveCaptions(original,rev,"seq-1") ||
         backend.revision()!=rev || read()["sequenceId"].toString()!=copy) return 939;
     QMetaObject::invokeMethod(dlg,"close");
     settle();
@@ -101,30 +97,24 @@ if (arguments.contains("--self-test-cut4-caption-presets")) {
     backend.setSettingsFileForTest(QDir(layoutOut).filePath("captions.ini"));
     const auto input=QStringLiteral(R"([
         {"id":"a","begin":20,"end":40,"text":"双语","color":"#FF2233"},
-        {"id":"e","begin":24,"end":55,"language":"en","text":"English","y":72},
-        {"id":"n","begin":26,"end":41,"role":"name","text":"人名","align":"left","x":8},
+        {"id":"e","begin":24,"end":55,"language":"en","text":"English","color":"#22CC88","y":72},
+        {"id":"n","begin":26,"end":41,"role":"name","text":"人名","color":"#3399FF","align":"left","x":8},
         {"id":"b","begin":55,"end":75,"text":"同文","color":"#AA2233"}
     ])");
     if (!backend.saveCaptions(input,backend.revision()) || !capture("cue-bilingual.png")) return 818;
-    auto ui=engine.newQObject(dlg);
-    ui.property("editCue").callWithInstance(ui,{0});
-    settle();
-    auto preset=ui.property("presets").property(0u);
-    if (preset.property("name").toString()!="字幕验收") return 819;
-    auto readDraft=[&]{return QJsonArray::fromVariantList(ui.property("rows").toVariant().toList());};
-    auto before=readDraft();
-    if (before.size()!=4) return 820;
-    ui.property("jump").callWithInstance(ui,{3,true});
-    ui.property("applyStyle").callWithInstance(ui,{preset.property("values")});
-    for (int index:{0,3}) {
-        auto row=before.at(index).toObject();
-        row.insert("color","#FFFFFF");
-        before.replace(index,row);
+    if (backend.applySingleStyleField("track", "a", {"a"}, "color", "#FFFFFF", backend.revision()) != "") return 819;
+    const auto arrAfter=QJsonDocument::fromJson(backend.captionData().toUtf8()).array();
+    if (arrAfter.size()!=4) return 820;
+    bool aWhite=false, bWhite=false, eUnchanged=false, nUnchanged=false;
+    for (const auto& v:arrAfter) {
+        const auto o=v.toObject();
+        if (o["id"]=="a") aWhite = o["color"]=="#FFFFFF";
+        if (o["id"]=="b") bWhite = o["color"]=="#FFFFFF";
+        if (o["id"]=="e") eUnchanged = o["color"]=="#22CC88" && o["y"].toInt()==72;
+        if (o["id"]=="n") nUnchanged = o["role"]=="name" && o["color"]=="#3399FF" && o["x"].toInt()==8;
     }
-    if (readDraft()!=before) return 821;
-    ui.property("update").callWithInstance(ui,{QStringLiteral("font"),QStringLiteral("Manduo-Missing-Font-CUT4")});
-    if (!ui.property("warning").toString().contains("字体未安装") || !capture("cue-missing-font.png")) return 822;
-    QMetaObject::invokeMethod(dlg,"close");
+    if (!aWhite || !bWhite || !eUnchanged || !nUnchanged) return 821;
+    if (backend.captionFontAvailable(QStringLiteral("Manduo-Missing-Font-CUT4"))) return 822;
     return 0;
 }
 if (arguments.contains("--self-test-cut4-captions")) {
@@ -182,14 +172,8 @@ if (arguments.contains("--self-test-cut4-captions")) {
         if (imported.size()!=4 || imported[2].toObject()["text"].toString()!="隐藏\n两行\n\n\n末行" ||
             imported[2].toObject()["begin"].toInt()!=34 || imported[2].toObject()["end"].toInt()!=43) return 813;
     }
-    if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(0))) ||
+    if (!QMetaObject::invokeMethod(win,"openCaptionManager",Q_ARG(QVariant,QVariant("a")),Q_ARG(QVariant,QVariant(false))) ||
         !capture("cue-styles.png")) return 814;
-    auto* name=lookup(root,"captionPresetName");
-    if (!name) return 815;
-    name->setProperty("text","字幕验收");
-    if (!QMetaObject::invokeMethod(dlg,"rememberStyle") ||
-        !backend.layoutValue("captionPresets","").toString().contains("字幕验收")) return 816;
-    QMetaObject::invokeMethod(dlg,"close");
     if (backend.revision()!=reloaded+2 || backend.captionData()!=raw) return 817;
     std::cout<<"PASS cue drag, box, boundaries, overlap, undo, snap, SRT/VTT, preset"<<std::endl;
     return 0;

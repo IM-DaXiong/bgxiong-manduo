@@ -610,7 +610,7 @@ QImage MonitorReader::source(const std::filesystem::path& file,Rational fps,int 
 }
 
 QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int frame,int limit,
-                              const std::function<bool()>& obsolete) {
+                              const std::function<bool()>& obsolete, bool includeCaptions) {
     if (!seq.adjustments.empty() || !seq.nested.empty()) return {};
     const Clip* base=nullptr;
     for (const auto& track:seq.videoTracks) {
@@ -698,7 +698,7 @@ QImage MonitorReader::program(const Sequence& seq,const MediaInputs& paths,int f
         painter.setOpacity(double(frame-begin)/std::max(1.,fx.frames-1.));
         painter.drawImage(0,0,top);
     }
-    if (!seq.captions.empty() && !overlayMonitorCaptions(image,seq.captions,frame)) return {};
+    if (includeCaptions && !seq.captions.empty() && !overlayMonitorCaptions(image,seq.captions,frame)) return {};
     return image;
 }
 }

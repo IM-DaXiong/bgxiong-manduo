@@ -52,7 +52,7 @@ def serve(case):
         print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
 
 
-def test(cli):
+def test(cli, live=False):
     with tempfile.TemporaryDirectory(prefix="语音-") as folder:
         root = Path(folder)
         project, wav = root / "project", root / "input.wav"
@@ -87,7 +87,7 @@ def test(cli):
                     assert data["analysisId"] != saved
                 assert round(data["segments"][0]["beginSec"], 2) == .41
             print("PASS", case)
-        v8(cli, root, wav)
+        v8(cli, root, wav, live=live)
 
 
 def interrupt(child):
@@ -199,7 +199,7 @@ def analysis_count(cli, project, env):
     return len(data["rows"])
 
 
-def v8(cli, root, wav):
+def v8(cli, root, wav, live=False):
     mock = compile_mock(root)
     env = dict(os.environ, MANDUO_ANY2TEXT=str(mock), MANDUO_ASR_HOLD="")
     project = root / "readonly"
@@ -293,7 +293,10 @@ def v8(cli, root, wav):
     assert analysis_count(cli, project, env) == before_interrupt
     print("PASS V8 interrupt after ASR output, no new analysis")
 
-    v9(cli, root, env)
+    if live:
+        v9(cli, root, env)
+    else:
+        print("SKIP V9 live host (pass --live to run)")
 
 
 def speak_wav(path):
@@ -327,7 +330,10 @@ def bridge_registry_dir():
 
 
 def v9(cli, root, env):
-    media_src = Path(r"L:\00Dev\manduo-aif-0102\build\aif-s00-fixture\clip.mp4")
+    media_src = root / "v9-base.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                    "-i", "color=c=0x1e293b:s=640x360:r=24:d=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(media_src)], check=True, capture_output=True)
     assert media_src.is_file(), media_src
     wav = root / "v9-speech.wav"
     speak_wav(wav)
@@ -395,4 +401,5 @@ if __name__ == "__main__":
     if sys.argv[1] == "--serve":
         serve(sys.argv[2])
     else:
-        test(Path(sys.argv[1]).resolve())
+        live = "--live" in sys.argv[2:]
+        test(Path(sys.argv[1]).resolve(), live=live)

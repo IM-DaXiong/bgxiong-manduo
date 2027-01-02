@@ -11,8 +11,8 @@ MdDialog {
     property bool save: info.kind === "workflow.save"
     heading: save ? (zh ? "保存个人工作流" : "Save private workflow") : (zh ? "停用工作流" : "Disable workflow")
     closeLabel: zh ? "关闭" : "Close"
-    width: Math.min(720, parent.width - 16)
-    height: Math.min(520, parent.height - 16)
+    initialWidth: 720
+    initialHeight: 520
     onOpened: { approved = false; ok.forceActiveFocus() }
     onClosed: backend.pythonAnswer(approved)
     contentItem: ColumnLayout {

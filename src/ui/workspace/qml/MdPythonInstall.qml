@@ -8,7 +8,7 @@ MdDialog {
     property bool zh: Qt.locale().name.startsWith("zh")
     heading: zh ? "安装 Python 3.12.13" : "Install Python 3.12.13"
     closeLabel: zh ? "关闭" : "Close"
-    width: Math.min(400, parent.width - 16)
+    initialWidth: 400
     onOpened: { approved = false; ok.forceActiveFocus() }
     onClosed: backend.pythonAnswer(approved)
     contentItem: ColumnLayout {

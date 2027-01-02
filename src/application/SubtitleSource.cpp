@@ -3,9 +3,12 @@
 #include "project/Sha256.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -24,8 +27,8 @@
 namespace manduo::application {
 namespace {
 
-nlohmann::json fail(const char* code, const std::string& message) {
-    return {{"ok", false}, {"code", code}, {"message", message}};
+nlohmann::json fail(const char* code, const std::string& message, bool retryable = false, bool unknownOutcome = false) {
+    return {{"ok", false}, {"code", code}, {"message", message}, {"retryable", retryable}, {"unknownOutcome", unknownOutcome}};
 }
 
 std::string envUtf8(const char* name) {
@@ -156,15 +159,47 @@ bool parseUrl(const std::string& raw, UrlParts& out, std::string& error) {
     return true;
 }
 
-std::string winHttpPost(const UrlParts& url, const std::string& body, const std::wstring& headers,
-                        std::string& error) {
-    HINTERNET session = WinHttpOpen(L"ManduoSubtitle/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+struct HttpOutcome {
+    bool ok{false};
+    DWORD status{0};
+    std::string body;
+    std::string code;
+    std::string error;
+    bool retryable{false};
+    bool unknownOutcome{false};
+};
+
+// Stream multipart/form-data file upload without loading the entire WAV into memory.
+HttpOutcome winHttpPostMultipartFile(const UrlParts& url,
+                                     const std::string& prefix,
+                                     const std::filesystem::path& filePath,
+                                     uint64_t fileSize,
+                                     const std::string& suffix,
+                                     const std::wstring& headers,
+                                     const std::atomic_bool* cancel) {
+    HttpOutcome out;
+    const uint64_t total64 = static_cast<uint64_t>(prefix.size()) + fileSize + static_cast<uint64_t>(suffix.size());
+    if (total64 > static_cast<uint64_t>(std::numeric_limits<DWORD>::max())) {
+        out.code = "payload_too_large";
+        out.error = "音频与请求体超过单次 HTTP 上传上限，请缩短选区或启用按停顿分窗";
+        return out;
+    }
+    std::ifstream file(filePath, std::ios::binary);
+    if (!file) {
+        out.code = "audio_missing";
+        out.error = "识别音频不存在";
+        return out;
+    }
+
+    HINTERNET session = WinHttpOpen(L"ManduoSubtitle/2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) {
-        error = "无法连接自配字幕服务";
-        return {};
+        out.code = "custom_http_failed";
+        out.error = "无法初始化自配字幕连接";
+        return out;
     }
-    WinHttpSetTimeouts(session, 5000, 5000, 120000, 120000);
+    // Separate connect timeout (10s) from long processing receive timeout (7200s max budget).
+    WinHttpSetTimeouts(session, 10000, 10000, 600000, 7200000);
     HINTERNET connect = WinHttpConnect(session, url.host.c_str(), url.port, 0);
     HINTERNET request = connect ? WinHttpOpenRequest(connect, L"POST", url.path.c_str(), nullptr,
                                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -172,30 +207,100 @@ std::string winHttpPost(const UrlParts& url, const std::string& body, const std:
                                 : nullptr;
     DWORD disable = WINHTTP_DISABLE_REDIRECTS;
     if (request) WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
-    std::string response;
+
+    auto writeAll = [&](const char* data, size_t len) -> bool {
+        size_t sent = 0;
+        while (sent < len) {
+            if (cancel && cancel->load()) {
+                out.code = "cancelled";
+                out.error = "已取消上传";
+                return false;
+            }
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(65536, len - sent));
+            DWORD written = 0;
+            if (!WinHttpWriteData(request, data + sent, chunk, &written) || written == 0) {
+                out.code = "custom_upload_failed";
+                out.error = "上传音频到自配服务失败";
+                out.retryable = true;
+                return false;
+            }
+            sent += written;
+        }
+        return true;
+    };
+
     if (!request || !WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1),
-                                        (LPVOID)body.data(), static_cast<DWORD>(body.size()),
-                                        static_cast<DWORD>(body.size()), 0)
-        || !WinHttpReceiveResponse(request, nullptr)) {
-        error = "自配字幕服务连接失败";
+                                        WINHTTP_NO_REQUEST_DATA, 0,
+                                        static_cast<DWORD>(total64), 0)) {
+        out.code = "custom_connect_failed";
+        out.error = "自配字幕服务连接失败";
+        out.retryable = true;
     } else {
-        DWORD status = 0, size = sizeof(status);
-        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-        if (status < 200 || status >= 300) {
-            error = "自配字幕服务返回失败";
-        } else {
-            DWORD avail = 0;
-            while (WinHttpQueryDataAvailable(request, &avail) && avail) {
-                std::string chunk(avail, '\0');
-                DWORD got = 0;
-                if (!WinHttpReadData(request, chunk.data(), avail, &got) || got == 0) break;
-                chunk.resize(got);
-                response += chunk;
-                if (response.size() > 8 * 1024 * 1024) {
-                    error = "自配字幕服务回执过大";
-                    response.clear();
-                    break;
+        bool uploaded = writeAll(prefix.data(), prefix.size());
+        std::vector<char> buf(65536);
+        while (uploaded) {
+            if (cancel && cancel->load()) {
+                out.code = "cancelled";
+                out.error = "已取消上传";
+                uploaded = false;
+                break;
+            }
+            file.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const auto got = file.gcount();
+            if (got <= 0) break;
+            uploaded = writeAll(buf.data(), static_cast<size_t>(got));
+        }
+        if (uploaded) uploaded = writeAll(suffix.data(), suffix.size());
+        if (uploaded) {
+            if (cancel && cancel->load()) {
+                out.code = "cancelled";
+                out.error = "已停止等待，服务端任务可能仍在运行";
+                out.unknownOutcome = true;
+            } else if (!WinHttpReceiveResponse(request, nullptr)) {
+                const DWORD err = GetLastError();
+                out.code = err == ERROR_WINHTTP_TIMEOUT ? "timeout" : "asr_disconnected";
+                out.error = err == ERROR_WINHTTP_TIMEOUT
+                    ? "等待自配服务响应超时，结果未知（可能已受理或计费），未自动重发"
+                    : "自配字幕服务连接中断，结果未知（可能已受理或计费），未自动重发";
+                out.unknownOutcome = true;
+            } else {
+                DWORD status = 0, size = sizeof(status);
+                WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+                out.status = status;
+                if (status == 413) {
+                    out.code = "payload_too_large";
+                    out.error = "自配服务拒绝该音频大小（HTTP 413），请缩短选区或调整服务限制";
+                } else if (status == 401 || status == 403) {
+                    out.code = "permission_denied";
+                    out.error = "自配字幕服务拒绝授权（HTTP " + std::to_string(status) + "），请核对本机凭据";
+                } else if (status < 200 || status >= 300) {
+                    out.code = "custom_http_failed";
+                    out.error = "自配字幕服务返回错误（HTTP " + std::to_string(status) + "）";
+                    out.retryable = (status == 429 || status >= 500);
+                } else {
+                    DWORD avail = 0;
+                    while (WinHttpQueryDataAvailable(request, &avail) && avail) {
+                        if (cancel && cancel->load()) {
+                            out.code = "cancelled";
+                            out.error = "已停止等待，服务端任务可能仍在运行";
+                            out.unknownOutcome = true;
+                            out.body.clear();
+                            break;
+                        }
+                        std::string chunk(avail, '\0');
+                        DWORD got = 0;
+                        if (!WinHttpReadData(request, chunk.data(), avail, &got) || got == 0) break;
+                        chunk.resize(got);
+                        out.body += chunk;
+                        if (out.body.size() > 8 * 1024 * 1024) {
+                            out.code = "response_too_large";
+                            out.error = "自配字幕服务回执过大（超过 8 MiB）";
+                            out.body.clear();
+                            break;
+                        }
+                    }
+                    if (out.code.empty()) out.ok = true;
                 }
             }
         }
@@ -203,7 +308,7 @@ std::string winHttpPost(const UrlParts& url, const std::string& body, const std:
     if (request) WinHttpCloseHandle(request);
     if (connect) WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
-    return response;
+    return out;
 }
 #endif
 
@@ -249,6 +354,7 @@ nlohmann::json listCustomSubtitleModels(const std::string& sourceId) {
         return fail("custom_models_missing", "该服务未登记可用模型");
     const auto revision = sourceRevision(*source);
     int defaults = 0;
+    const bool isCloud = source->value("baseUrl", "").rfind("https://", 0) == 0;
     for (const auto& model : (*source)["models"]) {
         if (!model.is_object() || !model["id"].is_string() || model["id"] == "") continue;
         nlohmann::json timings = nlohmann::json::array();
@@ -260,19 +366,30 @@ nlohmann::json listCustomSubtitleModels(const std::string& sourceId) {
         if (timings.empty()) continue;
         const bool isDefault = model.value("isDefault", false);
         if (isDefault) ++defaults;
-        models.push_back({{"id", model["id"]},
-                          {"name", model.value("name", model["id"].get<std::string>())},
-                          {"languages", model.value("languages", nlohmann::json::array({"zh"}))},
-                          {"timings", timings},
-                          {"isDefault", isDefault},
-                          {"canPrepare", true},
-                          {"installed", true},
-                          {"ready", true},
-                          {"inferenceReady", true},
-                          {"issues", nlohmann::json::array()},
-                          {"location", source->value("baseUrl", "").rfind("https://", 0) == 0 ? "cloud" : "local"},
-                          {"runtimeScope", source->value("baseUrl", "").rfind("https://", 0) == 0 ? "cloud" : "local"},
-                          {"configRevision", revision}});
+        nlohmann::json row = {
+            {"id", model["id"]},
+            {"name", model.value("name", model["id"].get<std::string>())},
+            {"languages", model.value("languages", nlohmann::json::array({"zh"}))},
+            {"timings", timings},
+            {"isDefault", isDefault},
+            {"canPrepare", true},
+            {"installed", true},
+            {"ready", true},
+            {"inferenceReady", true},
+            {"issues", nlohmann::json::array()},
+            {"location", isCloud ? "cloud" : "local"},
+            {"runtimeScope", isCloud ? "cloud" : "local"},
+            {"configRevision", revision}
+        };
+        if (model.contains("maxInputBytes") && model["maxInputBytes"].is_number_unsigned())
+            row["maxInputBytes"] = model["maxInputBytes"];
+        else if (source->contains("maxInputBytes") && (*source)["maxInputBytes"].is_number_unsigned())
+            row["maxInputBytes"] = (*source)["maxInputBytes"];
+        if (model.contains("maxDurationMs") && model["maxDurationMs"].is_number_unsigned())
+            row["maxDurationMs"] = model["maxDurationMs"];
+        else if (source->contains("maxDurationMs") && (*source)["maxDurationMs"].is_number_unsigned())
+            row["maxDurationMs"] = (*source)["maxDurationMs"];
+        models.push_back(std::move(row));
     }
     if (defaults != 1) {
         for (auto& model : models) model["isDefault"] = false;
@@ -283,9 +400,10 @@ nlohmann::json listCustomSubtitleModels(const std::string& sourceId) {
 
 nlohmann::json transcribeCustomSubtitle(const std::string& sourceId, const std::string& modelId,
                                         const std::string& language, const std::filesystem::path& wavPath,
-                                        const std::string& expectedRevision) {
+                                        const std::string& expectedRevision,
+                                        const std::atomic_bool* cancel) {
 #ifndef _WIN32
-    (void)sourceId; (void)modelId; (void)language; (void)wavPath; (void)expectedRevision;
+    (void)sourceId; (void)modelId; (void)language; (void)wavPath; (void)expectedRevision; (void)cancel;
     return fail("unsupported_platform", "自配字幕服务目前仅支持 Windows");
 #else
     const auto catalog = listCustomSubtitleModels(sourceId);
@@ -317,24 +435,29 @@ nlohmann::json transcribeCustomSubtitle(const std::string& sourceId, const std::
         if (!error.empty()) return fail("credential_missing", error);
     }
 
-    std::ifstream wav(wavPath, std::ios::binary);
-    if (!wav) return fail("audio_missing", "识别音频不存在");
-    std::ostringstream wavBytes;
-    wavBytes << wav.rdbuf();
-    const auto audio = wavBytes.str();
+    std::error_code szEc;
+    if (!std::filesystem::is_regular_file(wavPath, szEc) || szEc)
+        return fail("audio_missing", "识别音频不存在");
+    const uint64_t wavSize = std::filesystem::file_size(wavPath, szEc);
+    if (szEc || wavSize <= 44) return fail("audio_missing", "识别音频文件为空或损坏");
+
+    if (chosen->contains("maxInputBytes") && (*chosen)["maxInputBytes"].is_number_unsigned()) {
+        const uint64_t limit = (*chosen)["maxInputBytes"].get<uint64_t>();
+        if (limit > 0 && wavSize > limit)
+            return fail("payload_too_large", "混音音频超过自配服务单次上传上限，请缩短选区或启用分窗");
+    }
 
     const std::string boundary = "----ManduoSubtitleBoundary7f3a";
-    std::ostringstream body;
-    auto part = [&](const char* name, const std::string& value) {
-        body << "--" << boundary << "\r\nContent-Disposition: form-data; name=\"" << name << "\"\r\n\r\n"
-             << value << "\r\n";
+    std::string prefix = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
+                         "Content-Type: audio/wav\r\n\r\n";
+    auto makePart = [&](const char* name, const std::string& value) {
+        return "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n"
+               + value + "\r\n";
     };
-    body << "--" << boundary << "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
-         << "Content-Type: audio/wav\r\n\r\n" << audio << "\r\n";
-    part("model", (*chosen)["id"].get<std::string>());
-    part("language", language);
-    part("response_format", "verbose_json");
-    body << "--" << boundary << "--\r\n";
+    std::string suffix = "\r\n" + makePart("model", (*chosen)["id"].get<std::string>())
+                         + makePart("language", language)
+                         + makePart("response_format", "verbose_json")
+                         + "--" + boundary + "--\r\n";
 
     auto base = (*source)["baseUrl"].get<std::string>();
     while (!base.empty() && base.back() == '/') base.pop_back();
@@ -342,9 +465,10 @@ nlohmann::json transcribeCustomSubtitle(const std::string& sourceId, const std::
     if (!parseUrl(base + "/audio/transcriptions", url, error)) return fail("custom_url_invalid", error);
     std::wstring headers = L"Content-Type: multipart/form-data; boundary=" + utf8ToWide(boundary) + L"\r\n";
     if (!secret.empty()) headers += L"Authorization: Bearer " + utf8ToWide(secret) + L"\r\n";
-    const auto raw = winHttpPost(url, body.str(), headers, error);
-    if (!error.empty()) return fail("custom_http_failed", error);
-    auto parsed = nlohmann::json::parse(raw, nullptr, false);
+    const auto http = winHttpPostMultipartFile(url, prefix, wavPath, wavSize, suffix, headers, cancel);
+    if (!http.ok) return fail(http.code.c_str(), http.error, http.retryable, http.unknownOutcome);
+
+    auto parsed = nlohmann::json::parse(http.body, nullptr, false);
     if (!parsed.is_object() || !parsed.contains("segments") || !parsed["segments"].is_array())
         return fail("custom_result_invalid", "自配服务未返回带时间码的字幕片段");
     if (parsed.contains("model") && parsed["model"].is_string()
@@ -363,13 +487,18 @@ nlohmann::json transcribeCustomSubtitle(const std::string& sourceId, const std::
         const double begin = row["start"].get<double>();
         const double end = row["end"].get<double>();
         const auto text = row["text"].get<std::string>();
-        if (!std::isfinite(begin) || !std::isfinite(end) || end <= begin || text.empty())
+        if (!std::isfinite(begin) || !std::isfinite(end) || begin < 0.0 || end <= begin || text.empty())
             return fail("custom_result_invalid", "字幕时间码或文字无效");
         segments.push_back({{"index", idx++}, {"beginSec", begin}, {"endSec", end},
                             {"originalText", text}, {"text", text}, {"words", nlohmann::json::array()},
                             {"speaker", nullptr}, {"confidence", nullptr}, {"manualOverride", false}});
     }
-    if (segments.empty()) return fail("empty_transcript", "未识别到语音");
+    if (segments.empty()) {
+        // Explicit valid verbose_json response with empty segments array.
+        return {{"ok", false}, {"code", "empty_transcript"}, {"noSpeech", true},
+                {"message", "服务明确返回无语音"}, {"modelId", (*chosen)["id"]},
+                {"modelName", (*chosen)["name"]}, {"timing", "segmentTimed"}};
+    }
     return {{"ok", true}, {"segments", segments}, {"modelId", (*chosen)["id"]},
             {"modelName", (*chosen)["name"]}, {"timing", "segmentTimed"}};
 #endif

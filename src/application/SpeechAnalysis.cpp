@@ -4,8 +4,13 @@
 #include "application/RuntimeRegistry.h"
 #include "application/TimelineMap.h"
 #include "domain/SpeedMap.h"
+#include "media/Engine.h"
 #include "media/MediaProbe.h"
 #include "project/JsonCodec.h"
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <set>
 #include <unordered_set>
 #include <unordered_map>
 #include "common/PathUtf8.h"
@@ -161,6 +166,11 @@ struct RpcResult {
     bool ok{false};
     bool waitStopped{false};
     bool serviceTerminated{false};
+    bool noSpeech{false};
+    bool retryable{false};
+    bool unknownOutcome{false};
+    int reportedSegments{-1};
+    std::string timingPath;
     std::string code;
     std::string message;
     std::string modelId;
@@ -199,15 +209,18 @@ RpcResult runAny2TextRpc(const std::string& command,
                          const std::string& modelId,
                          const std::atomic_bool* cancel,
                          nlohmann::json* catalog = nullptr,
-                         bool desktopSubtitle = false) {
+                         bool desktopSubtitle = false,
+                         const std::string& configRevision = {},
+                         const std::string& expectedLocation = {},
+                         const std::string& wavName = "clip.wav") {
     std::wstring grant;
     if (desktopSubtitle) {
         const auto token = readDesktopSubtitleGrant();
-        if (token.empty()) return {false,false,false,"asr_service_unavailable","请先打开比格熊后再读取字幕模型"};
+        if (token.empty()) return {false,false,false,false,false,false,-1,{},"asr_service_unavailable","请先打开比格熊后再读取字幕模型"};
         grant.assign(token.begin(), token.end());
     }
     auto environment=asrEnvironment(inDir,outDir,grant);
-    if (environment.empty()) return {false,false,false,"asr_environment_error","无法准备转写进程环境"};
+    if (environment.empty()) return {false,false,false,false,false,false,-1,{},"asr_environment_error","无法准备转写进程环境"};
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE childStdinR = nullptr, childStdinW = nullptr;
     HANDLE childStdoutR = nullptr, childStdoutW = nullptr;
@@ -215,7 +228,7 @@ RpcResult runAny2TextRpc(const std::string& command,
         !CreatePipe(&childStdoutR, &childStdoutW, &sa, 0)) {
         if (childStdinR) CloseHandle(childStdinR);
         if (childStdinW) CloseHandle(childStdinW);
-        return {false, false, false, "pipe_error", "cannot create stdio pipes"};
+        return {false, false, false, false, false, false, -1, {}, "pipe_error", "cannot create stdio pipes"};
     }
     SetHandleInformation(childStdinW, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(childStdoutR, HANDLE_FLAG_INHERIT, 0);
@@ -241,7 +254,7 @@ RpcResult runAny2TextRpc(const std::string& command,
     if (!started) {
         CloseHandle(childStdinW);
         CloseHandle(childStdoutR);
-        return {false, false, false, "asr_service_unavailable", "failed to start ASR service process"};
+        return {false, false, false, false, false, false, -1, {}, "asr_service_unavailable", "failed to start ASR service process"};
     }
 
     auto shutdown = [&](bool forceKill) -> bool {
@@ -297,14 +310,14 @@ RpcResult runAny2TextRpc(const std::string& command,
     auto cancelledNow = [&] { return cancel && cancel->load(); };
     auto stopCancelled = [&]() -> RpcResult {
         const bool term = shutdown(true);
-        return {false, true, term, "cancelled", "stopped waiting for Any2Text result"};
+        return {false, true, term, false, false, true, -1, {}, "cancelled", "stopped waiting for Any2Text result"};
     };
     auto init = rpc("initialize", {{"protocolVersion", "2025-11-25"}, {"capabilities", nlohmann::json::object()},
                                    {"clientInfo", {{"name", "Manduo"}, {"version", "1"}}}});
     if (cancelledNow()) return stopCancelled();
     if (!init.contains("capabilities")) {
         bool term = shutdown(true);
-        return {false, false, term, "asr_protocol_error", "ASR service did not return capabilities"};
+        return {false, false, term, false, false, false, -1, {}, "asr_protocol_error", "ASR service did not return capabilities"};
     }
     std::string notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
     DWORD nw = 0;
@@ -334,19 +347,21 @@ RpcResult runAny2TextRpc(const std::string& command,
                     m.contains("name") && m["name"].is_string() && m.contains("isDefault") && m["isDefault"].is_boolean() &&
                     m.contains("canPrepare") && m["canPrepare"].is_boolean() && m.contains("languages") &&
                     m["languages"].is_array() && m.contains("timings") && m["timings"].is_array();
-            })) return {false,false,term,"asr_catalog_error",detail(rows,"比格熊识别模型列表不完整")};
+            })) return {false,false,term,false,false,false,-1,{},"asr_catalog_error",detail(rows,"比格熊识别模型列表不完整")};
         *catalog = std::move(rows);
-        return {true,false,term,"ok","ok"};
+        return {true,false,term,false,false,false,-1,{},"ok","ok"};
     }
 
     nlohmann::json params={{"inputDir","."},{"outputDir","."},{"language",language}};
     if (!modelId.empty()) params["modelId"]=modelId;
+    if (desktopSubtitle && !configRevision.empty()) params["configRevision"]=configRevision;
+    if (desktopSubtitle && !expectedLocation.empty()) params["expectedLocation"]=expectedLocation;
     auto startRes=callTool("start",params);
     if (cancelledNow()) return stopCancelled();
     if (!startRes["batchId"].is_string() || startRes["batchId"]=="" || startRes["total"]!=1 ||
         !startRes["running"].is_boolean()) {
         bool term = shutdown(true);
-        return {false, false, term, "asr_start_failed", detail(startRes,"请启动比格熊并检查已安装的本地转写模型")};
+        return {false, false, term, false, false, false, -1, {}, "asr_start_failed", detail(startRes,"请启动比格熊并检查已安装的本地转写模型")};
     }
     const auto identity = [](const nlohmann::json& row) {
         auto text = [&](const char* name) {
@@ -358,48 +373,75 @@ RpcResult runAny2TextRpc(const std::string& command,
     const auto batch = identity(startRes);
     const auto& activeModel = batch.modelId;
     if (!batch.validFor(modelId))
-        return {false,false,shutdown(true),"asr_protocol_error","识别模型回执不完整或选择方式不符",activeModel};
+        return {false,false,shutdown(true),false,false,false,-1,{},"asr_protocol_error","识别模型回执不完整或选择方式不符",activeModel};
     if (!modelId.empty() && modelId!=activeModel)
-        return {false,false,shutdown(true),"asr_model_mismatch","转写服务返回了其他模型，请核对所选模型。",activeModel};
+        return {false,false,shutdown(true),false,false,false,-1,{},"asr_model_mismatch","转写服务返回了其他模型，请核对所选模型。",activeModel};
 
     auto res = startRes;
     auto pollStart = std::chrono::steady_clock::now();
+    int consecutiveMisses = 0;
     while (res.value("running", false)) {
         if (cancel && cancel->load()) {
             bool term = shutdown(true);
-            return {false, true, term, "cancelled", "stopped waiting for Any2Text result"};
+            return {false, true, term, false, false, true, -1, {}, "cancelled", "stopped waiting for Any2Text result", activeModel};
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - pollStart).count();
-        if (elapsed > 300) {
+        // Follow host 7200s execution budget instead of cutting off long audio at 300s.
+        if (elapsed > 7200) {
             bool term = shutdown(true);
-            return {false, true, term, "timeout", "ASR polling timed out"};
+            return {false, true, term, false, false, true, -1, {}, "timeout", "等待转写服务超过执行预算，结果未知（可能仍在运行或计费）", activeModel};
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        res = callTool("status", {{"batchId", batch.batchId}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        auto nextRes = callTool("status", {{"batchId", batch.batchId}});
         if (cancelledNow()) return stopCancelled();
-        if (!res["running"].is_boolean() || identity(res)!=batch) {
+        if (!nextRes["running"].is_boolean() || identity(nextRes)!=batch) {
+            if (++consecutiveMisses < 3) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
             bool term = shutdown(true);
-            return {false, false, term, "asr_disconnected", detail(res,"转写连接中断，请检查比格熊后重试。"),activeModel};
+            return {false, false, term, false, false, true, -1, {}, "asr_disconnected", detail(nextRes,"转写连接中断，结果未知（可能已受理或计费），未自动重发。"),activeModel};
         }
+        consecutiveMisses = 0;
+        res = std::move(nextRes);
     }
     bool term = shutdown(true);
-    const auto srt = outDir / "clip.wav.srt";
+    const auto srt = outDir / (wavName + ".srt");
     const auto& files=res["files"];
     if (!files.is_array() || files.size()!=1 || !files[0].is_object() || !files[0].contains("status"))
-        return {false,false,term,"asr_protocol_error","转写服务未返回单个音频文件的处理结果。",activeModel};
+        return {false,false,term,false,false,false,-1,{},"asr_protocol_error","转写服务未返回单个音频文件的处理结果。",activeModel};
     const auto& item=files[0];
-    if (item["status"]!="saved") {
+    const std::string fileStatus = item.value("status", std::string{});
+    if (fileStatus == "empty") {
+        const bool verifiedNoSpeech = item.value("errorCode", std::string{}) == "no_speech";
+        if (verifiedNoSpeech)
+            return {false,false,term,true,false,false,0,{},"empty_transcript","服务明确返回无语音",activeModel,batch.modelName,batch.timing};
+        return {false,false,term,false,false,false,-1,{},"asr_no_valid_segments",detail(item,"服务未返回有效句段"),activeModel,batch.modelName,batch.timing};
+    }
+    if (fileStatus!="saved") {
         const auto reason=detail(item,"转写未成功，请检查原声区间及模型。");
-        return {false,false,term,reason=="未识别到语音"?"empty_transcript":"asr_file_failed",reason,activeModel};
+        if (desktopSubtitle) {
+            // Do not infer no_speech from Chinese error messages on desktop path.
+            const std::string code = item.value("errorCode", std::string{}) == "no_speech" ? "empty_transcript" : "asr_file_failed";
+            const bool isNoSpeech = (code == "empty_transcript");
+            return {false,false,term,isNoSpeech,!isNoSpeech,false,isNoSpeech?0:-1,{},code,reason,activeModel,batch.modelName,batch.timing};
+        }
+        return {false,false,term,reason=="未识别到语音",false,false,-1,{},reason=="未识别到语音"?"empty_transcript":"asr_file_failed",reason,activeModel,batch.modelName,batch.timing};
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(srt,ec) || std::filesystem::is_symlink(srt,ec) || ec)
-        return {false,false,term,"asr_no_output","服务报告已保存，但未找到本次转写的字幕文件。",activeModel};
+        return {false,false,term,false,false,false,-1,{},"asr_no_output","服务报告已保存，但未找到本次转写的字幕文件。",activeModel};
     if (item.contains("output") && (!item["output"].is_string() ||
         !std::filesystem::equivalent(srt,pathFromUtf8(item["output"].get<std::string>()),ec)))
-        return {false,false,term,"asr_output_mismatch","转写字幕与本次任务不匹配。",activeModel};
-    return {true, false, term, "ok", "ok", activeModel, batch.modelName, batch.timing};
+        return {false,false,term,false,false,false,-1,{},"asr_output_mismatch","转写字幕与本次任务不匹配。",activeModel};
+    std::string timingPath;
+    if (item.contains("timingPath") && item["timingPath"].is_string()) {
+        timingPath = item["timingPath"].get<std::string>();
+    }
+    const int reportedSegments = item.contains("segments") && item["segments"].is_number_integer()
+        ? item["segments"].get<int>() : -1;
+    return {true, false, term, false, false, false, reportedSegments, timingPath, "ok", "ok", activeModel, batch.modelName, batch.timing};
 }
 #endif
 
@@ -565,15 +607,18 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     nlohmann::json custom;
     RpcResult rpcRes;
     if (!opts.sourceId.empty() && opts.sourceId != "bigbear") {
-        custom = transcribeCustomSubtitle(opts.sourceId, opts.modelId, opts.language, wavPath, opts.configRevision);
+        custom = transcribeCustomSubtitle(opts.sourceId, opts.modelId, opts.language, wavPath, opts.configRevision, externalCancel);
         rpcRes.ok = custom.value("ok", false);
         rpcRes.code = custom.value("code", rpcRes.ok ? "ok" : "asr_file_failed");
         rpcRes.message = custom.value("message", "");
         rpcRes.modelId = custom.value("modelId", opts.modelId);
         rpcRes.modelName = custom.value("modelName", "");
         rpcRes.timing = custom.value("timing", "segmentTimed");
+        rpcRes.noSpeech = custom.value("noSpeech", false);
+        rpcRes.retryable = custom.value("retryable", false);
+        rpcRes.unknownOutcome = custom.value("unknownOutcome", false);
     } else {
-        rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, opts.modelId, externalCancel, nullptr, opts.desktopSubtitle);
+        rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, opts.modelId, externalCancel, nullptr, opts.desktopSubtitle, opts.configRevision, opts.expectedLocation);
     }
     if (!rpcRes.ok) {
         return {{"ok", false},
@@ -813,6 +858,881 @@ nlohmann::json timelineSpeech(project::ProjectStore& store,const nlohmann::json&
     return {{"ok",!empty},{"code",partial?"partial":empty?"empty_transcript":"ok"},
             {"message",partial?failures.front().at("message").get<std::string>():empty?"未识别到语音":""},
             {"revision",seq.revision},{"trackId",track->trackId},{"cues",cues},{"failures",failures},{"parts",parts}};
+}
+
+namespace {
+
+struct MixdownPlanData {
+    bool ok{false};
+    std::string code;
+    std::string message;
+    Sequence sequence;
+    std::vector<std::string> selectedTrackIds;
+    std::string scope;
+    std::string explicitClipId;
+    int64_t f0{0};
+    int64_t f1{0};
+    int64_t totalSamples{0};
+    int64_t durationMs{0};
+    uint64_t estimatedBytes{0};
+    int estimatedRequests{1};
+    bool exceedsSingleLimit{false};
+    bool exceedsRiffLimit{false};
+    nlohmann::json tracks = nlohmann::json::array();
+    nlohmann::json excluded = nlohmann::json::array();
+};
+
+MixdownPlanData computeMixdownPlan(project::ProjectStore& store, const nlohmann::json& request) {
+    MixdownPlanData out;
+    const std::string seqId = request.value("sequenceId", std::string{});
+    Sequence seq;
+    try {
+        seq = store.renderSequence(seqId.empty() ? store.resolveSequence() : store.resolveSequence(seqId));
+    } catch (const std::exception& e) {
+        out.code = "sequence_not_found";
+        out.message = e.what();
+        return out;
+    }
+    if (request.contains("expectedRevision") && request["expectedRevision"].is_number_integer()) {
+        if (seq.revision != request["expectedRevision"].get<int64_t>()) {
+            out.code = "revision_conflict";
+            out.message = "工程或序列已变化，请重新打开识别";
+            return out;
+        }
+    }
+    out.sequence = seq;
+    out.scope = request.value("scope", std::string("track"));
+    if (out.scope != "track" && out.scope != "range" && out.scope != "clip") {
+        out.code = "invalid_scope";
+        out.message = "请选择整轨、选区或片段";
+        return out;
+    }
+
+    bool anySolo = false;
+    for (const auto* list : {&seq.videoTracks, &seq.audioTracks})
+        for (const auto& t : *list) anySolo |= t.solo;
+
+    // Build candidate tracks list (audio tracks + video tracks that carry independent embedded audio).
+    auto addTrackSummary = [&](const Track& t, int ordinal) {
+        int includedClips = 0;
+        int64_t minB = INT64_MAX, maxE = 0;
+        int64_t durFrames = 0;
+        const bool audibleBySoloMute = !t.muted && (!anySolo || t.solo);
+        std::string reason;
+        if (t.muted) reason = "已静音";
+        else if (anySolo && !t.solo) reason = "未独奏";
+        for (const auto& c : t.clips) {
+            if (!c.enabled || c.audio.muted) continue;
+            if (t.kind == TrackKind::Video && (c.pictureOnly || c.linkGroupId.has_value())) continue;
+            ++includedClips;
+            minB = std::min(minB, c.timeline.begin);
+            maxE = std::max(maxE, c.timeline.end);
+            durFrames += c.timeline.duration();
+        }
+        const bool available = audibleBySoloMute && includedClips > 0;
+        if (reason.empty() && includedClips == 0) reason = t.kind == TrackKind::Video ? "无独立声音片段" : "无有效声音片段";
+        out.tracks.push_back({
+            {"trackId", t.trackId},
+            {"kind", t.kind == TrackKind::Audio ? "audio" : "video"},
+            {"label", (t.kind == TrackKind::Audio ? "A" : "V") + std::to_string(ordinal)},
+            {"name", t.name.empty() ? t.trackId : t.name},
+            {"clipCount", includedClips},
+            {"durationMs", seq.frameRate.num > 0 ? mulDivRound(durFrames, 1000LL * seq.frameRate.den, seq.frameRate.num) : 0},
+            {"beginFrame", includedClips > 0 ? minB : 0},
+            {"endFrame", includedClips > 0 ? maxE : 0},
+            {"muted", t.muted},
+            {"solo", t.solo},
+            {"locked", t.locked},
+            {"available", available},
+            {"reason", reason}
+        });
+    };
+    int aIdx = 0;
+    for (const auto& t : seq.audioTracks) addTrackSummary(t, ++aIdx);
+    int vIdx = 0;
+    for (const auto& t : seq.videoTracks) {
+        ++vIdx;
+        bool hasIndep = false;
+        for (const auto& c : t.clips) {
+            if (c.enabled && !c.audio.muted && !c.pictureOnly && !c.linkGroupId.has_value()) {
+                hasIndep = true;
+                break;
+            }
+        }
+        if (hasIndep) addTrackSummary(t, vIdx);
+    }
+
+    // Resolve requested tracks/clip.
+    std::set<std::string> requestedIds;
+    if (request.contains("trackIds") && request["trackIds"].is_array()) {
+        for (const auto& item : request["trackIds"]) {
+            if (item.is_string() && !item.get<std::string>().empty()) {
+                requestedIds.insert(item.get<std::string>());
+            }
+        }
+    }
+
+    int64_t f0 = INT64_MAX;
+    int64_t f1 = 0;
+    if (out.scope == "clip") {
+        const std::string cid = request.value("clipId", std::string{});
+        const Clip* hit = cid.empty() ? nullptr : findClip(seq, cid);
+        if (!hit) {
+            out.code = "clip_not_found";
+            out.message = "片段模式下请先明确选择一个声音片段";
+            return out;
+        }
+        const Track* tr = findTrack(seq, hit->trackId);
+        if (tr && tr->kind == TrackKind::Video && hit->linkGroupId) {
+            const Clip* peer = nullptr;
+            for (const auto& at : seq.audioTracks) {
+                for (const auto& ac : at.clips) {
+                    if (ac.linkGroupId == hit->linkGroupId) {
+                        if (peer) {
+                            out.code = "ambiguous_audio";
+                            out.message = "该画面关联了多条音轨，请直接选择具体声音片段";
+                            return out;
+                        }
+                        peer = &ac;
+                    }
+                }
+            }
+            if (!peer) {
+                out.code = "missing_audio";
+                out.message = "未找到该画面关联的声音片段";
+                return out;
+            }
+            hit = peer;
+            tr = findTrack(seq, peer->trackId);
+        }
+        if (!tr || !hit->enabled || hit->audio.muted || tr->muted || (anySolo && !tr->solo)) {
+            out.code = "track_muted";
+            out.message = "所选片段当前无有效声音输出（已静音/禁用/未独奏）";
+            return out;
+        }
+        out.explicitClipId = hit->clipId;
+        out.selectedTrackIds = {tr->trackId};
+        f0 = hit->timeline.begin;
+        f1 = hit->timeline.end;
+    } else {
+        if (requestedIds.empty()) {
+            out.code = "no_tracks_selected";
+            out.message = "请至少勾选一条有效声音轨";
+            return out;
+        }
+        int64_t rLo = 0, rHi = INT64_MAX;
+        if (out.scope == "range") {
+            rLo = request.value("beginFrame", int64_t{0});
+            rHi = request.value("endFrame", int64_t{0});
+            if (rLo < 0 || rHi <= rLo) {
+                out.code = "invalid_range";
+                out.message = "请先设置有效的时间线入出点";
+                return out;
+            }
+        }
+        int usableClips = 0;
+        for (const auto* list : {&seq.audioTracks, &seq.videoTracks}) {
+            for (const auto& t : *list) {
+                if (!requestedIds.contains(t.trackId)) continue;
+                if (t.muted) {
+                    out.excluded.push_back({{"trackId", t.trackId}, {"reason", "已静音"}});
+                    continue;
+                }
+                if (anySolo && !t.solo) {
+                    out.excluded.push_back({{"trackId", t.trackId}, {"reason", "其他轨处于独奏"}});
+                    continue;
+                }
+                out.selectedTrackIds.push_back(t.trackId);
+                for (const auto& c : t.clips) {
+                    if (!c.enabled || c.audio.muted) continue;
+                    if (t.kind == TrackKind::Video && (c.pictureOnly || c.linkGroupId.has_value())) continue;
+                    const int64_t b = std::max(rLo, c.timeline.begin);
+                    const int64_t e = std::min(rHi, c.timeline.end);
+                    if (e <= b) continue;
+                    ++usableClips;
+                    f0 = std::min(f0, b);
+                    f1 = std::max(f1, e);
+                }
+            }
+        }
+        if (out.selectedTrackIds.empty() || usableClips == 0) {
+            out.code = "empty_audio_selection";
+            out.message = "所选轨道在当前范围内没有可识别的有效声音";
+            return out;
+        }
+        if (out.scope == "range") {
+            f0 = rLo;
+            f1 = rHi;
+        }
+    }
+
+    if (f1 <= f0) {
+        out.code = "invalid_range";
+        out.message = "混音区间为空";
+        return out;
+    }
+    out.f0 = f0;
+    out.f1 = f1;
+    out.totalSamples = mulDivRound(f1 - f0, 16000LL * seq.frameRate.den, seq.frameRate.num);
+    out.durationMs = mulDivRound(out.totalSamples, 1000LL, 16000LL);
+    out.estimatedBytes = static_cast<uint64_t>(44 + std::max<int64_t>(0, out.totalSamples) * 2);
+
+    uint64_t maxBytes = request.value("maxInputBytes", uint64_t{0});
+    uint64_t maxDurMs = request.value("maxDurationMs", uint64_t{0});
+    if (const char* envMaxB = std::getenv("MANDUO_ASR_TEST_MAX_BYTES"); envMaxB && *envMaxB) {
+        const auto v = std::strtoull(envMaxB, nullptr, 10);
+        if (v > 0) maxBytes = (maxBytes == 0) ? v : std::min(maxBytes, v);
+    }
+    if (const char* envMaxD = std::getenv("MANDUO_ASR_TEST_MAX_DURATION_MS"); envMaxD && *envMaxD) {
+        const auto v = std::strtoull(envMaxD, nullptr, 10);
+        if (v > 0) maxDurMs = (maxDurMs == 0) ? v : std::min(maxDurMs, v);
+    }
+    constexpr uint64_t kRiffMax = static_cast<uint64_t>(UINT32_MAX - 36);
+    out.exceedsRiffLimit = out.estimatedBytes > kRiffMax;
+    const bool overBytes = (maxBytes > 0 && out.estimatedBytes > maxBytes);
+    const bool overDur = (maxDurMs > 0 && static_cast<uint64_t>(out.durationMs) > maxDurMs);
+    out.exceedsSingleLimit = out.exceedsRiffLimit || overBytes || overDur;
+    if (out.exceedsSingleLimit) {
+        uint64_t limitBytes = kRiffMax;
+        if (maxBytes > 0) limitBytes = std::min(limitBytes, maxBytes);
+        uint64_t limitDurBytes = maxDurMs > 0 ? (44 + (maxDurMs * 16000ULL / 1000ULL) * 2ULL) : kRiffMax;
+        limitBytes = std::min(limitBytes, limitDurBytes);
+        const uint64_t usable = limitBytes > 4096 ? limitBytes - 4096 : 16000;
+        out.estimatedRequests = static_cast<int>(std::max<uint64_t>(1, (out.estimatedBytes + usable - 1) / usable));
+    } else {
+        out.estimatedRequests = 1;
+    }
+    out.ok = true;
+    out.code = "ok";
+    return out;
+}
+
+bool parseSrtAndTimingStrict(const std::filesystem::path& srtPath,
+                             const std::string& timingPathStr,
+                             int reportedSegments,
+                             int64_t windowDurationMs,
+                             nlohmann::json& outSegments,
+                             std::string& errCode,
+                             std::string& errMessage) {
+    outSegments = nlohmann::json::array();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(srtPath, ec) || std::filesystem::is_symlink(srtPath, ec) || ec) {
+        errCode = "asr_no_output";
+        errMessage = "未找到本次识别的 SRT 文件";
+        return false;
+    }
+    std::ifstream in(srtPath, std::ios::binary);
+    if (!in) {
+        errCode = "asr_no_output";
+        errMessage = "无法读取 SRT 字幕文件";
+        return false;
+    }
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    // Normalize line endings and strip UTF-8 BOM.
+    if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF) {
+        raw.erase(0, 3);
+    }
+    std::string normalized;
+    normalized.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+            normalized.push_back('\n');
+        } else {
+            normalized.push_back(raw[i]);
+        }
+    }
+    auto parseMs = [](const std::string& ts, int64_t& msOut) -> bool {
+        int h = 0, m = 0, s = 0, ms = 0;
+        char sep = ',';
+        if (std::sscanf(ts.c_str(), "%d:%d:%d%c%d", &h, &m, &s, &sep, &ms) != 5) return false;
+        if (h < 0 || m < 0 || m > 59 || s < 0 || s > 59 || ms < 0 || ms > 999 || (sep != ',' && sep != '.')) return false;
+        msOut = (int64_t(h) * 3600 + int64_t(m) * 60 + int64_t(s)) * 1000 + ms;
+        return true;
+    };
+
+    std::istringstream iss(normalized);
+    std::string line;
+    int idx = 0;
+    while (std::getline(iss, line)) {
+        line = trimStr(line);
+        if (line.empty()) continue;
+        bool allDigits = std::all_of(line.begin(), line.end(), [](unsigned char c) { return std::isdigit(c); });
+        if (allDigits && !std::getline(iss, line)) {
+            errCode = "asr_srt_invalid";
+            errMessage = "SRT 字幕块缺少时间码";
+            return false;
+        }
+        line = trimStr(line);
+        const auto arrow = line.find("-->");
+        if (arrow == std::string::npos) {
+            errCode = "asr_srt_invalid";
+            errMessage = "SRT 时间码格式无效";
+            return false;
+        }
+        int64_t bMs = 0, eMs = 0;
+        if (!parseMs(trimStr(line.substr(0, arrow)), bMs) || !parseMs(trimStr(line.substr(arrow + 3)), eMs)) {
+            errCode = "asr_srt_invalid";
+            errMessage = "SRT 时间戳解析失败";
+            return false;
+        }
+        if (bMs < 0 || eMs <= bMs || (windowDurationMs > 0 && eMs > windowDurationMs + 1)) {
+            errCode = "asr_range_error";
+            errMessage = "字幕时间超出混音音频区间，已整批拒收";
+            return false;
+        }
+        std::string text;
+        while (std::getline(iss, line)) {
+            auto t = trimStr(line);
+            if (t.empty()) break;
+            if (!text.empty()) text += "\n";
+            text += t;
+        }
+        if (text.empty()) {
+            errCode = "asr_srt_invalid";
+            errMessage = "SRT 包含空文字句段";
+            return false;
+        }
+        outSegments.push_back({
+            {"index", idx++},
+            {"startMs", bMs},
+            {"endMs", eMs},
+            {"beginSec", bMs / 1000.0},
+            {"endSec", eMs / 1000.0},
+            {"text", text},
+            {"units", nlohmann::json::array()}
+        });
+    }
+    if (reportedSegments >= 0 && static_cast<int>(outSegments.size()) != reportedSegments) {
+        errCode = "asr_segment_count_mismatch";
+        errMessage = "回执声明句数与 SRT 实际条数不一致";
+        return false;
+    }
+    if (outSegments.empty()) {
+        errCode = "asr_no_valid_segments";
+        errMessage = "服务未返回有效句段";
+        return false;
+    }
+
+    // Validate companion .timing.json when delivered.
+    if (!timingPathStr.empty()) {
+        const auto timingPath = pathFromUtf8(timingPathStr);
+        if (!std::filesystem::is_regular_file(timingPath, ec) || std::filesystem::is_symlink(timingPath, ec) || ec) {
+            errCode = "asr_timing_invalid";
+            errMessage = "时间附件缺失或不可读";
+            return false;
+        }
+        auto srtParent = std::filesystem::weakly_canonical(srtPath.parent_path(), ec);
+        auto tParent = std::filesystem::weakly_canonical(timingPath.parent_path(), ec);
+        if (ec || srtParent != tParent) {
+            errCode = "asr_timing_invalid";
+            errMessage = "时间附件与 SRT 不在同一输出目录";
+            return false;
+        }
+        std::ifstream tin(timingPath, std::ios::binary);
+        auto doc = nlohmann::json::parse(tin, nullptr, false);
+        if (!doc.is_object() || doc.value("schemaVersion", 0) != 1 || !doc["cues"].is_array()) {
+            errCode = "asr_timing_invalid";
+            errMessage = "时间附件格式无效（schemaVersion != 1）";
+            return false;
+        }
+        const auto& cues = doc["cues"];
+        if (cues.size() != outSegments.size()) {
+            errCode = "asr_timing_mismatch";
+            errMessage = "时间附件条数与 SRT 不一致";
+            return false;
+        }
+        for (size_t i = 0; i < cues.size(); ++i) {
+            const auto& c = cues[i];
+            auto& seg = outSegments[i];
+            if (!c.is_object() || !c["startMs"].is_number_integer() || !c["endMs"].is_number_integer()
+                || !c["text"].is_string() || !c["units"].is_array()) {
+                errCode = "asr_timing_invalid";
+                errMessage = "时间附件句段字段缺失";
+                return false;
+            }
+            const int64_t cs = c["startMs"].get<int64_t>();
+            const int64_t ce = c["endMs"].get<int64_t>();
+            if (cs != seg["startMs"].get<int64_t>() || ce != seg["endMs"].get<int64_t>()) {
+                errCode = "asr_timing_mismatch";
+                errMessage = "时间附件起止时间与 SRT 不一致";
+                return false;
+            }
+            nlohmann::json validUnits = nlohmann::json::array();
+            for (const auto& u : c["units"]) {
+                if (!u.is_object() || !u["startMs"].is_number_integer() || !u["endMs"].is_number_integer() || !u["text"].is_string()) {
+                    errCode = "asr_timing_invalid";
+                    errMessage = "时间附件词级单元字段无效";
+                    return false;
+                }
+                const int64_t us = u["startMs"].get<int64_t>();
+                const int64_t ue = u["endMs"].get<int64_t>();
+                const std::string ut = u["text"].get<std::string>();
+                if (ut.empty() || us < cs - 1 || ue > ce + 1 || ue < us) {
+                    errCode = "asr_timing_invalid";
+                    errMessage = "时间附件词级单元超出句段范围";
+                    return false;
+                }
+                validUnits.push_back({{"startMs", us}, {"endMs", ue}, {"text", ut}});
+            }
+            seg["units"] = std::move(validUnits);
+        }
+    }
+    return true;
+}
+
+bool writeWavSliceFromContinuous(const std::filesystem::path& fullWav,
+                                 const std::filesystem::path& outWav,
+                                 int64_t startSample,
+                                 int64_t sampleCount) {
+    if (sampleCount <= 0) return false;
+    std::ifstream in(fullWav, std::ios::binary);
+    if (!in) return false;
+    in.seekg(44 + startSample * 2, std::ios::beg);
+    if (!in) return false;
+    std::ofstream out(outWav, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    auto put = [&](uint32_t n, int bytes = 4) {
+        for (int i = 0; i < bytes; ++i) out.put(static_cast<char>((n >> (8 * i)) & 255));
+    };
+    out.write("RIFF", 4); put(static_cast<uint32_t>(36 + sampleCount * 2));
+    out.write("WAVEfmt ", 8); put(16); put(1, 2); put(1, 2); put(16000);
+    put(32000); put(2, 2); put(16, 2);
+    out.write("data", 4); put(static_cast<uint32_t>(sampleCount * 2));
+    std::vector<char> buf(65536);
+    int64_t remain = sampleCount * 2;
+    while (remain > 0 && in && out) {
+        const auto chunk = static_cast<std::streamsize>(std::min<int64_t>(remain, buf.size()));
+        in.read(buf.data(), chunk);
+        const auto got = in.gcount();
+        if (got <= 0) break;
+        out.write(buf.data(), got);
+        remain -= got;
+    }
+    out.close();
+    std::error_code ec;
+    return remain == 0 && std::filesystem::file_size(outWav, ec) == static_cast<uint64_t>(44 + sampleCount * 2);
+}
+
+int64_t findLowEnergyPause(const std::filesystem::path& fullWav, int64_t nearSample, int64_t minSample, int64_t maxSample) {
+    const int64_t lo = std::max(minSample, nearSample - 16000 * 10);
+    const int64_t hi = std::min(maxSample, nearSample + 16000 * 10);
+    if (hi <= lo + 1600) return std::clamp(nearSample, minSample, maxSample);
+    std::ifstream in(fullWav, std::ios::binary);
+    if (!in) return std::clamp(nearSample, minSample, maxSample);
+    constexpr int64_t kWin = 1600; // 100 ms
+    std::vector<int16_t> samples(kWin);
+    int64_t bestPos = std::clamp(nearSample, minSample, maxSample);
+    double bestEnergy = 1e30;
+    for (int64_t pos = lo; pos + kWin <= hi; pos += kWin / 2) {
+        in.seekg(44 + pos * 2, std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(samples.data()), kWin * 2)) break;
+        double e = 0.0;
+        for (int16_t s : samples) e += double(s) * double(s);
+        if (e < bestEnergy) {
+            bestEnergy = e;
+            bestPos = pos + kWin / 2;
+        }
+    }
+    return bestPos;
+}
+
+}  // namespace
+
+nlohmann::json planDesktopSpeechMixdown(project::ProjectStore& store, const nlohmann::json& request) {
+    const auto plan = computeMixdownPlan(store, request);
+    nlohmann::json result = {
+        {"ok", plan.ok},
+        {"code", plan.code},
+        {"message", plan.message},
+        {"scope", plan.scope},
+        {"tracks", plan.tracks},
+        {"excluded", plan.excluded},
+        {"selectedTrackIds", plan.selectedTrackIds},
+        {"explicitClipId", plan.explicitClipId},
+        {"beginFrame", plan.ok ? plan.f0 : 0},
+        {"endFrame", plan.ok ? plan.f1 : 0},
+        {"totalSamples", plan.totalSamples},
+        {"durationMs", plan.durationMs},
+        {"estimatedBytes", plan.estimatedBytes},
+        {"estimatedRequests", plan.estimatedRequests},
+        {"exceedsSingleLimit", plan.exceedsSingleLimit},
+        {"exceedsRiffLimit", plan.exceedsRiffLimit},
+        {"sequenceId", plan.sequence.sequenceId},
+        {"revision", plan.sequence.revision}
+    };
+    return result;
+}
+
+nlohmann::json runDesktopMixdownSpeech(project::ProjectStore& store,
+                                       const nlohmann::json& request,
+                                       SpeechAnalysisOptions opts,
+                                       const std::atomic_bool* cancel,
+                                       const SpeechProgress& progress,
+                                       const nlohmann::json& retryWindowState) {
+    using J = nlohmann::json;
+    const auto batchStart = std::chrono::steady_clock::now();
+    auto failRes = [&](const std::string& code, const std::string& msg, const J& extra = J::object()) -> J {
+        J res = {{"ok", false}, {"code", code}, {"message", msg}, {"segments", J::array()},
+                 {"windows", J::array()}, {"failedWindows", J::array()}, {"tempCleaned", true}};
+        if (extra.is_object()) for (auto it = extra.begin(); it != extra.end(); ++it) res[it.key()] = it.value();
+        return res;
+    };
+    if (progress) progress(0, 100, "prepare");
+    const auto plan = computeMixdownPlan(store, request);
+    if (!plan.ok) return failRes(plan.code, plan.message);
+    if (cancel && cancel->load()) return failRes("cancelled", "已停止识别");
+
+    uint64_t maxBytes = request.value("maxInputBytes", uint64_t{0});
+    uint64_t maxDurMs = request.value("maxDurationMs", uint64_t{0});
+    if (const char* envMaxB = std::getenv("MANDUO_ASR_TEST_MAX_BYTES"); envMaxB && *envMaxB) {
+        const auto v = std::strtoull(envMaxB, nullptr, 10);
+        if (v > 0) maxBytes = (maxBytes == 0) ? v : std::min(maxBytes, v);
+    }
+    if (const char* envMaxD = std::getenv("MANDUO_ASR_TEST_MAX_DURATION_MS"); envMaxD && *envMaxD) {
+        const auto v = std::strtoull(envMaxD, nullptr, 10);
+        if (v > 0) maxDurMs = (maxDurMs == 0) ? v : std::min(maxDurMs, v);
+    }
+    const bool allowChunking = request.value("allowChunking", false);
+    if (plan.exceedsSingleLimit && !allowChunking) {
+        return failRes("exceeds_single_limit",
+                       "混音音频超出当前模型单次传输上限，请缩短选区或确认按停顿分窗",
+                       {{"exceedsSingleLimit", true}, {"estimatedRequests", plan.estimatedRequests},
+                        {"estimatedBytes", plan.estimatedBytes}, {"durationMs", plan.durationMs}});
+    }
+
+    const bool customSource = !opts.sourceId.empty() && opts.sourceId != "bigbear";
+    if (!customSource) {
+        if (opts.asrCommand.empty()) opts.asrCommand = configuredAny2Text();
+        if (opts.asrCommand.empty()) return failRes("asr_service_unavailable", "请先打开比格熊后再识别字幕");
+        if (opts.desktopSubtitle && readDesktopSubtitleGrant().empty())
+            return failRes("asr_service_unavailable", "请先打开比格熊后再识别字幕");
+        if (opts.asrArgs.empty()) opts.asrArgs = {"--mcp"};
+    }
+
+    // Build an isolated sequence copy keeping ONLY selected tracks (or single explicit clip).
+    Sequence mixSeq = plan.sequence;
+    std::set<std::string> selectedSet(plan.selectedTrackIds.begin(), plan.selectedTrackIds.end());
+    auto filterTracks = [&](std::vector<Track>& tracks, bool isAudio) {
+        for (auto it = tracks.begin(); it != tracks.end(); ) {
+            if (!selectedSet.contains(it->trackId)) {
+                it = tracks.erase(it);
+                continue;
+            }
+            // Solo was already resolved globally in computeMixdownPlan; clear flags so excluded
+            // solo tracks cannot silence the isolated selected tracks.
+            it->muted = false;
+            it->solo = false;
+            it->hidden = true;
+            if (plan.scope == "clip" && !plan.explicitClipId.empty()) {
+                it->clips.erase(std::remove_if(it->clips.begin(), it->clips.end(),
+                    [&](const Clip& c) { return c.clipId != plan.explicitClipId; }), it->clips.end());
+                // Clear transition metadata on single-clip isolation so missing incoming clips do not abort buildGraph.
+                for (auto& c : it->clips) c.transform.transition = {};
+            } else if (!isAudio) {
+                it->clips.erase(std::remove_if(it->clips.begin(), it->clips.end(),
+                    [](const Clip& c) { return c.pictureOnly || c.linkGroupId.has_value(); }), it->clips.end());
+            }
+            if (it->clips.empty()) it = tracks.erase(it);
+            else ++it;
+        }
+    };
+    filterTracks(mixSeq.audioTracks, true);
+    filterTracks(mixSeq.videoTracks, false);
+    if (mixSeq.audioTracks.empty() && mixSeq.videoTracks.empty()) {
+        return failRes("empty_audio_selection", "所选轨道在当前范围内没有可识别的有效声音");
+    }
+
+    // Gather and verify required media inputs (mirroring ExportJob.cpp).
+    media::MediaInputs inputs;
+    std::set<Id> usedAssets;
+    for (const auto* list : {&mixSeq.videoTracks, &mixSeq.audioTracks})
+        for (const auto& t : *list)
+            for (const auto& c : t.clips)
+                if (c.enabled && !c.assetVersionId.empty()) usedAssets.insert(c.assetVersionId);
+    for (const auto& aid : usedAssets) {
+        const auto asset = store.getAsset(aid);
+        if (!asset) return failRes("media_offline", "所选轨包含缺失素材，请重新链接");
+        std::filesystem::path p;
+        if (asset->relativePath && !asset->relativePath->empty()) p = store.root() / pathFromUtf8(*asset->relativePath);
+        else if (asset->originalPath && !asset->originalPath->empty()) p = pathFromUtf8(*asset->originalPath);
+        std::error_code ec;
+        if (p.empty() || !std::filesystem::is_regular_file(p, ec) || ec)
+            return failRes("media_offline", "所选轨包含离线素材，请重新链接");
+        if (asset->sha256 && asset->sha256->size() == 64 && project::sha256File(p) != *asset->sha256)
+            return failRes("media_altered", "所选轨包含已更改的素材，请重新链接");
+        inputs[aid] = media::MediaInput{p, asset->kindName(), asset->hasAudio};
+    }
+
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto stageDir = store.root() / "cache" / ("mixdown-asr-" + stamp);
+    std::error_code ec;
+    std::filesystem::create_directories(stageDir, ec);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{stageDir};
+
+    const auto fullWav = stageDir / "mixdown.wav";
+    media::Engine engine;
+    engine.setMediaInputs(inputs);
+    if (!engine.buildGraph(mixSeq)) {
+        return failRes("graph_incomplete", "混音图构建失败，请检查所选轨道的素材和音流");
+    }
+    const auto mixReport = engine.exportMixdownWav(fullWav, plan.f0, plan.f1, cancel,
+        [&](int64_t done, int64_t total) {
+            if (progress && total > 0) {
+                progress(static_cast<int>(done * 100 / total), 100, "mix");
+            }
+        });
+    if (!mixReport.ok) {
+        return failRes(mixReport.code, mixReport.message);
+    }
+
+    // S7.4 sanitized diagnostics (never log audio content, paths, transcript text, or credentials).
+    const auto diag = J{
+        {"batchId", "mix-" + stamp},
+        {"scope", plan.scope},
+        {"trackCount", plan.selectedTrackIds.size()},
+        {"excludedCount", plan.excluded.size()},
+        {"f0", plan.f0},
+        {"f1", plan.f1},
+        {"totalSamples", mixReport.metrics.totalSamples},
+        {"sourceChannels", mixReport.metrics.sourceChannels},
+        {"prePeak", mixReport.metrics.prePeak},
+        {"preRms", mixReport.metrics.preRms},
+        {"postPeak", mixReport.metrics.postPeak},
+        {"postRms", mixReport.metrics.postRms},
+        {"digitalSilence", mixReport.metrics.digitalSilence},
+        {"suspectedPhaseCancel", mixReport.metrics.suspectedPhaseCancel},
+        {"modelId", opts.modelId.empty() ? "default" : opts.modelId}
+    };
+    std::cerr << "[MANDUO_ASR_DIAG] " << diag.dump() << std::endl;
+
+    if (mixReport.metrics.digitalSilence) {
+        return failRes("digital_silence", "所选轨道在当前区间为数字静音，未发送到识别服务",
+                       {{"noSpeech", true}, {"diagnostics", diag}});
+    }
+
+    // Build window list: 1 window unless exceeding single limit and user confirmed pause chunking.
+    struct WindowSpec {
+        std::string key;
+        int64_t sampleStart{0};
+        int64_t sampleCount{0};
+        int64_t ownStartMs{0};
+        int64_t ownEndMs{0};
+    };
+    std::vector<WindowSpec> windows;
+    const int64_t totalSamples = mixReport.metrics.totalSamples;
+    if (!plan.exceedsSingleLimit) {
+        windows.push_back({"w-0-" + std::to_string(totalSamples), 0, totalSamples, 0, plan.durationMs});
+    } else {
+        int64_t maxWinSamples = totalSamples;
+        if (maxBytes > 4096) maxWinSamples = std::min<int64_t>(maxWinSamples, static_cast<int64_t>((maxBytes - 4096) / 2));
+        if (maxDurMs > 0) maxWinSamples = std::min<int64_t>(maxWinSamples, static_cast<int64_t>(maxDurMs * 16));
+        maxWinSamples = std::min<int64_t>(maxWinSamples, static_cast<int64_t>((UINT32_MAX - 4096) / 2));
+        if (maxWinSamples < 16000) return failRes("limit_too_small", "模型传输上限过小，无法切片");
+        constexpr int64_t kOverlap = 16000 * 2; // 2s overlap context
+        int64_t cur = 0;
+        int wIdx = 0;
+        while (cur < totalSamples) {
+            const int64_t idealEnd = std::min(totalSamples, cur + maxWinSamples);
+            int64_t splitAt = idealEnd;
+            if (idealEnd < totalSamples) {
+                splitAt = findLowEnergyPause(fullWav, idealEnd - kOverlap, cur + std::min<int64_t>(maxWinSamples / 2, 16000), idealEnd);
+                if (splitAt <= cur) splitAt = idealEnd;
+            }
+            const int64_t ctxStart = std::max<int64_t>(0, cur - (wIdx > 0 ? kOverlap / 2 : 0));
+            const int64_t ctxEnd = std::min(totalSamples, splitAt + (splitAt < totalSamples ? kOverlap / 2 : 0));
+            int64_t realEnd = ctxEnd;
+            if (realEnd - ctxStart > maxWinSamples) realEnd = ctxStart + maxWinSamples;
+            WindowSpec w;
+            w.key = "w-" + std::to_string(ctxStart) + "-" + std::to_string(realEnd);
+            w.sampleStart = ctxStart;
+            w.sampleCount = realEnd - ctxStart;
+            w.ownStartMs = mulDivRound(cur, 1000LL, 16000LL);
+            w.ownEndMs = mulDivRound(splitAt, 1000LL, 16000LL);
+            windows.push_back(w);
+            cur = splitAt;
+            ++wIdx;
+        }
+    }
+
+    // Reuse previously succeeded windows on retry.
+    J windowResults = retryWindowState.is_object() ? retryWindowState : J::object();
+    J failedWindows = J::array();
+    int doneCount = 0;
+    const int winTotal = static_cast<int>(windows.size());
+    bool anyUnknown = false;
+    bool allNoSpeech = true;
+    std::string activeModelId = opts.modelId;
+
+    for (size_t wi = 0; wi < windows.size(); ++wi) {
+        const auto& w = windows[wi];
+        if (windowResults.contains(w.key) && windowResults[w.key].value("ok", false)) {
+            if (!windowResults[w.key].value("noSpeech", false)) allNoSpeech = false;
+            ++doneCount;
+            continue;
+        }
+        if (cancel && cancel->load()) {
+            return failRes("cancelled", "已停止等待，服务端任务可能仍在运行",
+                           {{"windowResults", windowResults}, {"unknownOutcome", true}});
+        }
+        if (progress) progress(doneCount, winTotal, "recognize");
+
+        const auto wDir = stageDir / ("win-" + std::to_string(wi));
+        const auto inDir = wDir / "input";
+        const auto outDir = wDir / "output";
+        std::filesystem::create_directories(inDir, ec);
+        std::filesystem::create_directories(outDir, ec);
+        const auto wWav = inDir / "clip.wav";
+        if (windows.size() == 1) {
+            std::filesystem::copy_file(fullWav, wWav, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) return failRes("io_error", "无法准备识别音频");
+        } else if (!writeWavSliceFromContinuous(fullWav, wWav, w.sampleStart, w.sampleCount)) {
+            return failRes("io_error", "无法切片连续混音音频");
+        }
+
+        const int64_t wDurMs = mulDivRound(w.sampleCount, 1000LL, 16000LL);
+        const int64_t wOffsetMs = mulDivRound(w.sampleStart, 1000LL, 16000LL);
+        J wSegs = J::array();
+        bool wOk = false;
+        bool wNoSpeech = false;
+        bool wRetryable = false;
+        bool wUnknown = false;
+        std::string wCode, wMsg;
+
+        if (customSource) {
+            const auto custom = transcribeCustomSubtitle(opts.sourceId, opts.modelId, opts.language, wWav, opts.configRevision, cancel);
+            wOk = custom.value("ok", false);
+            wNoSpeech = custom.value("noSpeech", false);
+            wRetryable = custom.value("retryable", false);
+            wUnknown = custom.value("unknownOutcome", false);
+            wCode = custom.value("code", wOk ? "ok" : "asr_file_failed");
+            wMsg = custom.value("message", "");
+            if (custom.contains("modelId") && custom["modelId"].is_string()) activeModelId = custom["modelId"].get<std::string>();
+            if (wOk && custom.contains("segments") && custom["segments"].is_array()) {
+                for (const auto& s : custom["segments"]) {
+                    const int64_t sMs = static_cast<int64_t>(std::llround(s.value("beginSec", 0.0) * 1000.0));
+                    const int64_t eMs = static_cast<int64_t>(std::llround(s.value("endSec", 0.0) * 1000.0));
+                    if (sMs < 0 || eMs <= sMs || eMs > wDurMs + 1) {
+                        wOk = false; wCode = "asr_range_error"; wMsg = "自配服务返回的时间码超出混音边界"; break;
+                    }
+                    wSegs.push_back({{"startMs", wOffsetMs + sMs}, {"endMs", wOffsetMs + eMs},
+                                     {"text", s.value("text", "")}, {"units", J::array()}});
+                }
+            }
+        } else {
+            const auto rpc = runAny2TextRpc(opts.asrCommand, opts.asrArgs, wDir, inDir, outDir,
+                                            opts.language, opts.modelId, cancel, nullptr,
+                                            opts.desktopSubtitle, opts.configRevision, opts.expectedLocation);
+            activeModelId = rpc.modelId.empty() ? activeModelId : rpc.modelId;
+            if (!rpc.ok) {
+                wOk = false;
+                wNoSpeech = rpc.noSpeech;
+                wRetryable = rpc.retryable;
+                wUnknown = rpc.unknownOutcome;
+                wCode = rpc.code;
+                wMsg = rpc.message;
+            } else {
+                J parsedSegs;
+                if (!parseSrtAndTimingStrict(outDir / "clip.wav.srt", rpc.timingPath, rpc.reportedSegments, wDurMs, parsedSegs, wCode, wMsg)) {
+                    wOk = false;
+                } else {
+                    wOk = true;
+                    for (auto seg : parsedSegs) {
+                        seg["startMs"] = seg["startMs"].get<int64_t>() + wOffsetMs;
+                        seg["endMs"] = seg["endMs"].get<int64_t>() + wOffsetMs;
+                        if (seg.contains("units") && seg["units"].is_array()) {
+                            for (auto& u : seg["units"]) {
+                                u["startMs"] = u["startMs"].get<int64_t>() + wOffsetMs;
+                                u["endMs"] = u["endMs"].get<int64_t>() + wOffsetMs;
+                            }
+                        }
+                        wSegs.push_back(std::move(seg));
+                    }
+                }
+            }
+        }
+
+        if (wOk) {
+            allNoSpeech = false;
+            windowResults[w.key] = {{"ok", true}, {"noSpeech", false}, {"ownStartMs", w.ownStartMs},
+                                    {"ownEndMs", w.ownEndMs}, {"segments", std::move(wSegs)}};
+        } else if (wNoSpeech) {
+            windowResults[w.key] = {{"ok", true}, {"noSpeech", true}, {"ownStartMs", w.ownStartMs},
+                                    {"ownEndMs", w.ownEndMs}, {"segments", J::array()}};
+        } else {
+            anyUnknown |= wUnknown;
+            failedWindows.push_back({{"key", w.key}, {"code", wCode}, {"message", wMsg},
+                                     {"retryable", wRetryable}, {"unknownOutcome", wUnknown}});
+        }
+        ++doneCount;
+    }
+
+    if (cancel && cancel->load()) {
+        return failRes("cancelled", "已停止等待，服务端任务可能仍在运行",
+                       {{"windowResults", windowResults}, {"unknownOutcome", true}});
+    }
+    if (!failedWindows.empty()) {
+        const auto& firstErr = failedWindows.front();
+        return failRes(anyUnknown ? "unknown_outcome" : firstErr.value("code", "asr_failed"),
+                       firstErr.value("message", "部分窗口识别失败"),
+                       {{"windowResults", windowResults}, {"failedWindows", failedWindows},
+                        {"unknownOutcome", anyUnknown}, {"diagnostics", diag}});
+    }
+
+    // Merge succeeded windows; deduplicate only in adjacent overlap bands using midpoint ownership.
+    J mergedSegments = J::array();
+    for (const auto& w : windows) {
+        if (!windowResults.contains(w.key) || !windowResults[w.key].value("ok", false)) {
+            return failRes("missing_window_receipt", "窗口回执不完整，已拒绝写入");
+        }
+        for (const auto& seg : windowResults[w.key]["segments"]) {
+            const int64_t sMs = seg["startMs"].get<int64_t>();
+            const int64_t eMs = seg["endMs"].get<int64_t>();
+            const int64_t mid = (sMs + eMs) / 2;
+            if (windows.size() > 1 && (mid < w.ownStartMs || mid >= w.ownEndMs)) continue;
+            // Guard exact overlap duplicate against the immediately preceding kept segment.
+            if (windows.size() > 1 && !mergedSegments.empty()) {
+                const auto& prev = mergedSegments.back();
+                const int64_t ps = prev["startMs"].get<int64_t>();
+                const int64_t pe = prev["endMs"].get<int64_t>();
+                if (sMs < pe && eMs > ps && prev["text"] == seg["text"]) continue;
+            }
+            mergedSegments.push_back(seg);
+        }
+    }
+
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - batchStart).count();
+    if (allNoSpeech || mergedSegments.empty()) {
+        return failRes("empty_transcript", "所选音频经模型确认无语音",
+                       {{"noSpeech", true}, {"diagnostics", diag}, {"elapsedMs", elapsedMs}});
+    }
+    return {
+        {"ok", true},
+        {"code", "ok"},
+        {"message", ""},
+        {"modelId", activeModelId},
+        {"sequenceId", plan.sequence.sequenceId},
+        {"revision", plan.sequence.revision},
+        {"scope", plan.scope},
+        {"clipId", plan.explicitClipId},
+        {"f0", plan.f0},
+        {"f1", plan.f1},
+        {"segments", mergedSegments},
+        {"windowCount", windows.size()},
+        {"windowResults", windowResults},
+        {"failedWindows", J::array()},
+        {"diagnostics", diag},
+        {"elapsedMs", elapsedMs},
+        {"tempCleaned", true}
+    };
 }
 
 nlohmann::json reviseSpeechSegment(project::ProjectStore& store,

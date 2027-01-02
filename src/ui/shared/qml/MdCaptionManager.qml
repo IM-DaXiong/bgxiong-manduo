@@ -665,9 +665,7 @@ Item {
 
     function applyPreset(values) {
         if (!activeCue || !values) return
-        const allowed = styleScope === "track"
-            ? ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "backgroundRadius", "align"]
-            : ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "backgroundRadius", "align", "x", "y"]
+        const allowed = ["font", "size", "outline", "spacing", "background", "color", "outlineColor", "backgroundColor", "backgroundRadius", "align", "x", "y"]
         flushPending()
         const next = rows.map(c => {
             const hit = styleScope === "single" ? c.id === activeCue.id
@@ -1338,11 +1336,8 @@ Item {
                     maxValue: 100
                     dragScale: 0.4
                     enabled: !!mgr.activeCue
-                    onPreviewed: v => { if (mgr.activeCue) backend.previewCaptionDelta([mgr.activeCue.id], {x: v}, ++mgr.gestureGen) }
-                    onCommitted: v => {
-                        if (!mgr.activeCue) return
-                        backend.moveCaptionPosition(mgr.activeCue.id, v, mgr.activeCue.y ?? 88, mgr.baseRevision, mgr.ownerSequence)
-                    }
+                    onPreviewed: v => backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {x: v}, ++mgr.gestureGen)
+                    onCommitted: v => mgr.patchStyleField("x", v)
                     onCanceled: backend.clearCaptionPreview()
                 }
                 Text { text: "Y%"; color: mgr.skin.textMuted; font.pixelSize: 11 }
@@ -1354,11 +1349,8 @@ Item {
                     maxValue: 100
                     dragScale: 0.4
                     enabled: !!mgr.activeCue
-                    onPreviewed: v => { if (mgr.activeCue) backend.previewCaptionDelta([mgr.activeCue.id], {y: v}, ++mgr.gestureGen) }
-                    onCommitted: v => {
-                        if (!mgr.activeCue) return
-                        backend.moveCaptionPosition(mgr.activeCue.id, mgr.activeCue.x ?? 50, v, mgr.baseRevision, mgr.ownerSequence)
-                    }
+                    onPreviewed: v => backend.previewCaptionDelta(mgr.activeStyleTargetIds(), {y: v}, ++mgr.gestureGen)
+                    onCommitted: v => mgr.patchStyleField("y", v)
                     onCanceled: backend.clearCaptionPreview()
                 }
                 Text { text: "距"; color: mgr.skin.textMuted; font.pixelSize: 11 }

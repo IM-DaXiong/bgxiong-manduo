@@ -3379,14 +3379,43 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
                 stripRevision_ = stripSequence_.revision = result.newRevision;
             }
 #ifdef MANDUO_HAS_MEDIA
+            resetPreviewCache();
+            if (media_) media_->stopPreview();
             if (scrubGraph_ && scrubGraph_->sequence.sequenceId == current) {
-                scrubGraph_->sequence.captions = applied.sequence.captions;
-                scrubGraph_->sequence.revision = result.newRevision;
-                scrubGraph_->programReady = false;
-                scrubGraph_->buffer[true].clearCache();
                 for (auto& epoch : scrubGraph_->generation) ++epoch;
+                auto nextGraph = std::make_shared<ScrubGraph>();
+                nextGraph->sequence = scrubGraph_->sequence;
+                nextGraph->sequence.captions = applied.sequence.captions;
+                nextGraph->sequence.revision = result.newRevision;
+                nextGraph->paths = scrubGraph_->paths;
+                nextGraph->originals = scrubGraph_->originals;
+                nextGraph->length = scrubGraph_->length;
+                nextGraph->black = scrubGraph_->black;
+                auto& ranges = nextGraph->videoRanges;
+                for (const auto& track : nextGraph->sequence.videoTracks) {
+                    for (const auto& clip : track.clips) {
+                        if (!track.hidden && clip.enabled) ranges.push_back(clip.timeline);
+                    }
+                }
+                for (const auto& cue : nextGraph->sequence.captions) {
+                    if (cue.visible && cue.begin < nextGraph->length)
+                        ranges.push_back({cue.begin, std::min(cue.end, nextGraph->length)});
+                }
+                std::sort(ranges.begin(), ranges.end(),
+                    [](const auto& left, const auto& right) { return left.begin < right.begin; });
+                size_t merged = 0;
+                for (const auto range : ranges) {
+                    if (merged > 0 && range.begin <= ranges[merged - 1].end)
+                        ranges[merged - 1].end = std::max(ranges[merged - 1].end, range.end);
+                    else
+                        ranges[merged++] = range;
+                }
+                ranges.resize(merged);
+                auto oldGraph = std::exchange(scrubGraph_, std::move(nextGraph));
+                (void)QtConcurrent::run([oldGraph = std::move(oldGraph)] {});
             }
             programBuildPending_ = true;
+            programGraphReady_ = false;
 #endif
             viewJson_.clear();
             (void)viewSequence();
@@ -3408,6 +3437,10 @@ bool Backend::commitOps(std::vector<manduo::Command> ops, const QString& label,
                 emit framesChanged();
             } else {
                 requestPicture(true, false);
+            }
+            if (playing_ && activeMonitor_ == "program" && asyncMonitor(true)) {
+                selectMonitorBuffer(true);
+                primeMonitor(true, playhead_, true);
             }
 #endif
             return true;
@@ -9237,7 +9270,8 @@ QStringList Backend::resolveStyleTargetIds(const QString& scopeMode, const QStri
 }
 
 bool Backend::moveCaptionPosition(const QString& cueId, int x, int y,
-                                  int expectedRevision, const QString& expectedSequence) {
+                                  int expectedRevision, const QString& expectedSequence,
+                                  const QString& scopeMode, const QStringList& selectedIds) {
     if (!session_ || cueId.isEmpty()) return false;
     const auto curSeq = currentSequenceIdQml();
     if (curSeq.isEmpty() || (!expectedSequence.isEmpty() && expectedSequence != curSeq)) {
@@ -9248,21 +9282,22 @@ bool Backend::moveCaptionPosition(const QString& cueId, int x, int y,
         refresh(QStringLiteral("工程已变化，未保存位置"));
         return false;
     }
+    QStringList targetList = resolveStyleTargetIds(scopeMode, cueId, selectedIds);
+    if (targetList.isEmpty()) targetList.append(cueId);
+    const QSet<QString> targetSet(targetList.begin(), targetList.end());
     auto cues = viewSequence().captions;
-    const std::string targetId = cueId.toStdString();
     bool found = false;
     bool changed = false;
     const int cx = std::clamp(x, 0, 100);
     const int cy = std::clamp(y, 0, 100);
     for (auto& c : cues) {
-        if (c.id == targetId) {
+        if (targetSet.contains(QString::fromStdString(c.id))) {
             found = true;
             if (c.x != cx || c.y != cy) {
                 c.x = cx;
                 c.y = cy;
                 changed = true;
             }
-            break;
         }
     }
     if (!found) return false;
@@ -10033,7 +10068,7 @@ QString Backend::applySingleStyleField(const QString& scopeMode, const QString& 
     if (!session_) return QStringLiteral("未打开工程");
     static const QSet<QString> allowedFields = {
         "font", "size", "spacing", "color", "outlineColor", "outline",
-        "background", "backgroundColor", "backgroundRadius", "align"
+        "background", "backgroundColor", "backgroundRadius", "align", "x", "y"
     };
     if (!allowedFields.contains(field)) return QStringLiteral("不支持的样式字段");
     const auto curSeq = currentSequenceIdQml();
@@ -10070,6 +10105,8 @@ QString Backend::applySingleStyleField(const QString& scopeMode, const QString& 
         else if (field == QLatin1String("background")) c.background = value.toBool();
         else if (field == QLatin1String("backgroundColor")) c.backgroundColor = value.toString().toStdString();
         else if (field == QLatin1String("backgroundRadius")) c.backgroundRadius = std::clamp(value.toInt(), 0, 60);
+        else if (field == QLatin1String("x")) c.x = std::clamp(value.toInt(), 0, 100);
+        else if (field == QLatin1String("y")) c.y = std::clamp(value.toInt(), 0, 100);
         else if (field == QLatin1String("align")) {
             const auto a = value.toString();
             if (a != "left" && a != "center" && a != "right") return QStringLiteral("无效对齐方式");

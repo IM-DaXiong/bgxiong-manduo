@@ -503,7 +503,7 @@ Item {
                         const ny = Math.max(0, Math.min(100, Math.round(g.origY + (dy / Math.max(1, g.frameH)) * 100)))
                         g.lastX = nx
                         g.lastY = ny
-                        captionOverlay.boxes = backend.previewCaptionDelta([g.id], {x: nx, y: ny}, ++captionOverlay.previewGen)
+                        captionOverlay.boxes = backend.previewCaptionDelta(g.targetIds, {x: nx, y: ny}, ++captionOverlay.previewGen)
                     }
 
                     function applySizeAt(pt) {
@@ -581,8 +581,12 @@ Item {
                                 frameW: frame.width, frameH: frame.height, moved: false
                             }
                         } else {
+                            const scope = backend.captionStyleScope || "track"
+                            const selIds = Array.from(backend.selectedCaptionIds || [])
+                            const targetIds = backend.resolveStyleTargetIds(scope, orig.id, selIds)
                             captionGesture = {
                                 mode: "move", id: orig.id, origX: orig.x, origY: orig.y, lastX: orig.x, lastY: orig.y,
+                                scope: scope, selectedIds: selIds, targetIds: targetIds,
                                 startPt: pt, rev: rev, seq: seq, frame: curFrame, projectPath: proj,
                                 frameW: frame.width, frameH: frame.height, cursor: Qt.ClosedHandCursor, moved: false
                             }
@@ -608,7 +612,7 @@ Item {
                                 captionOverlay.refreshBoxes()
                                 return
                             }
-                            if (!backend.moveCaptionPosition(g.id, fx, fy, g.rev, g.seq)) {
+                            if (!backend.moveCaptionPosition(g.id, fx, fy, g.rev, g.seq, g.scope, g.selectedIds)) {
                                 backend.clearCaptionPreview()
                             } else {
                                 backend.clearCaptionPreview()

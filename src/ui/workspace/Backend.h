@@ -327,7 +327,9 @@ public:
     Q_INVOKABLE QStringList resolveStyleTargetIds(const QString& scopeMode, const QString& activeCueId,
                                                     const QStringList& selectedIds) const;
     Q_INVOKABLE bool moveCaptionPosition(const QString& cueId, int x, int y,
-                                         int expectedRevision, const QString& expectedSequence = {});
+                                         int expectedRevision, const QString& expectedSequence = {},
+                                         const QString& scopeMode = QStringLiteral("single"),
+                                         const QStringList& selectedIds = {});
     Q_INVOKABLE QVariantMap planCaptionMixdown(const QVariantMap& request) const;
     Q_INVOKABLE QVariantMap relayoutLastRecognition(int minChars, int maxChars);
     Q_INVOKABLE bool canRelayoutLastRecognition() const;

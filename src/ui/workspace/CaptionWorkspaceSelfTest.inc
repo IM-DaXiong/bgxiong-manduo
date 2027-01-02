@@ -169,10 +169,13 @@
             return {};
         };
 
-        // V29: Body drag moves ONLY c1, not c2.
+        // V29: Under default "track" scope, body drag moves BOTH c1 and c2 in 1 revision bump.
         const int origX = readCue(c1).value("x").toInt();
         const int origY = readCue(c1).value("y").toInt();
+        const int origC2X = readCue(c2).value("x").toInt();
+        const int origC2Y = readCue(c2).value("y").toInt();
         const int revBeforeDrag = backend.revision();
+        backend.setCaptionStyleScope(QStringLiteral("track"));
         sendMouse(QEvent::MouseButtonPress, centerScene, Qt::LeftButton, Qt::LeftButton);
         settle(50);
         sendMouse(QEvent::MouseMove, centerScene + QPointF(8, -8), Qt::NoButton, Qt::LeftButton);
@@ -182,6 +185,7 @@
         sendMouse(QEvent::MouseButtonRelease, dragEndScene, Qt::LeftButton, Qt::NoButton);
         settle(200);
         const auto afterMove = readCue(c1);
+        const auto afterMoveC2 = readCue(c2);
         if (afterMove.value("x").toInt() == origX && afterMove.value("y").toInt() == origY) {
             std::cerr << "V29 REAL mouse drag did not move caption! orig=" << origX << "," << origY
                       << " after=" << afterMove.value("x").toInt() << "," << afterMove.value("y").toInt() << "\n";
@@ -191,14 +195,37 @@
             std::cerr << "V29 expected exactly 1 revision bump, got " << (backend.revision() - revBeforeDrag) << "\n";
             return 623;
         }
-        if (readCue(c2).value("x").toInt() != 50 || readCue(c2).value("y").toInt() != 80) {
-            std::cerr << "V29 second cue moved unexpectedly!\n";
+        if (afterMoveC2.value("x").toInt() != afterMove.value("x").toInt() ||
+            afterMoveC2.value("y").toInt() != afterMove.value("y").toInt()) {
+            std::cerr << "V29 track-scope drag did not move second cue! c1="
+                      << afterMove.value("x").toInt() << "," << afterMove.value("y").toInt()
+                      << " c2=" << afterMoveC2.value("x").toInt() << "," << afterMoveC2.value("y").toInt() << "\n";
             return 624;
         }
-        // Undo restores original position.
+        // Undo restores original positions for both cues.
         backend.undo();
         settle(150);
-        if (readCue(c1).value("x").toInt() != origX || readCue(c1).value("y").toInt() != origY) return 625;
+        if (readCue(c1).value("x").toInt() != origX || readCue(c1).value("y").toInt() != origY ||
+            readCue(c2).value("x").toInt() != origC2X || readCue(c2).value("y").toInt() != origC2Y) return 625;
+
+        // V29: Under "single" scope, body drag moves ONLY c1, not c2.
+        backend.selectCaptions({c1}, c1, backend.revision(), backend.currentSequenceIdQml());
+        backend.setCaptionStyleScope(QStringLiteral("single"));
+        settle(100);
+        sendMouse(QEvent::MouseButtonPress, centerScene, Qt::LeftButton, Qt::LeftButton);
+        settle(50);
+        sendMouse(QEvent::MouseMove, dragEndScene, Qt::NoButton, Qt::LeftButton);
+        settle(80);
+        sendMouse(QEvent::MouseButtonRelease, dragEndScene, Qt::LeftButton, Qt::NoButton);
+        settle(200);
+        if (readCue(c1).value("x").toInt() == origX && readCue(c1).value("y").toInt() == origY) return 643;
+        if (readCue(c2).value("x").toInt() != origC2X || readCue(c2).value("y").toInt() != origC2Y) {
+            std::cerr << "V29 single-scope drag moved second cue unexpectedly!\n";
+            return 644;
+        }
+        backend.undo();
+        settle(150);
+        backend.setCaptionStyleScope(QStringLiteral("track"));
 
         // V30: Drag bottom-right corner outward to resize whole track (default scope).
         backend.selectCaptions({c1}, c1, backend.revision(), backend.currentSequenceIdQml());
@@ -283,10 +310,13 @@
             }
             return diff;
         };
+        backend.setPlayhead(70);
+        settle(400);
+        const QImage c2Before = backend.programFrame().copy();
         backend.setPlayhead(10);
         settle(400);
         const QImage frameBefore = backend.programFrame().copy();
-        if (!backend.moveCaptionPosition(c1, 50, 20, backend.revision(), backend.currentSequenceIdQml())) {
+        if (!backend.moveCaptionPosition(c1, 50, 20, backend.revision(), backend.currentSequenceIdQml(), QStringLiteral("track"), {c1})) {
             std::cerr << "Bug2 moveCaptionPosition failed\n";
             return 632;
         }
@@ -308,11 +338,25 @@
             return 636;
         }
         const auto c1After = readCue(c1);
+        const auto c2After = readCue(c2);
         if (c1After.value("backgroundRadius").toInt() != 14 ||
-            c1After.value("backgroundColor").toString() != QStringLiteral("#EE10203A")) {
-            std::cerr << "Feature bg fields did not persist\n";
+            c1After.value("backgroundColor").toString() != QStringLiteral("#EE10203A") ||
+            c2After.value("y").toInt() != 20 ||
+            c2After.value("backgroundRadius").toInt() != 14 ||
+            c2After.value("backgroundColor").toString() != QStringLiteral("#EE10203A")) {
+            std::cerr << "Feature track-wide fields did not persist on both cues\n";
             return 637;
         }
+        // Verify playback / seeking to the OTHER cue (c2 at frame 70) actually renders updated pixels!
+        backend.setPlayhead(70);
+        settle(400);
+        const int c2Diff = countDiffPixels(c2Before, backend.programFrame());
+        if (c2Diff <= 50) {
+            std::cerr << "Track-wide edit did NOT update rendered pixels on second cue (frame 70)! diff=" << c2Diff << "\n";
+            return 645;
+        }
+        backend.setPlayhead(10);
+        settle(400);
         if (!backend.applySingleStyleField("track", c1, {c1}, "background", false, backend.revision(), backend.currentSequenceIdQml()).isEmpty()) return 638;
         settle(400);
         if (countDiffPixels(frameAfterBg, backend.programFrame()) <= 20) {

@@ -419,6 +419,231 @@
         "workflowRef": { "id": "wf-1", "version": 1, "digest": "sha256:def" }
       },
       "valid": true
+    },
+    {
+      "id": "execute_missing_fields",
+      "entry": "creator_check",
+      "program": {
+        "programVersion": 2,
+        "action": "execute"
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "cancel_mixed_kind",
+      "entry": "manduo_run",
+      "program": {
+        "programVersion": 2,
+        "action": "cancel",
+        "programId": "x",
+        "runRef": "r",
+        "kind": "native"
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "resume_missing_proof",
+      "entry": "creator_run",
+      "program": {
+        "programVersion": 2,
+        "action": "resume",
+        "programId": "x",
+        "runRef": "r"
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "resume_exact",
+      "entry": "manduo_run",
+      "program": {
+        "programVersion": 2,
+        "action": "resume",
+        "programId": "x",
+        "runRef": "r",
+        "expectedRevision": 1,
+        "continuation": "token"
+      },
+      "valid": true
+    },
+    {
+      "id": "native_legacy_payload",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "kind": "native",
+        "programId": "x",
+        "payload": {
+          "scriptVersion": 1
+        }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "status_ambiguous",
+      "entry": "manduo_read",
+      "program": {
+        "programVersion": 2,
+        "action": "status",
+        "programId": "x",
+        "runRef": "r",
+        "requestDigest": "digest"
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "discover_bad_limit",
+      "entry": "manduo_find",
+      "program": {
+        "programVersion": 2,
+        "limit": 0
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "discover_bad_query",
+      "entry": "creator_find",
+      "program": {
+        "programVersion": 2,
+        "query": false
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "discover_bad_ids",
+      "entry": "creator_describe",
+      "program": {
+        "programVersion": 2,
+        "view": "schema",
+        "ids": [
+          1
+        ]
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "discover_bad_cursor",
+      "entry": "manduo_describe",
+      "program": {
+        "programVersion": 2,
+        "view": "schema",
+        "cursor": {}
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "discover_wrong_fields",
+      "entry": "creator_find",
+      "program": {
+        "programVersion": 2,
+        "query": "foo",
+        "view": "version"
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "workflow_wrong_keys",
+      "entry": "manduo_run",
+      "program": {
+        "programVersion": 2,
+        "action": "workflow.retire",
+        "programId": "x",
+        "workflowRef": {
+          "name": "x",
+          "version": 1,
+          "digest": "d"
+        }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "python_payload_mix",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "kind": "python",
+        "programId": "x",
+        "bindings": {
+          "a": {
+            "host": "creator",
+            "targetRef": "x",
+            "catalogRev": "a",
+            "rulesRev": "r"
+          }
+        },
+        "payload": {
+          "sdkRev": "py02.2",
+          "source": "pass",
+          "scriptVersion": 1
+        }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "python_both_sources",
+      "entry": "manduo_check",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "kind": "python",
+        "programId": "x",
+        "bindings": {
+          "a": {
+            "host": "creator",
+            "targetRef": "x",
+            "catalogRev": "a",
+            "rulesRev": "r"
+          }
+        },
+        "payload": {
+          "sdkRev": "py02.2",
+          "source": "pass",
+          "workflowRef": {
+            "id": "x",
+            "version": 1,
+            "digest": "d"
+          }
+        }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "python_binding_missing_host",
+      "entry": "creator_check",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "kind": "python",
+        "programId": "x",
+        "bindings": {
+          "a": {
+            "type": "creator",
+            "targetRef": "x",
+            "catalogRev": "a",
+            "rulesRev": "r"
+          }
+        },
+        "payload": {
+          "sdkRev": "py02.2",
+          "source": "pass"
+        }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
     }
   ]
 }

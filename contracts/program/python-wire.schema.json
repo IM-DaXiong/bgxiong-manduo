@@ -27,14 +27,56 @@
       "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
     },
     "bindings": {
-      "type": "object"
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "enum": [
+              "creator",
+              "manduo"
+            ]
+          },
+          "targetRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "catalogRev": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "rulesRev": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "host",
+          "targetRef",
+          "catalogRev",
+          "rulesRev"
+        ],
+        "additionalProperties": false
+      }
     },
     "mode": {
-      "enum": ["check", "read", "run"]
+      "enum": [
+        "check",
+        "read",
+        "run"
+      ]
     },
     "source": {
       "type": "string",
-      "maxLength": 131072
+      "maxLength": 131072,
+      "minLength": 1
     },
     "inputs": {
       "type": "object"
@@ -65,18 +107,35 @@
       "minItems": 1,
       "items": {
         "type": "object",
-        "required": ["key", "binding", "op", "args"],
+        "required": [
+          "key",
+          "binding",
+          "op",
+          "args"
+        ],
         "properties": {
-          "key": { "type": "string", "minLength": 1 },
-          "binding": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$" },
-          "op": { "type": "string", "minLength": 1 },
-          "args": { "type": "object" }
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "binding": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+          },
+          "op": {
+            "type": "string",
+            "minLength": 1
+          },
+          "args": {
+            "type": "object"
+          }
         },
         "additionalProperties": false
       }
     },
     "taskRef": {
-      "type": "object"
+      "type": "object",
+      "minProperties": 1
     },
     "reason": {
       "type": "string"
@@ -90,26 +149,269 @@
     "code": {
       "type": "string"
     },
-    "data": {},
-    "output": {}
+    "data": {
+      "type": "object"
+    },
+    "output": {},
+    "runRef": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "value": {},
+    "error": {
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
   },
-  "required": ["version", "type"],
-  "allOf": [
+  "required": [
+    "version"
+  ],
+  "additionalProperties": false,
+  "oneOf": [
     {
-      "if": { "properties": { "type": { "enum": ["call", "batch"] } } },
-      "then": { "required": ["binding"] }
+      "properties": {
+        "type": {
+          "const": "ready"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type"
+        ]
+      }
     },
     {
-      "if": { "properties": { "type": { "const": "read_many" } } },
-      "then": { "required": ["requests"] }
+      "properties": {
+        "type": {
+          "const": "launch"
+        }
+      },
+      "required": [
+        "type",
+        "mode",
+        "source",
+        "bindings"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "mode",
+          "source",
+          "bindings",
+          "inputs",
+          "checkpoint",
+          "resumeContext",
+          "runRef"
+        ]
+      }
     },
     {
-      "if": { "properties": { "type": { "const": "wait" } } },
-      "then": { "required": ["taskRef"] }
+      "properties": {
+        "type": {
+          "const": "call"
+        }
+      },
+      "required": [
+        "type",
+        "binding",
+        "op",
+        "args"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "binding",
+          "op",
+          "args",
+          "effectId"
+        ]
+      }
     },
     {
-      "if": { "properties": { "type": { "const": "launch" } } },
-      "then": { "required": ["mode", "source", "bindings"] }
+      "properties": {
+        "type": {
+          "const": "batch"
+        }
+      },
+      "required": [
+        "type",
+        "binding",
+        "steps"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "binding",
+          "steps",
+          "effectId"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "read_many"
+        }
+      },
+      "required": [
+        "type",
+        "requests"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "requests"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "checkpoint"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "data"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "pause"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "data",
+          "reason"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "wait"
+        }
+      },
+      "required": [
+        "type",
+        "taskRef"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "taskRef",
+          "data"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "end"
+        }
+      },
+      "required": [
+        "type",
+        "output"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "output"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "error"
+        }
+      },
+      "required": [
+        "type",
+        "code"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "type",
+          "code",
+          "message",
+          "line"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "ok": {
+          "const": true
+        }
+      },
+      "required": [
+        "ok",
+        "value"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "ok",
+          "value"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "ok": {
+          "const": false
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "propertyNames": {
+        "enum": [
+          "version",
+          "ok",
+          "error"
+        ]
+      }
     }
   ]
 }

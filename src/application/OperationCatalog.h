@@ -51,6 +51,8 @@ struct Catalog {
     void seal(const std::string& scope);
 };
 const Json& schema();
+bool matchesValue(const Json&,const Json&,bool,std::string*);
+void validateProgramEnvelope(const std::string& entry,const Json& request);
 bool matches(const Json& schema, const Json& value, bool allowExpr=false);
 Json tools(bool python=false);
 }

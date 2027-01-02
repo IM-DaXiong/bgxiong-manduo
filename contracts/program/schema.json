@@ -99,6 +99,7 @@
       "enum": ["python", "native"]
     },
     "bindings": {
+      "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$" },
       "type": "object",
       "minProperties": 1,
       "additionalProperties": {
@@ -152,6 +153,251 @@
   },
   "required": ["programVersion"],
   "additionalProperties": false,
+  "oneOf": [
+    {
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "host",
+          "targetRef",
+          "catalogRev",
+          "rulesRev",
+          "cursor",
+          "limit",
+          "query",
+          "domain",
+          "group",
+          "loadedIds",
+          "includeActionTypes",
+          "python"
+        ]
+      },
+      "required": [
+        "programVersion"
+      ]
+    },
+    {
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "host",
+          "targetRef",
+          "catalogRev",
+          "rulesRev",
+          "cursor",
+          "limit",
+          "view",
+          "ids",
+          "symbols",
+          "includeRevisions",
+          "previousRevisions"
+        ]
+      },
+      "required": [
+        "view"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "execute"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "kind",
+          "bindings",
+          "payload"
+        ]
+      },
+      "required": [
+        "action",
+        "programId",
+        "kind",
+        "bindings",
+        "payload"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "native"
+            },
+            "payload": {
+              "$ref": "#/$defs/nativePayload"
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "python"
+            },
+            "payload": {
+              "$ref": "#/$defs/pythonPayload"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "status"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "runRef",
+          "requestDigest"
+        ]
+      },
+      "required": [
+        "action",
+        "programId"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "runRef"
+          ]
+        },
+        {
+          "required": [
+            "requestDigest"
+          ]
+        }
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "page"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "runRef",
+          "cursor"
+        ]
+      },
+      "required": [
+        "action",
+        "programId",
+        "runRef",
+        "cursor"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "resume"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "runRef",
+          "continuation",
+          "expectedRevision"
+        ]
+      },
+      "required": [
+        "action",
+        "programId",
+        "runRef",
+        "continuation",
+        "expectedRevision"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "cancel"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "runRef"
+        ]
+      },
+      "required": [
+        "action",
+        "programId",
+        "runRef"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "workflow.save"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "runRef",
+          "name",
+          "expectedSourceDigest",
+          "inputSchema",
+          "baseWorkflowRef"
+        ]
+      },
+      "required": [
+        "action",
+        "programId",
+        "runRef",
+        "name",
+        "expectedSourceDigest",
+        "inputSchema"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "workflow.retire"
+        }
+      },
+      "propertyNames": {
+        "enum": [
+          "programVersion",
+          "callContext",
+          "action",
+          "programId",
+          "workflowRef"
+        ]
+      },
+      "required": [
+        "action",
+        "programId",
+        "workflowRef"
+      ]
+    }
+  ],
   "x-expression": {
     "$literal": "opaque JSON",
     "$ref": "earlierStep# + JSON Pointer",
@@ -289,6 +535,83 @@
           }
         }
       ]
+    },
+    "pythonPayload": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "BGXiong Python Payload Contract v2",
+      "description": "Defines ONLY the kind=python payload inside the unified programVersion 2 envelope. No scriptVersion or top-level target.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sdkRev": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 131072
+        },
+        "workflowRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "id",
+            "version",
+            "digest"
+          ]
+        },
+        "inputs": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "sdkRev"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "source"
+          ],
+          "not": {
+            "required": [
+              "workflowRef"
+            ]
+          }
+        },
+        {
+          "required": [
+            "workflowRef"
+          ],
+          "not": {
+            "required": [
+              "source"
+            ]
+          }
+        }
+      ],
+      "x-sdkRev": "py02.2",
+      "x-controlActions": {
+        "checkpoint": "Persist checkpoint data and return revision; execution continues.",
+        "pause": "Persist checkpoint data and pause run awaiting explicit resume confirmation.",
+        "wait": "Bind real async task ref and checkpoint; if task already terminal return result, else release worker and enter waiting.",
+        "read_many": "Execute multiple pure-read requests across bound targets in parallel inside one wire frame."
+      }
     },
     "nativePayload": {
       "type": "object",

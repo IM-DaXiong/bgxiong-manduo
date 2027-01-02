@@ -69,6 +69,7 @@ add_library(manduo_tools STATIC src/application/ToolCatalog.cpp
   src/application/TimelineMap.cpp
   src/application/CardReplacement.cpp
   src/application/ProgramExpr.cpp
+  src/application/ProgramSchema.cpp
   src/application/ProgramRunner.cpp
   src/application/PythonSession.cpp
   src/application/PythonContract.cpp
@@ -412,3 +413,8 @@ target_link_libraries(manduo-audio-fixture PRIVATE nlohmann_json::nlohmann_json)
 if(MSVC)
   target_compile_options(manduo-audio-fixture PRIVATE /utf-8)
 endif()
+
+add_executable(manduo-program-schema-test EXCLUDE_FROM_ALL
+    tests/acceptance/program_schema_test.cpp src/application/ProgramExpr.cpp src/application/ProgramSchema.cpp)
+target_include_directories(manduo-program-schema-test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(manduo-program-schema-test PRIVATE nlohmann_json::nlohmann_json)

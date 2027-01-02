@@ -292,6 +292,7 @@ struct ServerState {
     std::function<bool()> disconnected;
     std::atomic<bool> cancelled{false};
     manduo::application::ToolProfile profile{manduo::application::ToolProfile::Full};
+    std::string transport{"stdio"};
     std::vector<std::string> allowedDirs;
     std::function<void()> exportStatusPump;
     std::shared_ptr<Session> session;
@@ -507,7 +508,7 @@ Json commitOut(const manduo::CommitResult& result) {
 }
 
 std::shared_ptr<Session>& requireSession(ServerState& state) {
-    if (!state.session) throw std::runtime_error("open or create a project first");
+    if (!state.session) throw manduo::program::Error("PROJECT_REQUIRED");
     return state.session;
 }
 
@@ -1464,11 +1465,12 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                  return result;
              });
          });
-    bind("manduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
+    bind("manduo_dump_sequence", "Dump a sequence as JSON. Use range for one half-open frame interval, then pass clipId and revision to manduo_transcribe_source. summaryOnly or trackIds give a compact inspection.",
             {{"type", "object"},
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"summaryOnly", {{"type", "boolean"}}},
+               {"range", Json::parse(R"({"type":"object","properties":{"beginFrame":{"type":"integer"},"endFrame":{"type":"integer"}},"required":["beginFrame","endFrame"],"additionalProperties":false})")},
                {"sfxAlignment", Json::parse(R"({"type":"object","description":"Suggest non-ripple preview_edit operations for a heard impact on an existing SFX clip.","properties":{"clipId":{"type":"string"},"cueFrame":{"type":"integer"},"sourceAnchorSample":{"type":"integer"}},"required":["clipId","cueFrame","sourceAnchorSample"],"additionalProperties":false})")},
                {"trackIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"additionalProperties", false}}, Effect::Read,
@@ -1503,7 +1505,56 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                 keep(seq.videoTracks);
                 keep(seq.audioTracks);
             }
-            if (arguments.contains("sfxAlignment")) {
+            if (arguments.contains("range") && (summaryOnly || arguments.contains("sfxAlignment"))) {
+                result = {{"ok", false}, {"error", {{"code", "invalid_arguments"},
+                    {"message", "range cannot be combined with summaryOnly or sfxAlignment"}}}};
+            } else if (arguments.contains("range")) {
+                const auto begin=arguments.at("range").at("beginFrame").get<int64_t>();
+                const auto end=arguments.at("range").at("endFrame").get<int64_t>();
+                if (begin<0 || end<=begin) {
+                    result = {{"ok", false}, {"error", {{"code", "invalid_range"},
+                        {"message", "range requires beginFrame>=0 and endFrame>beginFrame"}}}};
+                } else {
+                    const auto fps=seq.frameRate.toDouble();
+                    auto rangeTracks=[&](const std::vector<manduo::Track>& tracks) {
+                        Json arr=Json::array();
+                        for (const auto& tr:tracks) {
+                            Json clips=Json::array();
+                            for (const auto& c:tr.clips) {
+                                const auto visBegin=std::max(begin,c.timeline.begin);
+                                const auto visEnd=std::min(end,c.timeline.end);
+                                if (visEnd<=visBegin) continue;
+                                const auto [srcA,srcB]=manduo::application::sourceFramesInRange(c,visBegin,visEnd,seq.frameRate);
+                                Json cj={{"clipId",c.clipId},{"assetVersionId",c.assetVersionId},
+                                         {"timeline",{{"begin",c.timeline.begin},{"end",c.timeline.end}}},
+                                         {"visible",{{"begin",visBegin},{"end",visEnd}}},
+                                         {"sourceSeconds",Json::array({srcA/fps,srcB/fps})}};
+                                if (!c.labelColor.empty()) cj["labelColor"]=c.labelColor;
+                                if (!c.enabled) cj["enabled"]=false;
+                                if (c.speed.has_value()) cj["hasSpeedCurve"]=true;
+                                clips.push_back(std::move(cj));
+                            }
+                            arr.push_back({{"trackId",tr.trackId},{"locked",tr.locked},{"muted",tr.muted},
+                                           {"clips",std::move(clips)}});
+                        }
+                        return arr;
+                    };
+                    Json captions=Json::array(), markers=Json::array(), notes=Json::array();
+                    for (const auto& cue:seq.captions) if (cue.end>begin && cue.begin<end)
+                        captions.push_back({{"begin",cue.begin},{"end",cue.end},{"text",cue.text},{"clipId",cue.clipId}});
+                    for (const auto& marker:seq.markers) if (marker.frame>=begin && marker.frame<end)
+                        markers.push_back({{"frame",marker.frame},{"id",marker.id},{"name",marker.name}});
+                    for (const auto& note:seq.notes) if (note.end>begin && note.begin<end)
+                        notes.push_back({{"id",note.id},{"begin",note.begin},{"end",note.end},{"text",note.text}});
+                    Json sequence={{"sequenceId",seq.sequenceId},{"revision",seq.revision},
+                                   {"frameRate",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
+                                   {"range",{{"beginFrame",begin},{"endFrame",end}}},
+                                   {"videoTracks",rangeTracks(seq.videoTracks)},
+                                   {"audioTracks",rangeTracks(seq.audioTracks)},
+                                   {"captions",std::move(captions)},{"markers",std::move(markers)},{"notes",std::move(notes)}};
+                    result={{"ok",true},{"sequence",std::move(sequence)},{"sfxReviewRequired",review}};
+                }
+            } else if (arguments.contains("sfxAlignment")) {
                 result = manduo::application::sfxAlignment(store,seq,arguments.at("sfxAlignment"));
             } else if (!summaryOnly) {
                 auto seqJson = manduo::toJson(seq);
@@ -1520,8 +1571,7 @@ manduo::program::Catalog buildCatalog(ServerState& state) {
                             if (c.enabled) endFrame = std::max(endFrame, c.timeline.end);
                             Json cj = {{"clipId", c.clipId},
                                        {"assetVersionId", c.assetVersionId},
-                                       {"start", c.timeline.begin},
-                                       {"end", c.timeline.end}};
+                                       {"timeline", {{"begin", c.timeline.begin}, {"end", c.timeline.end}}}};
                             if (!c.labelColor.empty()) cj["labelColor"]=c.labelColor;
                         if (!c.enabled) cj["enabled"] = false;
                             if (c.speed.has_value()) cj["hasSpeedCurve"] = true;
@@ -2614,7 +2664,13 @@ Json handle(const Json& request, ServerState& state, const std::string& sessionI
                 result["structuredContent"]=std::move(body);
             for(auto& part:*catalog.media) result["content"].push_back(std::move(part));
         } catch(const manduo::program::Error& error) {
-            return failure(id,-32602,error.what());
+            CatalogLease lease(state);
+            auto& catalog=lease.get();
+            catalog.seal(catalogScope(state));
+            auto explained=manduo::program::explain(error.what(),error.detail);
+            return {{"jsonrpc","2.0"},{"id",id},{"error",{{"code",-32602},{"message",error.what()},
+                {"data",{{"code",error.what()},{"message",explained.at("message")},{"nextAction",explained.at("nextAction")},
+                         {"catalogRev",catalog.revision},{"rulesRev",catalog.rulesRevision}}}}}};
         }
     } else if (method == "resources/list") {
         result = {{"resources",
@@ -2706,7 +2762,7 @@ ToolProfile parseToolProfile(const std::string& name) {
     if (name == "lite" || name == "LITE") return ToolProfile::Lite;
     if (name == "standard" || name == "STANDARD") return ToolProfile::Standard;
     if (name == "full" || name == "FULL") return ToolProfile::Full;
-    throw std::invalid_argument("Unknown profile");
+    throw std::invalid_argument("Unknown profile. Use lite, standard or full");
 }
 std::string toolProfileName(ToolProfile profile) {
     switch (profile) {
@@ -2732,6 +2788,7 @@ void ToolCatalog::setProfile(ToolProfile profile) {
     state_->profile=profile;
 }
 ToolProfile ToolCatalog::profile() const noexcept { return state_->profile; }
+void ToolCatalog::setTransport(const std::string& transport) { state_->transport=transport; }
 void ToolCatalog::setPrincipal(const std::string& bearer) {
     state_->principal="http/"+manduo::project::sha256Bytes(bearer);
     state_->pythonSessions.clear();
@@ -2790,6 +2847,7 @@ void ToolCatalog::setCommandProject(const std::string& path) {
 
 Json ToolCatalog::api(const std::string& entry,const Json& input) {
     state_->shortLived=true;
+    state_->transport="cli";
     CatalogLease lease(*state_);
     auto& catalog=lease.get();
     auto result=program::execute(catalog,entry,input);

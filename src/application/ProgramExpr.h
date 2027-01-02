@@ -8,7 +8,11 @@
 
 namespace manduo::program {
 using Json = nlohmann::json;
-struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Error : std::runtime_error {
+    std::string detail;
+    explicit Error(const std::string& code, std::string detail={})
+        : std::runtime_error(code), detail(std::move(detail)) {}
+};
 inline void require(bool ok, const char* code) { if (!ok) throw Error(code); }
 Json decode(std::string_view bytes);
 bool boolean(const Json& value);

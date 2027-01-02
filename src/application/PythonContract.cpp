@@ -1,4 +1,5 @@
 #include "PythonSession.h"
+#include "OperationCatalog.h"
 #include "project/Sha256.h"
 #include "contracts.h"
 #include <charconv>
@@ -62,7 +63,8 @@ Json failed(const Catalog& c,const Json& p,const std::string& code,const std::st
     return {{"scriptVersion",1},{"apiRev",apiRev},{"catalogRev",c.revision},{"programId",p.contains("programId")&&p.at("programId").is_string()?p.at("programId"):Json("")},
             {"steps",Json::array()},{"state",code=="CANCELLED"?"cancelled":"failed"},
             {"error",{{"code",code},{"phase",phase},{"writeState","none"},{"retryable",code=="RUNTIME_REQUIRED"},
-                {"nextAction",code=="RUNTIME_REQUIRED"?"installPython":code=="STALE_CATALOG"?"describe":"review"}}}};
+                {"message",explain(code).at("message")},
+            {"nextAction",explain(code).at("nextAction")}}}};
 }
 std::string scopeOf(const Catalog& c) {
     return project::sha256Bytes("manduo-python/v1/"+c.principal+"/"+c.sealedScope);

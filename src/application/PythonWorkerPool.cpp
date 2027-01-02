@@ -47,7 +47,8 @@ struct Pending {
             if(!expired && consumer && !stop.stop_requested()) {
                 // Qt objects may only be pushed by the current owner. No signal
                 // handlers, outstanding script reads or borrowed catalog live here.
-                require(ready->process.moveToThread(consumer),"ISOLATION_UNAVAILABLE");
+                if(!ready->process.moveToThread(consumer))
+                    throw Error("ISOLATION_UNAVAILABLE","stage=handoff exit=0 stderr=");
                 result=std::move(ready);
             }
         } catch(...) {

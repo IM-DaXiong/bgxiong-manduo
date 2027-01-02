@@ -1,11 +1,18 @@
 #pragma once
 #include "ProgramExpr.h"
 #include <functional>
+#include <vector>
 
 namespace manduo::program {
 enum class Effect { Read, Open, Preview, Commit, Mixed, Host, Job };
 Effect classify(const std::string&,bool);
 const char* effectName(Effect);
+// Public failure text. nextAction stays in {status, review, describe, installPython}.
+Json explain(const std::string& code, const std::string& detail={});
+std::string clipUtf8(std::string text, size_t limit);
+struct Operation;
+// Python target kinds accepted by this operation. Shared by describe and execution.
+std::vector<std::string> targetKinds(const Operation& op);
 struct ArgumentError : Error {
     explicit ArgumentError(std::string path) : Error("INVALID_ARGUMENTS"), pointer(std::move(path)) {}
     std::string pointer;

@@ -22,7 +22,7 @@ inline const char* label(const std::string& name, const Json& args) {
     if (name=="manduo_get_episode_context") return "读取剧集资料";
     if (name=="manduo_read_source_frames") return "读取素材画面";
     if (name=="manduo_read_source_audio") return "读取素材音频";
-    if (name=="manduo_dump_sequence") return "读取时间线";
+    if (name=="manduo_dump_sequence") return args.contains("range") ? "序列区间" : "读取时间线";
     if (name=="manduo_find_marked_clips")
         return args.value("view","")=="notes" ? "读取时间线便签" : "读取标记片段";
     if (name=="manduo_inspect_cut") return "检查剪辑点";
@@ -100,6 +100,7 @@ inline Json batchItem(const Json& item, size_t index, size_t total) {
 inline std::string timeline(const Json& args) {
     auto it=args.find("trackIds");
     if (it==args.end() || !it->is_array() || it->empty())
+        if (args.contains("range")) return "序列区间";
         return args.value("summaryOnly",false)?"序列摘要":"";
     std::string names;
     for (const auto& track:*it) {

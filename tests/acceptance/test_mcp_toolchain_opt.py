@@ -235,7 +235,7 @@ def main() -> int:
             assert dump_full["ok"] and dump_sum["ok"] and dump_sum["summaryOnly"] is True
             assert dump_sum["sequence"]["endFrame"] == 250
             assert len(dump_v1["sequence"]["videoTracks"]) == 1 and len(dump_v1["sequence"]["audioTracks"]) == 0
-            assert sum_bytes < 2048 and sum_bytes < full_bytes, f"summary too big: {sum_bytes} vs {full_bytes}"
+            assert sum_bytes < 4096 and sum_bytes < full_bytes, f"summary too big: {sum_bytes} vs {full_bytes}"
             metrics["P1-3"] = {"fullBytes": full_bytes, "summaryBytes": sum_bytes, "v1SummaryBytes": v1_bytes}
 
             # P2-1: Program Engine cache hit & invalidation

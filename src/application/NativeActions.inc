@@ -119,13 +119,19 @@ struct NativeActions {
     Json apply_connection_status() {
         Json result;
         if (!arguments.empty()) return {{"ok",false},{"code","invalid_arguments"},{"message","Unknown tool or unsupported arguments"}};
-        Json status = {{"ok",true},{"serverId", serverId}, {"transport", "stdio"}, {"scope", "connection-discovery"},
-                       {"projectTools", true}, {"guideUri", guideUri}, {"motionTemplates", motionCapabilities()}};
+        Json status = {{"ok",true},{"serverId", serverId}, {"transport", state.transport}, {"scope", "connection-discovery"},
+                       {"projectTools", true}, {"guideUri", guideUri}, {"motionTemplates", motionCapabilities()},
+                       {"profile", manduo::application::toolProfileName(state.profile)}};
         if (state.session) {
+            status["binding"] = {{"kind","project"},{"id",state.session->projectId()}};
             status["projectId"] = state.session->projectId();
             status["path"] = manduo::pathToUtf8(state.session->root());
             status["revision"] = state.session->store().currentRevision();
             if (state.session->boundRunId()) status["runId"] = *state.session->boundRunId();
+            status["nextStep"] = "Read the timeline with manduo_dump_sequence.";
+        } else {
+            status["binding"] = {{"kind","host"}};
+            status["nextStep"] = "Call manduo_list_workspaces or manduo_open_project.";
         }
         result = okCall(status);
         return result;

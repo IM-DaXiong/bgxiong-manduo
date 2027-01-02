@@ -1,5 +1,6 @@
 #include "application/ToolCatalog.h"
 #include "application/ProgramExpr.h"
+#include "application/OperationCatalog.h"
 #include <map>
 #include <cstdlib>
 #if defined(MANDUO_CAPTIONS) && defined(MANDUO_HAS_MEDIA)
@@ -19,10 +20,22 @@
 using manduo::application::SessionRegistry;
 using Json = nlohmann::json;
 
-static int fail(const std::string& code, const std::string& message, int status = 2) {
+static int fail(const std::string& code, const std::string& message, int status = 2, Json extra = Json::object()) {
     Json j = {{"ok", false}, {"code", code}, {"message", message}};
+    if(extra.is_object()) for(auto it=extra.begin(); it!=extra.end(); ++it) j[it.key()]=it.value();
     std::cout << j.dump() << "\n";
     return status;
+}
+
+static int apiHelp(const char* entry) {
+    Json help={{"ok",true},{"usage","manduo-cli api find|describe|check|read|run [--project PATH] [--profile lite|standard|full] [--allow-dir DIR] [--file PATH|- | --args JSON]"},
+               {"profiles",{"lite","standard","full"}},
+               {"example",{{"programVersion",1},{"catalogRev","CURRENT"},{"programId","connection-check"},
+                           {"steps",Json::array({{{"id","s"},{"op","manduo_connection_status"},{"args",Json::object()}}})},
+                           {"return",{{"$ref","s#"}}}}}};
+    if(entry) help["entry"]=entry;
+    std::cout<<help.dump()<<"\n";
+    return 0;
 }
 
 static std::string slurp(const std::string& path) {
@@ -80,6 +93,7 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
     static const std::map<std::string,std::string> entries={
         {"find","manduo_find"},{"describe","manduo_describe"},{"check","manduo_check"},
         {"read","manduo_read"},{"run","manduo_run"}};
+    if(argc>=3 && (std::string(argv[2])=="--help" || std::string(argv[2])=="-h")) return apiHelp(nullptr);
     if(argc<3 || !entries.contains(argv[2])) return fail("unknown_entry","Expected find, describe, check, read or run");
     const auto& entry=entries.at(argv[2]);
     std::string project,sourceFile,inputsFile,target,programId;
@@ -88,6 +102,7 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
     std::vector<std::string> dirs;
     for(int i=3;i<argc;++i) {
         const std::string flag=argv[i];
+        if(flag=="--help" || flag=="-h") return apiHelp(argv[2]);
         if(++i==argc) return fail("missing_argument",flag);
         const std::string item=argv[i];
         if(flag=="--file" || flag=="--args") {
@@ -130,7 +145,19 @@ static int programCommand(manduo::application::ToolCatalog& catalog,int argc,cha
         else return fail("input_required","Use --file or --args");
     }
     if(!input.is_object()) return fail("invalid_input","Expected an object");
-    auto result=catalog.api(entry,input);
+    Json result;
+    try {
+        result=catalog.api(entry,input);
+    } catch(const manduo::program::Error& error) {
+        auto explained=manduo::program::explain(error.what(), error.detail);
+        Json extra={{"nextAction", explained.at("nextAction")}};
+        if(std::string(error.what())=="STALE_CATALOG" || std::string(error.what())=="STALE_RULES") {
+            auto version=catalog.api("manduo_describe", {{"view","version"}});
+            extra["catalogRev"]=version.at("catalogRev");
+            extra["rulesRev"]=version.at("rulesRev");
+        }
+        return fail(error.what(), explained.at("message").get<std::string>(), 2, extra);
+    }
     std::cout<<result.dump()<<'\n';
     auto state=result.value("state","");
     if(state=="unknown") return 5;
@@ -366,7 +393,13 @@ int main(int argc, char** argv) {
 
 
     } catch (const manduo::program::Error& error) {
-        return fail(error.what(),"Invalid program or command context");
+        auto explained=manduo::program::explain(error.what(), error.detail);
+        return fail(error.what(), explained.at("message").get<std::string>(), 2, {{"nextAction", explained.at("nextAction")}});
+    } catch (const std::invalid_argument& ex) {
+        const std::string text=ex.what();
+        if(text.find("Unknown profile")!=std::string::npos)
+            return fail("invalid_profile", "Unknown profile. Use lite, standard or full");
+        return fail("exception", text);
     } catch (const std::exception& ex) {
         return fail("exception", ex.what());
     }

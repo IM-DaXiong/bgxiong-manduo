@@ -89,9 +89,98 @@ def check_host(exe, root):
         assert c.version["python"]["ready"], c.version
         ops = c.call("describe", dict(view="python", symbols=["ops.manduo_connection_status"]))["operations"]
         assert len(ops) == 1 and ops[0]["effect"] == "read", ops
+        assert ops[0]["requiresTarget"] == ["host", "project"]
+        opened = c.call("describe", dict(view="python", symbols=["ops.manduo_open_project"]))["operations"][0]
+        assert opened["requiresTarget"] == ["host"]
+        rows, cursor = [], None
+        while True:
+            args = dict(view="python", limit=20)
+            if cursor:
+                args["cursor"] = cursor
+            page = c.call("describe", args)
+            rows.extend(page["operations"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        assert len({row["operationId"] for row in rows}) == len(rows) and rows
+        schemas, cursor = {}, None
+        while True:
+            args = dict(view="schema", limit=20)
+            if cursor:
+                args["cursor"] = cursor
+            page = c.call("describe", args)
+            for row in page["operations"]:
+                schemas[row["operationId"]] = row["inputSchema"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+
+        def sample(schema):
+            if not isinstance(schema, dict) or not schema:
+                return {}
+            if "const" in schema:
+                return schema["const"]
+            if "enum" in schema:
+                return schema["enum"][0]
+            if "default" in schema:
+                return schema["default"]
+            for key in ("oneOf", "anyOf"):
+                if key in schema:
+                    chosen = schema[key][0]
+                    merged = {k: v for k, v in schema.items() if k not in ("oneOf", "anyOf")}
+                    if isinstance(chosen, dict):
+                        if "required" in chosen:
+                            merged["required"] = list(dict.fromkeys(list(merged.get("required", [])) + list(chosen["required"])))
+                        if "properties" in chosen:
+                            merged.setdefault("properties", {}).update(chosen["properties"])
+                        if "type" in chosen and "type" not in merged:
+                            merged["type"] = chosen["type"]
+                    return sample(merged)
+            kind = schema.get("type")
+            if isinstance(kind, list):
+                kind = next((item for item in kind if item != "null"), kind[0])
+            if kind == "object" or "properties" in schema:
+                props = schema.get("properties", {})
+                return {name: sample(props.get(name, {})) for name in schema.get("required", [])}
+            if kind == "array":
+                count = max(int(schema.get("minItems", 0)), 0)
+                return [sample(schema.get("items", {})) for _ in range(count)]
+            if kind == "integer":
+                return int(schema.get("minimum", 1 if schema.get("exclusiveMinimum") is not None else 0))
+            if kind == "number":
+                return float(schema.get("minimum", 1))
+            if kind == "boolean":
+                return False
+            if kind == "string":
+                return "x"
+            return {}
+
+        missing_ws = c.call("read", c.script("bad-ws", STATUS, {"kind": "workspace", "id": "missing"}), "failed")["error"]
+        assert missing_ws["code"] == "TARGET_MISMATCH" and missing_ws["message"]
+        json_missing = c.call("read", dict(programVersion=1, catalogRev=c.version["catalogRev"],
+                                           rulesRev=c.version["rulesRev"], programId="need-json",
+                                           steps=[dict(id="s", op="manduo_project_status", args={})],
+                                           **{"return": {"$ref": "s#"}}), "failed")["error"]
+        assert json_missing["code"] == "PROJECT_REQUIRED" and json_missing["message"]
+        py_missing = c.call("read", c.script("need-py", PRE+"return_result(ops.manduo_project_status())",
+                                            {"kind": "project", "id": "PY31"}), "failed")["error"]
+        assert py_missing["code"] == "PROJECT_REQUIRED" and py_missing["message"]
+        sample_check = c.script("py-check-host", STATUS)
+        c.call("check", sample_check, "checked")
+        assert not (root/"manduo-python-v1.sqlite").exists()
+        for op in rows:
+            kinds = op["requiresTarget"]
+            assert kinds and set(kinds) <= {"host", "project", "workspace"}
+            args = sample(schemas[op["operationId"]])
+            source = PRE + "return_result(batch([{'id':'s','op':%r,'args':%r}]))" % (op["operationId"], args)
+            if "host" not in kinds:
+                failed = c.call("read", c.script("host-"+op["operationId"], source, HOST), "failed")["error"]
+                assert failed["code"] == "TARGET_REQUIRED" and failed["message"], (op["operationId"], failed)
+            else:
+                body = c.call("read", c.script("ok-"+op["operationId"], source, HOST))
+                assert body.get("error", {}).get("code") != "TARGET_REQUIRED", (op["operationId"], body)
         sample = c.script("py-status", STATUS)
         c.call("check", sample, "checked")
-        assert not (root/"manduo-python-v1.sqlite").exists()
         for v in json.loads((CONTRACTS/"python-vectors.json").read_text()):
             p = v["input"]
             if "catalogRev" in p:
@@ -108,7 +197,8 @@ def check_host(exe, root):
         assert row == c.call("read", sample, "succeeded")
         assert c.call("read", dict(sample, source=STATUS+"\n"), "failed")["error"]["code"] == "SCRIPT_CONFLICT"
         assert c.call("read", ctrl(row, "status"), "succeeded")["output"]["result"] == row
-        assert c.call("read", dict(sample, catalogRev="old"), "failed")["error"]["code"] == "STALE_CATALOG"
+        stale = c.call("read", dict(sample, catalogRev="old"), "failed")["error"]
+        assert stale["code"] == "STALE_CATALOG" and stale["message"] and stale["nextAction"] == "describe"
         c.call("check", dict(sample, source="this is invalid /"), "failed")
         c.call("read", c.script("no-file", PRE+"return_result(open('secret'))"), "failed")
         seq = PRE + """r=batch([{'id':'s'+str(n),'op':'manduo_connection_status','args':{}} for n in range(3)])
@@ -133,6 +223,19 @@ def check_host(exe, root):
         wf["programId"] = "save1"
         assert c.call("run", wf, "paused")["output"]["requiresConfirmation"]
         assert c.call("describe", {"view":"workflows"})["workflows"] == []
+    isolated = root/"iso-python"
+    py_dir = isolated/"runtimes"/"python"/"3.12.13-20260310"
+    py_dir.mkdir(parents=True)
+    (isolated/"runtimes"/"active.json").write_text('{"python":"3.12.13-20260310"}', encoding="utf8")
+    src_py = Path(os.environ["BGXIONG_CREATOR_DATA_ROOT"])/"runtimes"/"python"/"3.12.13-20260310"/"python.exe"
+    (py_dir/"python.exe").write_bytes(src_py.read_bytes())
+    iso_env = test_env(root)
+    iso_env["BGXIONG_CREATOR_DATA_ROOT"] = str(isolated)
+    iso_env["MANDUO_PYTHON_PREWARM"] = "0"
+    with Client(exe, root, env=iso_env) as broken:
+        iso = broken.call("read", broken.script("iso-fail", STATUS), "failed")["error"]
+        assert iso["code"] == "ISOLATION_UNAVAILABLE" and "stage=" in iso["message"] and "exit=" in iso["message"]
+        assert iso["message"]
     with Client(exe, root) as c:
         assert c.call("read", sample) == row
     with Client(exe, root, profile="lite") as c:
@@ -154,8 +257,91 @@ def check_project(exe, root):
     assert command("api","check","--source-file","-","--target","project:PY31","--program-id","cli-check",
                    "--project",project,source=WRITE)["state"] == "checked"
     with Client(exe, root) as c:
+        host_rev = c.version["catalogRev"]
         c.native("open_project", path=str(project))
         c.refresh()
+        assert c.version["catalogRev"] != host_rev
+        stale = dict(programVersion=1, catalogRev=host_rev, programId="stale-bound",
+                     steps=[dict(id="s", op="manduo_project_status", args={})], **{"return": {"$ref": "s#"}})
+        c.p.stdin.write(json.dumps(dict(jsonrpc="2.0", id="stale", method="tools/call",
+                                        params=dict(name="manduo_read", arguments=stale)))+"\n")
+        c.p.stdin.flush()
+        expired = json.loads(c.p.stdout.readline())
+        assert expired["error"]["message"] == "STALE_CATALOG"
+        assert expired["error"]["data"]["catalogRev"] == c.version["catalogRev"] and expired["error"]["data"]["message"]
+        fresh = dict(stale, catalogRev=c.version["catalogRev"], programId="fresh-bound")
+        assert c.call("read", fresh, "succeeded")["output"]["revision"] == 0
+        wrong = c.call("run", c.script("wrong-project", WRITE, {"kind": "project", "id": "other"}), "failed")["error"]
+        assert wrong["code"] == "TARGET_MISMATCH" and wrong["message"]
+        rows, cursor = [], None
+        while True:
+            args = dict(view="python", limit=20)
+            if cursor:
+                args["cursor"] = cursor
+            page = c.call("describe", args)
+            rows.extend(page["operations"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        schemas, cursor = {}, None
+        while True:
+            args = dict(view="schema", limit=20)
+            if cursor:
+                args["cursor"] = cursor
+            page = c.call("describe", args)
+            for row in page["operations"]:
+                schemas[row["operationId"]] = row["inputSchema"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+
+        def sample(schema):
+            if not isinstance(schema, dict) or not schema:
+                return {}
+            if "const" in schema:
+                return schema["const"]
+            if "enum" in schema:
+                return schema["enum"][0]
+            if "default" in schema:
+                return schema["default"]
+            for key in ("oneOf", "anyOf"):
+                if key in schema:
+                    chosen = schema[key][0]
+                    merged = {k: v for k, v in schema.items() if k not in ("oneOf", "anyOf")}
+                    if isinstance(chosen, dict):
+                        if "required" in chosen:
+                            merged["required"] = list(dict.fromkeys(list(merged.get("required", [])) + list(chosen["required"])))
+                        if "properties" in chosen:
+                            merged.setdefault("properties", {}).update(chosen["properties"])
+                        if "type" in chosen and "type" not in merged:
+                            merged["type"] = chosen["type"]
+                    return sample(merged)
+            kind = schema.get("type")
+            if isinstance(kind, list):
+                kind = next((item for item in kind if item != "null"), kind[0])
+            if kind == "object" or "properties" in schema:
+                props = schema.get("properties", {})
+                return {name: sample(props.get(name, {})) for name in schema.get("required", [])}
+            if kind == "array":
+                count = max(int(schema.get("minItems", 0)), 0)
+                return [sample(schema.get("items", {})) for _ in range(count)]
+            if kind == "integer":
+                return int(schema.get("minimum", 1 if schema.get("exclusiveMinimum") is not None else 0))
+            if kind == "number":
+                return float(schema.get("minimum", 1))
+            if kind == "boolean":
+                return False
+            if kind == "string":
+                return "x"
+            return {}
+
+        for op in rows:
+            if "project" in op["requiresTarget"]:
+                continue
+            args = sample(schemas[op["operationId"]])
+            source = PRE + "return_result(batch([{'id':'s','op':%r,'args':%r}]))" % (op["operationId"], args)
+            failed = c.call("read", c.script("proj-"+op["operationId"], source, TARGET), "failed")["error"]
+            assert failed["code"] == "TARGET_REQUIRED" and failed["message"], (op["operationId"], failed)
         c.call("check", c.script("write", WRITE, TARGET), "checked")
         c.call("read", c.script("denied", WRITE, TARGET), "failed")
         c.call("run", c.script("other", WRITE, {"kind":"project","id":"other"}), "failed")
@@ -174,8 +360,19 @@ def check_project(exe, root):
         print("PASS CLI stdin/file, target, read-only guard, write receipt, replay, project revision")
         media = root/"source.mp4"
         subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=size=320x180:rate=25:duration=2",
-                        "-c:v","mpeg4",media], check=True, timeout=20)
+                        "-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2",
+                        "-c:v","mpeg4","-c:a","aac","-shortest",media], check=True, timeout=20)
         c.native("import_asset", assetVersionId="testsrc", alias="input", mediaPath=str(media))
+        audio = c.native("read_source_audio", assetVersionId="testsrc", durationSec=1)
+        assert audio["outputPath"] == audio["artifacts"][0]["path"] and Path(audio["outputPath"]).is_file()
+        spoken = c.call("read", c.script("audio-py", PRE+"return_result(ops.manduo_read_source_audio(assetVersionId='testsrc', durationSec=1))", TARGET), "succeeded")["output"]
+        assert spoken["outputPath"] == spoken["artifacts"][0]["path"] and Path(spoken["outputPath"]).is_file()
+        native_fail = c.call("read", c.script("audio-miss", PRE+"return_result(ops.manduo_read_source_audio(assetVersionId='missing', durationSec=1))", TARGET), "failed")["error"]
+        assert native_fail["code"] == "NATIVE_ERROR" and native_fail["message"] and native_fail.get("native")
+        leaked = json.dumps(native_fail["native"])
+        assert "mediaPath" not in leaked and '"path"' not in leaked
+        conn = c.call("read", c.script("conn", PRE+"return_result(ops.manduo_connection_status())", TARGET), "succeeded")["output"]
+        assert conn["binding"]["kind"] == "project" and "path" not in conn
         source = PRE + """s=review.sheet([{'assetVersionId':'testsrc','frame':5},{'assetVersionId':'bad','frame':1}])
     return_result(s)"""
         row = c.call("read", c.script("sheet", source, TARGET), "succeeded")

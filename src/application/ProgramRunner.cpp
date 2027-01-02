@@ -1,6 +1,7 @@
 #include "ProgramRunner.h"
 #include "PythonSession.h"
 #include "ProgramJournal.h"
+#include "OperationCatalog.h"
 #include <memory>
 
 namespace manduo::program {
@@ -136,21 +137,30 @@ Json execute(Catalog& catalog,const std::string& entry,const Json& program) {
         result["output"]=expr.finish(program.at("return"));
         result["state"]=hadFailure?"failed":pending?"pending":"succeeded";
     } catch(const std::exception& e) {
-        const auto code=dynamic_cast<const Error*>(&e) ? std::string(e.what()) : "OPERATION_EXCEPTION";
+        const auto* typed=dynamic_cast<const Error*>(&e);
+        const auto code=typed ? std::string(typed->what()) : "OPERATION_EXCEPTION";
         result["state"]=uncertain || code=="PROGRAM_UNKNOWN" ? "unknown" : code=="CANCELLED" ? "cancelled" : "failed";
         result["error"]["code"]=code;
         result["error"]["stepId"]=id;
+        const bool kept=result["error"].contains("message") && result["error"]["message"].is_string()
+            && !result["error"]["message"].get_ref<const std::string&>().empty();
         if(const auto* bad=dynamic_cast<const ArgumentError*>(&e); bad && !bad->pointer.empty()) {
             result["error"]["argumentPath"]=bad->pointer;
-            result["error"]["message"]="Invalid argument at "+bad->pointer;
+            if(!kept) result["error"]["message"]="Invalid argument at "+bad->pointer;
+        } else if(!kept) {
+            const auto detail=typed ? typed->detail : clipUtf8(e.what(),500);
+            result["error"]["message"]=explain(code,detail).at("message");
         }
+        result["error"]["nextAction"]=explain(code).at("nextAction");
         for(auto& step:summary) if(step.at("state")=="checked") step["state"]=step.at("id")==id ? result.at("state") : Json("notStarted");
     }
     if(journal && !uncertain) {
         try { journal->settle(); }
         catch(const std::exception&) {
             result["state"]="unknown";
-            result["error"]={{"code","PROGRAM_UNKNOWN"},{"stepId",id}};
+            auto explained=explain("PROGRAM_UNKNOWN");
+            result["error"]={{"code","PROGRAM_UNKNOWN"},{"stepId",id},
+                             {"message",explained.at("message")},{"nextAction",explained.at("nextAction")}};
         }
     }
     return result;

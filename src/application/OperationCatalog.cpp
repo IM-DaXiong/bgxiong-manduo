@@ -139,8 +139,17 @@ void Catalog::seal(const std::string& scope) {
     sealedScope=scope;
 }
 static const Json& findInput() {
-    static const auto input=Json::parse(R"({"type":"object","properties":{"query":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false})");
+    static const auto input=Json::parse(R"({"type":"object","properties":{"query":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1},"effect":{"enum":["read","open","preview","commit","mixed","workspace","job"]},"target":{"enum":["host","project","workspace"]}},"additionalProperties":false})");
     return input;
+}
+static const Json& schemaExamples() {
+    static const auto examples=Json::parse(R"({
+      "manduo_dump_sequence":{"id":"range","op":"manduo_dump_sequence","args":{"range":{"beginFrame":0,"endFrame":25}}},
+      "manduo_transcribe_source":{"id":"draft","op":"manduo_transcribe_source","args":{"scope":"range","clipId":"clip-1","expectedRevision":0,"beginFrame":0,"endFrame":25}},
+      "manduo_read_source_audio":{"id":"audio","op":"manduo_read_source_audio","args":{"assetVersionId":"av-1","durationSec":2}},
+      "manduo_read_source_frames":{"id":"frames","op":"manduo_read_source_frames","args":{"assetVersionId":"av-1","frames":[0]}}
+    })");
+    return examples;
 }
 static const Json& describeInput() {
     static const auto input=Json::parse(R"({"type":"object","properties":{"view":{"enum":["version","schema","rules"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1},"ids":{"type":"array","items":{"type":"string","minLength":1}}},"required":["view"],"additionalProperties":false})");
@@ -197,6 +206,12 @@ Json Catalog::describe(const Json& args,bool find) const {
     for(const auto& [name,entry]:operations) {
         if(!ids.empty() && std::find(ids.begin(),ids.end(),name)==ids.end()) continue;
         if(name.find(q)==std::string::npos && entry.description.find(q)==std::string::npos) continue;
+        if(args.contains("effect") && effectName(entry.effect)!=args.at("effect").get<std::string>()) continue;
+        if(args.contains("target")) {
+            const auto kinds=targetKinds(entry);
+            const auto want=args.at("target").get<std::string>();
+            if(std::find(kinds.begin(),kinds.end(),want)==kinds.end()) continue;
+        }
         if(skipping) {
             if(token(name)!=args.at("cursor").get<std::string>()) continue;
             skipping=false;
@@ -211,9 +226,11 @@ Json Catalog::describe(const Json& args,bool find) const {
             row["signature"]="ops."+name+"(*, effect_id=None, **args)";
             row["example"]="ops.call('"+name+"', args"+(entry.effect==Effect::Read?"":", effect_id='step-1'")+")";
             row["requiresEffectId"]=entry.effect!=Effect::Read;
-            row["requiresTarget"]="hostOrBoundProject";
+            row["requiresTarget"]=targetKinds(entry);
             out["apiRev"]=python::apiRev;
         }
+        if(!find && args.value("view","")=="schema" && schemaExamples().contains(name))
+            row["example"]=schemaExamples().at(name);
         bytes+=row.dump().size();
         if(!records.empty() && (bytes>256*1024 || records.size()>=limit)) {
             out["nextCursor"]=token(name);

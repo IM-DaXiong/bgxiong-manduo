@@ -64,6 +64,13 @@ def main() -> int:
             assert code == 200, response
             return response
 
+        version = pc.body(send("tools/call", dict(name="manduo_describe", arguments=dict(view="version"))))
+        status = pc.body(send("tools/call", dict(name="manduo_read", arguments=dict(
+            programVersion=1, programId="http-conn", catalogRev=version["catalogRev"],
+            steps=[dict(id="s", op="manduo_connection_status", args={})], **{"return": {"$ref": "s#"}}))))
+        assert status["state"] == "succeeded" and status["output"]["transport"] == "http"
+        assert status["output"]["binding"] == {"kind": "host"} and "list_workspaces" in status["output"]["nextStep"]
+
         # 4) Directory outside allowlist is refused
         denied = pc.dispatch(send, "manduo_triage_folder", {"folderPath": "C:\\Windows"})
         djson = pc.native(denied)

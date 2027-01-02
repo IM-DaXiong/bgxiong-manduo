@@ -2,60 +2,76 @@
   {
     "entry": "creator_read",
     "input": {
-      "scriptVersion": 1,
+      "programVersion": 2,
       "action": "execute",
-      "language": "python",
-      "catalogRev": "sample",
-      "rulesRev": "sample",
-      "apiRev": "py31.1",
       "programId": "sample",
-      "target": {
-        "kind": "host"
+      "kind": "python",
+      "bindings": {
+        "creator": { "host": "creator", "targetRef": "host", "catalogRev": "sample", "rulesRev": "sample" }
       },
-      "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))"
+      "payload": {
+        "sdkRev": "py02.2",
+        "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))"
+      }
     },
     "ok": true
   },
   {
     "entry": "creator_run",
     "input": {
-      "scriptVersion": 1,
+      "programVersion": 2,
       "action": "execute",
-      "language": "python",
-      "catalogRev": "sample",
-      "rulesRev": "sample",
-      "apiRev": "py31.1",
-      "programId": "sample",
-      "target": {
-        "kind": "host"
+      "programId": "sample-mix",
+      "kind": "python",
+      "bindings": {
+        "creator": { "host": "creator", "targetRef": "host", "catalogRev": "sample", "rulesRev": "sample" }
       },
-      "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))",
-      "steps": []
+      "payload": {
+        "sdkRev": "py02.2",
+        "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))",
+        "steps": []
+      }
     },
     "ok": false
   },
   {
     "entry": "creator_check",
     "input": {
-      "scriptVersion": 1,
+      "programVersion": 2,
       "action": "execute",
-      "language": "python",
-      "catalogRev": "sample",
-      "rulesRev": "sample",
-      "apiRev": "py31.1",
-      "programId": "sample",
-      "target": {
-        "kind": "host"
+      "programId": "sample-both",
+      "kind": "python",
+      "bindings": {
+        "creator": { "host": "creator", "targetRef": "host", "catalogRev": "sample", "rulesRev": "sample" }
       },
-      "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))",
-      "workflowRef": {}
+      "payload": {
+        "sdkRev": "py02.2",
+        "source": "from bgxiong import return_result\ndef main(inputs):\n    return_result(sum(range(10)))",
+        "workflowRef": { "id": "wf", "version": 1, "digest": "abc" }
+      }
     },
     "ok": false
   },
   {
     "entry": "creator_read",
     "input": {
+      "programVersion": 2,
+      "action": "execute",
+      "programId": "old-v1",
       "scriptVersion": 1,
+      "language": "python",
+      "catalogRev": "sample",
+      "rulesRev": "sample",
+      "apiRev": "py31.1",
+      "target": { "kind": "host" },
+      "source": "def main(i): pass"
+    },
+    "ok": false
+  },
+  {
+    "entry": "creator_read",
+    "input": {
+      "programVersion": 2,
       "programId": "a",
       "runRef": "r",
       "action": "cancel"
@@ -65,11 +81,35 @@
   {
     "entry": "creator_run",
     "input": {
-      "scriptVersion": 1,
+      "programVersion": 2,
       "programId": "a",
       "runRef": "r",
       "action": "cancel"
     },
     "ok": true
+  },
+  {
+    "entry": "creator_run",
+    "input": {
+      "programVersion": 2,
+      "programId": "res-1",
+      "runRef": "r",
+      "action": "resume",
+      "expectedRevision": 2,
+      "continuation": "tok-1"
+    },
+    "ok": true
+  },
+  {
+    "entry": "creator_run",
+    "input": {
+      "programVersion": 2,
+      "programId": "res-bad",
+      "runRef": "r",
+      "action": "resume",
+      "expectedRevision": 0,
+      "continuation": "tok-1"
+    },
+    "ok": false
   }
 ]

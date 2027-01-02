@@ -1,104 +1,157 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BGXiong Unified Program Envelope v2",
+  "description": "Strict programVersion 2 contract shared by creator_* and manduo_* find/describe/check/read/run entries. No v1 compatibility.",
   "type": "object",
   "properties": {
     "programVersion": {
-      "const": 1
+      "type": "integer",
+      "const": 2
+    },
+    "view": {
+      "enum": ["version", "schema", "rules", "python", "workflows"]
+    },
+    "host": {
+      "enum": ["creator", "manduo"]
+    },
+    "targetRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "query": {
+      "type": "string"
+    },
+    "ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "symbols": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "domain": {
+      "type": "string"
+    },
+    "group": {
+      "type": "string"
+    },
+    "loadedIds": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "includeActionTypes": {
+      "type": "boolean"
+    },
+    "includeRevisions": {
+      "type": "boolean"
+    },
+    "previousRevisions": {
+      "type": "object"
+    },
+    "python": {
+      "type": "boolean"
     },
     "catalogRev": {
       "type": "string",
-      "minLength": 1
-    },
-    "programId": {
-      "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 512
     },
     "rulesRev": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 512
     },
-    "steps": {
-      "type": "array",
-      "minItems": 1,
-      "items": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
-          },
-          "op": {
-            "type": "string",
-            "minLength": 1
-          },
-          "args": {
-            "type": "object"
-          },
-          "let": {},
-          "when": {}
-        },
-        "required": [
-          "id"
-        ],
-        "additionalProperties": false,
-        "oneOf": [
-          {
-            "required": [
-              "op",
-              "args"
-            ],
-            "not": {
-              "required": [
-                "let"
-              ]
-            }
-          },
-          {
-            "required": [
-              "let"
-            ],
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "op"
-                  ]
-                },
-                {
-                  "required": [
-                    "args"
-                  ]
-                }
-              ]
-            }
-          }
-        ]
+    "cursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "action": {
+      "enum": [
+        "execute",
+        "status",
+        "page",
+        "resume",
+        "cancel",
+        "workflow.save",
+        "workflow.retire"
+      ]
+    },
+    "programId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "kind": {
+      "enum": ["python", "native"]
+    },
+    "bindings": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/binding"
       }
     },
-    "return": {},
-    "callContext": {
+    "payload": {
       "type": "object"
+    },
+    "runRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "requestDigest": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
     },
     "continuation": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 512
     },
-    "onError": {
-      "enum": [
-        "stop",
-        "continueIndependent"
-      ]
+    "expectedRevision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "expectedSourceDigest": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "inputSchema": {
+      "type": "object"
+    },
+    "workflowRef": {
+      "$ref": "#/$defs/workflowRef"
+    },
+    "baseWorkflowRef": {
+      "$ref": "#/$defs/workflowRef"
+    },
+    "callContext": {
+      "type": "object"
     }
   },
-  "required": [
-    "programVersion",
-    "catalogRev",
-    "programId",
-    "steps",
-    "return"
-  ],
+  "required": ["programVersion"],
   "additionalProperties": false,
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Ordered operations and pure expressions. Each step has id and either op + args or let. Use {\"$ref\":\"priorStep#/path\"} for earlier data. Escape reserved keys with $literal. No evaluation of returned data.",
   "x-expression": {
     "$literal": "opaque JSON",
     "$ref": "earlierStep# + JSON Pointer",
@@ -117,26 +170,224 @@
     "maxDepth": 64,
     "collectionItems": 100000,
     "resultBytes": 8388608,
-    "expressionMs": 2000
+    "expressionMs": 2000,
+    "sourceBytes": 131072,
+    "frameBytes": 1048576,
+    "resultPageBytes": 65536,
+    "maxCalls": 512,
+    "activeSeconds": 60,
+    "maxConcurrent": 2
   },
+  "x-states": {
+    "checked": { "isError": false, "next": ["execute"] },
+    "running": { "isError": false, "next": ["status", "cancel"] },
+    "waiting": { "isError": false, "next": ["status", "cancel"] },
+    "paused": { "isError": false, "next": ["resume", "cancel"] },
+    "succeeded": { "isError": false, "next": ["page"] },
+    "failed": { "isError": true, "next": ["status", "page"] },
+    "cancelled": { "isError": false, "next": ["status", "page"] },
+    "unknown": { "isError": true, "next": ["status"] }
+  },
+  "x-errorCodes": [
+    "UNSUPPORTED_PROGRAM_VERSION",
+    "INVALID_PROGRAM",
+    "PROGRAM_DUPLICATE_KEY",
+    "PROGRAM_DUPLICATE_STEP",
+    "PROGRAM_NUMBER_RANGE",
+    "PROGRAM_UNKNOWN",
+    "RUN_NOT_RECORDED",
+    "PEER_UPGRADE_REQUIRED",
+    "ASYNC_OWNER_REQUIRED",
+    "STALE_CATALOG",
+    "STALE_RULES",
+    "STALE_CONTINUATION",
+    "READ_ONLY",
+    "DIRECTORY_NOT_AUTHORIZED",
+    "WAIT_CYCLE_DETECTED",
+    "CREDENTIAL_REVOKED",
+    "ATTACHMENT_UNAVAILABLE",
+    "WORKER_INTERRUPTED"
+  ],
   "$defs": {
-    "result": {
+    "binding": {
       "type": "object",
       "properties": {
-        "programId": {
+        "host": {
+          "enum": ["creator", "manduo"]
+        },
+        "targetRef": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "maxLength": 512
         },
         "catalogRev": {
           "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "rulesRev": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": ["host", "targetRef", "catalogRev", "rulesRev"],
+      "additionalProperties": false
+    },
+    "workflowRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
           "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["id", "version", "digest"],
+      "additionalProperties": false
+    },
+    "nativeStep": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+        },
+        "op": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "object"
+        },
+        "let": {},
+        "when": {}
+      },
+      "required": ["id"],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": ["op", "args"],
+          "not": {
+            "required": ["let"]
+          }
+        },
+        {
+          "required": ["let"],
+          "not": {
+            "anyOf": [
+              { "required": ["op"] },
+              { "required": ["args"] }
+            ]
+          }
+        }
+      ]
+    },
+    "nativePayload": {
+      "type": "object",
+      "properties": {
+        "binding": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/nativeStep"
+          }
+        },
+        "return": {},
+        "onError": {
+          "enum": ["stop", "continueIndependent"]
+        }
+      },
+      "required": ["binding", "steps", "return"],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nativeCode": {
+          "type": "string"
+        },
+        "stepId": {
+          "type": "string"
+        },
+        "argumentPath": {
+          "type": "string"
+        },
+        "writeState": {
+          "enum": ["none", "pending", "committed", "unknown"]
+        },
+        "phase": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "nextAction": {
+          "type": "string"
+        },
+        "details": {}
+      },
+      "required": ["code"]
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "programVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "programId": {
+          "type": "string"
+        },
+        "runRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requestDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "catalogRev": {
+          "type": "string"
+        },
+        "rulesRev": {
+          "type": "string"
+        },
+        "sdkRev": {
+          "type": "string"
+        },
+        "scopeRevisions": {
+          "type": "object"
         },
         "state": {
           "enum": [
             "checked",
-            "succeeded",
+            "running",
+            "waiting",
             "paused",
-            "pending",
+            "succeeded",
             "failed",
             "cancelled",
             "unknown"
@@ -146,10 +397,7 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": [
-              "id",
-              "state"
-            ]
+            "required": ["id", "state"]
           }
         },
         "output": {},
@@ -157,21 +405,28 @@
           "type": "string",
           "minLength": 1
         },
+        "cancelRequested": {
+          "type": "boolean"
+        },
+        "resultExpired": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "type": ["string", "null"]
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "minPeerVersion": {
+          "type": "integer",
+          "minimum": 2
+        },
         "error": {
-          "type": "object",
-          "required": [
-            "code"
-          ]
+          "$ref": "#/$defs/error"
         }
       },
-      "required": [
-        "programId",
-        "catalogRev",
-        "state",
-        "steps",
-        "output"
-      ],
-      "additionalProperties": false
+      "required": ["programVersion", "state"],
+      "additionalProperties": true
     }
   }
 }

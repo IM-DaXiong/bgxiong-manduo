@@ -1,10 +1,10 @@
 {
-  "programVersion": 1,
+  "programVersion": 2,
   "sha256": {
-    "schema.json": "79f440087ed64ef516a8cf3da8b7637565a95f86854abbe66fb814cd04950f17",
-    "vectors.json": "35bd102cf3d236f0df74e4a1bc8fb7999c975957d46c3a8325b8559a7eddfa22",
-    "python.schema.json": "2e4dd801795a34fac2b491b13a5ec32e4afe95a15279430b83da69900df90afe",
-    "python-vectors.json": "a3323d777821752cd70b5e487a7845f9e2355dfacf3ad354574fe4feb36f2580",
-    "python-wire.schema.json": "a660902c214b628e3d0ecf99467228c44ab9724d69bd0b8734698bd1f61f53ff"
+    "schema.json": "2cafd6fea4051037646bffeaa23e4d2c1aed29a8f9d9caa206cac4312ab0cf06",
+    "vectors.json": "5f0fa0ce687f729cbe58451625493eb166a4b755624b716a06db54f0a91b7555",
+    "python.schema.json": "86533114dd925baa23f715056d36b9ad8453f8a4ba5042a3a6a001176de274de",
+    "python-vectors.json": "2bfaad9d8b3dee3ff430459930f2163f97cb1e2fbe840d7ad29dc9f1e96ec159",
+    "python-wire.schema.json": "7e0dea4ef5232f665981f59fd6b6acdc32e5109b5e18fa60c3a12570407ca45d"
   }
 }

@@ -1,200 +1,63 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BGXiong Python Payload Contract v2",
+  "description": "Defines ONLY the kind=python payload inside the unified programVersion 2 envelope. No scriptVersion or top-level target.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "scriptVersion": {
-      "type": "integer",
-      "const": 1
-    },
-    "action": {
-      "enum": [
-        "execute",
-        "status",
-        "page",
-        "cancel",
-        "resume",
-        "workflow.save",
-        "workflow.retire"
-      ]
-    },
-    "language": {
-      "const": "python"
+    "sdkRev": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
     },
     "source": {
       "type": "string",
       "minLength": 1,
       "maxLength": 131072
     },
-    "programId": {
-      "type": "string",
-      "minLength": 1
-    },
-    "catalogRev": {
-      "type": "string",
-      "minLength": 1
-    },
-    "rulesRev": {
-      "type": "string",
-      "minLength": 1
-    },
-    "apiRev": {
-      "type": "string",
-      "minLength": 1
-    },
-    "runRef": {
-      "type": "string",
-      "minLength": 1
-    },
-    "cursor": {
-      "type": "string",
-      "minLength": 1
-    },
-    "continuation": {
-      "type": "string",
-      "minLength": 1
-    },
-    "requestDigest": {
-      "type": "string",
-      "minLength": 1
-    },
-    "expectedSourceDigest": {
-      "type": "string",
-      "minLength": 1
-    },
-    "name": {
-      "type": "string",
-      "minLength": 1
-    },
-    "callContext": {
-      "type": "object"
-    },
-    "target": {
-      "type": "object"
+    "workflowRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["id", "version", "digest"]
     },
     "inputs": {
       "type": "object"
-    },
-    "workflowRef": {
-      "type": "object"
-    },
-    "baseWorkflowRef": {
-      "type": "object"
-    },
-    "inputSchema": {
-      "type": "object"
-    },
-    "expectedRevision": {
-      "type": "integer",
-      "minimum": 1
     }
   },
-  "required": [
-    "scriptVersion",
-    "action",
-    "programId"
-  ],
+  "required": ["sdkRev"],
   "oneOf": [
     {
-      "properties": {
-        "action": {
-          "const": "execute"
-        }
-      },
-      "required": [
-        "language",
-        "catalogRev",
-        "rulesRev",
-        "apiRev",
-        "target"
-      ],
-      "oneOf": [
-        {
-          "required": [
-            "source"
-          ]
-        },
-        {
-          "required": [
-            "workflowRef"
-          ]
-        }
-      ]
+      "required": ["source"],
+      "not": {
+        "required": ["workflowRef"]
+      }
     },
     {
-      "properties": {
-        "action": {
-          "const": "status"
-        }
-      },
-      "oneOf": [
-        {
-          "required": [
-            "runRef"
-          ]
-        },
-        {
-          "required": [
-            "requestDigest",
-            "target"
-          ]
-        }
-      ]
-    },
-    {
-      "properties": {
-        "action": {
-          "const": "cancel"
-        }
-      },
-      "required": [
-        "runRef"
-      ]
-    },
-    {
-      "properties": {
-        "action": {
-          "const": "page"
-        }
-      },
-      "required": [
-        "runRef",
-        "cursor"
-      ]
-    },
-    {
-      "properties": {
-        "action": {
-          "const": "resume"
-        }
-      },
-      "required": [
-        "runRef",
-        "continuation",
-        "expectedRevision"
-      ]
-    },
-    {
-      "properties": {
-        "action": {
-          "const": "workflow.save"
-        }
-      },
-      "required": [
-        "runRef",
-        "name",
-        "inputSchema",
-        "expectedSourceDigest"
-      ]
-    },
-    {
-      "properties": {
-        "action": {
-          "const": "workflow.retire"
-        }
-      },
-      "required": [
-        "workflowRef"
-      ]
+      "required": ["workflowRef"],
+      "not": {
+        "required": ["source"]
+      }
     }
-  ]
+  ],
+  "x-sdkRev": "py02.2",
+  "x-controlActions": {
+    "checkpoint": "Persist checkpoint data and return revision; execution continues.",
+    "pause": "Persist checkpoint data and pause run awaiting explicit resume confirmation.",
+    "wait": "Bind real async task ref and checkpoint; if task already terminal return result, else release worker and enter waiting.",
+    "read_many": "Execute multiple pure-read requests across bound targets in parallel inside one wire frame."
+  }
 }

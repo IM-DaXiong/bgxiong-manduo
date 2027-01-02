@@ -1,26 +1,85 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BGXiong Isolated Python Worker Wire Protocol v2",
+  "description": "Strict newline-delimited UTF-8 JSON frames between supervisor and isolated Python worker. Version 2 only.",
   "type": "object",
   "properties": {
+    "version": {
+      "type": "integer",
+      "const": 2
+    },
     "type": {
       "enum": [
+        "ready",
+        "launch",
         "call",
         "batch",
+        "read_many",
         "checkpoint",
+        "pause",
+        "wait",
         "end",
         "error"
       ]
     },
+    "binding": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+    },
+    "bindings": {
+      "type": "object"
+    },
+    "mode": {
+      "enum": ["check", "read", "run"]
+    },
+    "source": {
+      "type": "string",
+      "maxLength": 131072
+    },
+    "inputs": {
+      "type": "object"
+    },
+    "checkpoint": {
+      "type": "object"
+    },
+    "resumeContext": {
+      "type": "object"
+    },
     "op": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "args": {
       "type": "object"
     },
     "effectId": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "steps": {
-      "type": "array"
+      "type": "array",
+      "minItems": 1
+    },
+    "requests": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["key", "binding", "op", "args"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1 },
+          "binding": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$" },
+          "op": { "type": "string", "minLength": 1 },
+          "args": { "type": "object" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "taskRef": {
+      "type": "object"
+    },
+    "reason": {
+      "type": "string"
     },
     "message": {
       "type": "string"
@@ -34,7 +93,23 @@
     "data": {},
     "output": {}
   },
-  "required": [
-    "type"
+  "required": ["version", "type"],
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "enum": ["call", "batch"] } } },
+      "then": { "required": ["binding"] }
+    },
+    {
+      "if": { "properties": { "type": { "const": "read_many" } } },
+      "then": { "required": ["requests"] }
+    },
+    {
+      "if": { "properties": { "type": { "const": "wait" } } },
+      "then": { "required": ["taskRef"] }
+    },
+    {
+      "if": { "properties": { "type": { "const": "launch" } } },
+      "then": { "required": ["mode", "source", "bindings"] }
+    }
   ]
 }

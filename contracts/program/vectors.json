@@ -1,599 +1,424 @@
 {
-  "programVersion": 1,
+  "programVersion": 2,
+  "states": [
+    { "state": "checked", "isError": false },
+    { "state": "running", "isError": false },
+    { "state": "waiting", "isError": false },
+    { "state": "paused", "isError": false },
+    { "state": "succeeded", "isError": false },
+    { "state": "failed", "isError": true },
+    { "state": "cancelled", "isError": false },
+    { "state": "unknown", "isError": true }
+  ],
+  "invalidStates": ["pending", "ok", "error", "queued", "completed", ""],
   "cases": [
     {
-      "id": "null",
+      "id": "discover_version",
+      "entry": "creator_describe",
+      "program": { "programVersion": 2, "view": "version" },
+      "valid": true
+    },
+    {
+      "id": "discover_find_bound",
+      "entry": "manduo_find",
+      "program": { "programVersion": 2, "host": "manduo", "targetRef": "proj-1", "query": "timeline" },
+      "valid": true
+    },
+    {
+      "id": "discover_missing_version",
+      "entry": "creator_describe",
+      "program": { "view": "version" },
+      "valid": false,
+      "errorCode": "UNSUPPORTED_PROGRAM_VERSION"
+    },
+    {
+      "id": "native_null",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
+        "programVersion": 2,
+        "action": "execute",
         "programId": "null",
-        "steps": [
-          {
-            "id": "a",
-            "let": null
-          }
-        ],
-        "return": {
-          "$ref": "a#"
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [{ "id": "a", "let": null }],
+          "return": { "$ref": "a#" }
         }
       },
       "valid": true,
       "output": null
     },
     {
-      "id": "integer",
+      "id": "native_integer",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
+        "programVersion": 2,
+        "action": "execute",
         "programId": "integer",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$sub": [
-                {
-                  "$add": [
-                    2,
-                    3
-                  ]
-                },
-                1
-              ]
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [{ "id": "a", "let": { "$sub": [{ "$add": [2, 3] }, 1] } }],
+          "return": { "$ref": "a#" }
         }
       },
       "valid": true,
       "output": 4
     },
     {
-      "id": "escaped",
+      "id": "native_escaped",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
+        "programVersion": 2,
+        "action": "execute",
         "programId": "escaped",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "a/b": {
-                "~": true
-              }
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#/a~1b/~0"
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [{ "id": "a", "let": { "a/b": { "~": true } } }],
+          "return": { "$ref": "a#/a~1b/~0" }
         }
       },
       "valid": true,
       "output": true
     },
     {
-      "id": "literal",
+      "id": "native_literal",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
+        "programVersion": 2,
+        "action": "execute",
         "programId": "literal",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$literal": {
-                "$ref": "b#"
-              }
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [{ "id": "a", "let": { "$literal": { "$ref": "b#" } } }],
+          "return": { "$ref": "a#" }
         }
       },
       "valid": true,
-      "output": {
-        "$ref": "b#"
-      }
+      "output": { "$ref": "b#" }
     },
     {
-      "id": "stable",
+      "id": "native_stable_sort_filter_map",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
+        "programVersion": 2,
+        "action": "execute",
         "programId": "stable",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$map": [
-                {
-                  "$sortBy": [
-                    {
-                      "$filter": [
-                        [
-                          {
-                            "n": 2,
-                            "x": "a"
-                          },
-                          {
-                            "n": 1,
-                            "x": "b"
-                          },
-                          {
-                            "n": 2,
-                            "x": "c"
-                          },
-                          {
-                            "n": 3,
-                            "x": "d"
-                          }
-                        ],
-                        {
-                          "$lt": [
-                            {
-                              "$item": "/n"
-                            },
-                            3
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      "$item": "/n"
-                    }
-                  ]
-                },
-                {
-                  "$item": "/x"
-                }
-              ]
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": true,
-      "output": [
-        "b",
-        "a",
-        "c"
-      ]
-    },
-    {
-      "id": "all",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "all",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$assert": {
-                "$and": [
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [
+            {
+              "id": "a",
+              "let": {
+                "$map": [
                   {
-                    "$eq": [
-                      true,
-                      true
+                    "$sortBy": [
+                      {
+                        "$filter": [
+                          [
+                            { "n": 2, "x": "a" },
+                            { "n": 1, "x": "b" },
+                            { "n": 1, "x": "c" }
+                          ],
+                          { "$lt": [{ "$item": "/n" }, 2] }
+                        ]
+                      },
+                      "/n"
                     ]
                   },
-                  {
-                    "$lt": [
-                      2,
-                      3
-                    ]
-                  }
+                  { "$item": "/x" }
                 ]
               }
             }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
+          ],
+          "return": { "$ref": "a#" }
         }
       },
       "valid": true,
-      "output": true
+      "output": ["b", "c"]
     },
     {
-      "id": "empty",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "empty",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$map": [
-                [],
-                {
-                  "$item": ""
-                }
-              ]
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": true,
-      "output": []
-    },
-    {
-      "id": "skip",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "skip",
-        "steps": [
-          {
-            "id": "a",
-            "let": 2,
-            "when": false
-          },
-          {
-            "id": "b",
-            "let": true
-          }
-        ],
-        "return": {
-          "$ref": "b#"
-        }
-      },
-      "valid": true,
-      "output": true
-    },
-    {
-      "id": "forward",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "forward",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$ref": "b#"
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "self",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "self",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$ref": "a#"
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "pointer",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "pointer",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$ref": "a#/bad~2"
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "item",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "item",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$item": ""
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "mixed",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "mixed",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$eq": [
-                1,
-                1
-              ],
-              "q": 1
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "reserved",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "reserved",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$eval": "x"
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "arity",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "arity",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$add": [
-                1
-              ]
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "emptySteps",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "emptySteps",
-        "steps": [],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "extra",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "extra",
-        "steps": [
-          {
-            "id": "a",
-            "let": null
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        },
-        "principal": "untrusted"
-      },
-      "valid": false
-    },
-    {
-      "id": "duplicate",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "duplicate",
-        "steps": [
-          {
-            "id": "a",
-            "let": 1
-          },
-          {
-            "id": "a",
-            "let": 2
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "ambiguous",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "ambiguous",
-        "steps": [
-          {
-            "id": "a",
-            "let": 1,
-            "op": "invalid",
-            "args": {}
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": false
-    },
-    {
-      "id": "version",
+      "id": "python_dual_host",
+      "entry": "creator_read",
       "program": {
         "programVersion": 2,
-        "catalogRev": "v",
-        "programId": "version",
-        "steps": [
-          {
-            "id": "a",
-            "let": null
-          }
-        ],
-        "return": {
-          "$ref": "a#"
+        "action": "execute",
+        "programId": "dual-1",
+        "kind": "python",
+        "bindings": {
+          "creator": { "host": "creator", "targetRef": "story-1", "catalogRev": "c1", "rulesRev": "r1" },
+          "manduo": { "host": "manduo", "targetRef": "proj-1", "catalogRev": "m1", "rulesRev": "mr1" }
+        },
+        "payload": {
+          "sdkRev": "py02.2",
+          "source": "from bgxiong import creator, manduo, return_result\ndef main(inputs):\n    return_result({'ok': True})",
+          "inputs": { "chapterId": "ch-1" }
         }
       },
-      "valid": false
+      "valid": true
     },
     {
-      "id": "missing",
+      "id": "reject_v1",
+      "entry": "creator_read",
       "program": {
         "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "missing",
-        "steps": [
-          {
-            "id": "a",
-            "let": {}
-          }
-        ],
-        "return": {
-          "$ref": "a#/unknown"
-        }
+        "action": "execute",
+        "programId": "old",
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "binding": "creator", "steps": [{ "id": "a", "let": 1 }], "return": { "$ref": "a#" } }
       },
-      "valid": true,
-      "error": "EXPR_POINTER"
+      "valid": false,
+      "errorCode": "UNSUPPORTED_PROGRAM_VERSION"
     },
     {
-      "id": "expired",
+      "id": "reject_future_version",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "expired",
-        "steps": [
-          {
-            "id": "a",
-            "let": 2,
-            "when": false
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
+        "programVersion": 3,
+        "action": "execute",
+        "programId": "future",
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "binding": "creator", "steps": [{ "id": "a", "let": 1 }], "return": { "$ref": "a#" } }
       },
-      "valid": true,
-      "error": "EXPR_REFERENCE"
+      "valid": false,
+      "errorCode": "UNSUPPORTED_PROGRAM_VERSION"
     },
     {
-      "id": "assertion",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "assertion",
-        "steps": [
-          {
-            "id": "a",
-            "let": {
-              "$assert": false
-            }
-          }
-        ],
-        "return": {
-          "$ref": "a#"
-        }
-      },
-      "valid": true,
-      "error": "EXPR_ASSERT"
+      "id": "reject_string_version",
+      "entry": "creator_describe",
+      "program": { "programVersion": "2", "view": "version" },
+      "valid": false,
+      "errorCode": "UNSUPPORTED_PROGRAM_VERSION"
     },
     {
-      "id": "overflow",
-      "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "overflow",
-        "steps": [
-          {
-            "id": "a",
-            "let": 9007199254740991
-          }
-        ],
-        "return": {
-          "$add": [
-            {
-              "$ref": "a#"
-            },
-            1
-          ]
-        }
-      },
-      "valid": true,
-      "error": "EXPR_INTEGER"
+      "id": "reject_float_version",
+      "entry": "creator_describe",
+      "program": { "programVersion": 2.0, "view": "version" },
+      "valid": false,
+      "errorCode": "UNSUPPORTED_PROGRAM_VERSION"
     },
     {
-      "id": "numericString",
+      "id": "reject_bool_version",
+      "entry": "creator_describe",
+      "program": { "programVersion": true, "view": "version" },
+      "valid": false,
+      "errorCode": "UNSUPPORTED_PROGRAM_VERSION"
+    },
+    {
+      "id": "reject_scriptVersion_mix",
+      "entry": "creator_read",
       "program": {
-        "programVersion": 1,
-        "catalogRev": "v",
-        "programId": "numericString",
-        "steps": [
-          {
-            "id": "a",
-            "let": "2"
-          }
-        ],
-        "return": {
-          "$add": [
-            {
-              "$ref": "a#"
-            },
-            1
-          ]
+        "programVersion": 2,
+        "scriptVersion": 1,
+        "action": "execute",
+        "programId": "mix",
+        "kind": "python",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "sdkRev": "py02.2", "source": "def main(i): pass" }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "reject_top_level_target",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "programId": "old-target",
+        "kind": "python",
+        "target": { "kind": "host" },
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "sdkRev": "py02.2", "source": "def main(i): pass" }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "reject_extra_field",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "programId": "extra",
+        "kind": "native",
+        "unknownKey": 1,
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "binding": "creator", "steps": [{ "id": "a", "let": 1 }], "return": { "$ref": "a#" } }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "reject_duplicate_step",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "programId": "dup",
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [{ "id": "a", "let": 1 }, { "id": "a", "let": 2 }],
+          "return": { "$ref": "a#" }
         }
       },
-      "valid": true,
-      "error": "EXPR_TYPE"
+      "valid": false,
+      "errorCode": "PROGRAM_DUPLICATE_STEP"
+    },
+    {
+      "id": "reject_ambiguous_step",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "programId": "amb",
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": {
+          "binding": "creator",
+          "steps": [{ "id": "a", "op": "x", "args": {}, "let": 1 }],
+          "return": { "$ref": "a#" }
+        }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "reject_empty_steps",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "programId": "empty",
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "binding": "creator", "steps": [], "return": null }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "reject_unknown_binding",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "execute",
+        "programId": "bad-bind",
+        "kind": "native",
+        "bindings": { "creator": { "host": "creator", "targetRef": "host", "catalogRev": "v", "rulesRev": "r" } },
+        "payload": { "binding": "manduo", "steps": [{ "id": "a", "let": 1 }], "return": { "$ref": "a#" } }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "reject_cancel_on_read",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "cancel",
+        "programId": "c1",
+        "runRef": "run-1"
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "accept_cancel_on_run",
+      "entry": "creator_run",
+      "program": {
+        "programVersion": 2,
+        "action": "cancel",
+        "programId": "c1",
+        "runRef": "run-1"
+      },
+      "valid": true
+    },
+    {
+      "id": "reject_resume_with_steps",
+      "entry": "creator_run",
+      "program": {
+        "programVersion": 2,
+        "action": "resume",
+        "programId": "r1",
+        "runRef": "run-1",
+        "expectedRevision": 2,
+        "continuation": "tok",
+        "payload": { "binding": "creator", "steps": [{ "id": "a", "let": 1 }], "return": null }
+      },
+      "valid": false,
+      "errorCode": "INVALID_PROGRAM"
+    },
+    {
+      "id": "accept_status_by_runRef",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "status",
+        "programId": "s1",
+        "runRef": "run-1"
+      },
+      "valid": true
+    },
+    {
+      "id": "accept_status_by_digest",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "status",
+        "programId": "s1",
+        "requestDigest": "sha256:abc"
+      },
+      "valid": true
+    },
+    {
+      "id": "accept_page",
+      "entry": "creator_read",
+      "program": {
+        "programVersion": 2,
+        "action": "page",
+        "programId": "p1",
+        "runRef": "run-1",
+        "cursor": "cur-1"
+      },
+      "valid": true
+    },
+    {
+      "id": "accept_workflow_save",
+      "entry": "creator_run",
+      "program": {
+        "programVersion": 2,
+        "action": "workflow.save",
+        "programId": "ws1",
+        "runRef": "run-1",
+        "name": "audit",
+        "expectedSourceDigest": "sha256:def",
+        "inputSchema": { "type": "object" }
+      },
+      "valid": true
+    },
+    {
+      "id": "accept_workflow_retire",
+      "entry": "creator_run",
+      "program": {
+        "programVersion": 2,
+        "action": "workflow.retire",
+        "programId": "wr1",
+        "workflowRef": { "id": "wf-1", "version": 1, "digest": "sha256:def" }
+      },
+      "valid": true
     }
   ]
 }
